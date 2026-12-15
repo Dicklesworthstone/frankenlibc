@@ -257,6 +257,8 @@ VIOLATION_PRIORITY: Dict[str, int] = {
     "SOURCE_REF_MISSING_FILE": 8,
     "SOURCE_REF_BAD_LINE": 9,
     "DUPLICATE_ID": 10,
+    "PROOF_CLASS_INFLATION_SCOPE_MISMATCH": 11,
+    "UNBOUND_TOY_LOOM_MODEL": 12,
 }
 
 
@@ -481,6 +483,59 @@ def validate_obligation(
 
         status.source_refs_valid += 1
         status.source_ref_results[source_ref] = "valid"
+
+    # Anti-inflation proof-scope checks for discharged obligations (bd-reality-202609-lx578q.96).
+    if obligation_status.lower() == "discharged":
+        mp = obligation.get("mechanized_proof")
+        if isinstance(mp, dict):
+            method = clean_string(mp.get("method"))
+            code_extracted = bool(mp.get("code_extracted", False))
+            families = scope.get("families", []) if isinstance(scope, dict) else []
+            if (
+                isinstance(families, list)
+                and "all" in families
+                and method.startswith("z3_smt_")
+                and not code_extracted
+            ):
+                status.valid = False
+                status.violations.append(
+                    ObligationViolation(
+                        obligation_id=oid,
+                        violation_code="PROOF_CLASS_INFLATION_SCOPE_MISMATCH",
+                        message=(
+                            f"Discharged obligation {oid} claims families=['all'] via standalone "
+                            f"algebraic SMT ({method}) without code_extracted=true"
+                        ),
+                        remediation_hint=(
+                            "Defer the whole-library obligation and record the SMT script as a "
+                            "narrow partial_sublemma, or supply code-extracted verification."
+                        ),
+                    )
+                )
+            for art in mp.get("artifacts", []):
+                if not isinstance(art, dict):
+                    continue
+                rel = clean_string(art.get("path"))
+                if rel and "loom" in Path(rel).name.lower() and rel.endswith(".rs"):
+                    loom_path = repo_root / rel
+                    if loom_path.is_file():
+                        loom_src = loom_path.read_text(encoding="utf-8", errors="replace")
+                        if "use frankenlibc_membrane::" not in loom_src:
+                            status.valid = False
+                            status.violations.append(
+                                ObligationViolation(
+                                    obligation_id=oid,
+                                    violation_code="UNBOUND_TOY_LOOM_MODEL",
+                                    message=(
+                                        f"Discharged loom artifact {rel} does not import "
+                                        "production `frankenlibc_membrane::` types"
+                                    ),
+                                    remediation_hint=(
+                                        "Wire production membrane types under "
+                                        "`#[cfg(all(feature = \"loom-model\", loom))]` and import them."
+                                    ),
+                                )
+                            )
 
     return status
 

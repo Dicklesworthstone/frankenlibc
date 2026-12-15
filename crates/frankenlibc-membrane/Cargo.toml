@@ -12,6 +12,7 @@ runtime-math-production = []
 runtime-math-research = ["runtime-math-production"]
 owned-tls-cache = []
 loom = []
+loom-model = ["dep:loom"]
 
 [dependencies]
 blake3 = { workspace = true }
@@ -21,6 +22,11 @@ serde_json = { workspace = true }
 # Internal policy math must not call the public C math ABI or mutate errno.
 # The core crate already uses this pure-Rust implementation.
 libm = "0.2.16"
+# Optional dependency used ONLY when both `--features loom-model` AND
+# `RUSTFLAGS="--cfg frankenlibc_loom"` are passed, so `--all-features` workspace
+# builds remain on standard atomics with zero loom runtime panics, and third-party
+# dev-dependencies (like `tokio`/`hyper-util`) are never disturbed by `--cfg loom`.
+loom = { version = "0.7.2", optional = true }
 
 [dev-dependencies]
 proptest = "1.11.0"
@@ -36,3 +42,6 @@ ftui-widgets = "0.3.1"
 
 [build-dependencies]
 sha2 = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frankenlibc_loom)'] }

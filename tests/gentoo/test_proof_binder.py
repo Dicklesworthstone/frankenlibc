@@ -482,6 +482,67 @@ class TestCounterexampleWitness(unittest.TestCase):
         self.assertEqual(witness.primary_violation_code, "MISSING_SCOPE")
         self.assertEqual(witness.minimized_inputs["scope"], [])
 
+    def test_rejects_all_family_algebraic_smt_proof_class_inflation(self) -> None:
+        ob = {
+            "id": "PO-INFLATED",
+            "statement": "Inflated whole-library theorem",
+            "status": "discharged",
+            "category": "core_safety",
+            "evidence_artifacts": ["tests/conformance/proof_obligations_binder.v1.json"],
+            "gates": ["scripts/check_proof_obligations.sh"],
+            "join_keys": ["gate=proof_obligations"],
+            "scope": {"modes": ["strict"], "families": ["all"]},
+            "mechanized_proof": {
+                "method": "z3_smt_unsat_of_negation",
+                "artifacts": [
+                    {
+                        "path": "docs/proofs/mechanized/po01_mode_immutability.smt2",
+                        "sha256": "0" * 64,
+                    }
+                ],
+            },
+        }
+        status = validate_obligation(ob, REPO_ROOT, check_hashes=False)
+        self.assertFalse(status.valid)
+        codes = {v.violation_code for v in status.violations}
+        self.assertIn("PROOF_CLASS_INFLATION_SCOPE_MISMATCH", codes)
+
+    def test_rejects_unbound_toy_loom_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            toy_loom = tmp_root / "crates/frankenlibc-membrane/tests/loom_toy_proofs.rs"
+            toy_loom.parent.mkdir(parents=True, exist_ok=True)
+            toy_loom.write_text(
+                "use loom::sync::atomic::AtomicUsize;\n#[test] fn toy() {}\n",
+                encoding="utf-8",
+            )
+            gate = tmp_root / "scripts/gate.sh"
+            gate.parent.mkdir(parents=True, exist_ok=True)
+            gate.write_text("#!/bin/sh\n", encoding="utf-8")
+            ob = {
+                "id": "PO-TOY-LOOM",
+                "statement": "Toy loom claim",
+                "status": "discharged",
+                "category": "concurrency",
+                "evidence_artifacts": ["crates/frankenlibc-membrane/tests/loom_toy_proofs.rs"],
+                "gates": ["scripts/gate.sh"],
+                "join_keys": ["gate=proof_obligations"],
+                "scope": {"modes": ["strict", "hardened"], "families": ["ebr"]},
+                "mechanized_proof": {
+                    "method": "z3_smt_and_loom_concurrency_model_check",
+                    "artifacts": [
+                        {
+                            "path": "crates/frankenlibc-membrane/tests/loom_toy_proofs.rs",
+                            "sha256": "0" * 64,
+                        }
+                    ],
+                },
+            }
+            status = validate_obligation(ob, tmp_root, check_hashes=False)
+            self.assertFalse(status.valid)
+            codes = {v.violation_code for v in status.violations}
+            self.assertIn("UNBOUND_TOY_LOOM_MODEL", codes)
+
 
 class TestFileSha256(unittest.TestCase):
     def test_existing_file(self) -> None:

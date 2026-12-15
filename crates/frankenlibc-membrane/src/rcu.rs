@@ -47,9 +47,7 @@
 //! // snapshot is &MySnapshot, valid until next read() call
 //! ```
 
-use crate::util::NoPoisonMutex as Mutex;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::sync_prim::{Arc, AtomicU64, Mutex, Ordering};
 
 /// Epoch-based RCU cell for lock-free reads of shared state.
 ///

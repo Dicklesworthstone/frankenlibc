@@ -67,6 +67,7 @@ pub mod schrodinger_bridge;
 pub mod seqlock;
 pub mod spectral_monitor;
 pub mod symplectic_reduction;
+pub(crate) mod sync_prim;
 pub mod tls_cache;
 pub mod tropical_latency;
 pub mod util;

@@ -51,8 +51,8 @@ if len(set(all_binder_ids)) != len(all_binder_ids) or any(not oid for oid in all
 discharged_rows = [o for o in obligations if o.get("status") == "discharged"]
 deferred_rows = [o for o in obligations if o.get("status") == "deferred"]
 
-if len(discharged_rows) < 10:
-    sys.exit(f"FAIL: expected >= 10 Z3-discharged obligations, found {len(discharged_rows)}")
+if len(discharged_rows) < 7:
+    sys.exit(f"FAIL: expected >= 7 genuinely scoped Z3-discharged obligations, found {len(discharged_rows)}")
 if len(discharged_rows) + len(deferred_rows) != len(obligations):
     sys.exit("FAIL: binder contains obligation with status outside {discharged, deferred}")
 
@@ -63,6 +63,7 @@ for o in deferred_rows:
         sys.exit(f"FAIL: deferred obligation {oid} missing deferred_reason or target_bead")
 
 # Verify every discharged row pins real committed artifacts with matching SHA-256s
+# AND passes the anti-inflation proof-scope linter (bd-reality-202609-lx578q.96).
 discharged_ids = set()
 for o in discharged_rows:
     oid = str(o.get("id", ""))
@@ -70,6 +71,14 @@ for o in discharged_rows:
     mp = o.get("mechanized_proof")
     if not isinstance(mp, dict):
         sys.exit(f"FAIL: discharged obligation {oid} missing mechanized_proof metadata (possible false discharge)")
+    scope_families = o.get("scope", {}).get("families", []) if isinstance(o.get("scope"), dict) else []
+    method = str(mp.get("method", ""))
+    code_extracted = bool(mp.get("code_extracted", False))
+    if isinstance(scope_families, list) and "all" in scope_families and method.startswith("z3_smt_") and not code_extracted:
+        sys.exit(
+            f"FAIL: proof_class_inflation_scope_mismatch: {oid} claims families=['all'] "
+            f"discharged by standalone algebraic SMT ({method!r}) without code_extracted=true"
+        )
     artifacts = mp.get("artifacts", [])
     if not artifacts:
         sys.exit(f"FAIL: discharged obligation {oid} lists zero mechanized_proof.artifacts")
@@ -85,6 +94,13 @@ for o in discharged_rows:
         actual_sha = sha256_file(full)
         if actual_sha != expected_sha:
             sys.exit(f"FAIL: SHA-256 mismatch for {oid} artifact {rel}: expected {expected_sha}, got {actual_sha}")
+        if "loom" in rel_p.name.lower() and rel_p.suffix == ".rs":
+            loom_src = full.read_text(encoding="utf-8")
+            if "use frankenlibc_membrane::" not in loom_src:
+                sys.exit(
+                    f"FAIL: unbound_toy_loom_model: {oid} artifact {rel} does not import "
+                    "production `frankenlibc_membrane::` types"
+                )
 
 # Execute the formal verifier live (fail closed on nonzero exit, unknown, or 0 assertions)
 cp = subprocess.run(
@@ -113,6 +129,9 @@ if (
     sys.exit(f"FAIL: stdio_tables.smt2 unsat-of-negation verification failed: {stdio_smt}")
 
 exec_obligations = exec_report.get("obligations", [])
+exec_sublemmas = exec_report.get("sublemmas", [])
+if len(exec_sublemmas) < 3:
+    sys.exit(f"FAIL: expected >= 3 verified narrow sublemmas (PO-01a/02a/03a), found {len(exec_sublemmas)}")
 verified_by_id = {o["obligation_id"]: o for o in exec_obligations}
 if len(verified_by_id) != len(exec_obligations):
     sys.exit("FAIL: verifier report contains duplicate obligation_id entries")

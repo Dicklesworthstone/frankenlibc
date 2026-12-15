@@ -42,7 +42,8 @@
 //! monotonicity-only consumer; it is no longer used as the cache-entry tag.
 
 use crate::lattice::SafetyState;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync_prim::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 // Native clone threads currently inherit their creator's compiler TLS. This
 // latch switches membrane cache and EBR entrypoints away from that shared
@@ -118,18 +119,95 @@ struct CachePaddedControl {
 }
 
 #[repr(C)]
-struct ShardEpochTable {
+pub struct ShardEpochTable {
     epochs: [CachePaddedEpoch; NUM_TLS_CACHE_SHARDS],
     control: CachePaddedControl,
 }
 
-static SHARD_EPOCHS: ShardEpochTable = ShardEpochTable {
-    epochs: [const { CachePaddedEpoch(AtomicU64::new(1)) }; NUM_TLS_CACHE_SHARDS],
-    control: CachePaddedControl {
-        escalated_sources: std::sync::atomic::AtomicU32::new(0),
-        pipeline_runtime_math_disabled: std::sync::atomic::AtomicBool::new(false),
-    },
-};
+impl ShardEpochTable {
+    #[cfg(not(all(feature = "loom-model", frankenlibc_loom)))]
+    const fn const_new() -> Self {
+        Self {
+            epochs: [const { CachePaddedEpoch(AtomicU64::new(1)) }; NUM_TLS_CACHE_SHARDS],
+            control: CachePaddedControl {
+                escalated_sources: std::sync::atomic::AtomicU32::new(0),
+                pipeline_runtime_math_disabled: std::sync::atomic::AtomicBool::new(false),
+            },
+        }
+    }
+
+    /// Construct an isolated shard-epoch table (used directly by production `loom` proofs
+    /// and isolated unit tests so concurrency checks never touch process-wide statics).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            epochs: std::array::from_fn(|_| CachePaddedEpoch(AtomicU64::new(1))),
+            control: CachePaddedControl {
+                escalated_sources: std::sync::atomic::AtomicU32::new(0),
+                pipeline_runtime_math_disabled: std::sync::atomic::AtomicBool::new(false),
+            },
+        }
+    }
+
+    /// Current epoch of a specific shard. Used by lookup to detect invalidation.
+    #[inline(always)]
+    #[must_use]
+    pub fn current_shard_epoch(&self, shard_idx: usize) -> u64 {
+        let idx = shard_idx & (NUM_TLS_CACHE_SHARDS - 1);
+        self.epochs[idx].0.load(Ordering::Acquire)
+    }
+
+    /// Snapshot every shard's current epoch in a single pass.
+    #[must_use]
+    pub fn snapshot_shard_epochs(&self) -> [u64; NUM_TLS_CACHE_SHARDS] {
+        let mut out = [0u64; NUM_TLS_CACHE_SHARDS];
+        for (slot, atomic) in out.iter_mut().zip(self.epochs.iter()) {
+            *slot = atomic.0.load(Ordering::Acquire);
+        }
+        out
+    }
+
+    /// Bump a single shard's epoch with `Release` ordering so prior slot-free
+    /// mutations are visible to any thread observing the new epoch via `Acquire`.
+    pub fn bump_shard_epoch(&self, shard_idx: usize) {
+        let idx = shard_idx & (NUM_TLS_CACHE_SHARDS - 1);
+        let _ = self.epochs[idx].0.fetch_add(1, Ordering::Release);
+    }
+
+    /// Bump every shard's epoch in this table.
+    pub fn bump_all(&self) {
+        for atomic in self.epochs.iter() {
+            let _ = atomic.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Maximum epoch across all shards in this table.
+    #[inline]
+    #[must_use]
+    pub fn max_epoch(&self) -> u64 {
+        let mut max = 0u64;
+        for atomic in self.epochs.iter() {
+            let v = atomic.0.load(Ordering::Acquire);
+            if v > max {
+                max = v;
+            }
+        }
+        max
+    }
+}
+
+impl Default for ShardEpochTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(all(feature = "loom-model", frankenlibc_loom)))]
+static SHARD_EPOCHS: ShardEpochTable = ShardEpochTable::const_new();
+
+#[cfg(all(feature = "loom-model", frankenlibc_loom))]
+static SHARD_EPOCHS: std::sync::LazyLock<ShardEpochTable> =
+    std::sync::LazyLock::new(ShardEpochTable::new);
 
 // Test-only synchronization to avoid flaky cache-hit expectations when other
 // concurrently-running tests bump shard epochs (via allocator free paths).
@@ -154,8 +232,7 @@ pub fn tls_cache_shard_for(addr: usize) -> usize {
 #[inline(always)]
 #[must_use]
 pub fn current_shard_epoch(shard_idx: usize) -> u64 {
-    let idx = shard_idx & (NUM_TLS_CACHE_SHARDS - 1);
-    SHARD_EPOCHS.epochs[idx].0.load(Ordering::Acquire)
+    SHARD_EPOCHS.current_shard_epoch(shard_idx)
 }
 
 /// Snapshot every shard's current epoch in a single pass.
@@ -165,11 +242,7 @@ pub fn current_shard_epoch(shard_idx: usize) -> u64 {
 /// `user_base` shard is sampled *before* any racing free could bump it.
 #[must_use]
 pub fn snapshot_shard_epochs() -> [u64; NUM_TLS_CACHE_SHARDS] {
-    let mut out = [0u64; NUM_TLS_CACHE_SHARDS];
-    for (slot, atomic) in out.iter_mut().zip(SHARD_EPOCHS.epochs.iter()) {
-        *slot = atomic.0.load(Ordering::Acquire);
-    }
-    out
+    SHARD_EPOCHS.snapshot_shard_epochs()
 }
 
 /// Bump a single shard's epoch.
@@ -182,12 +255,7 @@ pub fn bump_shard_epoch(shard_idx: usize) {
     let _guard = TLS_CACHE_EPOCH_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // Release ordering ensures all prior state changes (like marking a slot
-    // Quarantined) are visible to any thread that performs an Acquire load
-    // of the new epoch.
-    let _ = SHARD_EPOCHS.epochs[shard_idx]
-        .0
-        .fetch_add(1, Ordering::Release);
+    SHARD_EPOCHS.bump_shard_epoch(shard_idx);
 }
 
 /// Compatibility wrapper: bump every shard's epoch.
@@ -201,9 +269,7 @@ pub fn bump_tls_cache_epoch() {
     let _guard = TLS_CACHE_EPOCH_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for atomic in SHARD_EPOCHS.epochs.iter() {
-        let _ = atomic.0.fetch_add(1, Ordering::Release);
-    }
+    SHARD_EPOCHS.bump_all();
 }
 
 /// Monotonic-ish epoch across all shards, retained for callers that want a
@@ -212,14 +278,7 @@ pub fn bump_tls_cache_epoch() {
 #[inline]
 #[must_use]
 pub fn current_epoch() -> u64 {
-    let mut max = 0u64;
-    for atomic in SHARD_EPOCHS.epochs.iter() {
-        let v = atomic.0.load(Ordering::Acquire);
-        if v > max {
-            max = v;
-        }
-    }
-    max
+    SHARD_EPOCHS.max_epoch()
 }
 
 #[cfg(test)]
@@ -865,18 +924,19 @@ impl TlsValidationCache {
         CachedRemaining(rem)
     }
 
-    /// A hit in the recently-validated allocation ranges.
+    /// A hit in the recently-validated allocation ranges against a specific epoch table.
     #[inline(always)]
-    fn range_hit(
+    fn range_hit_in(
         &mut self,
         addr: usize,
         arena: Option<&crate::arena::AllocationArena>,
+        epochs: &ShardEpochTable,
     ) -> Option<CachedValidation> {
         for idx in 0..self.range_bounds.len() {
             let (user_base, user_size) = self.range_bounds[idx];
             if addr.wrapping_sub(user_base) < user_size {
                 let shard_idx = self.ranges[idx].shard_idx;
-                if self.ranges[idx].shard_epoch == current_shard_epoch(shard_idx as usize) {
+                if self.ranges[idx].shard_epoch == epochs.current_shard_epoch(shard_idx as usize) {
                     let generation = self.ranges[idx].generation;
                     let state = self.ranges[idx].state;
                     if let Some(arena_ref) = arena
@@ -902,6 +962,25 @@ impl TlsValidationCache {
         None
     }
 
+    /// A hit in the recently-validated allocation ranges.
+    #[inline(always)]
+    fn range_hit(
+        &mut self,
+        addr: usize,
+        arena: Option<&crate::arena::AllocationArena>,
+    ) -> Option<CachedValidation> {
+        self.range_hit_in(addr, arena, &SHARD_EPOCHS)
+    }
+
+    /// Look up a pointer in the cache against an explicit [`ShardEpochTable`].
+    ///
+    /// Uses the exact same range-slot + direct-mapped invalidation code path as
+    /// [`Self::lookup`] while allowing isolated concurrency verification under `loom`.
+    #[inline]
+    pub fn lookup_in(&mut self, addr: usize, epochs: &ShardEpochTable) -> Option<CachedValidation> {
+        self.lookup_with_arena_in(addr, None, epochs)
+    }
+
     /// Look up a pointer in the cache.
     ///
     /// Returns `Some(CachedValidation)` on hit. On a shard-epoch mismatch
@@ -920,7 +999,17 @@ impl TlsValidationCache {
         addr: usize,
         arena: Option<&crate::arena::AllocationArena>,
     ) -> Option<CachedValidation> {
-        if let Some(hit) = self.range_hit(addr, arena) {
+        self.lookup_with_arena_in(addr, arena, &SHARD_EPOCHS)
+    }
+
+    #[inline(always)]
+    fn lookup_with_arena_in(
+        &mut self,
+        addr: usize,
+        arena: Option<&crate::arena::AllocationArena>,
+        epochs: &ShardEpochTable,
+    ) -> Option<CachedValidation> {
+        if let Some(hit) = self.range_hit_in(addr, arena, epochs) {
             self.hits += 1;
             return Some(hit);
         }
@@ -928,7 +1017,7 @@ impl TlsValidationCache {
             let idx = Self::index(addr);
             let entry = &mut entries[idx];
             if entry.valid && entry.addr == addr {
-                if entry.shard_epoch == current_shard_epoch(entry.shard_idx as usize) {
+                if entry.shard_epoch == epochs.current_shard_epoch(entry.shard_idx as usize) {
                     Some(*entry)
                 } else {
                     entry.valid = false;

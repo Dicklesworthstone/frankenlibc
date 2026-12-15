@@ -4,9 +4,8 @@
 //! (`#![deny(unsafe_code)]`). It enables lock-free data structures to defer reclamation
 //! of retired items until all threads that might hold references have advanced.
 
-use crate::util::NoPoisonMutex as Mutex;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::sync_prim::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, fence};
+use std::sync::atomic::AtomicU32;
 
 /// Process-wide count of currently active registered EBR thread handles.
 static ACTIVE_REGISTERED_THREADS: AtomicU32 = AtomicU32::new(0);
@@ -234,7 +233,7 @@ impl EbrCollector {
         // Store-Load fence between caller's unlink store and sampling
         // `global_epoch` so a reader pinning in a later epoch cannot observe
         // the unlinked pointer on weakly ordered architectures (ARMv8).
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         loop {
             let epoch = self.global_epoch.load(Ordering::SeqCst);
             let mut bucket = self.garbage[(epoch % 3) as usize].lock();
@@ -419,7 +418,7 @@ impl QuarantineEbr {
         // Allocate outside the quarantine lock and enforce Store-Load ordering
         // before sampling the epoch so unlinked pointers stay protected on ARMv8.
         let boxed: Box<dyn FnOnce() + Send> = Box::new(cleanup);
-        std::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         let mut quarantine = self.quarantine.lock();
         let target_epoch = self
             .collector

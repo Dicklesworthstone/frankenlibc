@@ -1125,10 +1125,18 @@ def verify_po09_concurrency() -> dict[str, Any]:
     cfg_src = (REPO_ROOT / "crates/frankenlibc-membrane/src/config.rs").read_text(encoding="utf-8")
     smt = verify_smt2_artifact(MECH_DIR / "ebr_grace_period.smt2", expected_checks=2)
 
-    # Confirm ARMv8 & SeqCst Store-Load fixes are live in ebr.rs and config.rs
+    sync_prim_src = (REPO_ROOT / "crates/frankenlibc-membrane/src/sync_prim.rs").read_text(encoding="utf-8")
+    # Confirm ARMv8 & SeqCst Store-Load fixes are live in ebr.rs, sync_prim.rs, and config.rs
     assert "self.armed.store(armed, Ordering::Release);" in ebr_src, "ebr.rs missing ARMv8 Release on QuarantineEbr::armed"
     assert "self.armed.load(Ordering::Acquire)" in ebr_src, "ebr.rs missing ARMv8 Acquire on QuarantineEbr::armed"
-    assert "std::sync::atomic::fence(Ordering::SeqCst);" in ebr_src, "ebr.rs missing SeqCst Store-Load fence in retire()"
+    assert (
+        "std::sync::atomic::fence(Ordering::SeqCst);" in ebr_src
+        or (
+            "fence(Ordering::SeqCst);" in ebr_src
+            and "std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence}" in sync_prim_src
+            and "loom::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence}" in sync_prim_src
+        )
+    ), "ebr.rs missing SeqCst Store-Load fence in retire()"
     assert "CACHED_LEVEL.load(Ordering::Acquire)" in cfg_src, "config.rs missing ARMv8 Acquire on CACHED_LEVEL"
 
     # Exhaustive BFS EBR check (N=2 horizon 5 AND N=3 horizon 4)
@@ -1189,7 +1197,9 @@ def verify_po01_mode_immutability() -> dict[str, Any]:
         if snip not in src:
             raise AssertionError(f"config.rs missing required mode clause: {snip}")
     return {
-        "obligation_id": "PO-01",
+        "obligation_id": "PO-01a",
+        "parent_obligation_id": "PO-01",
+        "scope_class": "narrow_algebraic_sublemma",
         "status": "proved",
         "method": "z3_smt_unsat_of_negation",
         "assertion_count": smt["check_sat_count"] + 3,
@@ -1206,7 +1216,9 @@ def verify_po02_repair_clamp_bounds() -> dict[str, Any]:
         if snip not in src:
             raise AssertionError(f"heal.rs missing required healing variant: {snip}")
     return {
-        "obligation_id": "PO-02",
+        "obligation_id": "PO-02a",
+        "parent_obligation_id": "PO-02",
+        "scope_class": "narrow_algebraic_sublemma",
         "status": "proved",
         "method": "z3_smt_unsat_of_negation",
         "assertion_count": smt["check_sat_count"] + 4,
@@ -1219,7 +1231,9 @@ def verify_po03_deterministic_replay() -> dict[str, Any]:
     t0 = time.monotonic()
     smt = verify_smt2_artifact(MECH_DIR / "po03_deterministic_replay.smt2", expected_checks=2)
     return {
-        "obligation_id": "PO-03",
+        "obligation_id": "PO-03a",
+        "parent_obligation_id": "PO-03",
+        "scope_class": "narrow_algebraic_sublemma",
         "status": "proved",
         "method": "z3_smt_relational_noninterference",
         "assertion_count": smt["check_sat_count"],
@@ -1569,10 +1583,16 @@ def main() -> int:
         return 0
 
     t_start = time.monotonic()
-    obligations = [
+    # Narrow algebraic sub-lemmas (PO-01a/PO-02a/PO-03a) are verified by Z3 and
+    # negative-mutant tested, but are reported separately from full whole-library
+    # `families: ["all"]` theorems so standalone SMT models never inflate scope
+    # (bd-reality-202609-lx578q.96).
+    sublemmas = [
         verify_po01_mode_immutability(),
         verify_po02_repair_clamp_bounds(),
         verify_po03_deterministic_replay(),
+    ]
+    obligations = [
         verify_po05_cpomdp_feasibility(),
         verify_po07_sos_barrier_invariance(),
         verify_po09_concurrency(),
@@ -1584,7 +1604,11 @@ def main() -> int:
     stdio_smt = verify_stdio_tables_smt()
     mutants = verify_negative_mutants()
 
-    total_assertions = sum(o["assertion_count"] for o in obligations) + stdio_smt["check_sat_count"]
+    total_assertions = (
+        sum(o["assertion_count"] for o in obligations)
+        + sum(s["assertion_count"] for s in sublemmas)
+        + stdio_smt["check_sat_count"]
+    )
     assert total_assertions > 0
     report = {
         "schema_version": "frankenlibc.core_proofs_execution.v2",
@@ -1594,9 +1618,11 @@ def main() -> int:
         "solver_version": z3_version,
         "status": "pass",
         "discharged_obligations_verified": len(obligations),
+        "sublemmas_verified": len(sublemmas),
         "total_assertions": total_assertions,
         "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 3),
         "obligations": obligations,
+        "sublemmas": sublemmas,
         "stdio_tables_smt": stdio_smt,
         "negative_mutants": mutants,
     }

@@ -26,9 +26,7 @@
 //! - TSM policy tables (updated via config reload, queried per validation)
 //! - Safety level + feature flags
 
-use crate::util::{NoPoisonMutex as Mutex, NoPoisonMutexGuard as MutexGuard};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::sync_prim::{Arc, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// Sequence-locked configuration store.
 ///
