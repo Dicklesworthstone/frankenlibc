@@ -331,7 +331,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
               │ crates/frankenlibc-harness  (44 modules, ~34 kLOC)      │
               │ tests/conformance/  (282 completion-contract JSONs +    │
               │                     69 CLI-contract manifests)         │
-              │ scripts/  (759 top-level files including smoke tests)  │
+              │ scripts/  (761 top-level files including smoke tests)  │
               │ docs/proofs/  (9 proof notes; obligation mappings)      │
               │ no machine-checked proof artifacts committed yet         │
               └────────────────────────────────────────────────────────┘
@@ -4112,7 +4112,7 @@ Selected project health snapshot:
 | CLI contracts | 69 |
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
-| Top-level shell/scripts files | 759 files under `scripts/` |
+| Top-level shell/scripts files | 761 files under `scripts/` |
 | GNU ld version script | 4,968 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,726 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Historical `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`). The historical timing check covered strict mode only. |
