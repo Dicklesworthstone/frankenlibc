@@ -1,0 +1,110 @@
+{
+  "purpose": "Let Linux programs use a glibc-compatible Rust library, preserve valid program behavior, and observe bounded repairs on supported hardened paths.",
+  "sources": [
+    "README.md, Quick Example, Modes and Curated LD_PRELOAD Smoke Battery",
+    "FEATURE_PARITY.md and support_matrix.json",
+    "2026-12-15 review of scripts/ci.sh, release entrypoints and native fixtures",
+    "Owner confirmation requested 2026-12-15, scope unconfirmed"
+  ],
+  "flows": [
+    {
+      "id": "F1", "priority": "critical",
+      "name": "Run a dynamically linked utility under strict and hardened preload",
+      "door": "LD_PRELOAD with the release interposer and FRANKENLIBC_MODE",
+      "real_inputs": "A directory containing a manifest and files with spaces and non-ASCII names",
+      "effects": "Read the utility output and confirm the candidate actually provided the calls",
+      "tests": [],
+      "gap": "The default release build does not execute the curated smoke battery."
+    },
+    {
+      "id": "F2", "priority": "critical",
+      "name": "Grow an allocation without losing the previous contents",
+      "door": "The interposed malloc, realloc and free functions",
+      "real_inputs": "A binary payload crossing several allocator size classes",
+      "effects": "Compare the preserved prefix and appended bytes before freeing the buffer",
+      "tests": [{"id": "tests/integration/fixture_malloc.c", "read_on": ""}],
+      "gap": "No current default run of the allocation probe is retained."
+    },
+    {
+      "id": "F3", "priority": "critical",
+      "name": "Clamp an oversized copy into a tracked hardened allocation",
+      "door": "A hardened process using the public allocator and memory operations",
+      "real_inputs": "A record larger than the tracked destination",
+      "effects": "Read back the bounded bytes and the change to the healing counter",
+      "tests": [{"id": "tests/integration/fixture_hardened_first_heal.c", "read_on": ""}],
+      "gap": "A strict compatibility pass cannot establish a hardened repair."
+    },
+    {
+      "id": "F4", "priority": "critical",
+      "name": "Persist and reopen binary data through stdio",
+      "door": "fopen, fwrite, fflush, fclose and fread in a preloaded program",
+      "real_inputs": "A file larger than a stdio buffer and a missing path",
+      "effects": "Check returned counts, errno, bytes read after reopening and the file seen by another process",
+      "tests": [{"id": "tests/integration/fixture_stdio.c", "read_on": ""}],
+      "gap": "Need an independent check of persisted bytes."
+    },
+    {
+      "id": "F5", "priority": "critical",
+      "name": "Hand work to another thread and join it",
+      "door": "pthread_create and pthread_join",
+      "real_inputs": "A work buffer owned by the caller and modified by the worker",
+      "effects": "Read the joined result and the worker's changes on the parent thread",
+      "tests": [{"id": "tests/integration/fixture_pthread.c", "read_on": ""}],
+      "gap": "Need proof of the actual thread provider and the joined result."
+    },
+    {
+      "id": "F6", "priority": "important",
+      "name": "Search and move records containing embedded zeros",
+      "door": "memchr and memmove from the interposed C ABI",
+      "real_inputs": "An overlapping buffer with a delimiter beyond the first page",
+      "effects": "Check the exact match offset, miss at the length boundary and the final record",
+      "tests": [{"id": "tests/integration/fixture_memchr_page_boundary.c", "read_on": ""}],
+      "gap": "A successful call alone does not establish a correct boundary."
+    },
+    {
+      "id": "F7", "priority": "important",
+      "name": "Propagate process state across exec",
+      "door": "setenv, exec and wait in a preloaded process",
+      "real_inputs": "Child environment values containing spaces and equals signs",
+      "effects": "Check the inherited values and the child's exit status",
+      "tests": [{"id": "tests/integration/fixture_environ.c", "read_on": ""}],
+      "gap": "No current two-mode execution report."
+    },
+    {
+      "id": "F8", "priority": "important",
+      "name": "Convert a multilingual record between encodings",
+      "door": "The public iconv family",
+      "real_inputs": "UTF-8 text including supplementary characters and an incomplete final sequence",
+      "effects": "Check converted bytes, consumed lengths and error position",
+      "tests": [{"id": "tests/integration/fixture_iconv_flags.c", "read_on": ""}],
+      "gap": "No current provider and conversion evidence in the default report."
+    },
+    {
+      "id": "F9", "priority": "important",
+      "name": "Compute floating point results and report domain errors",
+      "door": "Public libm entrypoints",
+      "real_inputs": "Ordinary, subnormal and out-of-domain operands",
+      "effects": "Compare values and errno to a separate host process",
+      "tests": [{"id": "tests/integration/fixture_math.c", "read_on": ""}],
+      "gap": "The fixture still needs to run against an identified release candidate."
+    },
+    {
+      "id": "F10", "priority": "critical",
+      "name": "Start a packaged binary with the replacement loader",
+      "door": "scripts/check_ws8_e2e_standalone_verification.sh",
+      "real_inputs": "Matching x86-64 and AArch64 library, interpreter and consumer artifacts",
+      "effects": "Read provider addresses, mappings and payload results from each process",
+      "tests": [],
+      "gap": "No fresh paired library and loader receipts for both architectures."
+    },
+    {
+      "id": "F11", "priority": "important",
+      "name": "Reject a mismatched release library and identify what was inspected",
+      "door": "scripts/abi_audit.sh --library with --json-only",
+      "real_inputs": "An installed system libc offered as an interpose candidate",
+      "effects": "Verify drift exit status, inspect the saved report, compare its digest, symbol versions and missing exports to the actual input",
+      "tests": [],
+      "gap": "Unit controls parse synthetic ELF text but do not follow the public command to a report on disk."
+    }
+  ]
+}

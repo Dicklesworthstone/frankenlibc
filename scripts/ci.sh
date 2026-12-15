@@ -24,10 +24,29 @@ run_remote_cargo() {
         return 1
     fi
 
-    local target_dir="${FRANKENLIBC_CI_RCH_TARGET_DIR:-/tmp/rch_target_frankenlibc_ci}"
-    RCH_REQUIRE_REMOTE=1 \
-        RCH_VISIBILITY="${RCH_VISIBILITY:-summary}" \
-        rch exec -- env CARGO_TARGET_DIR="${target_dir}" cargo "$@"
+    local -x RCH_REQUIRE_REMOTE=1 RCH_VISIBILITY="${RCH_VISIBILITY:-summary}"
+    if [[ "$1" == build ]]; then
+        # Cargo's worker target can differ from the caller's. Return only the
+        # release ELF and its digest, under a path unique to this invocation.
+        # Expand the target path and positional arguments on the worker.
+        # shellcheck disable=SC2016
+        rch exec --require-remote --job --result-dir "$abi_result" -- bash -c '
+            set -euo pipefail
+            sbh check --need 20G
+            out="$1"
+            target="${2:-${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_ci}"
+            shift 2
+            cargo "$@" --target-dir "$target"
+            mkdir -p target
+            mkdir "$out"
+            cp "$target/release/libfrankenlibc_abi.so" "$out/"
+            cd "$out"
+            sha256sum libfrankenlibc_abi.so > library.sha256
+        ' abi-release "$abi_result" "${FRANKENLIBC_CI_RCH_TARGET_DIR:-}" "$@"
+        return
+    fi
+    local target_dir="${FRANKENLIBC_CI_RCH_TARGET_DIR:-/data/tmp/rch_target_frankenlibc_ci}"
+    rch exec -- env CARGO_TARGET_DIR="${target_dir}" cargo "$@"
 }
 
 emit_eik_gate_event() {
@@ -142,29 +161,23 @@ run_remote_cargo clippy --workspace --all-targets --keep-going -- -D warnings
 echo "PASS"
 echo ""
 
-echo "--- cargo test --workspace --all-targets ---"
-run_remote_cargo test --workspace --all-targets
+echo "--- cargo test --workspace --all-targets --no-fail-fast ---"
+run_remote_cargo test --workspace --all-targets --no-fail-fast --keep-going --locked
 echo "PASS"
 echo ""
 
 echo "--- cargo build -p frankenlibc-abi --release ---"
+abi_result="target/abi-release-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+run_remote_cargo build -p frankenlibc-abi --release --locked
+(cd "$abi_result" && sha256sum --check --strict library.sha256)
+echo "--- release caller and promotion checks ---"
+FRANKENLIBC_TEST_LIBRARY="$PWD/$abi_result/libfrankenlibc_abi.so" \
+    python3 -B -m pytest -q --tb=short --junitxml="$abi_result/callers.xml" \
+    tests/integration/test_preload_release.py scripts/test_provenance_dag.py
+(cd "$abi_result" && sha256sum --check --strict library.sha256)
 if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
-    # Fetch exactly this build. A local target/release can be absent or stale
-    # after run_remote_cargo succeeds against a worker's target directory.
-    abi_result="target/abi-release-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    rch exec --require-remote --job --result-dir "$abi_result" -- bash -c '
-        set -euo pipefail
-        sbh check --need 20G
-        export CARGO_TARGET_DIR="${1:-${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_ci}"
-        cargo build -p frankenlibc-abi --release
-        mkdir -p target
-        mkdir "$2"
-        cp "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" "$2/"
-    ' abi-release "${FRANKENLIBC_CI_RCH_TARGET_DIR:-}" "$abi_result"
     echo "--- ABI symbol taxonomy drift check ---"
     scripts/abi_audit.sh --library "$abi_result/libfrankenlibc_abi.so"
-else
-    run_remote_cargo build -p frankenlibc-abi --release
 fi
 echo "PASS"
 echo ""
