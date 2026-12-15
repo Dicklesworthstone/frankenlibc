@@ -12,6 +12,7 @@ LIBC="${UCR10_LIBC:-$REPO_ROOT/target/standalone_rc5/libfrankenlibc_replace.so}"
 REPORT="${UCR10_REPORT:-$REPO_ROOT/target/conformance/ucr10_standalone_abi_loader.report.json}"
 LOG="${UCR10_LOG:-$REPO_ROOT/target/conformance/ucr10_standalone_abi_loader.log.jsonl}"
 FEATURES="${UCR10_FEATURES:-standalone,owned-unwind-stub,owned-tls-cache}"
+SOURCE_COMMIT=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -20,8 +21,9 @@ while [ "$#" -gt 0 ]; do
         --report) REPORT="$2"; shift 2 ;;
         --log) LOG="$2"; shift 2 ;;
         --features) FEATURES="$2"; shift 2 ;;
+        --source-commit) SOURCE_COMMIT="$2"; shift 2 ;;
         -h|--help)
-            echo "usage: $0 [--interpreter path] [--libc path] [--report path] [--log path]"
+            echo "usage: $0 [--interpreter path] [--libc path] [--report path] [--log path] [--features list] [--source-commit sha]"
             exit 0
             ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -30,7 +32,7 @@ done
 
 mkdir -p "$(dirname "$REPORT")" "$(dirname "$LOG")"
 
-python3 - "$REPO_ROOT" "$INTERP" "$LIBC" "$REPORT" "$LOG" "$FEATURES" <<'PY'
+python3 - "$REPO_ROOT" "$INTERP" "$LIBC" "$REPORT" "$LOG" "$FEATURES" "$SOURCE_COMMIT" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -39,6 +41,7 @@ import os
 import pathlib
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -89,7 +92,12 @@ def run_cmd(argv: list[str], cwd: pathlib.Path | None = None, env: dict[str, str
     if env:
         cmd_env.update(env)
     t0 = time.monotonic()
-    proc = subprocess.run(argv, cwd=cwd or repo_root, env=cmd_env, capture_output=True, text=True, timeout=timeout, check=False)
+    try:
+        proc = subprocess.run(argv, cwd=cwd or repo_root, env=cmd_env, capture_output=True,
+                              text=True, errors="replace", timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"exit_code": None, "stdout": "", "stderr": redact(str(exc)),
+                "duration_ms": int((time.monotonic() - t0) * 1000)}
     return {
         "exit_code": proc.returncode,
         "stdout": redact(proc.stdout),
@@ -98,14 +106,13 @@ def run_cmd(argv: list[str], cwd: pathlib.Path | None = None, env: dict[str, str
     }
 
 
-try:
-    git_rev = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True).strip()
-except Exception:
-    git_rev = "unknown"
+# An RCH source sync can leave the worker's .git pointing at an older tree.
+git_rev = sys.argv[7] or run_cmd(["git", "rev-parse", "HEAD"])["stdout"].strip()
+if not re.fullmatch(r"[a-f0-9]{40}", git_rev):
+    sys.exit("need a Git checkout or --source-commit with a full commit SHA")
 
 arch = platform.machine()
 cc = os.environ.get("CC", "cc")
-gcc_inc = subprocess.check_output([cc, "-print-file-name=include"], text=True).strip()
 
 records: list[dict] = []
 first_divergence: str | None = None
@@ -130,17 +137,74 @@ def add_case(case_id: str, expected: str, observed: str, status: str, exit_code:
     })
 
 
-missing = []
-for label, p in [("interpreter", interp_path), ("libc", libc_path), ("fixture", fixture_src), ("include_dir", include_dir)]:
-    if not p.exists():
-        missing.append(f"{label}:{p}")
+def finish() -> None:
+    counts = {key: sum(r["status"] == status for r in records)
+              for key, status in (("passed", "pass"), ("failed", "fail"), ("unrun", "unrun"))}
+    outcome = "fail" if counts["failed"] or counts["unrun"] else "pass"
+    with log_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    report = {
+        "schema_version": "ucr10_standalone_abi_loader.v1",
+        "bead": "bd-fos-ucr-10-ib7",
+        "downstream_ref": "frankenos/fos-cwhvq",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "revision": git_rev,
+        "revision_source": "caller" if sys.argv[7] else "git",
+        "target": f"{arch}-unknown-linux-gnu",
+        "features": features.split(","),
+        "interpreter_path": str(interp_path),
+        "libc_path": str(libc_path),
+        "fixture_path": str(fixture_src.relative_to(repo_root)),
+        "headers_dir": "include",
+        "case_counts": {"total": len(records), **counts},
+        "expected_outcome": "all_standalone_abi_versioned_loader_cases_pass",
+        "observed_outcome": outcome,
+        "first_divergence": first_divergence,
+        "replay_command": shlex.join([
+            "bash", "scripts/check_ucr10_standalone_abi_loader.sh",
+            "--interpreter", rel_or_abs(interp_path), "--libc", rel_or_abs(libc_path),
+            "--features", features,
+        ]),
+        "status": outcome,
+    }
+    for label, path in (("interpreter", interp_path), ("libc", libc_path), ("fixture", fixture_src),
+                        ("gate", repo_root / "scripts/check_ucr10_standalone_abi_loader.sh")):
+        report[f"{label}_sha256"] = sha256_file(path) if path.is_file() else None
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"UCR-10 standalone ABI & versioned loader gate: passed={counts['passed']} "
+          f"failed={counts['failed']} unrun={counts['unrun']} status={outcome}")
+    if outcome == "fail":
+        print(f"FIRST_DIVERGENCE: {first_divergence}", file=sys.stderr)
+        for rec in records:
+            if rec["status"] != "pass":
+                print(f"  {rec['status'].upper()} {rec['case_id']}: {rec['observed_outcome']} "
+                      f"{rec['details']}", file=sys.stderr)
+    sys.exit(int(outcome == "fail"))
+
+
+missing = [f"{label}:{p}" for label, p in (("interpreter", interp_path), ("libc", libc_path),
+                                           ("fixture", fixture_src), ("link_driver", link_driver))
+           if not p.is_file()]
+if not include_dir.is_dir():
+    missing.append(f"include_dir:{include_dir}")
+inc = run_cmd([cc, "-print-file-name=include"])
+gcc_inc = inc["stdout"].strip()
+if inc["exit_code"] != 0 or not gcc_inc:
+    missing.append(f"compiler_include:{inc['stderr']}")
 if missing:
     add_case("artifact_preflight", "all_present", ",".join(missing), "fail", 2, 0, {"missing": missing})
-    sys.exit(1)
-
-interp_sha = sha256_file(interp_path)
-libc_sha = sha256_file(libc_path)
-fixture_sha = sha256_file(fixture_src)
+    for name in (
+        "standalone_elf_hardening_and_verdef", "reuse_ld_versions_gate", "reuse_ld_c_start_gate",
+        "build_versioned_plugin_dso", "compile_consumer_nostdinc_headers",
+        "link_standalone_consumer_zero_host_libc", "run_standalone_consumer_strict",
+        "run_standalone_consumer_hardened", "build_version_controls",
+        "matching_symbol_version_invokes_constructor_main_target",
+        "negative_wrong_symbol_version_fails_before_invocation",
+    ):
+        add_case(name, "pass", "missing prerequisite", "unrun", None, 0,
+                 {"blocked_by": "artifact_preflight"})
+    finish()
 
 # 1. Inspect libfrankenlibc_replace.so ELF hardening, 0 DT_NEEDED, real VERDEF nodes
 r_dyn = run_cmd(["readelf", "-dW", str(libc_path)])
@@ -280,15 +344,16 @@ UCR10_V2 { global: ucr10_op; local: *; } UCR10_V1;
 
     # 4. Run standalone consumer in strict AND hardened modes (no host glibc, threads, stdio, dlvsym)
     for mode in ("strict", "hardened"):
-        if not ok_link or not consumer_bin.exists() or not plugin_so.exists():
+        if not ok_link or not consumer_bin.exists() or r_plug["exit_code"] != 0 or not plugin_so.exists():
+            blocker = "link_standalone_consumer_zero_host_libc" if not ok_link else "build_versioned_plugin_dso"
             add_case(
                 f"run_standalone_consumer_{mode}",
                 "exit_0_and_UCR10_STANDALONE_PASS",
-                "unrun_blocked_by_consumer_link",
+                f"unrun_blocked_by_{blocker}",
                 "unrun",
                 None,
                 0,
-                {"mode": mode, "blocked_by": "link_standalone_consumer_zero_host_libc"},
+                {"mode": mode, "blocked_by": blocker},
             )
             continue
         stdio_tmp = work / f"stdio_{mode}.txt"
@@ -375,10 +440,10 @@ int main(void) {
         "-o", str(ver_consumer_bin),
         "--", str(ver_consumer_obj),
     ])
-    errors = {name: result["stderr"][-400:] for name, result in builds.items() if result["exit_code"]}
+    errors = {name: result["stderr"][-400:] for name, result in builds.items() if result["exit_code"] != 0}
     add_case("build_version_controls", "both providers and consumer linked",
              f"failed_steps={list(errors)}", "fail" if errors else "pass",
-             next((r["exit_code"] for r in builds.values() if r["exit_code"]), 0),
+             next((r["exit_code"] for r in builds.values() if r["exit_code"] != 0), 0),
              sum(r["duration_ms"] for r in builds.values()), errors)
 
     diagnostic = "ld-frankenlibc: missing version VER_GOOD in libucr10_ver.so\n"
@@ -402,55 +467,5 @@ int main(void) {
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
-passed = sum(1 for r in records if r["status"] == "pass")
-failed = sum(1 for r in records if r["status"] == "fail")
-unrun = sum(1 for r in records if r["status"] == "unrun")
-
-with log_path.open("w", encoding="utf-8") as fh:
-    for rec in records:
-        fh.write(json.dumps(rec, sort_keys=True) + "\n")
-
-report = {
-    "schema_version": "ucr10_standalone_abi_loader.v1",
-    "bead": "bd-fos-ucr-10-ib7",
-    "downstream_ref": "frankenos/fos-cwhvq",
-    "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-    "revision": git_rev,
-    "target": f"{arch}-unknown-linux-gnu",
-    "features": features.split(","),
-    "interpreter_path": str(interp_path),
-    "interpreter_sha256": interp_sha,
-    "libc_path": str(libc_path),
-    "libc_sha256": libc_sha,
-    "fixture_path": str(fixture_src.relative_to(repo_root)),
-    "fixture_sha256": fixture_sha,
-    "headers_dir": "include",
-    "case_counts": {
-        "total": len(records),
-        "passed": passed,
-        "failed": failed,
-        "unrun": unrun,
-    },
-    "expected_outcome": "all_standalone_abi_versioned_loader_cases_pass",
-    "observed_outcome": "pass" if failed == 0 and unrun == 0 else "fail",
-    "first_divergence": first_divergence,
-    "replay_command": (
-        f"bash scripts/check_ucr10_standalone_abi_loader.sh "
-        f"--interpreter {rel_or_abs(interp_path)} "
-        f"--libc {rel_or_abs(libc_path)}"
-    ),
-    "status": "pass" if failed == 0 and unrun == 0 else "fail",
-}
-report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-print(
-    f"UCR-10 standalone ABI & versioned loader gate: "
-    f"passed={passed} failed={failed} unrun={unrun} status={report['status']}"
-)
-if failed or unrun:
-    print(f"FIRST_DIVERGENCE: {first_divergence}", file=sys.stderr)
-    for rec in records:
-        if rec["status"] != "pass":
-            print(f"  FAIL {rec['case_id']}: {rec['observed_outcome']} {rec['details']}", file=sys.stderr)
-    sys.exit(1)
+finish()
 PY

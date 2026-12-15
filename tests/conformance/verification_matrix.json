@@ -11471,7 +11471,7 @@
       "title": "FrankenOS UCR-10 \u00b7 Expose the standalone libc ABI, headers, and versioned loader",
       "priority": 2,
       "status": "in_progress",
-      "assignee": "ubuntu",
+      "assignee": "RainySpring",
       "labels": [
         "abi",
         "e2e"
@@ -11506,7 +11506,7 @@
       "coverage": {
         "unit_tests": {
           "status": "partial",
-          "artifacts": "cargo test -p frankenlibc-abi --lib -- dlfcn_versions --nocapture"
+          "artifacts": "cargo test -p frankenlibc-abi --test dlfcn_versions_test -- --nocapture"
         },
         "e2e_scripts": {
           "status": "complete",
@@ -11538,14 +11538,15 @@
         "stream": "abi",
         "status": "partial",
         "unit_cmds": [
-          "cargo test -p frankenlibc-abi --lib -- dlfcn_versions --nocapture"
+          "cargo test -p frankenlibc-abi --test dlfcn_versions_test -- --nocapture"
         ],
         "e2e_cmds": [
           "scripts/check_ucr10_standalone_abi_loader.sh"
         ],
         "expected_assertions": [
           "Standalone C consumer compiles with -nostdinc against include/ headers and runs in strict and hardened modes with zero host glibc mappings",
-          "Versioned dlopen/dlvsym resolves UCR10_V1/UCR10_V2/default and rejects wrong symbol versions before invocation"
+          "Versioned dlopen/dlvsym resolves UCR10_V1/UCR10_V2/default, reports a missing version once and leaves the invocation count unchanged",
+          "The same executable runs its constructor, main and target with VER_GOOD, but exits 127 with the missing-version diagnostic and no markers with VER_BAD"
         ],
         "log_schema_refs": [
           "tests/conformance/log_schema.json"
@@ -11558,7 +11559,7 @@
         ],
         "perf_proof_refs": [],
         "close_blockers": [],
-        "notes": "E2E gate check_ucr10_standalone_abi_loader.sh observed 9/9 PASS; compiled dlfcn_versions unit test queued via RCH."
+        "notes": "The ABI library excludes dlfcn_abi under cfg(test). The integration target includes the real version parser and exercises native dlsym/dlvsym."
       }
     },
     {
