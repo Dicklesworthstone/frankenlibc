@@ -584,9 +584,7 @@ impl HealingPolicy {
             };
             let key = lhs.trim();
             if key.eq_ignore_ascii_case("default") || key == "*" {
-                for slot in &mut staged {
-                    *slot = Some(policy);
-                }
+                staged.fill(Some(policy));
                 applied += HealingActionKind::COUNT;
             } else {
                 let Some(kind) = HealingActionKind::from_name(key) else {
