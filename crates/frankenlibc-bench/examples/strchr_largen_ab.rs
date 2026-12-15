@@ -32,12 +32,15 @@ const NULL_BOUND: f64 = 0.02;
 /// establish which ELF actually executed.
 fn self_elf_sha256() -> String {
     use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
 
     let path = std::env::current_exe().expect("resolve running benchmark ELF");
     let bytes = std::fs::read(path).expect("read running benchmark ELF");
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(&bytes) {
+        write!(&mut digest, "{byte:02x}").expect("write SHA-256 hex");
+    }
+    digest
 }
 
 struct SquareRow {

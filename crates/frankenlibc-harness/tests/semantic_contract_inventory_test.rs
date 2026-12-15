@@ -517,6 +517,7 @@ fn declared_surface_covers_both_census_profiles_with_receipt_backed_promotions()
 #[test]
 fn provenance_gate_rejects_unbound_build_and_legacy_provider() -> TestResult {
     use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
 
     let root = workspace_root()?;
     let schema =
@@ -585,10 +586,14 @@ fn provenance_gate_rejects_unbound_build_and_legacy_provider() -> TestResult {
             output.status.code() == Some(1) && diagnostic.contains(expected),
             format!("{case} failed for the wrong reason: {diagnostic}"),
         )?;
+        let mut artifact_sha256 = String::with_capacity(64);
+        for byte in Sha256::digest(&bytes) {
+            write!(&mut artifact_sha256, "{byte:02x}")?;
+        }
         let row = serde_json::json!({
             "trace_id": trace, "bead_id": "bd-reality-202609-lx578q.94",
             "source_commit": source,
-            "artifact_sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "artifact_sha256": artifact_sha256,
             "rejection": expected
         });
         println!("{row}");
