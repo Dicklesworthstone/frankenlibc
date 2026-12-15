@@ -3,11 +3,15 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
+import time
+from contextlib import closing
 from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf
@@ -56,9 +60,102 @@ INPUTS = [
     "scripts/generate_host_delegation_census.py", "scripts/check_distribution_packaging_contract.sh",
     "scripts/check_soak_artifact_freshness.sh", "scripts/check_ws8_e2e_standalone_verification.sh",
     "scripts/check_ws8_real_workloads_e2e.sh", "scripts/ws8_build.py", "scripts/link_standalone.py",
-    "scripts/link_replacement.py", "scripts/audit_abi_exports.py",
+    "scripts/link_replacement.py", "scripts/audit_abi_exports.py", "scripts/rch_build_preflight.sh",
     "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
 ]
+
+
+MIN_RAM_MIB = 12 * 1024
+MIN_DISK_GIB = 20
+
+
+def release_workers(daemon, db, now, requested):
+    """Use RCH's absolute memory sample. Its pressure percentage includes swap and dirty pages."""
+    if daemon["admission"]["admission_closed"] is not False:
+        raise ValueError("rch_admission_closed")
+    rows = []
+    for worker in daemon["workers"]:
+        name = worker["id"]
+        if requested and name not in requested:
+            continue
+        disk = worker.get("pressure_build_disk_free_gb")
+        sample = db.execute(
+            "SELECT timestamp, memory_available_mb FROM telemetry_snapshots "
+            "WHERE worker_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1", (name,)
+        ).fetchone()
+        stamp, ram = sample or (None, None)
+        if worker["status"] != "healthy" or worker.get("circuit_state") != "closed":
+            reason = "unhealthy"
+        elif worker["used_slots"] >= worker["total_slots"]:
+            reason = "busy"
+        elif worker.get("pressure_telemetry_fresh") is not True or type(stamp) is not int or not 0 <= now - stamp <= 120:
+            reason = "stale_or_missing_telemetry"
+        elif type(disk) not in (float, int) or not math.isfinite(disk) or disk < MIN_DISK_GIB:
+            reason = "insufficient_build_disk"
+        elif type(ram) is not int or ram < MIN_RAM_MIB:
+            reason = "insufficient_ram"
+        elif worker.get("pressure_state") != "healthy":
+            reason = "worker_pressure"
+        else:
+            reason = "eligible"
+        rows.append({"worker_id": name, "reason": reason, "available_mib": ram,
+                     "disk_free_gib": disk, "sample_time": stamp})
+    return rows
+
+
+def worker_available_kib():
+    """Recheck on the selected Linux worker after queueing and transferring the tree."""
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            available = int(line.split()[1])
+            break
+    else:
+        raise ValueError("missing MemAvailable")
+    # A worker in a cgroup can see host memory it cannot allocate.
+    root = pathlib.Path("/sys/fs/cgroup")
+    for line in pathlib.Path("/proc/self/cgroup").read_text().splitlines():
+        if line.startswith("0::/"):
+            group = (root / line[4:]).resolve()
+            while group.is_relative_to(root):
+                limit = group / "memory.max"
+                if limit.is_file() and (value := limit.read_text().strip()) != "max":
+                    used = int((group / "memory.current").read_text())
+                    available = min(available, max(0, int(value) - used) // 1024)
+                group = group.parent
+    return available
+
+
+def release_preflight(arch, trace, commit):
+    """Choose one eligible worker before transferring sources. RCH still owns final admission."""
+    row = {"trace_id": trace, "bead_id": "bd-reality-202609-lx578q.88", "source_commit": commit,
+           "profile": "release", "target": f"{arch}-unknown-linux-gnu", "worker_id": None,
+           "event": "preflight", "timestamp": int(time.time()), "status": "blocked",
+           "min_available_mib": MIN_RAM_MIB, "min_build_disk_gib": MIN_DISK_GIB}
+    try:
+        status = json.loads(subprocess.check_output(
+            ["rch", "--json", "status", "--workers"], timeout=15, text=True))
+        if status["success"] is not True:
+            raise ValueError("rch_status_failed")
+        # RCH's daemon persists these snapshots in its platform data directory.
+        data = (pathlib.Path.home() / "Library/Application Support/com.rch.rch" if os.uname().sysname == "Darwin"
+                else pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share") / "rch")
+        path = data / "telemetry/telemetry.db"
+        requested = os.environ.get("RCH_WORKER") or os.environ.get("RCH_WORKERS") or ""
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            rows = release_workers(status["data"]["daemon"], db, int(time.time()),
+                                   {name.strip() for name in requested.split(",") if name.strip()})
+        row.update(candidates=rows, reason="no_eligible_worker")
+        eligible = [r for r in rows if r["reason"] == "eligible"]
+        if eligible:
+            best = max(eligible, key=lambda r: (r["disk_free_gib"], r["available_mib"], r["worker_id"]))
+            row.update(status="pass", reason="eligible", worker_id=best["worker_id"])
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        row["reason"] = f"rch_telemetry_unavailable: {exc}"
+    log = ROOT / "target/conformance/rch_build_preflight.log.jsonl"
+    log.parent.mkdir(exist_ok=True, parents=True)
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row, sort_keys=True) + "\n")
+    return row
 
 
 def source_paths(root):
