@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # Check release capacity. Only --build-interpose dispatches a measured build.
 set -euo pipefail
+# Cargo on the worker invokes this script as its rustc wrapper. Keep cargo
+# visible to RCH's toolchain selector and time just the ABI compiler process.
+if [[ "${FLC_RELEASE_TRACE:-}" =~ ^[0-9a-f]{32}$ && "${1##*/}" == rustc ]]; then
+    if [[ "${CARGO_CRATE_NAME:-}" == frankenlibc_abi ]]; then
+        sbh check --need 20G >&2 || exit 2
+        exec /usr/bin/time "--format=FLC_RELEASE:${FLC_RELEASE_TRACE}:%M:%e:%x" "$@"
+    fi
+    exec "$@"
+fi
 if [[ "${1:-}" == --build-interpose ]]; then
     [[ $# -ge 2 && $# -le 3 && -n "$2" ]] || {
         echo "usage: $0 --build-interpose NEW_RUN_DIR [1|4|8|16]" >&2
