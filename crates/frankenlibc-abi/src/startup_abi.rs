@@ -1245,19 +1245,17 @@ unsafe fn startup_phase0_impl(
         }
     }
 
-    // Build the runtime-math kernel and, hardened, the validation pipeline
-    // before main rather than on first use. A program that caps RLIMIT_AS
-    // before its first decision or small malloc (gnulib's printf-posix2 tests,
-    // `ulimit -v`-style self limits) otherwise built them afterwards: strict
-    // faulted growing the stack for the kernel's ~158 KiB constructor frame,
-    // hardened aborted at exit (stdio flush) on the pipeline's ~8 MB.
+    // Arm the zero-allocation FFI-PCC fast-path tables before main; heavy
+    // RuntimeMathKernel / ValidationPipeline prewarming runs lazily on first
+    // large Arena allocation, before `setrlimit`/`prlimit` lowers `RLIMIT_AS`,
+    // or before spawning a small-stack worker thread.
     let heals = crate::runtime_policy::mode().heals_enabled();
     let has_policy_table = crate::runtime_policy::env_policy_table_configured();
-    if publish_environment && (heals || has_policy_table) && process_malloc_is_ours() {
+    if publish_environment && heals && process_malloc_is_ours() {
+        crate::runtime_policy::prewarm_fast_pcc_state();
+    }
+    if publish_environment && has_policy_table && process_malloc_is_ours() {
         crate::runtime_policy::prewarm_kernel();
-        if heals {
-            let _ = crate::membrane_state::try_global_pipeline();
-        }
     }
 
     path.push(StartupCheckpoint::CallMain);

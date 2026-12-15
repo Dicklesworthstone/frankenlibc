@@ -436,22 +436,20 @@ unsafe extern "C" fn frankenlibc_abi_stdio_init_entry(
     #[cfg(target_arch = "aarch64")]
     unistd_abi::init_stack_canary();
     runtime_policy::signal_runtime_ready();
-    // Hardened mode: build the ~79 KB validation pipeline now, on the main
-    // thread's stack, instead of lazily inside whichever thread first
-    // validates — which may be a 32 KiB-stack worker (bd-rc0923-epic-eeuy4f.9).
-    // Guarded by `process_malloc_is_ours()`: a binary that brings its own
-    // `malloc` (e.g. a small fixed bump arena) must not have the 8 MiB bloom
-    // filter carved out of its allocator during `.init_array`.
+    // Arm the zero-allocation FFI-PCC fast-path tables immediately so hardened
+    // small-block malloc/free and string ops run lock-free from the first call,
+    // while keeping the ~158 KiB RuntimeMathKernel and ~8 MiB ValidationPipeline
+    // lazy until the first large (>16 KiB) Arena allocation, RLIMIT_AS lowering,
+    // or small-stack pthread_create (eliminating ~5 ms/exec subprocess startup
+    // overhead on `/bin/true`, `/bin/echo`, `fork`+`exec`, etc.).
     let heals = runtime_policy::mode().heals_enabled();
     let has_policy_table = runtime_policy::env_policy_table_configured();
-    if (heals || has_policy_table) && startup_abi::process_malloc_is_ours() {
-        if heals {
-            malloc_abi::prewarm_host_allocator_symbols();
-        }
+    if heals && startup_abi::process_malloc_is_ours() {
+        malloc_abi::prewarm_host_allocator_symbols();
+        runtime_policy::prewarm_fast_pcc_state();
+    }
+    if has_policy_table && startup_abi::process_malloc_is_ours() {
         runtime_policy::prewarm_kernel();
-        if heals {
-            let _ = membrane_state::try_global_pipeline();
-        }
     }
 }
 

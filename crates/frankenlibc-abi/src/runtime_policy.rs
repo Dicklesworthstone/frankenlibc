@@ -3383,6 +3383,20 @@ pub(crate) fn prewarm_kernel() {
     }
 }
 
+/// Verify the static FFI-PCC certificate table and arm `FAST_STRING_PCC_READY` /
+/// `FAST_ALLOCATOR_PCC_READY` without constructing the 158 KiB `RuntimeMathKernel`
+/// or 8 MiB `ValidationPipeline` during short-lived subprocess startup.
+#[cfg(not(test))]
+pub(crate) fn prewarm_fast_pcc_state() {
+    if ensure_ffi_pcc_verified() {
+        refresh_fast_string_pcc_state();
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn prewarm_fast_pcc_state() {}
+
 /// Complete policy allocation before a native clone inherits host TLS.
 ///
 /// Strict cold startup and an explicit runtime-math opt-out stay lazy. An

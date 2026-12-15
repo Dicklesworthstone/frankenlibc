@@ -5843,6 +5843,15 @@ pub unsafe extern "C" fn pthread_create(
             && crate::runtime_policy::mode().heals_enabled()
         {
             crate::runtime_policy::prewarm_kernel();
+            if !attr.is_null() {
+                let mut stack_size: usize = 0;
+                if unsafe { pthread_attr_getstacksize(attr, &mut stack_size) } == 0
+                    && stack_size > 0
+                    && stack_size < 256 * 1024
+                {
+                    let _ = crate::membrane_state::try_global_pipeline();
+                }
+            }
         }
         ensure_strict_host_thread_tls_gap();
         unsafe {

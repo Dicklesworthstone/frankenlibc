@@ -6331,6 +6331,9 @@ pub unsafe extern "C" fn memchr(s: *const c_void, c: c_int, n: usize) -> *mut c_
                 return std::ptr::null_mut();
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { memchr_page_bounded_x86_64_ptr(s, c, n) };
+        #[cfg(not(target_arch = "x86_64"))]
         return unsafe { memchr_long_strict(s, c, n) };
     }
 
@@ -6341,36 +6344,39 @@ pub unsafe extern "C" fn memchr(s: *const c_void, c: c_int, n: usize) -> *mut c_
 
 #[inline(never)]
 unsafe extern "C" fn memchr_page_bounded_ptr(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return unsafe { memchr_page_bounded_x86_64_ptr(s, c, n) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     match unsafe { memchr_page_bounded(s.cast::<u8>(), c as u8, n) } {
         Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
         None => std::ptr::null_mut(),
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
 unsafe extern "C" fn memchr_long_strict(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
-    let needle = c as u8;
-    // One-page range (the common case): no later page to protect.
-    // Overflow-safe subtraction avoids `(s & 4095) + usize::MAX` wraparound!
-    let page_rem = MEMCHR_PAGE - (s as usize & (MEMCHR_PAGE - 1));
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = page_rem;
+        let needle = c as u8;
         return match unsafe { neon_kernels::memchr_neon(s.cast::<u8>(), needle, n) } {
             Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
             None => std::ptr::null_mut(),
         };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        #[cfg(target_arch = "x86_64")]
-        let found = if n <= page_rem && n >= 512 {
-            // SAFETY: memchr's contract: `n` readable bytes at `s` (`512 <= n <= 4096`).
-            unsafe { core_memchr(s.cast::<u8>(), needle, n) }
-        } else {
-            unsafe { memchr_page_bounded_x86_64(s.cast::<u8>(), needle, n) }
-        };
-        #[cfg(not(target_arch = "x86_64"))]
+        // Direct 0-push tail jump into the aligned page-safe 128B AVX2 / 64B SSE2
+        // kernel (same 4×32B throughput as glibc `__memchr_avx2`, zero GOT feature
+        // indirection, zero `Option<usize>` unpack).
+        unsafe { memchr_page_bounded_x86_64_ptr(s, c, n) }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let needle = c as u8;
+        let page_rem = MEMCHR_PAGE - (s as usize & (MEMCHR_PAGE - 1));
         let found = if n <= page_rem {
             // SAFETY: memchr's contract: `n` readable bytes at `s` (`n <= 4096`).
             unsafe { core_memchr(s.cast::<u8>(), needle, n) }
@@ -6462,182 +6468,281 @@ unsafe fn memchr_within_page_short(p: *const u8, needle: u8, seg: usize) -> Opti
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn memchr_page_bounded_x86_64(s: *const u8, needle: u8, n: usize) -> Option<usize> {
+type MemchrPtrFn = unsafe extern "C" fn(*const c_void, c_int, usize) -> *mut c_void;
+
+#[cfg(target_arch = "x86_64")]
+static MEMCHR_LONG_DISPATCH_FN: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(memchr_page_bounded_x86_64_init as *mut c_void);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn memchr_page_bounded_x86_64_init(
+    s: *const c_void,
+    c: c_int,
+    n: usize,
+) -> *mut c_void {
+    let f: MemchrPtrFn = if std::is_x86_feature_detected!("avx2") {
+        memchr_page_bounded_x86_64_ptr::avx2_twin
+    } else {
+        memchr_page_bounded_x86_64_ptr::baseline
+    };
+    MEMCHR_LONG_DISPATCH_FN.store(f as *mut c_void, std::sync::atomic::Ordering::Relaxed);
+    unsafe { f(s, c, n) }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod memchr_page_bounded_x86_64_ptr {
+    use core::ffi::{c_int, c_void};
+
     #[target_feature(enable = "avx2")]
-    unsafe fn avx2_twin(s: *const u8, needle: u8, n: usize) -> Option<usize> {
+    pub(super) unsafe extern "C" fn avx2_twin(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
         use std::arch::x86_64::*;
 
-        let max_span = (usize::MAX - s as usize).saturating_add(1);
-        let n = n.min(max_span);
-        if n == 0 {
-            return None;
+        let addr = s as usize;
+        let mut rem = if addr.checked_add(n).is_some() {
+            n
+        } else {
+            (usize::MAX - addr).saturating_add(1)
+        };
+        if rem == 0 {
+            return std::ptr::null_mut();
         }
-        let vneedle = _mm256_set1_epi8(needle as i8);
-        let mut off = 0usize;
-        while off < n {
-            let addr = (s as usize).wrapping_add(off);
-            let seg = (MEMCHR_PAGE - (addr & (MEMCHR_PAGE - 1))).min(n - off);
-            let p = s.wrapping_add(off);
+        let vneedle = _mm256_set1_epi8(c as i8);
 
-            // Step 1: 32-byte aligned head vector strictly inside `p`'s 4 KiB page
-            // (`4096 % 32 == 0`, so `[addr & !31, (addr & !31) + 32)` cannot cross
-            // into an unmapped guard page even when `seg == 1`).
-            let lead = addr & 31;
-            let aligned_ptr = p.wrapping_sub(lead);
-            let in_first = (32 - lead).min(seg);
-            // SAFETY: `aligned_ptr` is 32-byte aligned inside the same mapped 4 KiB page as `p`.
-            let m_head = unsafe {
-                let v = _mm256_load_si256(aligned_ptr.cast());
-                (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32) >> lead
-            } & (u32::MAX >> (32 - in_first));
-            if m_head != 0 {
-                return Some(off + m_head.trailing_zeros() as usize);
-            }
-            if seg == in_first {
-                off += seg;
-                continue;
-            }
+        // Step 1: 32-byte aligned head vector strictly inside `s`'s mapped 4 KiB page
+        // (`4096 % 32 == 0`, so `[addr & !31, (addr & !31) + 32)` can never cross into
+        // an adjacent guard page).
+        let lead = addr & 31;
+        let mut q = (addr & !31) as *const u8;
+        let first_len = 32 - lead;
+        // SAFETY: `q` is 32-byte aligned on the same mapped 4 KiB page as `s`.
+        let head_mask = unsafe {
+            let v = _mm256_load_si256(q.cast());
+            (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32) >> lead
+        };
+        if rem <= first_len {
+            let m = head_mask & (u32::MAX >> (32 - rem));
+            return if m != 0 {
+                (addr + m.trailing_zeros() as usize) as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            };
+        }
+        if head_mask != 0 {
+            return (addr + head_mask.trailing_zeros() as usize) as *mut c_void;
+        }
+        q = q.wrapping_add(32);
+        rem -= first_len;
 
-            // Step 2: `p.add(pos)` is now 32-byte aligned and strictly inside the page.
-            let mut pos = in_first;
-            while pos + 64 <= seg {
-                // SAFETY: `[pos, pos + 64)` lies within `[0, seg)` on this mapped page.
-                unsafe {
-                    let v0 = _mm256_load_si256(p.add(pos).cast());
-                    let v1 = _mm256_load_si256(p.add(pos + 32).cast());
-                    let c0 = _mm256_cmpeq_epi8(v0, vneedle);
-                    let c1 = _mm256_cmpeq_epi8(v1, vneedle);
-                    if _mm256_movemask_epi8(_mm256_or_si256(c0, c1)) != 0 {
-                        let m0 = _mm256_movemask_epi8(c0) as u32;
-                        if m0 != 0 {
-                            return Some(off + pos + m0.trailing_zeros() as usize);
-                        }
-                        let m1 = _mm256_movemask_epi8(c1) as u32;
-                        return Some(off + pos + 32 + m1.trailing_zeros() as usize);
-                    }
-                }
-                pos += 64;
-            }
-            if pos + 32 <= seg {
-                // SAFETY: `[pos, pos + 32)` lies within `[0, seg)` on this mapped page.
+        // Fast medium path (`rem < 128`): straight 32-byte aligned page-safe loop
+        // avoids 128-byte alignment-modulo branches on short/medium scans.
+        if rem >= 128 {
+            while ((q as usize) & 127) != 0 {
+                // SAFETY: `q` is 32-byte aligned and `rem >= 32`.
                 let m = unsafe {
-                    let v = _mm256_load_si256(p.add(pos).cast());
+                    let v = _mm256_load_si256(q.cast());
                     _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32
                 };
                 if m != 0 {
-                    return Some(off + pos + m.trailing_zeros() as usize);
+                    return q.wrapping_add(m.trailing_zeros() as usize) as *mut c_void;
                 }
-                pos += 32;
-            }
-            if pos < seg {
-                let rem = seg - pos;
-                // SAFETY: `p.add(pos)` is 32-byte aligned inside this mapped 4 KiB page.
-                let m = unsafe {
-                    let v = _mm256_load_si256(p.add(pos).cast());
-                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32
-                } & (u32::MAX >> (32 - rem));
-                if m != 0 {
-                    return Some(off + pos + m.trailing_zeros() as usize);
+                q = q.wrapping_add(32);
+                rem -= 32;
+                if rem < 128 {
+                    break;
                 }
             }
-            off += seg;
+
+            // 128-byte (4×32B) aligned main loop (`4096 % 128 == 0`: all 4 vectors
+            // lie strictly inside ONE mapped 4 KiB page as long as `rem >= 128`).
+            while rem >= 128 {
+                // SAFETY: `q` is 128-byte aligned inside a mapped 4 KiB page with `rem >= 128`.
+                unsafe {
+                    let c0 = _mm256_cmpeq_epi8(_mm256_load_si256(q.cast()), vneedle);
+                    let c1 =
+                        _mm256_cmpeq_epi8(_mm256_load_si256(q.wrapping_add(32).cast()), vneedle);
+                    let c2 =
+                        _mm256_cmpeq_epi8(_mm256_load_si256(q.wrapping_add(64).cast()), vneedle);
+                    let c3 =
+                        _mm256_cmpeq_epi8(_mm256_load_si256(q.wrapping_add(96).cast()), vneedle);
+                    let any = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+                    if _mm256_movemask_epi8(any) != 0 {
+                        let m0 = _mm256_movemask_epi8(c0) as u32;
+                        if m0 != 0 {
+                            return q.wrapping_add(m0.trailing_zeros() as usize) as *mut c_void;
+                        }
+                        let m1 = _mm256_movemask_epi8(c1) as u32;
+                        if m1 != 0 {
+                            return q.wrapping_add(32 + m1.trailing_zeros() as usize)
+                                as *mut c_void;
+                        }
+                        let m2 = _mm256_movemask_epi8(c2) as u32;
+                        if m2 != 0 {
+                            return q.wrapping_add(64 + m2.trailing_zeros() as usize)
+                                as *mut c_void;
+                        }
+                        let m3 = _mm256_movemask_epi8(c3) as u32;
+                        return q.wrapping_add(96 + m3.trailing_zeros() as usize) as *mut c_void;
+                    }
+                }
+                q = q.wrapping_add(128);
+                rem -= 128;
+            }
         }
-        None
+
+        // Aligned 32-byte tail scan (`0 <= rem < 128`).
+        while rem > 32 {
+            // SAFETY: `q` is 32-byte aligned and `*q` is an unexamined byte in `[s, s + n)`.
+            let m = unsafe {
+                let v = _mm256_load_si256(q.cast());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32
+            };
+            if m != 0 {
+                return q.wrapping_add(m.trailing_zeros() as usize) as *mut c_void;
+            }
+            q = q.wrapping_add(32);
+            rem -= 32;
+        }
+        if rem > 0 {
+            // SAFETY: `q` is 32-byte aligned inside this mapped 4 KiB page (`1 <= rem <= 32`).
+            let m = unsafe {
+                let v = _mm256_load_si256(q.cast());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32
+            } & (u32::MAX >> (32 - rem));
+            if m != 0 {
+                return q.wrapping_add(m.trailing_zeros() as usize) as *mut c_void;
+            }
+        }
+        std::ptr::null_mut()
     }
 
     #[inline(never)]
-    unsafe fn baseline(s: *const u8, needle: u8, n: usize) -> Option<usize> {
+    pub(super) unsafe extern "C" fn baseline(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
         use std::arch::x86_64::*;
 
-        let max_span = (usize::MAX - s as usize).saturating_add(1);
-        let n = n.min(max_span);
-        if n == 0 {
-            return None;
+        let addr = s as usize;
+        let mut rem = if addr.checked_add(n).is_some() {
+            n
+        } else {
+            (usize::MAX - addr).saturating_add(1)
+        };
+        if rem == 0 {
+            return std::ptr::null_mut();
         }
-        let vneedle = _mm_set1_epi8(needle as i8);
-        let mut off = 0usize;
-        while off < n {
-            let addr = (s as usize).wrapping_add(off);
-            let seg = (MEMCHR_PAGE - (addr & (MEMCHR_PAGE - 1))).min(n - off);
-            let p = s.wrapping_add(off);
+        let vneedle = unsafe { _mm_set1_epi8(c as i8) };
 
-            // Step 1: 16-byte aligned SSE2 head vector strictly inside the 4 KiB page.
-            let lead = addr & 15;
-            let aligned_ptr = p.wrapping_sub(lead);
-            let in_first = (16 - lead).min(seg);
-            // SAFETY: `aligned_ptr` is 16-byte aligned inside the same mapped 4 KiB page as `p`.
-            let m_head = unsafe {
-                let v = _mm_load_si128(aligned_ptr.cast());
-                ((_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF) >> lead
-            } & (0xFFFFu32 >> (16 - in_first));
-            if m_head != 0 {
-                return Some(off + m_head.trailing_zeros() as usize);
-            }
-            if seg == in_first {
-                off += seg;
-                continue;
-            }
+        // Step 1: 16-byte aligned SSE2 head vector strictly inside the 4 KiB page.
+        let lead = addr & 15;
+        let mut q = (addr & !15) as *const u8;
+        let first_len = 16 - lead;
+        // SAFETY: `q` is 16-byte aligned on the same mapped 4 KiB page as `s`.
+        let head_mask = unsafe {
+            let v = _mm_load_si128(q.cast());
+            ((_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF) >> lead
+        };
+        if rem <= first_len {
+            let m = head_mask & (0xFFFFu32 >> (16 - rem));
+            return if m != 0 {
+                (addr + m.trailing_zeros() as usize) as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            };
+        }
+        if head_mask != 0 {
+            return (addr + head_mask.trailing_zeros() as usize) as *mut c_void;
+        }
+        q = q.wrapping_add(16);
+        rem -= first_len;
 
-            let mut pos = in_first;
-            while pos + 32 <= seg {
-                // SAFETY: `[pos, pos + 32)` lies within `[0, seg)` on this mapped page.
-                unsafe {
-                    let v0 = _mm_load_si128(p.add(pos).cast());
-                    let v1 = _mm_load_si128(p.add(pos + 16).cast());
-                    let c0 = _mm_cmpeq_epi8(v0, vneedle);
-                    let c1 = _mm_cmpeq_epi8(v1, vneedle);
-                    if _mm_movemask_epi8(_mm_or_si128(c0, c1)) != 0 {
-                        let m0 = (_mm_movemask_epi8(c0) as u32) & 0xFFFF;
-                        if m0 != 0 {
-                            return Some(off + pos + m0.trailing_zeros() as usize);
-                        }
-                        let m1 = (_mm_movemask_epi8(c1) as u32) & 0xFFFF;
-                        return Some(off + pos + 16 + m1.trailing_zeros() as usize);
-                    }
-                }
-                pos += 32;
-            }
-            if pos + 16 <= seg {
-                // SAFETY: `[pos, pos + 16)` lies within `[0, seg)` on this mapped page.
+        if rem >= 64 {
+            while ((q as usize) & 63) != 0 {
                 let m = unsafe {
-                    let v = _mm_load_si128(p.add(pos).cast());
+                    let v = _mm_load_si128(q.cast());
                     (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF
                 };
                 if m != 0 {
-                    return Some(off + pos + m.trailing_zeros() as usize);
+                    return q.wrapping_add(m.trailing_zeros() as usize) as *mut c_void;
                 }
-                pos += 16;
-            }
-            if pos < seg {
-                let rem = seg - pos;
-                // SAFETY: `p.add(pos)` is 16-byte aligned inside this mapped 4 KiB page.
-                let m = unsafe {
-                    let v = _mm_load_si128(p.add(pos).cast());
-                    (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF
-                } & (0xFFFFu32 >> (16 - rem));
-                if m != 0 {
-                    return Some(off + pos + m.trailing_zeros() as usize);
+                q = q.wrapping_add(16);
+                rem -= 16;
+                if rem < 64 {
+                    break;
                 }
             }
-            off += seg;
-        }
-        None
-    }
 
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPU feature checked above; caller guarantees readability up to first match.
-        return unsafe { avx2_twin(s, needle, n) };
+            // 64-byte aligned 4×16B SSE2 loop (`4096 % 64 == 0`, strictly page-safe).
+            while rem >= 64 {
+                unsafe {
+                    let c0 = _mm_cmpeq_epi8(_mm_load_si128(q.cast()), vneedle);
+                    let c1 = _mm_cmpeq_epi8(_mm_load_si128(q.wrapping_add(16).cast()), vneedle);
+                    let c2 = _mm_cmpeq_epi8(_mm_load_si128(q.wrapping_add(32).cast()), vneedle);
+                    let c3 = _mm_cmpeq_epi8(_mm_load_si128(q.wrapping_add(48).cast()), vneedle);
+                    let any = _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3));
+                    if _mm_movemask_epi8(any) != 0 {
+                        let m0 = (_mm_movemask_epi8(c0) as u32) & 0xFFFF;
+                        if m0 != 0 {
+                            return q.wrapping_add(m0.trailing_zeros() as usize) as *mut c_void;
+                        }
+                        let m1 = (_mm_movemask_epi8(c1) as u32) & 0xFFFF;
+                        if m1 != 0 {
+                            return q.wrapping_add(16 + m1.trailing_zeros() as usize)
+                                as *mut c_void;
+                        }
+                        let m2 = (_mm_movemask_epi8(c2) as u32) & 0xFFFF;
+                        if m2 != 0 {
+                            return q.wrapping_add(32 + m2.trailing_zeros() as usize)
+                                as *mut c_void;
+                        }
+                        let m3 = (_mm_movemask_epi8(c3) as u32) & 0xFFFF;
+                        return q.wrapping_add(48 + m3.trailing_zeros() as usize) as *mut c_void;
+                    }
+                }
+                q = q.wrapping_add(64);
+                rem -= 64;
+            }
+        }
+
+        while rem > 16 {
+            let m = unsafe {
+                let v = _mm_load_si128(q.cast());
+                (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF
+            };
+            if m != 0 {
+                return q.wrapping_add(m.trailing_zeros() as usize) as *mut c_void;
+            }
+            q = q.wrapping_add(16);
+            rem -= 16;
+        }
+        if rem > 0 {
+            let m = unsafe {
+                let v = _mm_load_si128(q.cast());
+                (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF
+            } & (0xFFFFu32 >> (16 - rem));
+            if m != 0 {
+                return q.wrapping_add(m.trailing_zeros() as usize) as *mut c_void;
+            }
+        }
+        std::ptr::null_mut()
     }
-    // SAFETY: baseline SSE2 is guaranteed on x86_64; same caller contract.
-    unsafe { baseline(s, needle, n) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn memchr_page_bounded_x86_64_ptr(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
+    let raw = MEMCHR_LONG_DISPATCH_FN.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `MEMCHR_LONG_DISPATCH_FN` always holds a valid `MemchrPtrFn`
+    // (`memchr_page_bounded_x86_64_init`, `avx2_twin`, or `baseline`).
+    let f: MemchrPtrFn = unsafe { std::mem::transmute(raw) };
+    unsafe { f(s, c, n) }
 }
 
 #[inline]
 unsafe fn memchr_page_bounded(s: *const u8, needle: u8, n: usize) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { memchr_page_bounded_x86_64(s, needle, n) };
+        let found = unsafe { memchr_page_bounded_x86_64_ptr(s.cast(), needle as c_int, n) };
+        return (!found.is_null()).then(|| (found as usize).wrapping_sub(s as usize));
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -6665,6 +6770,7 @@ unsafe fn memchr_page_bounded(s: *const u8, needle: u8, n: usize) -> Option<usiz
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 avx2_dispatch! {
     /// `frankenlibc_core::string::mem::memchr` over `n` readable bytes at `s`,
     /// as an AVX2 build on CPUs that have it: its 256-byte fold and 32-lane
@@ -6674,6 +6780,7 @@ avx2_dispatch! {
     unsafe fn core_memchr(s: *const u8, needle: u8, n: usize) -> Option<usize> => core_memchr_body;
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn core_memchr_body(s: *const u8, needle: u8, n: usize) -> Option<usize> {
     // SAFETY: the caller guarantees `n` readable bytes at `s`.
@@ -6763,7 +6870,7 @@ unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> 
                 }
                 return std::ptr::null_mut();
             }
-            let found = unsafe { memchr_page_bounded(s.cast::<u8>(), c as u8, scan_len) };
+            let found = unsafe { memchr_page_bounded_ptr(s, c, scan_len) };
             if clamped {
                 runtime_policy::observe(
                     ApiFamily::StringMemory,
@@ -6772,10 +6879,7 @@ unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> 
                     true,
                 );
             }
-            return match found {
-                Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
-                None => std::ptr::null_mut(),
-            };
+            return found;
         }
     }
 

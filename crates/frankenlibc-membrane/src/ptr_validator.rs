@@ -2079,6 +2079,20 @@ impl ValidationPipeline {
         self.validation_logging_enabled.load(Ordering::Relaxed)
     }
 
+    /// Whether runtime validation trace logging is enabled.
+    #[inline(always)]
+    pub fn is_validation_logging_enabled(&self) -> bool {
+        self.validation_logging_enabled()
+    }
+
+    /// Lock-free 4 KiB-exact check proving `addr`'s page is not tracked by the
+    /// membrane arena (returns `false` conservatively if logging is enabled or
+    /// the page/L1 slot is occupied).
+    #[inline(always)]
+    pub fn is_foreign_page_lockfree(&self, addr: usize) -> bool {
+        !self.validation_logging_enabled() && self.page_oracle.query_lockfree(addr) == Some(false)
+    }
+
     #[inline]
     fn validate_null_without_trace(&self, mode: SafetyLevel) -> ValidationOutcome {
         let metrics = global_metrics();

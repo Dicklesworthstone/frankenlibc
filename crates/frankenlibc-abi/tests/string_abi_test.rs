@@ -3540,3 +3540,57 @@ fn wave38_strlcat_null_dst_zero_size_returns_strlen_src() {
     };
     assert_eq!(chk, 5);
 }
+
+#[test]
+fn memchr_never_faults_across_guard_page_all_tail_offsets() {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    assert!(page >= 4096);
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            page * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    let guard = unsafe { base.cast::<u8>().add(page) };
+    assert_eq!(
+        unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) },
+        0
+    );
+
+    let buf = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), page) };
+    buf.fill(b'A');
+
+    // Exercise every tail distance k = 1..=300 (covering <8, 8..16, 16..32,
+    // 32..128, and 128..300 aligned 4x32B AVX2 / 4x16B SSE2 tiers) with
+    // overshooting `usize::MAX` bound and exact `k` absent-needle bound.
+    for k in 1usize..=300 {
+        let tail = &mut buf[page - k..];
+        tail.fill(b'A');
+        let absent = unsafe { memchr(tail.as_ptr().cast(), b'Z' as c_int, k) };
+        assert!(absent.is_null(), "false match on absent needle for k={k}");
+
+        for pos in [0usize, k / 2, k - 1] {
+            tail.fill(b'A');
+            tail[pos] = b'Z';
+            let found = unsafe { memchr(tail.as_ptr().cast(), b'Z' as c_int, usize::MAX) };
+            assert_eq!(
+                found as usize,
+                unsafe { tail.as_ptr().add(pos) } as usize,
+                "wrong match offset for k={k} pos={pos}"
+            );
+            let found_exact = unsafe { memchr(tail.as_ptr().cast(), b'Z' as c_int, k) };
+            assert_eq!(
+                found_exact as usize,
+                unsafe { tail.as_ptr().add(pos) } as usize,
+                "wrong exact match offset for k={k} pos={pos}"
+            );
+        }
+    }
+
+    assert_eq!(unsafe { libc::munmap(base, page * 2) }, 0);
+}

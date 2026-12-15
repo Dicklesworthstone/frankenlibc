@@ -16486,6 +16486,10 @@ pub unsafe extern "C" fn prlimit(
     {
         crate::malloc_abi::prewarm_host_allocator_symbols();
         crate::malloc_abi::prewarm_host_heap_headroom();
+        if crate::runtime_policy::mode().heals_enabled() {
+            crate::runtime_policy::prewarm_kernel();
+            let _ = crate::membrane_state::try_global_pipeline();
+        }
     }
     match unsafe {
         syscall::sys_prlimit64(
