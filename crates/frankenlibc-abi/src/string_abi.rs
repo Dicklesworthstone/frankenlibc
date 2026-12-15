@@ -5888,42 +5888,106 @@ unsafe fn memcmp_validating(s1: *const c_void, s2: *const c_void, n: usize) -> c
                 );
                 return 0;
             }
-            if cmp_len >= 8 {
-                let hx = u64::from_be(unsafe { core::ptr::read_unaligned(s1.cast::<u64>()) });
-                let hy = u64::from_be(unsafe { core::ptr::read_unaligned(s2.cast::<u64>()) });
-                if hx != hy {
-                    if cmp_len < n {
-                        runtime_policy::observe(
-                            ApiFamily::StringMemory,
-                            ValidationProfile::Fast,
-                            runtime_policy::scaled_cost(6, cmp_len),
-                            true,
-                        );
+            if cmp_len < 8 {
+                let a = s1.cast::<u8>();
+                let b = s2.cast::<u8>();
+                let mut out = 0i32;
+                let mut i = 0usize;
+                if cmp_len >= 4 {
+                    let ax = u32::from_be(unsafe { core::ptr::read_unaligned(a.cast::<u32>()) });
+                    let bx = u32::from_be(unsafe { core::ptr::read_unaligned(b.cast::<u32>()) });
+                    if ax != bx {
+                        out = if ax < bx { -1 } else { 1 };
+                        i = cmp_len;
+                    } else {
+                        i = 4;
                     }
-                    return if hx < hy { -1 } else { 1 };
                 }
-                if cmp_len >= 16 {
+                while i < cmp_len {
+                    let ca = unsafe { *a.add(i) };
+                    let cb = unsafe { *b.add(i) };
+                    if ca != cb {
+                        out = if ca < cb { -1 } else { 1 };
+                        break;
+                    }
+                    i += 1;
+                }
+                if cmp_len < n {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(6, cmp_len),
+                        true,
+                    );
+                }
+                return out;
+            }
+            let hx = u64::from_be(unsafe { core::ptr::read_unaligned(s1.cast::<u64>()) });
+            let hy = u64::from_be(unsafe { core::ptr::read_unaligned(s2.cast::<u64>()) });
+            if hx != hy {
+                if cmp_len < n {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(6, cmp_len),
+                        true,
+                    );
+                }
+                return if hx < hy { -1 } else { 1 };
+            }
+            if cmp_len <= 16 {
+                let out = if cmp_len == 8 {
+                    0
+                } else {
+                    let tail_off = cmp_len - 8;
                     let hx2 = u64::from_be(unsafe {
-                        core::ptr::read_unaligned(s1.cast::<u8>().add(8).cast::<u64>())
+                        core::ptr::read_unaligned(s1.cast::<u8>().add(tail_off).cast::<u64>())
                     });
                     let hy2 = u64::from_be(unsafe {
-                        core::ptr::read_unaligned(s2.cast::<u8>().add(8).cast::<u64>())
+                        core::ptr::read_unaligned(s2.cast::<u8>().add(tail_off).cast::<u64>())
                     });
-                    if hx2 != hy2 {
-                        if cmp_len < n {
-                            runtime_policy::observe(
-                                ApiFamily::StringMemory,
-                                ValidationProfile::Fast,
-                                runtime_policy::scaled_cost(6, cmp_len),
-                                true,
-                            );
-                        }
-                        return if hx2 < hy2 { -1 } else { 1 };
+                    if hx2 == hy2 {
+                        0
+                    } else if hx2 < hy2 {
+                        -1
+                    } else {
+                        1
                     }
+                };
+                if cmp_len < n {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(6, cmp_len),
+                        true,
+                    );
                 }
+                return out;
             }
-            let out =
-                unsafe { raw_dispatch_memcmp_bytes(s1.cast::<u8>(), s2.cast::<u8>(), cmp_len) };
+            let hx2 = u64::from_be(unsafe {
+                core::ptr::read_unaligned(s1.cast::<u8>().add(8).cast::<u64>())
+            });
+            let hy2 = u64::from_be(unsafe {
+                core::ptr::read_unaligned(s2.cast::<u8>().add(8).cast::<u64>())
+            });
+            if hx2 != hy2 {
+                if cmp_len < n {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(6, cmp_len),
+                        true,
+                    );
+                }
+                return if hx2 < hy2 { -1 } else { 1 };
+            }
+            let out = unsafe {
+                raw_dispatch_memcmp_bytes(
+                    s1.cast::<u8>().add(16),
+                    s2.cast::<u8>().add(16),
+                    cmp_len - 16,
+                )
+            };
             if cmp_len < n {
                 runtime_policy::observe(
                     ApiFamily::StringMemory,
@@ -6299,6 +6363,14 @@ unsafe extern "C" fn memchr_long_strict(s: *const c_void, c: c_int, n: usize) ->
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        let found = if n <= page_rem && n >= 512 {
+            // SAFETY: memchr's contract: `n` readable bytes at `s` (`512 <= n <= 4096`).
+            unsafe { core_memchr(s.cast::<u8>(), needle, n) }
+        } else {
+            unsafe { memchr_page_bounded_x86_64(s.cast::<u8>(), needle, n) }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
         let found = if n <= page_rem {
             // SAFETY: memchr's contract: `n` readable bytes at `s` (`n <= 4096`).
             unsafe { core_memchr(s.cast::<u8>(), needle, n) }
@@ -6323,6 +6395,7 @@ const MEMCHR_PAGE: usize = 4096;
 /// # Safety
 ///
 /// Every byte of `[s, s + n)` up to and including the first match is readable.
+#[cfg(any(test, not(target_arch = "x86_64")))]
 #[inline]
 unsafe fn memchr_within_page_short(p: *const u8, needle: u8, seg: usize) -> Option<usize> {
     debug_assert!(seg < 32);
@@ -6388,60 +6461,208 @@ unsafe fn memchr_within_page_short(p: *const u8, needle: u8, seg: usize) -> Opti
     None
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn memchr_page_bounded_x86_64(s: *const u8, needle: u8, n: usize) -> Option<usize> {
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2_twin(s: *const u8, needle: u8, n: usize) -> Option<usize> {
+        use std::arch::x86_64::*;
+
+        let max_span = (usize::MAX - s as usize).saturating_add(1);
+        let n = n.min(max_span);
+        if n == 0 {
+            return None;
+        }
+        let vneedle = _mm256_set1_epi8(needle as i8);
+        let mut off = 0usize;
+        while off < n {
+            let addr = (s as usize).wrapping_add(off);
+            let seg = (MEMCHR_PAGE - (addr & (MEMCHR_PAGE - 1))).min(n - off);
+            let p = s.wrapping_add(off);
+
+            // Step 1: 32-byte aligned head vector strictly inside `p`'s 4 KiB page
+            // (`4096 % 32 == 0`, so `[addr & !31, (addr & !31) + 32)` cannot cross
+            // into an unmapped guard page even when `seg == 1`).
+            let lead = addr & 31;
+            let aligned_ptr = p.wrapping_sub(lead);
+            let in_first = (32 - lead).min(seg);
+            // SAFETY: `aligned_ptr` is 32-byte aligned inside the same mapped 4 KiB page as `p`.
+            let m_head = unsafe {
+                let v = _mm256_load_si256(aligned_ptr.cast());
+                (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32) >> lead
+            } & (u32::MAX >> (32 - in_first));
+            if m_head != 0 {
+                return Some(off + m_head.trailing_zeros() as usize);
+            }
+            if seg == in_first {
+                off += seg;
+                continue;
+            }
+
+            // Step 2: `p.add(pos)` is now 32-byte aligned and strictly inside the page.
+            let mut pos = in_first;
+            while pos + 64 <= seg {
+                // SAFETY: `[pos, pos + 64)` lies within `[0, seg)` on this mapped page.
+                unsafe {
+                    let v0 = _mm256_load_si256(p.add(pos).cast());
+                    let v1 = _mm256_load_si256(p.add(pos + 32).cast());
+                    let c0 = _mm256_cmpeq_epi8(v0, vneedle);
+                    let c1 = _mm256_cmpeq_epi8(v1, vneedle);
+                    if _mm256_movemask_epi8(_mm256_or_si256(c0, c1)) != 0 {
+                        let m0 = _mm256_movemask_epi8(c0) as u32;
+                        if m0 != 0 {
+                            return Some(off + pos + m0.trailing_zeros() as usize);
+                        }
+                        let m1 = _mm256_movemask_epi8(c1) as u32;
+                        return Some(off + pos + 32 + m1.trailing_zeros() as usize);
+                    }
+                }
+                pos += 64;
+            }
+            if pos + 32 <= seg {
+                // SAFETY: `[pos, pos + 32)` lies within `[0, seg)` on this mapped page.
+                let m = unsafe {
+                    let v = _mm256_load_si256(p.add(pos).cast());
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32
+                };
+                if m != 0 {
+                    return Some(off + pos + m.trailing_zeros() as usize);
+                }
+                pos += 32;
+            }
+            if pos < seg {
+                let rem = seg - pos;
+                // SAFETY: `p.add(pos)` is 32-byte aligned inside this mapped 4 KiB page.
+                let m = unsafe {
+                    let v = _mm256_load_si256(p.add(pos).cast());
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vneedle)) as u32
+                } & (u32::MAX >> (32 - rem));
+                if m != 0 {
+                    return Some(off + pos + m.trailing_zeros() as usize);
+                }
+            }
+            off += seg;
+        }
+        None
+    }
+
+    #[inline(never)]
+    unsafe fn baseline(s: *const u8, needle: u8, n: usize) -> Option<usize> {
+        use std::arch::x86_64::*;
+
+        let max_span = (usize::MAX - s as usize).saturating_add(1);
+        let n = n.min(max_span);
+        if n == 0 {
+            return None;
+        }
+        let vneedle = _mm_set1_epi8(needle as i8);
+        let mut off = 0usize;
+        while off < n {
+            let addr = (s as usize).wrapping_add(off);
+            let seg = (MEMCHR_PAGE - (addr & (MEMCHR_PAGE - 1))).min(n - off);
+            let p = s.wrapping_add(off);
+
+            // Step 1: 16-byte aligned SSE2 head vector strictly inside the 4 KiB page.
+            let lead = addr & 15;
+            let aligned_ptr = p.wrapping_sub(lead);
+            let in_first = (16 - lead).min(seg);
+            // SAFETY: `aligned_ptr` is 16-byte aligned inside the same mapped 4 KiB page as `p`.
+            let m_head = unsafe {
+                let v = _mm_load_si128(aligned_ptr.cast());
+                ((_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF) >> lead
+            } & (0xFFFFu32 >> (16 - in_first));
+            if m_head != 0 {
+                return Some(off + m_head.trailing_zeros() as usize);
+            }
+            if seg == in_first {
+                off += seg;
+                continue;
+            }
+
+            let mut pos = in_first;
+            while pos + 32 <= seg {
+                // SAFETY: `[pos, pos + 32)` lies within `[0, seg)` on this mapped page.
+                unsafe {
+                    let v0 = _mm_load_si128(p.add(pos).cast());
+                    let v1 = _mm_load_si128(p.add(pos + 16).cast());
+                    let c0 = _mm_cmpeq_epi8(v0, vneedle);
+                    let c1 = _mm_cmpeq_epi8(v1, vneedle);
+                    if _mm_movemask_epi8(_mm_or_si128(c0, c1)) != 0 {
+                        let m0 = (_mm_movemask_epi8(c0) as u32) & 0xFFFF;
+                        if m0 != 0 {
+                            return Some(off + pos + m0.trailing_zeros() as usize);
+                        }
+                        let m1 = (_mm_movemask_epi8(c1) as u32) & 0xFFFF;
+                        return Some(off + pos + 16 + m1.trailing_zeros() as usize);
+                    }
+                }
+                pos += 32;
+            }
+            if pos + 16 <= seg {
+                // SAFETY: `[pos, pos + 16)` lies within `[0, seg)` on this mapped page.
+                let m = unsafe {
+                    let v = _mm_load_si128(p.add(pos).cast());
+                    (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF
+                };
+                if m != 0 {
+                    return Some(off + pos + m.trailing_zeros() as usize);
+                }
+                pos += 16;
+            }
+            if pos < seg {
+                let rem = seg - pos;
+                // SAFETY: `p.add(pos)` is 16-byte aligned inside this mapped 4 KiB page.
+                let m = unsafe {
+                    let v = _mm_load_si128(p.add(pos).cast());
+                    (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vneedle)) as u32) & 0xFFFF
+                } & (0xFFFFu32 >> (16 - rem));
+                if m != 0 {
+                    return Some(off + pos + m.trailing_zeros() as usize);
+                }
+            }
+            off += seg;
+        }
+        None
+    }
+
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: CPU feature checked above; caller guarantees readability up to first match.
+        return unsafe { avx2_twin(s, needle, n) };
+    }
+    // SAFETY: baseline SSE2 is guaranteed on x86_64; same caller contract.
+    unsafe { baseline(s, needle, n) }
+}
+
 #[inline]
 unsafe fn memchr_page_bounded(s: *const u8, needle: u8, n: usize) -> Option<usize> {
-    // Cap `n` to the non-wrapping address span `[s, usize::MAX]` so `s + off`
-    // can never wrap around address `0` on `n = usize::MAX`.
-    let max_span = (usize::MAX - s as usize).saturating_add(1);
-    let n = n.min(max_span);
-    let mut off = 0usize;
-    while off < n {
-        let addr = (s as usize).wrapping_add(off);
-        let seg = (MEMCHR_PAGE - (addr & (MEMCHR_PAGE - 1))).min(n - off);
-        // SAFETY: `[s + off, s + off + seg)` lies in one page, which holds an
-        // unexamined byte the caller vouches for, so the whole page is mapped.
-        let p = s.wrapping_add(off);
-        if seg < 32 {
-            if let Some(idx) = unsafe { memchr_within_page_short(p, needle, seg) } {
-                return Some(off + idx);
-            }
-        } else {
-            #[cfg(target_arch = "x86_64")]
-            {
-                use std::arch::x86_64::*;
-                // Check the first 32 bytes inline via baseline SSE2 before crossing
-                // into out-of-line `core_memchr`.
-                unsafe {
-                    let vneedle = _mm_set1_epi8(needle as i8);
-                    let m0 = (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(p.cast()), vneedle))
-                        as u32)
-                        & 0xFFFF;
-                    if m0 != 0 {
-                        return Some(off + m0.trailing_zeros() as usize);
-                    }
-                    let m1 = (_mm_movemask_epi8(_mm_cmpeq_epi8(
-                        _mm_loadu_si128(p.add(16).cast()),
-                        vneedle,
-                    )) as u32)
-                        & 0xFFFF;
-                    if m1 != 0 {
-                        return Some(off + 16 + m1.trailing_zeros() as usize);
-                    }
-                }
-                if seg > 32
-                    && let Some(idx) = unsafe { core_memchr(p.add(32), needle, seg - 32) }
-                {
-                    return Some(off + 32 + idx);
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            if let Some(idx) = unsafe { core_memchr(p, needle, seg) } {
-                return Some(off + idx);
-            }
-        }
-        off += seg;
+    #[cfg(target_arch = "x86_64")]
+    {
+        return unsafe { memchr_page_bounded_x86_64(s, needle, n) };
     }
-    None
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // Cap `n` to the non-wrapping address span `[s, usize::MAX]` so `s + off`
+        // can never wrap around address `0` on `n = usize::MAX`.
+        let max_span = (usize::MAX - s as usize).saturating_add(1);
+        let n = n.min(max_span);
+        let mut off = 0usize;
+        while off < n {
+            let addr = (s as usize).wrapping_add(off);
+            let seg = (MEMCHR_PAGE - (addr & (MEMCHR_PAGE - 1))).min(n - off);
+            // SAFETY: `[s + off, s + off + seg)` lies in one page, which holds an
+            // unexamined byte the caller vouches for, so the whole page is mapped.
+            let p = s.wrapping_add(off);
+            if seg < 32 {
+                if let Some(idx) = unsafe { memchr_within_page_short(p, needle, seg) } {
+                    return Some(off + idx);
+                }
+            } else if let Some(idx) = unsafe { core_memchr(p, needle, seg) } {
+                return Some(off + idx);
+            }
+            off += seg;
+        }
+        None
+    }
 }
 
 avx2_dispatch! {
@@ -6479,7 +6700,6 @@ unsafe fn memccpy_page_bounded(dst: *mut u8, src: *const u8, c: u8, n: usize) ->
     }
 }
 
-#[cold]
 #[inline(never)]
 unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
     if n == 0 || s.is_null() {
@@ -6507,6 +6727,57 @@ unsafe extern "C" fn memchr_validating(s: *const c_void, c: c_int, n: usize) -> 
             }
         };
     };
+
+    #[cfg(not(test))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let rem_fast = crate::malloc_abi::known_remaining_hardened_fast_for_slot(
+            membrane_guard.slot,
+            s as usize,
+        );
+        let bloom_negative = rem_fast.is_none();
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            membrane_guard.slot,
+            runtime_policy::FFI_PCC_MEMCHR_INDEX,
+            n,
+            false,
+            bloom_negative,
+        ) {
+            let (scan_len, clamped) = maybe_clamp_copy_len_fast(
+                "memchr",
+                n,
+                s as usize,
+                rem_fast,
+                None,
+                crate::malloc_abi::KnownRemaining::UNKNOWN,
+                PrimaryAccess::Read,
+                true,
+            );
+            if scan_len == 0 {
+                if clamped {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(6, n),
+                        true,
+                    );
+                }
+                return std::ptr::null_mut();
+            }
+            let found = unsafe { memchr_page_bounded(s.cast::<u8>(), c as u8, scan_len) };
+            if clamped {
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(6, scan_len),
+                    true,
+                );
+            }
+            return match found {
+                Some(idx) => (s as *mut u8).wrapping_add(idx).cast(),
+                None => std::ptr::null_mut(),
+            };
+        }
+    }
 
     let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
@@ -6805,6 +7076,54 @@ unsafe extern "C" fn memrchr_validating(s: *const c_void, c: c_int, n: usize) ->
         return unsafe { core_memrchr_ptr(s, c, scan_len) };
     };
 
+    #[cfg(not(test))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let rem_fast = crate::malloc_abi::known_remaining_hardened_fast_for_slot(
+            membrane_guard.slot,
+            s as usize,
+        );
+        let bloom_negative = rem_fast.is_none();
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            membrane_guard.slot,
+            runtime_policy::FFI_PCC_MEMRCHR_INDEX,
+            n,
+            false,
+            bloom_negative,
+        ) {
+            let (scan_len, clamped) = maybe_clamp_copy_len_fast(
+                "memrchr",
+                n,
+                s as usize,
+                rem_fast,
+                None,
+                crate::malloc_abi::KnownRemaining::UNKNOWN,
+                PrimaryAccess::Read,
+                true,
+            );
+            if scan_len == 0 {
+                if clamped {
+                    runtime_policy::observe(
+                        ApiFamily::StringMemory,
+                        ValidationProfile::Fast,
+                        runtime_policy::scaled_cost(6, n),
+                        true,
+                    );
+                }
+                return std::ptr::null_mut();
+            }
+            let found = unsafe { core_memrchr_ptr(s, c, scan_len) };
+            if clamped {
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(6, scan_len),
+                    true,
+                );
+            }
+            return found;
+        }
+    }
+
     let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
     if cfg!(not(test))
@@ -7033,6 +7352,45 @@ unsafe fn strlen_validating(
     slot: crate::malloc_abi::StringMembraneSlot,
 ) -> usize {
     // BOUND LOOKUP BEFORE THE TRACE SCOPE, and the order is the whole fix (bd-k3skh6).
+    #[cfg(not(test))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let rem_fast = crate::malloc_abi::known_remaining_hardened_fast_for_slot(slot, s as usize);
+        let bloom_negative = rem_fast.is_none();
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            slot,
+            runtime_policy::FFI_PCC_STRLEN_INDEX,
+            0,
+            false,
+            bloom_negative,
+        ) {
+            if let Some(limit) = rem_fast.into_option() {
+                // SAFETY: bounded scan within known allocation extent.
+                let (len, terminated) = unsafe { scan_c_string(s, Some(limit)) };
+                if terminated {
+                    return len;
+                }
+                let action = HealingAction::TruncateWithNull {
+                    requested: limit.saturating_add(1),
+                    truncated: limit,
+                };
+                global_healing_policy().record(
+                    "string_memory",
+                    "strlen",
+                    &action,
+                    RepairLogContext::new(0, Some(s as usize)),
+                );
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(7, limit),
+                    true,
+                );
+                return limit;
+            }
+            return unsafe { scan_c_string(s, None).0 };
+        }
+    }
+
     let rem = crate::malloc_abi::known_remaining_for_slot(slot, s as usize);
     let bloom_negative = rem.is_none();
     if cfg!(not(test))
@@ -7239,6 +7597,43 @@ unsafe extern "C" fn strnlen_validating(s: *const c_char, n: usize) -> usize {
         let scan_len = signal_clamp_len_one(s as usize, n);
         return unsafe { scan_c_string_nul_or_bound(s, scan_len).0 };
     };
+
+    #[cfg(not(test))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let rem_fast = crate::malloc_abi::known_remaining_hardened_fast_for_slot(
+            membrane_guard.slot,
+            s as usize,
+        );
+        let bloom_negative = rem_fast.is_none();
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            membrane_guard.slot,
+            runtime_policy::FFI_PCC_STRNLEN_INDEX,
+            n,
+            false,
+            bloom_negative,
+        ) {
+            let mut scan_limit = n;
+            let mut clamped_by_rem = false;
+            if let Some(bound) = rem_fast.into_option()
+                && bound < scan_limit
+            {
+                scan_limit = bound;
+                clamped_by_rem = true;
+            }
+            let (len, terminated) = unsafe { scan_c_string_nul_or_bound(s, scan_limit) };
+            let adverse = clamped_by_rem && !terminated;
+            if adverse {
+                record_truncation("strnlen", n, scan_limit, s as usize);
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(7, len),
+                    true,
+                );
+            }
+            return len;
+        }
+    }
 
     let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
@@ -8780,6 +9175,44 @@ unsafe fn strchr_locate_validating(
         }
         return Some((unsafe { s.add(i) } as *mut c_char, found_target));
     };
+
+    #[cfg(not(test))]
+    if runtime_policy::fast_string_pcc_hardened_ready() {
+        let rem_fast = crate::malloc_abi::known_remaining_hardened_fast_for_slot(
+            membrane_guard.slot,
+            s as usize,
+        );
+        let bloom_negative = rem_fast.is_none();
+        let target = c as c_char;
+        if runtime_policy::try_decide_certified_string_pcc_hardened_for_slot(
+            membrane_guard.slot,
+            runtime_policy::FFI_PCC_STRCHR_INDEX,
+            0,
+            false,
+            bloom_negative,
+        ) {
+            let bound = rem_fast.into_option();
+            let (located, found, adverse, span) = unsafe {
+                let (i, found_target, hit_limit) = scan_c_string_for_byte(s, target as u8, bound);
+                let ptr = s.add(i) as *mut c_char;
+                if hit_limit {
+                    (ptr, false, true, i)
+                } else {
+                    (ptr, found_target, false, i.saturating_add(1))
+                }
+            };
+            if adverse {
+                record_truncation(symbol, bound.unwrap_or(span), span, s as usize);
+                runtime_policy::observe(
+                    ApiFamily::StringMemory,
+                    ValidationProfile::Fast,
+                    runtime_policy::scaled_cost(6, span),
+                    true,
+                );
+            }
+            return Some((located, found));
+        }
+    }
 
     let rem = crate::malloc_abi::known_remaining_for_slot(membrane_guard.slot, s as usize);
     let bloom_negative = rem.is_none();
@@ -17626,7 +18059,7 @@ pub fn strlen_gate_new_for_bench() -> bool {
 
 #[cfg(test)]
 mod memchr_short_tests {
-    use super::memchr_within_page_short;
+    use super::{memchr_page_bounded, memchr_within_page_short};
 
     #[test]
     fn memchr_within_page_short_covers_every_offset_0_to_31() {
@@ -17646,5 +18079,58 @@ mod memchr_short_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn memchr_page_bounded_never_faults_across_guard_page_all_tail_offsets() {
+        let page = 4096usize;
+        // SAFETY: map 2 anonymous pages and turn the second into a PROT_NONE guard page.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let guard = unsafe { (base as *mut u8).add(page) };
+        assert_eq!(
+            unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) },
+            0
+        );
+
+        let buf = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, page) };
+        buf.fill(b'A');
+
+        // Exercise every tail distance k = 1..=96 (covering <16, 16..32, 32..64, 64..96)
+        // with overshooting `usize::MAX` bound (must match before touching guard page)
+        // AND exact bound `k` with absent needle (must return None without touching guard).
+        for k in 1usize..=96 {
+            let start = unsafe { (base as *const u8).add(page - k) };
+            // Absent needle with exact remaining length `k`: must never read guard page.
+            buf[page - k..page].fill(b'A');
+            assert_eq!(
+                unsafe { memchr_page_bounded(start, b'Z', k) },
+                None,
+                "false match on absent needle for k={k}"
+            );
+
+            // Needle placed at start, middle, and very last byte before PROT_NONE guard
+            // with `n = usize::MAX` (Austin Group 454 stop-at-first-match contract).
+            for pos in [0usize, k / 2, k - 1] {
+                buf[page - k..page].fill(b'A');
+                buf[page - k + pos] = b'Z';
+                assert_eq!(
+                    unsafe { memchr_page_bounded(start, b'Z', usize::MAX) },
+                    Some(pos),
+                    "wrong match offset for k={k} pos={pos}"
+                );
+            }
+        }
+
+        assert_eq!(unsafe { libc::munmap(base, page * 2) }, 0);
     }
 }

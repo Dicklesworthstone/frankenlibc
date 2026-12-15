@@ -1562,6 +1562,10 @@ pub(crate) fn retire_native_thread_reentry_slot(tid: i32) {
             slot.last_fast_pcc_packed.store(0, Ordering::Release);
             slot.signal_handler_sp.store(0, Ordering::Release);
             slot.thread_key.store(0, Ordering::Release);
+            // SAFETY: this thread is exiting and owns `slot`; drain any
+            // hardened quarantine ring entries back to the segment spill bitmap
+            // so exiting threads never leak quarantined small allocations.
+            unsafe { drain_hardened_quarantine_for_slot(reentry_slot_index(slot)) };
             let _ = slot.tid.compare_exchange(
                 observed,
                 REENTRY_RETIRED_TID,
@@ -1913,7 +1917,255 @@ const SEGMENT_MAGAZINE_CAPACITY: usize = 31;
 const SEGMENT_MAGAZINE_BATCH: usize = 15;
 const SEGMENT_BUMP_CHUNK: u32 = 512;
 const SEGMENT_NO_ACTIVE: u16 = 0;
+const HARDENED_SEGMENT_CANARY_BYTES: usize = 8;
+const MAX_HARDENED_SEGMENT_SIZE: usize = 4088;
+const HARDENED_QUARANTINE_CLASSES: usize = 28;
+const HARDENED_QUARANTINE_MAX_DEPTH: usize = 32;
+const SEGMENT_SLOT_HARDENED_BIT: u16 = 0x8000;
+const SEGMENT_SLOT_HARDENED_MAX: u16 = SEGMENT_SLOT_HARDENED_BIT + MAX_HARDENED_SEGMENT_SIZE as u16;
+const SEGMENT_SLOT_QUARANTINED: u16 = u16::MAX - 1;
 const SEGMENT_SLOT_FREE: u16 = u16::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentSlotState {
+    Unused,
+    Free,
+    Quarantined,
+    LiveStrict(usize),
+    LiveHardened(usize),
+    Corrupted,
+}
+
+#[inline(always)]
+const fn decode_segment_slot_state(raw: u16, class_size: usize) -> SegmentSlotState {
+    if raw == 0 {
+        SegmentSlotState::Unused
+    } else if raw == SEGMENT_SLOT_FREE {
+        SegmentSlotState::Free
+    } else if raw == SEGMENT_SLOT_QUARANTINED {
+        SegmentSlotState::Quarantined
+    } else if raw > SEGMENT_SLOT_HARDENED_BIT && raw <= SEGMENT_SLOT_HARDENED_MAX {
+        let req = (raw - SEGMENT_SLOT_HARDENED_BIT) as usize;
+        if req + HARDENED_SEGMENT_CANARY_BYTES <= class_size {
+            SegmentSlotState::LiveHardened(req)
+        } else {
+            SegmentSlotState::Corrupted
+        }
+    } else if (raw as usize) <= class_size {
+        SegmentSlotState::LiveStrict(raw as usize)
+    } else {
+        SegmentSlotState::Corrupted
+    }
+}
+
+/// Reflected stochastic-control quarantine watermark `W_c*` per size class.
+///
+/// Caps worst-case per-thread quarantined RSS at `<= 320 KiB` (well below the
+/// `2 MiB/thread` ceiling) while keeping deterministic UAF detection depth
+/// `>= 8..32` frees per class and eliminating central arena futexes.
+#[inline(always)]
+fn hardened_quarantine_watermark(class_index: usize) -> usize {
+    let sz = bin_size(class_index);
+    if sz <= 512 {
+        32
+    } else if sz <= 2048 {
+        16
+    } else {
+        8
+    }
+}
+
+#[inline(always)]
+fn hardened_segment_canary(user_base: usize, req: usize) -> u64 {
+    let header_mix =
+        (user_base as u64).rotate_left(17) ^ (req as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    frankenlibc_membrane::fingerprint::Canary::derive(user_base, req as u64, 1, header_mix).as_u64()
+}
+
+#[inline(always)]
+unsafe fn write_hardened_segment_canary(user_base: usize, req: usize) {
+    let tag = hardened_segment_canary(user_base, req);
+    // SAFETY: hardened segment classes always reserve `req + HARDENED_SEGMENT_CANARY_BYTES <= class_size`.
+    unsafe {
+        std::ptr::write_unaligned((user_base + req) as *mut u64, tag);
+    }
+}
+
+#[inline(always)]
+fn verify_hardened_segment_canary(user_base: usize, req: usize) -> bool {
+    let expected = hardened_segment_canary(user_base, req);
+    // SAFETY: caller proved slot is `LiveHardened(req)` inside our immortal segment arena.
+    let actual = unsafe { std::ptr::read_unaligned((user_base + req) as *const u64) };
+    actual == expected
+}
+
+/// Per-class FIFO ring holding quarantined hardened segment slots before reuse.
+///
+/// All-zero is the valid empty state for `DemandSlab` placement (zero `.bss`
+/// and zero mapping overhead in strict mode).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HardenedQuarantineRing {
+    head: u8,
+    len: u8,
+    _pad: [u8; 6],
+    entries: [u64; HARDENED_QUARANTINE_MAX_DEPTH],
+}
+
+impl HardenedQuarantineRing {
+    #[inline(always)]
+    fn push_and_evict(
+        &mut self,
+        entry: SegmentMagazineEntry,
+        watermark: usize,
+    ) -> Option<SegmentMagazineEntry> {
+        let cap = watermark.clamp(1, HARDENED_QUARANTINE_MAX_DEPTH);
+        let cur_len = self.len as usize;
+        if cur_len < cap {
+            let tail = ((self.head as usize) + cur_len) & (HARDENED_QUARANTINE_MAX_DEPTH - 1);
+            self.entries[tail] = entry.0;
+            self.len = (cur_len + 1) as u8;
+            None
+        } else {
+            let h = (self.head as usize) & (HARDENED_QUARANTINE_MAX_DEPTH - 1);
+            let evicted = SegmentMagazineEntry(self.entries[h]);
+            self.entries[h] = entry.0;
+            self.head = ((h + 1) & (HARDENED_QUARANTINE_MAX_DEPTH - 1)) as u8;
+            Some(evicted)
+        }
+    }
+}
+
+#[repr(C, align(64))]
+struct HardenedThreadQuarantine {
+    rings: UnsafeCell<[HardenedQuarantineRing; HARDENED_QUARANTINE_CLASSES]>,
+}
+
+// SAFETY: indexed exclusively by the thread's live `AllocatorReentrySlot` index
+// while `allocator_depth == 1` (or in the single-threaded fork child / thread exit).
+unsafe impl Sync for HardenedThreadQuarantine {}
+
+const HARDENED_QUARANTINE_SLOTS_BYTES: usize =
+    ALLOCATOR_REENTRY_SLOT_COUNT * std::mem::size_of::<HardenedThreadQuarantine>();
+static HARDENED_QUARANTINE_SLAB: DemandSlab<8> = DemandSlab::new(HARDENED_QUARANTINE_SLOTS_BYTES);
+
+#[inline]
+fn hardened_quarantine_for_slot(slot_index: usize) -> Option<&'static HardenedThreadQuarantine> {
+    if slot_index >= ALLOCATOR_REENTRY_SLOT_COUNT {
+        return None;
+    }
+    let start = slot_index * std::mem::size_of::<HardenedThreadQuarantine>();
+    let end = start + std::mem::size_of::<HardenedThreadQuarantine>();
+    let base = HARDENED_QUARANTINE_SLAB.ensure_writable(start, end)?;
+    // SAFETY: `start..end` is promoted RW in our immortal demand-zero slab.
+    Some(unsafe { &*((base + start) as *const HardenedThreadQuarantine) })
+}
+
+#[inline]
+fn hardened_quarantine_if_ready(slot_index: usize) -> Option<&'static HardenedThreadQuarantine> {
+    if slot_index >= ALLOCATOR_REENTRY_SLOT_COUNT {
+        return None;
+    }
+    let start = slot_index * std::mem::size_of::<HardenedThreadQuarantine>();
+    let end = start + std::mem::size_of::<HardenedThreadQuarantine>();
+    let base = HARDENED_QUARANTINE_SLAB.writable_base_if_ready(start, end)?;
+    // SAFETY: `start..end` is verified writable in our immortal slab.
+    Some(unsafe { &*((base + start) as *const HardenedThreadQuarantine) })
+}
+
+#[cold]
+fn spill_segment_entry(entry: SegmentMagazineEntry) {
+    if entry.0 == SegmentMagazineEntry::EMPTY.0 {
+        return;
+    }
+    let user_offset = (entry.0 as u32) as usize;
+    let segment_index = user_offset >> SEGMENT_SHIFT;
+    let Some(header) = segment_header(segment_index) else {
+        return;
+    };
+    let in_segment = user_offset & (SEGMENT_SIZE - 1);
+    let Some(payload_relative) = in_segment.checked_sub(SEGMENT_HEADER_BYTES) else {
+        return;
+    };
+    let slot_index = slot_index_from_reciprocal(header.slot_reciprocal, payload_relative);
+    if slot_index >= header.slot_count as usize {
+        return;
+    }
+    let word_index = slot_index >> 6;
+    if word_index >= SEGMENT_SPILL_WORDS {
+        return;
+    }
+    spill_segment_bits(segment_index, word_index, 1u64 << (slot_index & 63));
+}
+
+/// Drain a retiring thread's hardened quarantine rings back to the segment spill
+/// bitmap so exited threads never leak quarantined small blocks.
+#[cold]
+unsafe fn drain_hardened_quarantine_for_slot(slot_index: usize) {
+    let Some(holder) = hardened_quarantine_if_ready(slot_index) else {
+        return;
+    };
+    let Some(arena_base) = segment_arena_base_if_ready() else {
+        return;
+    };
+    // SAFETY: caller owns this exiting thread's slot exclusively.
+    let rings = unsafe { &mut *holder.rings.get() };
+    for ring in rings.iter_mut() {
+        let len = (ring.len as usize).min(HARDENED_QUARANTINE_MAX_DEPTH);
+        let head = ring.head as usize;
+        for i in 0..len {
+            let idx = (head + i) & (HARDENED_QUARANTINE_MAX_DEPTH - 1);
+            let raw = ring.entries[idx];
+            ring.entries[idx] = 0;
+            if raw == SegmentMagazineEntry::EMPTY.0 {
+                continue;
+            }
+            let entry = SegmentMagazineEntry(raw);
+            let (_, meta) = entry.decode(arena_base);
+            meta.requested_size
+                .store(SEGMENT_SLOT_FREE, Ordering::Release);
+            spill_segment_entry(entry);
+        }
+        ring.head = 0;
+        ring.len = 0;
+    }
+}
+
+/// Reset a dead sibling thread's hardened quarantine rings in a single-threaded fork child.
+#[cold]
+unsafe fn reset_hardened_quarantine_for_slot(slot_index: usize) {
+    if let Some(holder) = hardened_quarantine_if_ready(slot_index) {
+        // SAFETY: single-threaded fork child; dead sibling thread no longer exists.
+        let rings = unsafe { &mut *holder.rings.get() };
+        for ring in rings.iter_mut() {
+            ring.head = 0;
+            ring.len = 0;
+        }
+    }
+}
+
+/// Move a surviving thread's hardened quarantine state when re-homed to slot 0 after fork.
+#[cold]
+unsafe fn move_hardened_quarantine_for_slot(src_slot_index: usize, dst_slot_index: usize) {
+    if src_slot_index == dst_slot_index {
+        return;
+    }
+    let Some(src) = hardened_quarantine_if_ready(src_slot_index) else {
+        return;
+    };
+    if let Some(dst) = hardened_quarantine_for_slot(dst_slot_index) {
+        // SAFETY: single-threaded fork child holds exclusive ownership of both slots.
+        unsafe {
+            let src_rings = &mut *src.rings.get();
+            let dst_rings = &mut *dst.rings.get();
+            *dst_rings = *src_rings;
+            for ring in src_rings.iter_mut() {
+                ring.head = 0;
+                ring.len = 0;
+            }
+        }
+    }
+}
 const SEGMENT_MAX_SLOT_COUNT: usize = (SEGMENT_SIZE - SEGMENT_HEADER_BYTES) / BUMP_ALIGN;
 const SEGMENT_SPILL_WORDS: usize = SEGMENT_MAX_SLOT_COUNT.div_ceil(64);
 const _: () = assert!(
@@ -2282,6 +2534,7 @@ fn initialize_segment_arena() -> Option<usize> {
                 // point for the arena mapping written above it.
                 SEGMENT_ARENA_BASE.store(aligned_base, Ordering::Release);
                 SEGMENT_ARENA_STATE.store(SEGMENT_ARENA_READY, Ordering::Release);
+                frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
                 return Some(aligned_base);
             }
             _ => return None,
@@ -2468,19 +2721,65 @@ fn segment_slot_view_in_owned_segment(
 
 #[inline]
 fn segment_live_requested(view: SegmentSlotView) -> Option<usize> {
-    let requested = view.meta.requested_size.load(Ordering::Acquire) as usize;
-    if requested == 0 || requested > view.class_size {
-        return None;
+    let raw = view.meta.requested_size.load(Ordering::Acquire);
+    match decode_segment_slot_state(raw, view.class_size) {
+        SegmentSlotState::LiveStrict(req) | SegmentSlotState::LiveHardened(req) => Some(req),
+        _ => None,
     }
-    Some(requested)
 }
 
 #[inline]
 fn segment_remaining(addr: usize) -> Option<usize> {
+    segment_remaining_inner::<true>(addr)
+}
+
+#[inline(always)]
+fn segment_remaining_inner<const VERIFY_CANARY: bool>(addr: usize) -> Option<usize> {
     let view = segment_slot_view(addr)?;
-    let requested = segment_live_requested(view)?;
-    let offset = addr.wrapping_sub(view.user_base);
-    (offset < requested).then_some(requested - offset)
+    let raw = view.meta.requested_size.load(Ordering::Acquire);
+    match decode_segment_slot_state(raw, view.class_size) {
+        SegmentSlotState::LiveStrict(requested) => {
+            let offset = addr.wrapping_sub(view.user_base);
+            (offset < requested).then_some(requested - offset)
+        }
+        SegmentSlotState::LiveHardened(requested) => {
+            if VERIFY_CANARY && !verify_hardened_segment_canary(view.user_base, requested) {
+                frankenlibc_membrane::metrics::MembraneMetrics::inc(
+                    &frankenlibc_membrane::metrics::global_metrics().canary_failures,
+                );
+                return Some(0);
+            }
+            let offset = addr.wrapping_sub(view.user_base);
+            if offset < requested {
+                Some(requested - offset)
+            } else {
+                // Pointer stepped into the trailing canary/redzone of a live hardened slot.
+                Some(0)
+            }
+        }
+        SegmentSlotState::Quarantined => {
+            // Deterministic in-quarantine UAF clamping (`Some(0)` remaining).
+            Some(0)
+        }
+        SegmentSlotState::Unused | SegmentSlotState::Free | SegmentSlotState::Corrupted => None,
+    }
+}
+
+#[inline(always)]
+fn segment_remaining_hardened_for_slot<const IS_WRITE: bool>(
+    slot: StringMembraneSlot,
+    addr: usize,
+) -> KnownRemaining {
+    // Verify trailing canary on EVERY write and on 1-in-16 warm reads (matching
+    // TlsValidationCache::INTEGRITY_RECHECK_INTERVAL = 16); free/realloc/mprobe
+    // always verify 100%.
+    let check_canary = IS_WRITE || (slot.0.fast_pcc_decisions.load(Ordering::Relaxed) & 15) == 0;
+    let rem = if check_canary {
+        segment_remaining_inner::<true>(addr)
+    } else {
+        segment_remaining_inner::<false>(addr)
+    };
+    KnownRemaining::from_option(rem)
 }
 
 #[inline]
@@ -3072,6 +3371,188 @@ fn segment_allocate(
     segment_allocate_slow(local_state, class_index, requested, zeroed)
 }
 
+/// Lock-free per-thread hardened slab allocation (`1..=4088` bytes) with
+/// out-of-band uncorruptible sidecar metadata and a CSPRNG-keyed 8-byte
+/// SipHash-1-3 trailing canary at `user_base + requested`.
+#[inline]
+fn segment_allocate_hardened(
+    slot: &'static AllocatorReentrySlot,
+    requested: usize,
+    zeroed: bool,
+) -> Option<(*mut c_void, usize)> {
+    if requested == 0 || requested > MAX_HARDENED_SEGMENT_SIZE {
+        return None;
+    }
+    let total_with_canary = requested + HARDENED_SEGMENT_CANARY_BYTES;
+    let class = small_bin_index(total_with_canary)?;
+    let class_index = class.get();
+    if class_index >= HARDENED_QUARANTINE_CLASSES {
+        return None;
+    }
+    // SAFETY: caller holds this thread's outer `AllocatorReentryGuard`.
+    let local_state = unsafe { &mut *slot.segment_local.get() };
+
+    if let Some(arena_base) = segment_arena_base_if_ready()
+        && let Some(entry) = local_state.magazines[class_index].pop()
+    {
+        let (user_base, meta) = entry.decode(arena_base);
+        debug_assert!(total_with_canary <= bin_size(class_index));
+        debug_assert_eq!(
+            meta.requested_size.load(Ordering::Relaxed),
+            SEGMENT_SLOT_FREE
+        );
+        if zeroed {
+            // SAFETY: slot exclusively popped from this thread's magazine.
+            unsafe { zero_recycled_segment_slot(user_base, requested) };
+        }
+        // SAFETY: `requested + 8 <= bin_size(class_index)` inside exclusive slot.
+        unsafe { write_hardened_segment_canary(user_base, requested) };
+        meta.requested_size.store(
+            SEGMENT_SLOT_HARDENED_BIT + requested as u16,
+            Ordering::Release,
+        );
+        return Some((user_base as *mut c_void, class_index));
+    }
+
+    let (ptr, resolved_class) =
+        segment_allocate_slow(local_state, class_index, total_with_canary, zeroed)?;
+    let user_base = ptr as usize;
+    let view = segment_slot_view(user_base)?;
+    // SAFETY: newly claimed slot has not escaped to any caller yet; stamp the
+    // trailing canary and flip metadata to `LiveHardened(requested)` before return.
+    unsafe { write_hardened_segment_canary(user_base, requested) };
+    view.meta.requested_size.store(
+        SEGMENT_SLOT_HARDENED_BIT + requested as u16,
+        Ordering::Release,
+    );
+    Some((ptr, resolved_class))
+}
+
+enum HardenedSegmentFreeOutcome {
+    Freed {
+        size: usize,
+        bin: usize,
+        canary_corrupted: bool,
+    },
+    DoubleFree,
+    InvalidPointer,
+    Corrupted,
+}
+
+#[inline]
+fn segment_free_hardened(
+    slot: &'static AllocatorReentrySlot,
+    ptr: *mut c_void,
+) -> HardenedSegmentFreeOutcome {
+    let addr = ptr as usize;
+    let Some((segment_index, base)) = segment_owned_location(addr) else {
+        return HardenedSegmentFreeOutcome::InvalidPointer;
+    };
+    let Some(view) = segment_slot_view_in_owned_segment(addr, segment_index, base) else {
+        return HardenedSegmentFreeOutcome::InvalidPointer;
+    };
+    if addr != view.user_base {
+        return HardenedSegmentFreeOutcome::InvalidPointer;
+    }
+
+    let previous = view
+        .meta
+        .requested_size
+        .swap(SEGMENT_SLOT_QUARANTINED, Ordering::AcqRel);
+    match decode_segment_slot_state(previous, view.class_size) {
+        SegmentSlotState::LiveHardened(requested) => {
+            let canary_corrupted = !verify_hardened_segment_canary(view.user_base, requested);
+            if canary_corrupted {
+                frankenlibc_membrane::metrics::MembraneMetrics::inc(
+                    &frankenlibc_membrane::metrics::global_metrics().canary_failures,
+                );
+            }
+            // Poison prefix of freed block so UAF reads observe deterministic poison.
+            // SAFETY: exclusive ownership established by atomic swap to QUARANTINED.
+            unsafe {
+                std::ptr::write_bytes(view.user_base as *mut u8, 0xDE, requested.min(64));
+            }
+            let arena_base = base - (segment_index << SEGMENT_SHIFT);
+            let entry = SegmentMagazineEntry::from_view(view, arena_base);
+            let slot_idx = reentry_slot_index(slot);
+            if view.class_index < HARDENED_QUARANTINE_CLASSES
+                && let Some(holder) = hardened_quarantine_for_slot(slot_idx)
+            {
+                let watermark = hardened_quarantine_watermark(view.class_index);
+                // SAFETY: caller holds this thread's outer `AllocatorReentryGuard`.
+                let ring = unsafe { &mut (*holder.rings.get())[view.class_index] };
+                if let Some(evicted) = ring.push_and_evict(entry, watermark) {
+                    let (_, evicted_meta) = evicted.decode(arena_base);
+                    evicted_meta
+                        .requested_size
+                        .store(SEGMENT_SLOT_FREE, Ordering::Release);
+                    // SAFETY: caller holds this thread's outer `AllocatorReentryGuard`.
+                    let local_state = unsafe { &mut *slot.segment_local.get() };
+                    if let Some(magazine) = local_state.magazines.get_mut(view.class_index) {
+                        if !magazine.push(evicted) {
+                            flush_half_magazine_and_push(magazine, evicted);
+                        }
+                    } else {
+                        spill_segment_entry(evicted);
+                    }
+                }
+            } else {
+                // Fallback under extreme RLIMIT_AS exhaustion where quarantine slab cannot map.
+                view.meta
+                    .requested_size
+                    .store(SEGMENT_SLOT_FREE, Ordering::Release);
+                spill_segment_slot(view);
+            }
+            HardenedSegmentFreeOutcome::Freed {
+                size: requested,
+                bin: view.class_index,
+                canary_corrupted,
+            }
+        }
+        SegmentSlotState::Quarantined => HardenedSegmentFreeOutcome::DoubleFree,
+        SegmentSlotState::Free => {
+            // Preserve FREE state on double-free of already-evicted slot.
+            let _ = view.meta.requested_size.compare_exchange(
+                SEGMENT_SLOT_QUARANTINED,
+                SEGMENT_SLOT_FREE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            HardenedSegmentFreeOutcome::DoubleFree
+        }
+        SegmentSlotState::Unused => {
+            let _ = view.meta.requested_size.compare_exchange(
+                SEGMENT_SLOT_QUARANTINED,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            HardenedSegmentFreeOutcome::InvalidPointer
+        }
+        SegmentSlotState::LiveStrict(requested) => {
+            view.meta
+                .requested_size
+                .store(SEGMENT_SLOT_FREE, Ordering::Release);
+            let arena_base = base - (segment_index << SEGMENT_SHIFT);
+            let entry = SegmentMagazineEntry::from_view(view, arena_base);
+            let local_state = unsafe { &mut *slot.segment_local.get() };
+            if let Some(magazine) = local_state.magazines.get_mut(view.class_index) {
+                if !magazine.push(entry) {
+                    flush_half_magazine_and_push(magazine, entry);
+                }
+            } else {
+                spill_segment_slot(view);
+            }
+            HardenedSegmentFreeOutcome::Freed {
+                size: requested,
+                bin: view.class_index,
+                canary_corrupted: false,
+            }
+        }
+        SegmentSlotState::Corrupted => HardenedSegmentFreeOutcome::Corrupted,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn segment_allocate_slow(
@@ -3136,26 +3617,33 @@ fn segment_free(
         .meta
         .requested_size
         .swap(SEGMENT_SLOT_FREE, Ordering::AcqRel);
-    let requested = previous as usize;
-    if previous == 0 || previous == SEGMENT_SLOT_FREE || requested > view.class_size {
-        if previous == 0 || (previous != SEGMENT_SLOT_FREE && requested > view.class_size) {
+    let requested = match decode_segment_slot_state(previous, view.class_size) {
+        SegmentSlotState::LiveStrict(req) | SegmentSlotState::LiveHardened(req) => req,
+        SegmentSlotState::Free | SegmentSlotState::Quarantined => {
+            return SegmentFreeResult::OwnedInvalid(InvalidFree::DoubleFree {
+                class_size: view.class_size as u16,
+            });
+        }
+        SegmentSlotState::Unused => {
+            let _ = view.meta.requested_size.compare_exchange(
+                SEGMENT_SLOT_FREE,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return SegmentFreeResult::OwnedInvalid(InvalidFree::InvalidPointer);
+        }
+        SegmentSlotState::Corrupted => {
             let _ = view.meta.requested_size.compare_exchange(
                 SEGMENT_SLOT_FREE,
                 previous,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             );
+            return SegmentFreeResult::OwnedInvalid(InvalidFree::InvalidSize);
         }
-        return SegmentFreeResult::OwnedInvalid(if previous == SEGMENT_SLOT_FREE {
-            InvalidFree::DoubleFree {
-                class_size: view.class_size as u16,
-            }
-        } else if previous == 0 {
-            InvalidFree::InvalidPointer
-        } else {
-            InvalidFree::InvalidSize
-        });
-    }
+    };
+    let previous = requested as u16;
 
     // The stats bin carried out below is `view.class_index` rather than a bin
     // recomputed from `requested` (see [`StatsBin`]).
@@ -6712,6 +7200,7 @@ impl MallocForkGuard {
                 unsafe {
                     *slot.mt_folded.get() = SlotMtFolded::new();
                     reset_arena_superblock_magazines_for_slot(reentry_slot_index(slot));
+                    reset_hardened_quarantine_for_slot(reentry_slot_index(slot));
                     *slot.segment_local.get() = SegmentLocalState::new();
                 }
                 slot.thread_key.store(0, Ordering::Relaxed);
@@ -6776,6 +7265,7 @@ impl MallocForkGuard {
                 *dst.mt_folded.get() =
                     core::mem::replace(&mut *old_slot.mt_folded.get(), SlotMtFolded::new());
                 reset_arena_superblock_magazines_for_slot(reentry_slot_index(old_slot));
+                move_hardened_quarantine_for_slot(reentry_slot_index(old_slot), 0);
                 *dst.segment_local.get() = core::mem::replace(
                     &mut *old_slot.segment_local.get(),
                     SegmentLocalState::new(),
@@ -7773,6 +8263,7 @@ fn publish_fallback_range(key: usize, size: usize) {
         let (word, bit) = fallback_chunk_bit(chunk);
         if FALLBACK_CHUNK_FILTER[word].load(Ordering::Relaxed) & bit == 0 {
             FALLBACK_CHUNK_FILTER[word].fetch_or(bit, Ordering::Release);
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
         }
     }
 }
@@ -8933,13 +9424,18 @@ pub(crate) unsafe fn mprobe_status(ptr: *mut c_void) -> c_int {
         if view.user_base != ptr as usize {
             return MCHECK_HEAD;
         }
-        let requested = view.meta.requested_size.load(Ordering::Acquire) as usize;
-        return if requested == SEGMENT_SLOT_FREE as usize {
-            MCHECK_FREE
-        } else if requested != 0 && requested <= view.class_size {
-            MCHECK_OK
-        } else {
-            MCHECK_HEAD
+        let raw = view.meta.requested_size.load(Ordering::Acquire);
+        return match decode_segment_slot_state(raw, view.class_size) {
+            SegmentSlotState::Free | SegmentSlotState::Quarantined => MCHECK_FREE,
+            SegmentSlotState::LiveStrict(_) => MCHECK_OK,
+            SegmentSlotState::LiveHardened(req) => {
+                if verify_hardened_segment_canary(view.user_base, req) {
+                    MCHECK_OK
+                } else {
+                    MCHECK_TAIL
+                }
+            }
+            SegmentSlotState::Unused | SegmentSlotState::Corrupted => MCHECK_HEAD,
         };
     }
 
@@ -9155,6 +9651,130 @@ unsafe fn realloc_segment_owned(
         None => record_alloc_stats(slot, requested),
     }
     out
+}
+
+#[inline]
+unsafe fn realloc_segment_owned_hardened(
+    reentry_guard: AllocatorReentryGuard,
+    ptr: *mut c_void,
+    requested: usize,
+) -> *mut c_void {
+    let addr = ptr as usize;
+    let Some(view) = segment_slot_view(addr) else {
+        return std::ptr::null_mut();
+    };
+    if view.user_base != addr {
+        // Interior pointer inside segment slot: invalid to realloc.
+        return std::ptr::null_mut();
+    }
+    let raw = view.meta.requested_size.load(Ordering::Acquire);
+    match decode_segment_slot_state(raw, view.class_size) {
+        SegmentSlotState::Quarantined | SegmentSlotState::Free => {
+            // Hardened healing: realloc of a freed/quarantined pointer allocates fresh memory.
+            let out: *mut c_void = if requested <= MAX_HARDENED_SEGMENT_SIZE
+                && let Some((p, class_index)) =
+                    segment_allocate_hardened(reentry_guard.slot, requested, false)
+            {
+                record_alloc_stats_binned(Some(reentry_guard.slot), requested, class_index);
+                p
+            } else if let Some(pipeline) = crate::membrane_state::try_global_pipeline() {
+                match pipeline.allocate(requested) {
+                    Some(p) => {
+                        record_alloc_stats(Some(reentry_guard.slot), requested);
+                        p.cast()
+                    }
+                    None => {
+                        unsafe { set_abi_errno(ENOMEM as c_int) };
+                        std::ptr::null_mut()
+                    }
+                }
+            } else {
+                unsafe { set_abi_errno(ENOMEM as c_int) };
+                std::ptr::null_mut()
+            };
+            drop(reentry_guard);
+            let _errno_guard = runtime_policy::ErrnoTransparencyGuard::capture();
+            let action = HealingAction::ReallocAsMalloc { size: requested };
+            let policy = global_healing_policy();
+            policy.record(
+                "allocator",
+                "realloc",
+                &action,
+                RepairLogContext::new(0, Some(addr)),
+            );
+            if policy.should_deny(&action) {
+                unsafe { crate::stdlib_abi::abort() };
+            }
+            out
+        }
+        SegmentSlotState::LiveHardened(old_requested) => {
+            let canary_ok = verify_hardened_segment_canary(view.user_base, old_requested);
+            if canary_ok
+                && requested <= MAX_HARDENED_SEGMENT_SIZE
+                && requested + HARDENED_SEGMENT_CANARY_BYTES <= view.class_size
+            {
+                // In-place resize within same hardened segment class: preserve prefix,
+                // stamp trailing canary at `user_base + requested`, update sidecar.
+                // SAFETY: `requested + 8 <= view.class_size` inside this live slot.
+                unsafe { write_hardened_segment_canary(view.user_base, requested) };
+                view.meta.requested_size.store(
+                    SEGMENT_SLOT_HARDENED_BIT + requested as u16,
+                    Ordering::Release,
+                );
+                if requested != old_requested {
+                    record_free_stats_binned(
+                        Some(reentry_guard.slot),
+                        old_requested,
+                        view.class_index,
+                    );
+                    record_alloc_stats_binned(
+                        Some(reentry_guard.slot),
+                        requested,
+                        view.class_index,
+                    );
+                }
+                return ptr;
+            }
+
+            let out: *mut c_void = if requested <= MAX_HARDENED_SEGMENT_SIZE
+                && let Some((p, class_index)) =
+                    segment_allocate_hardened(reentry_guard.slot, requested, false)
+            {
+                record_alloc_stats_binned(Some(reentry_guard.slot), requested, class_index);
+                p
+            } else if let Some(pipeline) = crate::membrane_state::try_global_pipeline() {
+                match pipeline.allocate(requested) {
+                    Some(p) => {
+                        record_alloc_stats(Some(reentry_guard.slot), requested);
+                        p.cast()
+                    }
+                    None => {
+                        unsafe { set_abi_errno(ENOMEM as c_int) };
+                        return std::ptr::null_mut();
+                    }
+                }
+            } else {
+                unsafe { set_abi_errno(ENOMEM as c_int) };
+                return std::ptr::null_mut();
+            };
+
+            // SAFETY: both old and replacement blocks are live; copy bounded by min size.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ptr.cast::<u8>(),
+                    out.cast::<u8>(),
+                    old_requested.min(requested),
+                );
+            }
+            // Quarantine old slot (and record trailing-canary corruption if detected).
+            unsafe { free_hardened_segment_and_record(reentry_guard, ptr) };
+            out
+        }
+        SegmentSlotState::LiveStrict(_) => unsafe {
+            realloc_segment_owned(Some(reentry_guard.slot), ptr, requested)
+        },
+        SegmentSlotState::Unused | SegmentSlotState::Corrupted => std::ptr::null_mut(),
+    }
 }
 
 #[inline]
@@ -9437,6 +10057,9 @@ pub(crate) fn check_ownership(addr: usize) -> bool {
     {
         return false;
     }
+    if segment_owned_index(addr).is_some() {
+        return true;
+    }
     crate::membrane_state::ready_pipeline()
         .map(|p| p.check_ownership(addr))
         .unwrap_or(false)
@@ -9533,11 +10156,59 @@ fn non_arena_remaining_pair(lhs: usize, rhs: usize) -> (KnownRemaining, KnownRem
     (resolve_one(lhs), resolve_one(rhs))
 }
 
+/// Hardened-mode single-pointer read remaining lookup for callers that already
+/// proved `FAST_STRING_PCC_READY == FAST_STRING_PCC_HARDENED`, skipping
+/// redundant `strict_passthrough_active()` and `safety_level()` atomic checks.
+#[inline(always)]
+pub(crate) fn known_remaining_hardened_fast_for_slot(
+    slot: StringMembraneSlot,
+    addr: usize,
+) -> KnownRemaining {
+    if let Some(arena_base) = segment_arena_base_if_ready()
+        && addr.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE
+    {
+        return segment_remaining_hardened_for_slot::<false>(slot, addr);
+    }
+    #[cfg(all(feature = "owned-tls-cache", not(test)))]
+    {
+        if let Some(pipeline) = crate::membrane_state::ready_pipeline() {
+            let cache_slot = slot.tls_cache_ptr_slot();
+            // SAFETY: `cache_slot` belongs exclusively to this thread's live reentry slot.
+            let cached = unsafe {
+                crate::owned_tls_cache::lookup_validation_cache_single_for_slot::<false>(
+                    cache_slot,
+                    pipeline,
+                    addr,
+                    0,
+                    frankenlibc_membrane::SafetyLevel::Hardened,
+                )
+            };
+            if cached.is_known_bound() {
+                return KnownRemaining(cached.raw());
+            }
+            if cached.is_hit() && !non_arena_may_contain(addr) {
+                return KnownRemaining::UNKNOWN;
+            }
+            return resolve_uncached_or_unknown_in_guarded_string(addr, cached, pipeline);
+        }
+        KnownRemaining::from_option(known_remaining(addr))
+    }
+    #[cfg(not(all(feature = "owned-tls-cache", not(test))))]
+    {
+        KnownRemaining::from_option(known_remaining_for_slot(slot, addr))
+    }
+}
+
 /// Slot-accelerated single-pointer read remaining lookup for callers holding
 /// `StringMembraneGuard`. Avoids indirect provider dispatch and redundant
 /// `KEY_SLOT_DIR` hash lookups under `owned-tls-cache`.
 #[inline(always)]
 pub(crate) fn known_remaining_for_slot(slot: StringMembraneSlot, addr: usize) -> Option<usize> {
+    if let Some(arena_base) = segment_arena_base_if_ready()
+        && addr.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE
+    {
+        return segment_remaining_hardened_for_slot::<false>(slot, addr).into_option();
+    }
     #[cfg(all(feature = "owned-tls-cache", not(test)))]
     {
         if !runtime_policy::strict_passthrough_active()
@@ -9583,6 +10254,11 @@ pub(crate) fn known_remaining_write_for_slot(
     addr: usize,
     write_len: usize,
 ) -> Option<usize> {
+    if let Some(arena_base) = segment_arena_base_if_ready()
+        && addr.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE
+    {
+        return segment_remaining_hardened_for_slot::<true>(slot, addr).into_option();
+    }
     #[cfg(all(feature = "owned-tls-cache", not(test)))]
     {
         if !runtime_policy::strict_passthrough_active()
@@ -9819,6 +10495,33 @@ fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
     rhs: usize,
     write_len: usize,
 ) -> (KnownRemaining, KnownRemaining) {
+    if let Some(arena_base) = segment_arena_base_if_ready() {
+        let lhs_in_seg = lhs.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE;
+        let rhs_in_seg = rhs.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE;
+        if lhs_in_seg && rhs_in_seg {
+            return (
+                segment_remaining_hardened_for_slot::<LHS_IS_WRITE>(slot, lhs),
+                segment_remaining_hardened_for_slot::<false>(slot, rhs),
+            );
+        }
+        if lhs_in_seg {
+            return (
+                segment_remaining_hardened_for_slot::<LHS_IS_WRITE>(slot, lhs),
+                known_remaining_hardened_fast_for_slot(slot, rhs),
+            );
+        }
+        if rhs_in_seg {
+            let lhs_rem = if LHS_IS_WRITE {
+                KnownRemaining::from_option(known_remaining_write_for_slot(slot, lhs, write_len))
+            } else {
+                known_remaining_hardened_fast_for_slot(slot, lhs)
+            };
+            return (
+                lhs_rem,
+                segment_remaining_hardened_for_slot::<false>(slot, rhs),
+            );
+        }
+    }
     if let Some(pipeline) = crate::membrane_state::ready_pipeline() {
         let cache_slot = slot.tls_cache_ptr_slot();
         #[cfg(all(feature = "owned-tls-cache", not(test)))]
@@ -9840,9 +10543,24 @@ fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
         } else {
             pipeline.try_validate_cached_remaining_pair_hardened_for_slot(cache_slot, lhs, rhs)
         };
-        if (lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs)))
-            && (rhs_cached.is_known_bound() || (rhs_cached.is_hit() && !non_arena_may_contain(rhs)))
-        {
+        if lhs_cached.is_known_bound() && rhs_cached.is_known_bound() {
+            return (
+                KnownRemaining(lhs_cached.raw()),
+                KnownRemaining(rhs_cached.raw()),
+            );
+        }
+        let lhs_ok =
+            lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs));
+        let rhs_ok = if !lhs_ok {
+            false
+        } else if rhs_cached.is_known_bound() {
+            true
+        } else if rhs_cached.is_hit() {
+            (!lhs_cached.is_known_bound() && (lhs ^ rhs) < 4096) || !non_arena_may_contain(rhs)
+        } else {
+            false
+        };
+        if lhs_ok && rhs_ok {
             return (
                 KnownRemaining(lhs_cached.raw()),
                 KnownRemaining(rhs_cached.raw()),
@@ -9902,9 +10620,24 @@ fn known_remaining_pair_fast_inner_for_slot(
         } else {
             pipeline.try_validate_cached_remaining_pair_for_slot(cache_slot, lhs, rhs)
         };
-        if (lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs)))
-            && (rhs_cached.is_known_bound() || (rhs_cached.is_hit() && !non_arena_may_contain(rhs)))
-        {
+        if lhs_cached.is_known_bound() && rhs_cached.is_known_bound() {
+            return (
+                KnownRemaining(lhs_cached.raw()),
+                KnownRemaining(rhs_cached.raw()),
+            );
+        }
+        let lhs_ok =
+            lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs));
+        let rhs_ok = if !lhs_ok {
+            false
+        } else if rhs_cached.is_known_bound() {
+            true
+        } else if rhs_cached.is_hit() {
+            (!lhs_cached.is_known_bound() && (lhs ^ rhs) < 4096) || !non_arena_may_contain(rhs)
+        } else {
+            false
+        };
+        if lhs_ok && rhs_ok {
             return (
                 KnownRemaining(lhs_cached.raw()),
                 KnownRemaining(rhs_cached.raw()),
@@ -9960,9 +10693,24 @@ fn known_remaining_pair_fast_inner_in_guarded_string(
         } else {
             pipeline.try_validate_cached_remaining_pair(lhs, rhs)
         };
-        if (lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs)))
-            && (rhs_cached.is_known_bound() || (rhs_cached.is_hit() && !non_arena_may_contain(rhs)))
-        {
+        if lhs_cached.is_known_bound() && rhs_cached.is_known_bound() {
+            return (
+                KnownRemaining(lhs_cached.raw()),
+                KnownRemaining(rhs_cached.raw()),
+            );
+        }
+        let lhs_ok =
+            lhs_cached.is_known_bound() || (lhs_cached.is_hit() && !non_arena_may_contain(lhs));
+        let rhs_ok = if !lhs_ok {
+            false
+        } else if rhs_cached.is_known_bound() {
+            true
+        } else if rhs_cached.is_hit() {
+            (!lhs_cached.is_known_bound() && (lhs ^ rhs) < 4096) || !non_arena_may_contain(rhs)
+        } else {
+            false
+        };
+        if lhs_ok && rhs_ok {
             return (
                 KnownRemaining(lhs_cached.raw()),
                 KnownRemaining(rhs_cached.raw()),
@@ -10290,7 +11038,6 @@ unsafe extern "C" fn malloc_strict_refill_from_slot(
     out
 }
 
-#[cold]
 #[inline(never)]
 unsafe extern "C" fn malloc_slow(size: usize) -> *mut c_void {
     if reject_oversize_request(size) {
@@ -10393,13 +11140,21 @@ unsafe fn malloc_strict_pcc_path(slot: &'static AllocatorReentrySlot, req: usize
 unsafe fn malloc_membrane_path(reentry_guard: &AllocatorReentryGuard, req: usize) -> *mut c_void {
     #[cfg(not(test))]
     if runtime_policy::fast_allocator_pcc_hardened_ready() {
-        let _signal_guard =
-            enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
         StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
             runtime_policy::fast_allocator_pcc_packed_hardened(
                 runtime_policy::FFI_PCC_MALLOC_INDEX,
             ),
         );
+        if req <= MAX_HARDENED_SEGMENT_SIZE
+            && let Some((out, class_index)) =
+                segment_allocate_hardened(reentry_guard.slot, req, false)
+        {
+            bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+            record_alloc_stats_binned(Some(reentry_guard.slot), req, class_index);
+            return out;
+        }
+        let _signal_guard =
+            enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
         let out: *mut c_void = match crate::membrane_state::try_global_pipeline() {
             Some(pipeline) => match pipeline.allocate(req) {
                 Some(ptr) => ptr.cast(),
@@ -10453,6 +11208,21 @@ unsafe fn malloc_membrane_path(reentry_guard: &AllocatorReentryGuard, req: usize
             false,
         );
         return std::ptr::null_mut();
+    }
+
+    if req <= MAX_HARDENED_SEGMENT_SIZE
+        && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, req, false)
+    {
+        bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+        record_alloc_stats_binned(Some(reentry_guard.slot), req, class_index);
+        runtime_policy::observe(
+            ApiFamily::Allocator,
+            decision.profile,
+            runtime_policy::scaled_cost(8, req),
+            false,
+        );
+        record_allocator_stage_outcome(&ordering, aligned, recent_page, None);
+        return out;
     }
 
     let out: *mut c_void = match crate::membrane_state::try_global_pipeline() {
@@ -10723,7 +11493,6 @@ unsafe extern "C" fn free_strict_not_segment_from_slot(
     unsafe { free_membrane_path_and_record(reentry_guard, ptr) };
 }
 
-#[cold]
 #[inline(never)]
 unsafe extern "C" fn free_slow(ptr: *mut c_void) {
     if ptr.is_null() && runtime_policy::strict_passthrough_active() {
@@ -10740,6 +11509,11 @@ unsafe extern "C" fn free_slow(ptr: *mut c_void) {
 
     if !runtime_ready {
         unsafe { bootstrap_free_passthrough(ptr) };
+        return;
+    }
+
+    if !strict_host_path && segment_owned_location(ptr as usize).is_some() {
+        unsafe { free_hardened_segment_and_record(reentry_guard, ptr) };
         return;
     }
 
@@ -10792,6 +11566,61 @@ unsafe extern "C" fn free_slow(ptr: *mut c_void) {
     }
     // SAFETY: `reentry_guard` is live and its slot is exclusively ours.
     unsafe { free_membrane_path_and_record(reentry_guard, ptr) };
+}
+
+#[inline(never)]
+unsafe fn free_hardened_segment_and_record(reentry_guard: AllocatorReentryGuard, ptr: *mut c_void) {
+    let heal: Option<(HealingAction, Option<&'static str>)> =
+        match segment_free_hardened(reentry_guard.slot, ptr) {
+            HardenedSegmentFreeOutcome::Freed {
+                size,
+                bin,
+                canary_corrupted,
+            } => {
+                record_free_stats_binned(Some(reentry_guard.slot), size, bin);
+                if canary_corrupted {
+                    Some((
+                        HealingAction::ClampSize {
+                            requested: size,
+                            clamped: size,
+                        },
+                        Some("trailing canary corrupted"),
+                    ))
+                } else {
+                    return;
+                }
+            }
+            HardenedSegmentFreeOutcome::DoubleFree => Some((HealingAction::IgnoreDoubleFree, None)),
+            HardenedSegmentFreeOutcome::InvalidPointer => {
+                Some((HealingAction::IgnoreForeignFree, None))
+            }
+            HardenedSegmentFreeOutcome::Corrupted => Some((
+                HealingAction::ClampSize {
+                    requested: 0,
+                    clamped: 0,
+                },
+                Some("segment slot metadata corrupted"),
+            )),
+        };
+    if let Some((action, corruption)) = heal {
+        drop(reentry_guard);
+        let _errno_guard = runtime_policy::ErrnoTransparencyGuard::capture();
+        if let Some(reason) = corruption {
+            record_retired_allocation_corruption(ptr as usize, &action, reason);
+        }
+        let policy = global_healing_policy();
+        policy.record(
+            "allocator",
+            "free",
+            &action,
+            RepairLogContext::new(0, Some(ptr as usize)),
+        );
+        if policy.should_deny(&action) {
+            // SAFETY: operator configured fail-closed Deny policy for this
+            // allocator healing action (e.g. IgnoreDoubleFree=deny).
+            unsafe { crate::stdlib_abi::abort() };
+        }
+    }
 }
 
 #[cold]
@@ -11243,6 +12072,21 @@ unsafe extern "C" fn calloc_slow(nmemb: usize, size: usize) -> *mut c_void {
         }
         return out;
     }
+    #[cfg(not(test))]
+    if runtime_policy::fast_allocator_pcc_hardened_ready()
+        && total <= MAX_HARDENED_SEGMENT_SIZE
+        && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, total, true)
+    {
+        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
+            runtime_policy::fast_allocator_pcc_packed_hardened(
+                runtime_policy::FFI_PCC_CALLOC_INDEX,
+            ),
+        );
+        bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+        record_alloc_stats_binned(Some(reentry_guard.slot), total, class_index);
+        return out;
+    }
+
     let _trace_scope = runtime_policy::entrypoint_scope("calloc");
     let _signal_guard =
         enter_signal_critical_section(SignalCriticalSectionKind::MallocArenaLockAcquire);
@@ -11263,6 +12107,21 @@ unsafe extern "C" fn calloc_slow(nmemb: usize, size: usize) -> *mut c_void {
             true,
         );
         return std::ptr::null_mut();
+    }
+
+    if total <= MAX_HARDENED_SEGMENT_SIZE
+        && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, total, true)
+    {
+        bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+        record_alloc_stats_binned(Some(reentry_guard.slot), total, class_index);
+        runtime_policy::observe(
+            ApiFamily::Allocator,
+            decision.profile,
+            runtime_policy::scaled_cost(10, total),
+            false,
+        );
+        record_allocator_stage_outcome(&ordering, aligned, recent_page, None);
+        return out;
     }
 
     let out: *mut c_void = match crate::membrane_state::try_global_pipeline() {
@@ -11349,7 +12208,10 @@ pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     }
 
     if segment_owned_index(ptr as usize).is_some() {
-        return unsafe { realloc_segment_owned(Some(reentry_guard.slot), ptr, size.max(1)) };
+        if strict_allocator_host_path_active() {
+            return unsafe { realloc_segment_owned(Some(reentry_guard.slot), ptr, size.max(1)) };
+        }
+        return unsafe { realloc_segment_owned_hardened(reentry_guard, ptr, size.max(1)) };
     }
 
     if let Some(old_size) = unsafe { bump_allocation_size(ptr) } {
@@ -11901,6 +12763,22 @@ pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void 
         return std::ptr::null_mut();
     }
 
+    if alignment <= 16
+        && req <= MAX_HARDENED_SEGMENT_SIZE
+        && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, req, false)
+    {
+        bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+        record_alloc_stats_binned(Some(reentry_guard.slot), req, class_index);
+        runtime_policy::observe(
+            ApiFamily::Allocator,
+            decision.profile,
+            runtime_policy::scaled_cost(8, req),
+            false,
+        );
+        record_allocator_stage_outcome(&ordering, aligned, recent_page, None);
+        return out;
+    }
+
     let out: *mut c_void = match crate::membrane_state::try_global_pipeline() {
         Some(pipeline) => match pipeline.allocate_aligned(req, alignment) {
             Some(ptr) => ptr.cast(),
@@ -12013,6 +12891,22 @@ pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_
             false,
         );
         return std::ptr::null_mut();
+    }
+
+    if alignment <= 16
+        && req <= MAX_HARDENED_SEGMENT_SIZE
+        && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, req, false)
+    {
+        bump_path_counter(&NONSTRICT_PATH_ALLOCS);
+        record_alloc_stats_binned(Some(reentry_guard.slot), req, class_index);
+        runtime_policy::observe(
+            ApiFamily::Allocator,
+            decision.profile,
+            runtime_policy::scaled_cost(8, req),
+            false,
+        );
+        record_allocator_stage_outcome(&ordering, aligned, recent_page, None);
+        return out;
     }
 
     let out: *mut c_void = match crate::membrane_state::try_global_pipeline() {

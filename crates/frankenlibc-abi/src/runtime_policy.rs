@@ -73,6 +73,7 @@ const FFI_PCC_STATE_REJECTED: u8 = 3;
 const FFI_PCC_POLICY_BASE: u32 = 0x5043_4300;
 const FFI_PCC_NO_INDEX: u8 = u8::MAX;
 pub(crate) const FFI_PCC_MALLOC_INDEX: u8 = 0;
+pub(crate) const FFI_PCC_CALLOC_INDEX: u8 = 1;
 pub(crate) const FFI_PCC_FREE_INDEX: u8 = 6;
 pub(crate) const FFI_PCC_MEMCMP_INDEX: u8 = 7;
 pub(crate) const FFI_PCC_STRLEN_INDEX: u8 = 8;

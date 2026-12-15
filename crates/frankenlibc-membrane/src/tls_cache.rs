@@ -630,6 +630,11 @@ pub struct TlsValidationCache {
     /// all 4 recent allocations for both `lhs` and `rhs` touches one L1 cache
     /// line instead of four 64-byte `CacheEntry` lines.
     range_bounds: [(usize, usize); 4],
+    /// 2-slot bloom-negative foreign 4 KiB page cache `(page_base, map_epoch)`.
+    /// Valid only while `map_epoch == page_oracle::arena_mapping_epoch()`;
+    /// invalidated immediately on any new arena page insertion or virtual-memory
+    /// mapping transition (`mmap`/`munmap`/`mremap`/`mprotect`/`shmdt`/`brk`/fork).
+    foreign_pages: [(usize, u64); 2],
     entries: Option<CacheEntriesBox>,
     /// The four allocations validated most recently, matched by RANGE: an
     /// interior pointer into one of them hits with exactly the guarantee an
@@ -645,6 +650,7 @@ pub struct TlsValidationCache {
     unflushed_pipeline_hits: u64,
     unflushed_bloom_misses: u64,
     next_range: u8,
+    next_foreign_page: u8,
     /// Per-range-slot integrity recheck budgets (indexed identically to `ranges`).
     /// Checked in O(1) without scanning `integrity_budgets` on every warm range hit;
     /// zero forces an immediate recheck on the first warm hit after insertion.
@@ -673,6 +679,7 @@ impl TlsValidationCache {
     pub const fn const_new() -> Self {
         Self {
             range_bounds: [(0, 0); 4],
+            foreign_pages: [(0, 0); 2],
             entries: None,
             ranges: [CacheEntry::EMPTY; 4],
             hits: 0,
@@ -680,6 +687,7 @@ impl TlsValidationCache {
             unflushed_pipeline_hits: 0,
             unflushed_bloom_misses: 0,
             next_range: 0,
+            next_foreign_page: 0,
             range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
@@ -695,6 +703,7 @@ impl TlsValidationCache {
     const fn unbacked() -> Self {
         Self {
             range_bounds: [(0, 0); 4],
+            foreign_pages: [(0, 0); 2],
             entries: None,
             ranges: [CacheEntry::EMPTY; 4],
             hits: 0,
@@ -702,6 +711,7 @@ impl TlsValidationCache {
             unflushed_pipeline_hits: 0,
             unflushed_bloom_misses: 0,
             next_range: 0,
+            next_foreign_page: 0,
             range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
@@ -716,6 +726,7 @@ impl TlsValidationCache {
     pub fn new() -> Self {
         Self {
             range_bounds: [(0, 0); 4],
+            foreign_pages: [(0, 0); 2],
             entries: allocate_entries(),
             ranges: [CacheEntry::EMPTY; 4],
             hits: 0,
@@ -723,6 +734,7 @@ impl TlsValidationCache {
             unflushed_pipeline_hits: 0,
             unflushed_bloom_misses: 0,
             next_range: 0,
+            next_foreign_page: 0,
             range_recheck_budgets: [0; 4],
             integrity_budgets: [(0, 0); 4],
             next_integrity_budget: 0,
@@ -1315,14 +1327,32 @@ impl TlsValidationCache {
             self.record_pipeline_hits(1);
             return range_rem;
         }
-        if addr != 0 && !page_oracle.may_contain_addr_lockfree(addr) {
-            let next = self.unflushed_bloom_misses + 1;
-            if !self.unbacked && next < HIT_METRICS_FLUSH_BATCH {
-                self.unflushed_bloom_misses = next;
-            } else {
-                self.record_bloom_misses(1);
+        if addr != 0 {
+            let page_base = addr & !4095usize;
+            let map_epoch = crate::page_oracle::arena_mapping_epoch();
+            if (self.foreign_pages[0].0 == page_base && self.foreign_pages[0].1 == map_epoch)
+                || (self.foreign_pages[1].0 == page_base && self.foreign_pages[1].1 == map_epoch)
+            {
+                let next = self.unflushed_bloom_misses + 1;
+                if !self.unbacked && next < HIT_METRICS_FLUSH_BATCH {
+                    self.unflushed_bloom_misses = next;
+                } else {
+                    self.record_bloom_misses(1);
+                }
+                return CachedRemaining::UNKNOWN;
             }
-            return CachedRemaining::UNKNOWN;
+            if page_oracle.query_lockfree(addr) == Some(false) {
+                let slot = (self.next_foreign_page & 1) as usize;
+                self.foreign_pages[slot] = (page_base, map_epoch);
+                self.next_foreign_page = self.next_foreign_page.wrapping_add(1);
+                let next = self.unflushed_bloom_misses + 1;
+                if !self.unbacked && next < HIT_METRICS_FLUSH_BATCH {
+                    self.unflushed_bloom_misses = next;
+                } else {
+                    self.record_bloom_misses(1);
+                }
+                return CachedRemaining::UNKNOWN;
+            }
         }
         self.lookup_hit_remaining_slow(addr, arena.map(|a| (a, IS_WRITE, write_len)))
     }
@@ -1439,22 +1469,46 @@ impl TlsValidationCache {
         let lhs_integrity = arena.map(|a| (a, LHS_IS_WRITE, write_len));
         let rhs_integrity = arena.map(|a| (a, false, 0));
 
+        let map_epoch = crate::page_oracle::arena_mapping_epoch();
+        let lhs_page = lhs & !4095usize;
         let lhs_maybe_owned = if lhs_rem.is_known_bound() {
             false
-        } else if lhs != 0 && !page_oracle.may_contain_addr_lockfree(lhs) {
+        } else if lhs == 0 {
+            false
+        } else if (self.foreign_pages[0].0 == lhs_page && self.foreign_pages[0].1 == map_epoch)
+            || (self.foreign_pages[1].0 == lhs_page && self.foreign_pages[1].1 == map_epoch)
+        {
+            lhs_rem = CachedRemaining::UNKNOWN;
+            false
+        } else if page_oracle.query_lockfree(lhs) == Some(false) {
+            let slot = (self.next_foreign_page & 1) as usize;
+            self.foreign_pages[slot] = (lhs_page, map_epoch);
+            self.next_foreign_page = self.next_foreign_page.wrapping_add(1);
             lhs_rem = CachedRemaining::UNKNOWN;
             false
         } else {
-            lhs != 0
+            true
         };
 
+        let rhs_page = rhs & !4095usize;
         let rhs_maybe_owned = if rhs_rem.is_known_bound() {
             false
-        } else if rhs != 0 && !page_oracle.may_contain_addr_lockfree(rhs) {
+        } else if rhs == 0 {
+            false
+        } else if (!lhs_maybe_owned && lhs_rem == CachedRemaining::UNKNOWN && rhs_page == lhs_page)
+            || (self.foreign_pages[0].0 == rhs_page && self.foreign_pages[0].1 == map_epoch)
+            || (self.foreign_pages[1].0 == rhs_page && self.foreign_pages[1].1 == map_epoch)
+        {
+            rhs_rem = CachedRemaining::UNKNOWN;
+            false
+        } else if page_oracle.query_lockfree(rhs) == Some(false) {
+            let slot = (self.next_foreign_page & 1) as usize;
+            self.foreign_pages[slot] = (rhs_page, map_epoch);
+            self.next_foreign_page = self.next_foreign_page.wrapping_add(1);
             rhs_rem = CachedRemaining::UNKNOWN;
             false
         } else {
-            rhs != 0
+            true
         };
 
         if !lhs_maybe_owned && !rhs_maybe_owned && lhs_rem.is_hit() && rhs_rem.is_hit() {
@@ -1692,7 +1746,9 @@ impl TlsValidationCache {
             entries.fill(CacheEntry::EMPTY);
         }
         self.range_bounds = [(0, 0); 4];
+        self.foreign_pages = [(0, 0); 2];
         self.ranges = [CacheEntry::EMPTY; 4];
+        self.next_foreign_page = 0;
         self.range_recheck_budgets = [0; 4];
         self.integrity_budgets = [(0, 0); 4];
         self.next_integrity_budget = 0;
@@ -3348,5 +3404,73 @@ mod tests {
         drop(epoch_guard);
         let (_, drained) = arena.free(alloc.ptr);
         unsafe { crate::arena::AllocationArena::deallocate_drained(&drained) };
+    }
+
+    #[test]
+    fn foreign_page_cache_hits_and_invalidates_on_mapping_epoch_or_page_insert() {
+        let mut cache = TlsValidationCache::new();
+        let page_oracle = crate::page_oracle::PageOracle::new();
+
+        // Own one page in a 16 MiB L1 chunk so the coarse L1 filter is positive
+        // for neighboring foreign 4 KiB pages in the exact same 16 MiB chunk.
+        let arena_page: usize = 0x7000_0000;
+        let foreign_page_a: usize = 0x7000_1000;
+        let foreign_page_b: usize = 0x7000_2000;
+        let foreign_page_c: usize = 0x7000_3000;
+        page_oracle.insert(arena_page, 4096);
+
+        // Neighboring foreign page A resolves lock-free via L2 and populates slot 0.
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_a + 128, &page_oracle, None),
+            CachedRemaining::UNKNOWN
+        );
+        let epoch_after_a = crate::page_oracle::arena_mapping_epoch();
+        assert_eq!(cache.foreign_pages[0], (foreign_page_a, epoch_after_a));
+
+        // Same page at another offset hits the 2-slot TLS foreign-page cache.
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_a + 4095, &page_oracle, None),
+            CachedRemaining::UNKNOWN
+        );
+        assert_eq!(cache.foreign_pages[0], (foreign_page_a, epoch_after_a));
+
+        // Second foreign page populates slot 1; third evicts slot 0 (round-robin 2-slot).
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_b + 16, &page_oracle, None),
+            CachedRemaining::UNKNOWN
+        );
+        assert_eq!(cache.foreign_pages[1], (foreign_page_b, epoch_after_a));
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_c + 32, &page_oracle, None),
+            CachedRemaining::UNKNOWN
+        );
+        assert_eq!(cache.foreign_pages[0], (foreign_page_c, epoch_after_a));
+
+        // Control A: simulate munmap + arena reuse of foreign_page_c.
+        // PageOracle::insert MUST bump ARENA_MAPPING_EPOCH so the cached foreign entry
+        // is immediately invalidated and lookup returns MISS (forcing full arena validation).
+        page_oracle.insert(foreign_page_c, 4096);
+        assert!(crate::page_oracle::arena_mapping_epoch() > epoch_after_a);
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_c + 32, &page_oracle, None),
+            CachedRemaining::MISS
+        );
+
+        // Control C (negative control): if a stale entry's epoch were NOT invalidated
+        // (artificially rewriting the slot to the current epoch), the cache would
+        // erroneously classify the newly-owned page as UNKNOWN — proving epoch bumps
+        // are genuinely load-bearing for Control A.
+        let current_epoch = crate::page_oracle::arena_mapping_epoch();
+        cache.foreign_pages[0] = (foreign_page_c, current_epoch);
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_c + 32, &page_oracle, None),
+            CachedRemaining::UNKNOWN
+        );
+        // Real bump_arena_mapping_epoch restores fail-closed MISS immediately.
+        let _ = crate::page_oracle::bump_arena_mapping_epoch();
+        assert_eq!(
+            cache.lookup_hit_remaining_with_oracle(foreign_page_c + 32, &page_oracle, None),
+            CachedRemaining::MISS
+        );
     }
 }

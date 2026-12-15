@@ -17125,7 +17125,10 @@ pub unsafe extern "C" fn shmdt(shmaddr: *const c_void) -> c_int {
     }
 
     let rc = match unsafe { syscall::sys_shmdt(shmaddr as usize) } {
-        Ok(()) => 0,
+        Ok(()) => {
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
+            0
+        }
         Err(e) => {
             unsafe { set_abi_errno(e) };
             -1
@@ -21063,6 +21066,7 @@ pub unsafe extern "C" fn brk(addr: *mut c_void) -> c_int {
         unsafe { set_abi_errno(libc::ENOMEM) };
         -1
     } else {
+        frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
         0
     }
 }
@@ -21092,6 +21096,7 @@ pub unsafe extern "C" fn sbrk(increment: isize) -> *mut c_void {
         unsafe { set_abi_errno(libc::ENOMEM) };
         return usize::MAX as *mut c_void;
     }
+    frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
     current as *mut c_void
 }
 

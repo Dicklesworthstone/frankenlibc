@@ -407,6 +407,7 @@ pub unsafe extern "C" fn fork() -> libc::pid_t {
         if let Some(ref mut g) = _pipeline_guard {
             g.adopt_in_fork_child();
         }
+        frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
         policy_tls_guard.adopt_and_unlock_in_fork_child();
         // SAFETY: freshly forked single-threaded child before dropping malloc_guard.
         unsafe { malloc_guard.adopt_in_fork_child() };

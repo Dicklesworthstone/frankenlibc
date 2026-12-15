@@ -95,6 +95,7 @@ pub unsafe extern "C" fn mmap(
 
     match result {
         Ok(ptr) => {
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
             runtime_policy::observe(
                 ApiFamily::VirtualMemory,
                 decision.profile,
@@ -138,7 +139,10 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, length: usize) -> c_int {
     }
 
     let rc = match unsafe { syscall::sys_munmap(addr as *mut u8, length) } {
-        Ok(()) => 0,
+        Ok(()) => {
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
+            0
+        }
         Err(e) => {
             unsafe { set_abi_errno(e) };
             -1
@@ -187,7 +191,10 @@ pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: c_int)
     }
 
     let rc = match result {
-        Ok(()) => 0,
+        Ok(()) => {
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
+            0
+        }
         Err(e) => {
             unsafe { set_abi_errno(e) };
             -1
@@ -303,7 +310,10 @@ pub unsafe extern "C" fn madvise(addr: *mut c_void, length: usize, advice: c_int
     }
 
     let rc = match result {
-        Ok(()) => 0,
+        Ok(()) => {
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
+            0
+        }
         Err(e) => {
             unsafe { set_abi_errno(e) };
             -1
@@ -434,6 +444,7 @@ pub unsafe extern "C" fn mremap(
         )
     } {
         Ok(addr) => {
+            frankenlibc_membrane::page_oracle::bump_arena_mapping_epoch();
             runtime_policy::observe(ApiFamily::VirtualMemory, decision.profile, 15, false);
             addr as *mut c_void
         }

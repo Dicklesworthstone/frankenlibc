@@ -19,6 +19,36 @@ use crate::util::{ArtifactHashMap, artifact_hash_map};
 /// Page size assumed for the oracle (4KB).
 const PAGE_SIZE: usize = 4096;
 
+/// Monotonic process-wide virtual-memory & arena page-ownership epoch.
+///
+/// Bumped with `Ordering::Release` whenever a new 4 KiB page enters
+/// `PageOracle` ownership (`0 -> 1` transition in `PageOracle::insert`) and
+/// whenever ABI mapping transitions (`mmap`/`munmap`/`mremap`/`mprotect`/
+/// `shmdt`/`brk`/fork-child adoption/non-arena registration) can reclassify
+/// an address range.
+///
+/// Paired with `arena_mapping_epoch()` (`Ordering::Acquire`) in
+/// `TlsValidationCache`'s 2-slot bloom-negative foreign-page cache so any
+/// address whose page becomes arena-owned is invalidated immediately across
+/// all threads without waiting for cache eviction.
+static ARENA_MAPPING_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Read the current monotonic arena/mapping invalidation epoch.
+#[must_use]
+#[inline(always)]
+pub fn arena_mapping_epoch() -> u64 {
+    ARENA_MAPPING_EPOCH.load(Ordering::Acquire)
+}
+
+/// Advance the monotonic arena/mapping invalidation epoch, invalidating all
+/// thread-local bloom-negative foreign-page cache entries on subsequent lookups.
+#[inline]
+pub fn bump_arena_mapping_epoch() -> u64 {
+    ARENA_MAPPING_EPOCH
+        .fetch_add(1, Ordering::Release)
+        .wrapping_add(1)
+}
+
 /// Number of pages per L2 bitmap (512 bytes * 8 bits = 4096 pages = 16MB).
 const PAGES_PER_L2: usize = 4096;
 /// Lock-free approximate filter over L1 chunks.
@@ -201,6 +231,7 @@ impl PageOracle {
             if let Some(bitmap) = self.fast_lookup_l2(l1_idx) {
                 if bitmap.set(l2_page) {
                     self.owned_pages.fetch_add(1, Ordering::Release);
+                    bump_arena_mapping_epoch();
                 }
                 continue;
             }
@@ -212,6 +243,7 @@ impl PageOracle {
                     self.cache_l2(l1_idx, bitmap);
                     if bitmap.set(l2_page) {
                         self.owned_pages.fetch_add(1, Ordering::Release);
+                        bump_arena_mapping_epoch();
                     }
                     continue;
                 }
@@ -225,6 +257,7 @@ impl PageOracle {
                 self.cache_l2(l1_idx, bitmap);
                 if bitmap.set(l2_page) {
                     self.owned_pages.fetch_add(1, Ordering::Release);
+                    bump_arena_mapping_epoch();
                 }
             });
         }

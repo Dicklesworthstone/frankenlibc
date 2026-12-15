@@ -1273,11 +1273,11 @@ const MEMORY_MODEL_SOURCES: &[MemoryModelSource] = &[
     MemoryModelSource {
         relative_path: "src/page_oracle.rs",
         domain: "tsm",
-        expected_sites: 19,
+        expected_sites: 21,
         expected_orderings: ExpectedOrderingCounts {
             relaxed: 3,
-            acquire: 5,
-            release: 9,
+            acquire: 6,
+            release: 10,
             acq_rel: 1,
             seq_cst: 1,
         },
