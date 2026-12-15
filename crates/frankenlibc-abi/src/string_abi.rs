@@ -18059,12 +18059,13 @@ pub fn strlen_gate_new_for_bench() -> bool {
 
 #[cfg(test)]
 mod memchr_short_tests {
-    use super::{memchr_page_bounded, memchr_within_page_short};
+    use super::{memchr_page_bounded, memchr_within_page_short, raw_syscall};
 
     #[test]
     fn memchr_within_page_short_covers_every_offset_0_to_31() {
         for seg in 0usize..32 {
             let mut buf = [b'A'; 32];
+            // SAFETY: seg is at most 31 and the entire array is initialized.
             assert_eq!(
                 unsafe { memchr_within_page_short(buf.as_ptr(), b'U', seg) },
                 None
@@ -18072,6 +18073,7 @@ mod memchr_short_tests {
             for pos in 0..seg {
                 buf.fill(b'A');
                 buf[pos] = b'U';
+                // SAFETY: the initialized prefix includes pos and spans seg bytes.
                 assert_eq!(
                     unsafe { memchr_within_page_short(buf.as_ptr(), b'U', seg) },
                     Some(pos),
@@ -18082,11 +18084,13 @@ mod memchr_short_tests {
     }
 
     #[test]
-    fn memchr_page_bounded_never_faults_across_guard_page_all_tail_offsets() {
-        let page = 4096usize;
-        // SAFETY: map 2 anonymous pages and turn the second into a PROT_NONE guard page.
+    fn memchr_page_bounded_never_faults_across_guard_page_all_tail_offsets() -> Result<(), i32> {
+        // SAFETY: getpagesize has no pointer arguments or caller preconditions.
+        let page = unsafe { crate::unistd_abi::getpagesize() } as usize;
+        assert!(page >= 96);
+        // SAFETY: the kernel chooses a fresh two-page anonymous mapping.
         let base = unsafe {
-            libc::mmap(
+            raw_syscall::sys_mmap(
                 std::ptr::null_mut(),
                 page * 2,
                 libc::PROT_READ | libc::PROT_WRITE,
@@ -18094,26 +18098,24 @@ mod memchr_short_tests {
                 -1,
                 0,
             )
-        };
-        assert_ne!(base, libc::MAP_FAILED);
-        let guard = unsafe { (base as *mut u8).add(page) };
-        assert_eq!(
-            unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) },
-            0
-        );
+        }?;
+        // SAFETY: the second page is aligned and belongs to this mapping.
+        unsafe { raw_syscall::sys_mprotect(base.add(page), page, libc::PROT_NONE) }?;
 
-        let buf = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, page) };
+        // SAFETY: only the first page is writable and exclusively owned here.
+        let buf = unsafe { std::slice::from_raw_parts_mut(base, page) };
         buf.fill(b'A');
 
         // Exercise every tail distance k = 1..=96 (covering <16, 16..32, 32..64, 64..96)
         // with overshooting `usize::MAX` bound (must match before touching guard page)
         // AND exact bound `k` with absent needle (must return None without touching guard).
         for k in 1usize..=96 {
-            let start = unsafe { (base as *const u8).add(page - k) };
+            let tail = &mut buf[page - k..];
             // Absent needle with exact remaining length `k`: must never read guard page.
-            buf[page - k..page].fill(b'A');
+            tail.fill(b'A');
+            // SAFETY: the entire k-byte tail is readable.
             assert_eq!(
-                unsafe { memchr_page_bounded(start, b'Z', k) },
+                unsafe { memchr_page_bounded(tail.as_ptr(), b'Z', k) },
                 None,
                 "false match on absent needle for k={k}"
             );
@@ -18121,16 +18123,18 @@ mod memchr_short_tests {
             // Needle placed at start, middle, and very last byte before PROT_NONE guard
             // with `n = usize::MAX` (Austin Group 454 stop-at-first-match contract).
             for pos in [0usize, k / 2, k - 1] {
-                buf[page - k..page].fill(b'A');
-                buf[page - k + pos] = b'Z';
+                tail.fill(b'A');
+                tail[pos] = b'Z';
+                // SAFETY: every byte through the first match is readable.
                 assert_eq!(
-                    unsafe { memchr_page_bounded(start, b'Z', usize::MAX) },
+                    unsafe { memchr_page_bounded(tail.as_ptr(), b'Z', usize::MAX) },
                     Some(pos),
                     "wrong match offset for k={k} pos={pos}"
                 );
             }
         }
 
-        assert_eq!(unsafe { libc::munmap(base, page * 2) }, 0);
+        // SAFETY: both pages remain mapped and all borrows have ended.
+        unsafe { raw_syscall::sys_munmap(base, page * 2) }
     }
 }
