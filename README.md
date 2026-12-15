@@ -185,8 +185,10 @@ The repair actions are deterministic for the validated input and state. Hardened
 ## Checked Taxonomy State
 
 **Source of truth: `support_matrix.json`** for the checked taxonomy. Replacement levels are declared in `tests/conformance/replacement_levels.json`.
-`tests/conformance/reality_report.v1.json` records the support matrix at `388336a51` (generated `2026-12-14T06:43:42Z`).
+`tests/conformance/reality_report.v1.json` records the support matrix at `b9cdba711` (generated `2026-12-15T02:21:07Z`).
 The matrix includes conditional host-backed cancellation and identity helpers, plus installed NSS modules that use the host dynamic loader. All 4,744 classifications passed source and host-delegation checks (`status_invalid = 0`). Only 1,205 have a linked fixture. Semantic parity still requires separate testing. The semantic inventory also tracks six conditional GCC version declarations outside the matrix as unqualified.
+
+The [host dependency census](tests/conformance/host_delegation_census.v1.json) also follows calls through helpers for each build profile. For example, interposed `__nss_lookup`, `__nss_next2`, and the four database-specific `__nss_*_lookup2` functions use glibc to traverse glibc-owned action lists. Standalone builds use the native traversal in [nss_host_compat.rs](crates/frankenlibc-abi/src/nss_host_compat.rs). Use the profile graph when assessing host independence.
 Reality snapshot: total_exported=4744, implemented=4073, raw_syscall=409, wraps_host_libc=262, glibc_call_through=0, stub=0.
 
 Declared replacement level: **L1 — Hardened Interpose**.
@@ -299,7 +301,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ Transparent Safety Membrane                            │
-              │ crates/frankenlibc-membrane  (114 Rust files, ~96 kLOC)│
+              │ crates/frankenlibc-membrane  (115 Rust files, ~96 kLOC)│
               │                                                        │
               │ null → tls_cache → bloom → arena → fingerprint         │
               │      → canary → bounds → policy → decision             │
@@ -314,7 +316,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
    ┌──────────────────────────┐                       ┌──────────────────────────────┐
    │ Native Rust kernels      │                       │ Raw syscall veneers          │
    │ crates/frankenlibc-core  │                       │ crates/frankenlibc-core/src/ │
-   │ (205 files; generated    │                       │  syscall/  (typed wrappers)  │
+   │ (209 files, generated    │                       │  syscall/  (typed wrappers)  │
    │ tables dominate size)    │                       │                             │
    │                          │                       │                              │
    │ stdio, string, math,     │                       │ io_uring, landlock, futex2,  │
@@ -329,7 +331,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
               │ crates/frankenlibc-harness  (44 modules, ~34 kLOC)      │
               │ tests/conformance/  (282 completion-contract JSONs +    │
               │                     69 CLI-contract manifests)         │
-              │ scripts/  (744 files under scripts/: gates, smoke)     │
+              │ scripts/  (759 top-level files including smoke tests)  │
               │ docs/proofs/  (9 proof notes; obligation mappings)      │
               │ no machine-checked proof artifacts committed yet         │
               └────────────────────────────────────────────────────────┘
@@ -340,7 +342,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
 | Crate | Purpose | Approx size |
 |---|---|---:|
 | `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 142 Rust source files, ~306 kLOC |
-| `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 114 Rust source files, ~96 kLOC |
+| `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 115 Rust source files, ~96 kLOC |
 | `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 209 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
 | `frankenlibc-bench` | Criterion benches | 1 module, ~25 kLOC |
@@ -1417,7 +1419,7 @@ The `conformance_diff_swscanf` wide-I/O tests require GNU `C.UTF-8` and ISO-8859
 
 ### C Integration Fixtures
 
-`tests/integration/` contains 165 C source fixtures at this snapshot. The table shows a selection of the original fixtures.
+`tests/integration/` contains 166 C source fixtures at this snapshot. The table shows a selection of the original fixtures.
 
 | Fixture | What it exercises |
 |---|---|
@@ -2361,7 +2363,7 @@ Tests in this repo come in four distinct *kinds*. They are not interchangeable.
 | **Metamorphic** | An algebraic relation holds between two related calls (round-trip, monotonicity, commutativity) even when the absolute output is hard to enumerate | `tests/conformance/*_metamorphic_*.v1.json` |
 | **Property-based** | A randomized invariant holds across thousands of generated inputs | `proptest` harnesses under each crate's tests |
 | **Fuzz (coverage-guided)** | The implementation does not crash, hang, or violate memory safety on adversarial input | `crates/frankenlibc-fuzz/fuzz_targets/` (66 targets) |
-| **Integration (C)** | A real C program linked against the produced `.so` works correctly | `tests/integration/**/*.c` (165 source fixtures at this snapshot) |
+| **Integration (C)** | A real C program linked against the produced `.so` works correctly | `tests/integration/**/*.c` (166 source fixtures at this snapshot) |
 | **Smoke (`LD_PRELOAD`)** | A real binary runs under interposition with output and latency parity | `scripts/ld_preload_smoke.sh` |
 | **Healing-oracle** | Hardened mode applies the prescribed healing action for each unsafe condition | `verify-membrane` harness CLI |
 | **Snapshot / golden** | A generated artifact (runtime-math kernel output, fixture pack, evidence ledger) hasn't drifted | `tests/runtime_math/golden/` + `scripts/snapshot_gate.sh` |
@@ -2475,7 +2477,7 @@ Additional gates routinely run:
 | Gate | What it checks |
 |---|---|
 | `check_support_matrix_maintenance.sh` | Symbol classification drift between source and the maintenance report |
-| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (165 `.c` files exist at this snapshot) |
+| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (166 `.c` files exist at this snapshot) |
 | `check_conformance_fixture_pipeline.sh` | Fixture capture, replay, and verification round-trip |
 | `ld_preload_smoke.sh` | Real-program interposition in both modes |
 | `check_allocator_e2e.sh` | Concurrent alloc/free with glibc parity diff |
@@ -4098,19 +4100,19 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,956 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 305,830 lines |
-| `crates/frankenlibc-membrane/src/` | 114 Rust files, 96,207 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,193,970 lines including generated codec tables |
+| Tracked Rust files in `crates/` | 2,957 |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 306,108 lines |
+| `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,343 lines |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,050 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
-| C integration fixtures | 165 |
+| C integration fixtures | 166 |
 | Completion contracts | 282 (267 checker scripts: 147 `executes`, 120 `receipt`) |
 | CLI contracts | 69 |
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
-| Top-level shell/scripts files | 755 files under `scripts/` |
+| Top-level shell/scripts files | 759 files under `scripts/` |
 | GNU ld version script | 4,968 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,726 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Historical `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`). The historical timing check covered strict mode only. |

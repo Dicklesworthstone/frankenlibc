@@ -209,7 +209,7 @@ required_comment_stub_symbols = {
     "yp_bind",
     "nis_local_directory",
     "_nss_dns_getcanonname_r",
-    "__nss_lookup",
+    "__nss_files_data_open",
     "__libc_unwind_link_get",
     "__libc_early_init",
     "__libc_ifunc_impl_list",
@@ -245,7 +245,17 @@ if int(hidden_stub_surface.get("occurrence_count", -1)) != len(hidden_entries):
 hidden_syms = sorted({str(row.get("symbol", "")) for row in hidden_entries})
 if int(hidden_stub_surface.get("unique_symbol_count", -1)) != len(hidden_syms):
     raise SystemExit("FAIL: exported_hidden_ast_macro_stub_surface.unique_symbol_count mismatch")
+# 1f218b481 replaced the constant-return private NSS lookups with action-list
+# traversal. Detect a reversion even if it drops the old stub comments.
+action_list_symbols = {
+    "__nss_lookup", "__nss_next2", "__nss_group_lookup2", "__nss_hosts_lookup2",
+    "__nss_passwd_lookup2", "__nss_services_lookup2",
+}
+regressed = action_list_symbols.intersection(set(comment_stub_symbols) | set(hidden_syms))
+if regressed:
+    raise SystemExit("FAIL: NSS action-list dispatch regressed to stubs: " + ", ".join(sorted(regressed)))
 required_hidden_stub_reps = {
+    "__nss_files_data_open",
     "xdr_cback_data",
     "_nss_hesiod_getpwnam_r",
     "_nss_systemd_getpwent_r",

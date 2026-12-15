@@ -1,8 +1,8 @@
 {
   "schema_version": "v1",
   "bead": "bd-bp8fl.1.1",
-  "source_commit": "fc3486d6720e8af49d4d88a092d5f72a8d039e49",
-  "generated_at_utc": "2026-12-13T19:41:56Z",
+  "source_commit": "b9cdba7110e14512ce862f79e9598fe1b6cbb8e9",
+  "generated_at_utc": "2026-12-15T02:21:07Z",
   "purpose": "Inventory every declared export as an explicit semantic unknown, with representative source-observed limitations retained as obligations. Inventory completeness is not semantic review, runtime execution, dynamic-symbol availability or replacement readiness.",
   "source_artifacts": {
     "seed_overlay": "tests/conformance/support_semantic_overlay.v1.json",
@@ -1011,10 +1011,10 @@
         }
       }
     },
-    "source_tree_sha256": "3510b74454f7743c8bcd55446958916e01660b7b0aebb2751ba9bdb8117215d7",
+    "source_tree_sha256": "3d538a870fb7f28b40a193521da5b18e8397d0493fd7a5a1d092fcce14d9c7a1",
     "version_script_sha256": "25db58d9641de62797793c58efc40bf9175128498aee1e744f5af57611d200d3",
     "support_rows_sha256": "1613941b937d27f472b31dab92144548cd5cf22fd35cd3fee22da4c2beefa6c5",
-    "contract_rows_sha256": "5cb8ce48e6baec7fcfd820a3d2ff33597fbbec9b916601caa38b7df77aa2b5da",
+    "contract_rows_sha256": "099d88b650a8c715d0c489612bceb675a597c6e874ca09915c260b76029fdbb3",
     "summary": {
       "declared_symbol_count": 4750,
       "raw_source_symbol_count": 4744,

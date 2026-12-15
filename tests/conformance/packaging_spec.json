@@ -30,7 +30,7 @@
       "cargo_profile": "release",
       "crate_type": "cdylib",
       "version_script": "crates/frankenlibc-abi/version_scripts/libc.map",
-      "guarantee": "All exported symbols are safe to call. Membrane validates inputs. Unimplemented symbols delegate to host glibc or return deterministic stub errors."
+      "guarantee": "The support matrix records each symbol's implementation path. Membrane coverage depends on the entry point and runtime mode. Some paths call host glibc."
     },
     "replace": {
       "name": "Replace",
@@ -61,33 +61,23 @@
       "guarantee": "All exported symbols are self-contained. Zero host glibc dependency. Every symbol either runs native Rust code or issues raw Linux syscalls.",
       "status": "blocked_by_host_backed_rows",
       "blockers": {
-        "total_symbols_to_migrate": 1188,
+        "total_symbols_to_migrate": 262,
         "WrapsHostLibc_remaining": {
-          "c11threads_abi": 5,
-          "dirent_abi": 5,
           "dlfcn_abi": 9,
-          "glibc_internal_abi": 205,
-          "grp_abi": 3,
-          "inet_abi": 8,
-          "io_abi": 1,
-          "io_internal_abi": 63,
-          "isoc_abi": 3,
-          "malloc_abi": 11,
-          "math_abi": 507,
-          "process_abi": 2,
-          "pthread_abi": 43,
-          "pwd_abi": 8,
-          "resolv_abi": 7,
-          "rpc_abi": 27,
-          "search_abi": 1,
-          "setjmp_abi": 4,
-          "signal_abi": 1,
+          "glibc_internal_abi": 63,
+          "grp_abi": 2,
+          "io_internal_abi": 7,
+          "malloc_abi": 12,
+          "process_abi": 1,
+          "pthread_abi": 33,
+          "pwd_abi": 2,
+          "resolv_abi": 5,
+          "setjmp_abi": 1,
           "startup_abi": 3,
-          "stdio_abi": 107,
-          "stdlib_abi": 58,
-          "string_abi": 1,
-          "unistd_abi": 64,
-          "wchar_abi": 42
+          "stdio_abi": 92,
+          "stdlib_abi": 5,
+          "unistd_abi": 11,
+          "wchar_abi": 16
         },
         "GlibcCallThrough_remaining": {},
         "Stub_remaining": {},
@@ -132,19 +122,19 @@
     }
   },
   "current_assessment": {
-    "total_symbols": 4736,
-    "interpose_ready": 4736,
-    "replace_ready": 3548,
-    "replace_blocked": 1188,
+    "total_symbols": 4744,
+    "interpose_ready": 4744,
+    "replace_ready": 4482,
+    "replace_blocked": 262,
     "symbol_distribution": {
-      "Implemented": 3140,
-      "RawSyscall": 408,
-      "WrapsHostLibc": 1188,
+      "Implemented": 4073,
+      "RawSyscall": 409,
+      "WrapsHostLibc": 262,
       "GlibcCallThrough": 0,
       "Stub": 0
     },
     "interpose_pct": 100,
-    "replace_pct": 74.9
+    "replace_pct": 94.5
   },
   "naming_convention": {
     "interpose": {

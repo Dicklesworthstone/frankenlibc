@@ -1331,28 +1331,28 @@
           "snippet": ".env(\"FRANKENLIBC_GROUP_PATH\", dir.join(\"group\"))"
         },
         {
-          "line": 1996,
+          "line": 2278,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_GROUP_PATH\", dir.join(\"group\"))"
         },
         {
-          "line": 2208,
+          "line": 2490,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_GROUP_PATH\", dir.join(\"group\"));"
         },
         {
-          "line": 2478,
+          "line": 2760,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_GROUP_PATH\", dir.join(\"group\"));"
         },
         {
-          "line": 2572,
+          "line": 2854,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -1366,7 +1366,7 @@
           "snippet": "\"FRANKENLIBC_GROUP_PATH\","
         },
         {
-          "line": 17642,
+          "line": 17636,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -1407,7 +1407,7 @@
           "snippet": "\"FRANKENLIBC_GSHADOW_PATH\","
         },
         {
-          "line": 1998,
+          "line": 2280,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -1476,7 +1476,7 @@
       "access_count": 3,
       "accesses": [
         {
-          "line": 634,
+          "line": 632,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -1524,7 +1524,7 @@
           "snippet": "const HEAL_LOG_KEY: &[u8] = b\"FRANKENLIBC_HEAL_LOG=\";"
         },
         {
-          "line": 1056,
+          "line": 1054,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -1695,14 +1695,14 @@
           "snippet": "const HOSTS_ENV: &str = \"FRANKENLIBC_HOSTS_PATH\";"
         },
         {
-          "line": 2734,
+          "line": 3016,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_HOSTS_PATH\", dir.join(\"hosts\"))"
         },
         {
-          "line": 6932,
+          "line": 7214,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -2134,7 +2134,7 @@
           "snippet": "const LOG_PATH_KEY: &[u8] = b\"FRANKENLIBC_LOG=\";"
         },
         {
-          "line": 6552,
+          "line": 6588,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -2204,14 +2204,14 @@
           "snippet": "assert!(gentoo_md.contains(\"FRANKENLIBC_LOG=/results/frankenlibc.jsonl\"));"
         },
         {
-          "line": 1124,
+          "line": 1122,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
           "snippet": "let fd = std::env::var_os(\"FRANKENLIBC_LOG\")"
         },
         {
-          "line": 1222,
+          "line": 1220,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -2849,7 +2849,7 @@
       "write_count": 11
     },
     {
-      "access_count": 699,
+      "access_count": 702,
       "accesses": [
         {
           "line": 195,
@@ -2859,112 +2859,112 @@
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_MODE=\";"
         },
         {
-          "line": 5969,
+          "line": 6005,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let previous = std::env::var_os(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 5973,
+          "line": 6009,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", v);"
         },
         {
-          "line": 5975,
+          "line": 6011,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 5987,
+          "line": 6023,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", previous);"
         },
         {
-          "line": 5989,
+          "line": 6025,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6250,
+          "line": 6286,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6270,
+          "line": 6306,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6332,
+          "line": 6368,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6379,
+          "line": 6415,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let exact_key = CString::new(\"FRANKENLIBC_MODE=\").expect(\"exact key row\");"
         },
         {
-          "line": 6383,
+          "line": 6419,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "assert!(!cstr_has_byte_prefix(empty.as_ptr(), b\"FRANKENLIBC_MODE=\"));"
         },
         {
-          "line": 6386,
+          "line": 6422,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6390,
+          "line": 6426,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6394,
+          "line": 6430,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6402,
+          "line": 6438,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "envp.push(c\"FRANKENLIBC_MODE=hardened\".as_ptr().cast_mut());"
         },
         {
-          "line": 6418,
+          "line": 6454,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"bogus\");"
         },
         {
-          "line": 6550,
+          "line": 6586,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -3510,203 +3510,210 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 1924,
+          "line": 1824,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 2206,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "\"FRANKENLIBC_MODE\","
         },
         {
-          "line": 1994,
+          "line": 2276,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 2105,
+          "line": 2387,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 2310,
+          "line": 2592,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 2475,
+          "line": 2757,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 3666,
+          "line": 3948,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 3741,
+          "line": 4023,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 4163,
+          "line": 4445,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 4187,
+          "line": 4469,
           "operation": "read",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "let hardened = std::env::var(\"FRANKENLIBC_MODE\").unwrap() == \"hardened\";"
         },
         {
-          "line": 4298,
+          "line": 4580,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "child.env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 4391,
+          "line": 4673,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "child.env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 4484,
+          "line": 4766,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "child.env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 4881,
+          "line": 5163,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 5548,
+          "line": 5830,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 5580,
+          "line": 5862,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 5923,
+          "line": 6205,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 6101,
+          "line": 6383,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 6420,
+          "line": 6702,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 6506,
+          "line": 6788,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "child.env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 6931,
+          "line": 7213,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 7145,
+          "line": 7427,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 7588,
+          "line": 7870,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 7822,
+          "line": 8104,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 7899,
+          "line": 8181,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 8319,
+          "line": 8601,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 8750,
+          "line": 9032,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 8942,
+          "line": 9224,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 9008,
+          "line": 9290,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 9424,
+          "line": 9706,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -6632,49 +6639,63 @@
           "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=\"$native\" \\"
         },
         {
-          "line": 82,
+          "line": 68,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \\"
         },
         {
-          "line": 92,
+          "line": 78,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 107,
+          "line": 119,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \\"
         },
         {
-          "line": 120,
+          "line": 129,
+          "operation": "write",
+          "path": "scripts/check_stdio_read_cancellation.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
+        },
+        {
+          "line": 144,
+          "operation": "reference",
+          "path": "scripts/check_stdio_read_cancellation.sh",
+          "scope": "scripts",
+          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \\"
+        },
+        {
+          "line": 157,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=strict FRANKENLIBC_THREAD_NATIVE=0 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 161,
+          "line": 198,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 168,
+          "line": 205,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=0 \\"
         },
         {
-          "line": 216,
+          "line": 253,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
@@ -6744,7 +6765,7 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
-          "line": 297,
+          "line": 362,
           "operation": "reference",
           "path": "scripts/check_ucr10_standalone_abi_loader.sh",
           "scope": "scripts",
@@ -6772,14 +6793,14 @@
           "snippet": "ALLOWED_ENV_KEYS = {\"LD_PRELOAD\", \"FRANKENLIBC_MODE\"}"
         },
         {
-          "line": 201,
+          "line": 202,
           "operation": "write",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "return run_cmd([*runner, \"-E\", f\"FRANKENLIBC_MODE={mode}\", *command])"
         },
         {
-          "line": 202,
+          "line": 203,
           "operation": "reference",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
@@ -7764,8 +7785,8 @@
         "safety_impact": "high"
       },
       "read_count": 54,
-      "reference_count": 227,
-      "write_count": 423
+      "reference_count": 228,
+      "write_count": 425
     },
     {
       "access_count": 3,
@@ -7812,7 +7833,7 @@
       "access_count": 7,
       "accesses": [
         {
-          "line": 24401,
+          "line": 24419,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -7833,28 +7854,28 @@
           "snippet": ".env(\"FRANKENLIBC_NETWORKS_PATH\", fixture.dir.join(\"networks\"))"
         },
         {
-          "line": 7589,
+          "line": 7871,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env_remove(\"FRANKENLIBC_NETWORKS_PATH\")"
         },
         {
-          "line": 7821,
+          "line": 8103,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NETWORKS_PATH\", &path)"
         },
         {
-          "line": 7898,
+          "line": 8180,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NETWORKS_PATH\", &path)"
         },
         {
-          "line": 8320,
+          "line": 8602,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -7878,7 +7899,7 @@
       "write_count": 4
     },
     {
-      "access_count": 51,
+      "access_count": 52,
       "accesses": [
         {
           "line": 37,
@@ -7993,49 +8014,56 @@
           "snippet": "\"FRANKENLIBC_NSSWITCH_CONF\","
         },
         {
-          "line": 1999,
+          "line": 1826,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NSSWITCH_CONF\", dir.join(\"nsswitch.conf\"));"
         },
         {
-          "line": 2106,
+          "line": 2281,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_NSSWITCH_CONF\", dir.join(\"nsswitch.conf\"));"
+        },
+        {
+          "line": 2388,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NSSWITCH_CONF\", &config)"
         },
         {
-          "line": 2206,
+          "line": 2488,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NSSWITCH_CONF\", dir.join(\"nsswitch.conf\"))"
         },
         {
-          "line": 2312,
+          "line": 2594,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NSSWITCH_CONF\", dir.join(\"nsswitch.conf\"))"
         },
         {
-          "line": 2476,
+          "line": 2758,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_NSSWITCH_CONF\", &config)"
         },
         {
-          "line": 2570,
+          "line": 2852,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "\"FRANKENLIBC_NSSWITCH_CONF\","
         },
         {
-          "line": 2733,
+          "line": 3015,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -8252,7 +8280,7 @@
       },
       "read_count": 4,
       "reference_count": 9,
-      "write_count": 38
+      "write_count": 39
     },
     {
       "access_count": 1,
@@ -8453,7 +8481,7 @@
       "write_count": 0
     },
     {
-      "access_count": 27,
+      "access_count": 28,
       "accesses": [
         {
           "line": 52,
@@ -8526,42 +8554,49 @@
           "snippet": ".env(\"FRANKENLIBC_PASSWD_PATH\", dir.join(\"passwd\"))"
         },
         {
-          "line": 1995,
+          "line": 1825,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_PASSWD_PATH\", dir.join(\"passwd\"))"
         },
         {
-          "line": 2107,
+          "line": 2277,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_PASSWD_PATH\", dir.join(\"passwd\"))"
+        },
+        {
+          "line": 2389,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env_remove(\"FRANKENLIBC_PASSWD_PATH\");"
         },
         {
-          "line": 2207,
+          "line": 2489,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_PASSWD_PATH\", dir.join(\"passwd\"))"
         },
         {
-          "line": 2313,
+          "line": 2595,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_PASSWD_PATH\", dir.join(\"passwd\"))"
         },
         {
-          "line": 2477,
+          "line": 2759,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_PASSWD_PATH\", dir.join(\"passwd\"))"
         },
         {
-          "line": 2571,
+          "line": 2853,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -8638,7 +8673,7 @@
           "snippet": "let _guard = EnvVarGuard::set(\"FRANKENLIBC_PASSWD_PATH\", path_str);"
         },
         {
-          "line": 17648,
+          "line": 17642,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -8659,7 +8694,7 @@
       },
       "read_count": 2,
       "reference_count": 9,
-      "write_count": 16
+      "write_count": 17
     },
     {
       "access_count": 6,
@@ -9399,35 +9434,35 @@
           "snippet": "unsafe { std::env::set_var(\"FRANKENLIBC_PROTOCOLS_PATH\", path) };"
         },
         {
-          "line": 6253,
+          "line": 6535,
           "operation": "read",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_PROTOCOLS_PATH\").unwrap();"
         },
         {
-          "line": 6255,
+          "line": 6537,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "\"FRANKENLIBC_PROTOCOLS_PATH\","
         },
         {
-          "line": 6271,
+          "line": 6553,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_PROTOCOLS_PATH\", path);"
         },
         {
-          "line": 6393,
+          "line": 6675,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "unsafe { std::env::set_var(\"FRANKENLIBC_PROTOCOLS_PATH\", replacement) };"
         },
         {
-          "line": 6418,
+          "line": 6700,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -9730,7 +9765,7 @@
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_RUNTIME_MATH=\";"
         },
         {
-          "line": 6551,
+          "line": 6587,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -10238,7 +10273,7 @@
           "snippet": "const SERVICES_PATH_ENV: &str = \"FRANKENLIBC_SERVICES_PATH\";"
         },
         {
-          "line": 23533,
+          "line": 23551,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -10259,42 +10294,42 @@
           "snippet": "std::env::set_var(\"FRANKENLIBC_SERVICES_PATH\", &services_path);"
         },
         {
-          "line": 5441,
+          "line": 5723,
           "operation": "read",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "let source = PathBuf::from(std::env::var_os(\"FRANKENLIBC_SERVICES_PATH\").unwrap());"
         },
         {
-          "line": 5449,
+          "line": 5731,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_SERVICES_PATH\", path);"
         },
         {
-          "line": 5468,
+          "line": 5750,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "unsafe { std::env::set_var(\"FRANKENLIBC_SERVICES_PATH\", &source) };"
         },
         {
-          "line": 5515,
+          "line": 5797,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": "unsafe { std::env::set_var(\"FRANKENLIBC_SERVICES_PATH\", replacement) };"
         },
         {
-          "line": 5546,
+          "line": 5828,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_SERVICES_PATH\", &path)"
         },
         {
-          "line": 5578,
+          "line": 5860,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -10363,7 +10398,7 @@
           "snippet": ".env(\"FRANKENLIBC_SHADOW_PATH\", dir.join(\"shadow\"))"
         },
         {
-          "line": 1997,
+          "line": 2279,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/nss_module_test.rs",
           "scope": "abi",
@@ -10398,7 +10433,7 @@
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_SHADOW_PATH\").unwrap();"
         },
         {
-          "line": 17654,
+          "line": 17648,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -10495,7 +10530,7 @@
           "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
         },
         {
-          "line": 117,
+          "line": 122,
           "operation": "write",
           "path": "scripts/check_ld_preload_smoke_regeneration.sh",
           "scope": "scripts",
@@ -10829,7 +10864,7 @@
       "write_count": 2
     },
     {
-      "access_count": 81,
+      "access_count": 83,
       "accesses": [
         {
           "line": 93,
@@ -11350,49 +11385,63 @@
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 83,
+          "line": 69,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$host_library\" \\"
         },
         {
-          "line": 92,
+          "line": 78,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 108,
+          "line": 120,
+          "operation": "write",
+          "path": "scripts/check_stdio_read_cancellation.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$host_library\" \\"
+        },
+        {
+          "line": 129,
+          "operation": "write",
+          "path": "scripts/check_stdio_read_cancellation.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
+        },
+        {
+          "line": 145,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 120,
+          "line": 157,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=strict FRANKENLIBC_THREAD_NATIVE=0 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 161,
+          "line": 198,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 169,
+          "line": 206,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 216,
+          "line": 253,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
@@ -11413,7 +11462,7 @@
       },
       "read_count": 8,
       "reference_count": 28,
-      "write_count": 45
+      "write_count": 47
     },
     {
       "access_count": 7,
@@ -11578,7 +11627,7 @@
       "write_count": 1
     },
     {
-      "access_count": 86,
+      "access_count": 88,
       "accesses": [
         {
           "line": 1107,
@@ -12148,35 +12197,49 @@
           "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=\"$native\" \\"
         },
         {
-          "line": 82,
+          "line": 68,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \\"
         },
         {
-          "line": 92,
+          "line": 78,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 107,
+          "line": 119,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \\"
         },
         {
-          "line": 120,
+          "line": 129,
+          "operation": "write",
+          "path": "scripts/check_stdio_read_cancellation.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_MODE=\"$mode\" FRANKENLIBC_THREAD_NATIVE=1 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
+        },
+        {
+          "line": 144,
+          "operation": "reference",
+          "path": "scripts/check_stdio_read_cancellation.sh",
+          "scope": "scripts",
+          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_THREAD_NATIVE \\"
+        },
+        {
+          "line": 157,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=strict FRANKENLIBC_THREAD_NATIVE=0 FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 168,
+          "line": 205,
           "operation": "write",
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
@@ -12199,8 +12262,8 @@
         "safety_impact": "high"
       },
       "read_count": 2,
-      "reference_count": 31,
-      "write_count": 53
+      "reference_count": 32,
+      "write_count": 54
     },
     {
       "access_count": 1,
