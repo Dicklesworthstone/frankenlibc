@@ -46,13 +46,14 @@ if [[ "$MODE" != "--worker" ]]; then
     mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 fi
 
-python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" <<'PY'
+python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" "${4:-}" "${5:-}" <<'PY'
 from __future__ import annotations
 
 import json
 import os
 import pathlib
 import re
+import resource
 import secrets
 import signal
 import shutil
@@ -345,8 +346,11 @@ def build_standalone(arch) -> dict[str, Any]:
     # Never issue a receipt for a cached output of some previous job. Use the
     # same freestanding std/panic configuration as the standalone artifact gate.
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
+    available = ws8_build.worker_available_kib()
+    if available < ws8_build.MIN_RAM_MIB * 1024 or shutil.disk_usage(base).free < ws8_build.MIN_DISK_GIB * 2**30:
+        return {"status": "blocked", "reason": "worker_capacity_changed", "available_kib": available}
     generated_lock = not (ROOT / "Cargo.lock").exists()
-    target = pathlib.Path(tempfile.mkdtemp(prefix="ws8-cargo-", dir=base))
+    target = pathlib.Path(tempfile.mkdtemp(prefix=f"ws8-{arch}-", dir=base))
     env = {"CARGO_TARGET_DIR": str(target)}
     library_command, loader_command = ws8_build.LIBRARY_COMMAND, ws8_build.LOADER_COMMAND
     if arch == "aarch64":
@@ -355,7 +359,22 @@ def build_standalone(arch) -> dict[str, Any]:
         target = target / ws8_build.ARM_TARGET
     build = run_cmd(library_command, timeout=1800,
                     env={**env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort"})
-    if build["exit_code"] != 0 or build.get("timed_out"):
+    # This fresh worker process has run only the library build. On Linux
+    # ru_maxrss is the largest child RSS, not an aggregate over Cargo jobs.
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    compiled = target / "release/libfrankenlibc_abi.so"
+    success = build["exit_code"] == 0 and not build.get("timed_out") and compiled.is_file()
+    metrics = {
+        "event": "library_build", "trace_id": sys.argv[9], "worker_id": sys.argv[8],
+        "bead_id": "bd-reality-202609-lx578q.88", **identity, "profile": "release",
+        "target": f"{arch}-unknown-linux-gnu", "features": FEATURES, "target_dir": env["CARGO_TARGET_DIR"],
+        "peak_rss_kib": peak, "wall_ms": round(build["elapsed_seconds"] * 1000),
+        "artifact_sha256": digest(compiled) if success else None, "exit_code": build["exit_code"],
+        "status": "built" if success else "failed",
+    }
+    with (OUT_DIR / "library_build.jsonl").open("x") as stream:
+        stream.write(json.dumps(metrics, sort_keys=True) + "\n")
+    if not success:
         return {"status": "blocked", "reason": "standalone_build_did_not_succeed", "execution": build}
     space = run_cmd(["sbh", "check", "--need", "20G"])
     if space["exit_code"] != 0:
@@ -370,9 +389,11 @@ def build_standalone(arch) -> dict[str, Any]:
     release.mkdir(exist_ok=True)
     artifact = release / "libfrankenlibc_replace.so"
     loader = release / "ld-frankenlibc.so"
-    shutil.copy2(target / "release/libfrankenlibc_abi.so", artifact)
+    shutil.copy2(compiled, artifact)
     shutil.copy2(target / "release/libld_frankenlibc.so", loader)
     library_sha = digest(artifact)
+    if library_sha != metrics["artifact_sha256"]:
+        return {"status": "fail", "reason": "library_changed_after_build"}
     if arch == "aarch64":
         from link_standalone import check_arm_loader
         check_arm_loader(["readelf"], loader)
@@ -399,10 +420,14 @@ def build_and_probe(arch):
     transfer = ROOT / relative
     if transfer.exists() or transfer.is_symlink():
         raise ValueError(f"transfer directory in use: {transfer}")
+    capacity = ws8_build.release_preflight(arch, trace_id, identity["source_commit"])
+    if capacity["status"] != "pass":
+        return capacity
+    worker_id = capacity["worker_id"]
     worker = run_cmd([
-        "rch", "exec", "--require-remote", "--job", "--result-dir", relative, "--",
+        "rch", "exec", "--require-remote", "--worker", worker_id, "--job", "--result-dir", relative, "--",
         "env", f"WS8_E2E_OUT_DIR={relative}", "bash", "scripts/check_ws8_e2e_standalone_verification.sh",
-        "--worker", json.dumps(identity), arch,
+        "--worker", json.dumps(identity), arch, worker_id, trace_id,
     ], env={"RCH_REQUIRE_REMOTE": "1", "RCH_BUILD_TIMEOUT_SEC": "1800"}, timeout=3900)
     if worker["exit_code"] != 0 or worker.get("timed_out"):
         return {"status": "fail" if worker["exit_code"] == 1 else "blocked",

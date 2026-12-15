@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -29,11 +30,59 @@ from ws8_build import (
     mapping_issues,
     median_sample,
     receive_build,
+    release_workers,
     source_identity,
     valid_probe_elf,
     verify_pair,
     wrong_libm_rejected,
 )
+
+
+class ReleasePreflight(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE telemetry_snapshots "
+                        "(id INTEGER PRIMARY KEY, worker_id TEXT, timestamp INTEGER, memory_available_mb INTEGER)")
+        self.worker = {"id": "builder", "status": "healthy", "circuit_state": "closed",
+                       "used_slots": 1, "total_slots": 2, "pressure_state": "healthy",
+                       "pressure_telemetry_fresh": True, "pressure_build_disk_free_gb": 20}
+        self.daemon = {"admission": {"admission_closed": False}, "workers": [self.worker]}
+
+    def sample(self, stamp, ram):
+        self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, 'builder', ?, ?)", (stamp, ram))
+
+    def reason(self, now=200):
+        return release_workers(self.daemon, self.db, now, set())[0]["reason"]
+
+    def test_exact_capacity_and_newer_memory_sample(self):
+        self.assertEqual(self.reason(), "stale_or_missing_telemetry")
+        self.sample(200, 12288)
+        self.assertEqual(self.reason(), "eligible")
+        self.worker["pressure_build_disk_free_gb"] = 19.99
+        self.assertEqual(self.reason(), "insufficient_build_disk")
+        self.worker["pressure_build_disk_free_gb"] = 50
+        self.sample(200, 12287)
+        self.assertEqual(self.reason(), "insufficient_ram")
+        self.sample(201, None)
+        self.assertEqual(self.reason(201), "insufficient_ram")
+
+    def test_old_future_or_unhealthy_worker_is_never_selected(self):
+        self.sample(200, 32768)
+        self.assertEqual(self.reason(321), "stale_or_missing_telemetry")
+        self.assertEqual(self.reason(199), "stale_or_missing_telemetry")
+        for field, value, reason in (("pressure_telemetry_fresh", False, "stale_or_missing_telemetry"),
+                                     ("status", "unreachable", "unhealthy"), ("circuit_state", "open", "unhealthy"),
+                                     ("pressure_state", "critical", "worker_pressure"), ("used_slots", 2, "busy")):
+            with self.subTest(field=field):
+                original = self.worker[field]
+                self.worker[field] = value
+                self.assertEqual(self.reason(), reason)
+                self.worker[field] = original
+        self.assertEqual(release_workers(self.daemon, self.db, 200, {"different-worker"}), [])
+        self.daemon["admission"]["admission_closed"] = True
+        with self.assertRaisesRegex(ValueError, "rch_admission_closed"):
+            self.reason()
 
 
 class StandalonePair(unittest.TestCase):
