@@ -395,7 +395,8 @@ fn declared_surface_covers_both_census_profiles_with_receipt_backed_promotions()
                     })?;
                     ensure(
                         rec["dladdr_verified"] == true
-                            && rec["source_commit"] == receipts_doc["build_provenance"]["git_head_sha"]
+                            && rec["source_commit"]
+                                == receipts_doc["build_provenance"]["git_head_sha"]
                             && rec["strict_passed"].as_u64().unwrap_or(0) > 0
                             && rec["hardened_passed"].as_u64().unwrap_or(0) > 0
                             && rec["strict_failed"].as_u64() == Some(0)
