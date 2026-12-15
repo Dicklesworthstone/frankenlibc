@@ -44,6 +44,7 @@ class TestRepositoryRelease(unittest.TestCase):
     checks = [
         "check_closure_gate.sh",
         "check_evidence_ledger.sh",
+        "check_provenance_dag.py",
         "check_packaging.sh",
         "check_docs_semantic_claims.sh",
         "check_host_delegation_census.sh",
@@ -61,6 +62,10 @@ class TestRepositoryRelease(unittest.TestCase):
             ["bash", "-euc", r"""
                 source scripts/check_release_gate.sh
                 rejected=("$@")
+                python3() {
+                    [[ "$1" == scripts/check_provenance_dag.py ]] || return 2
+                    bash "$@"
+                }
                 bash() {
                     local check="${1#scripts/}${2:+ $2}" failed
                     echo "called $check"

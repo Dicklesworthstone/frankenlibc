@@ -1702,6 +1702,11 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
+# Active semantic claims must be backed by the build that executed them.
+if ! python3 "$ROOT/scripts/check_provenance_dag.py" --inventory; then
+    failures=$((failures + 1))
+fi
+
 # Summary
 # ---------------------------------------------------------------------------
 echo "=== Summary ==="

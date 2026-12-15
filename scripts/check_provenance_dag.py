@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Verify the build and executed strict/hardened evidence behind semantic claims."""
+
+import argparse
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+RECEIPTS = Path("tests/conformance/semantic_promotion_receipts.v1.json")
+SCHEMA = ROOT / "tests/conformance/build_provenance_envelope.schema.v1.json"
+MODES = ("strict", "hardened")
+LIVE = re.compile(r"host_(?:glibc_exact_live|(?:glibc_wave3|libm(?:_x87)?)_ulp_le_[0-3])")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON field {key}")
+        result[key] = value
+    return result
+
+
+def parse(data):
+    result = json.loads(data, object_pairs_hook=unique_fields)
+    require(isinstance(result, dict), "expected a JSON object")
+    return result
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def artifact(root, envelope, key):
+    name = envelope[key + "_path"]
+    require(isinstance(name, str) and name and not Path(name).is_absolute(), f"invalid {key} path")
+    path = (root / name).resolve(strict=True)
+    require(path.is_relative_to(root) and path.is_file(), f"{key} outside workspace")
+    expected = envelope[key + "_sha256"]
+    require(isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected)
+            and hmac.compare_digest(digest(path), expected), f"{key} digest mismatch")
+    return path
+
+
+def check_build(root, doc, env):
+    schema = parse(SCHEMA.read_bytes())
+    allowed = schema["properties"]
+    required = set(schema["required"])
+    standalone = env.get("standalone")
+    require(type(standalone) is bool, "missing build kind")
+    if standalone:
+        required.update(schema["then"]["required"])
+    require(set(env) == required, "missing or unexpected build provenance fields")
+    require(env["cargo_profile"] == allowed["cargo_profile"]["const"]
+            and env["oracle_kind"] == allowed["oracle_kind"]["const"],
+            "expected a release build and live host oracle")
+    require(env["target_triple"] in allowed["target_triple"]["enum"], "unsupported target")
+    head = env["git_head_sha"]
+    require(isinstance(head, str) and re.fullmatch("[0-9a-f]{40}", head)
+            and head == doc.get("source_commit"), "source commit mismatch")
+    require(env["elf_sha256"] == doc.get("candidate_libc_sha256")
+            and env["elf_path"] == doc.get("candidate_libc_path"), "candidate ELF mismatch")
+    git = ["git", "-C", str(root)]
+    tree = subprocess.check_output([*git, "rev-parse", "--verify", head + "^{tree}"], text=True)
+    require(tree.strip() == env["git_tree_sha"], "git tree mismatch")
+    # Evidence-only descendants may retain a build. A change to a build input
+    # or the differential fixtures invalidates it, including unstaged changes.
+    subprocess.run([*git, "merge-base", "--is-ancestor", head, "HEAD"], check=True)
+    inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.rs",
+              "crates", "tests/integration", "scripts/run_live_differential_promotion.py"]
+    subprocess.run([*git, "diff", "--quiet", head, "--", *inputs], check=True)
+    require(not subprocess.check_output([*git, "ls-files", "--others", "--exclude-standard",
+                                         "--", *inputs]), "untracked build inputs")
+    manifest = parse(artifact(root, env, "binary_build_manifest").read_bytes())
+    require(type(manifest.get("exit_code")) is int and manifest["exit_code"] == 0,
+            "unsuccessful build")
+    require(manifest.get("standalone") is standalone, "manifest build kind mismatch")
+    fields = ["git_head_sha", "git_tree_sha", "cargo_profile", "target_triple", "elf_sha256"]
+    if standalone:
+        fields.append("loader_sha256")
+        require(env["loader_sha256"] != env["elf_sha256"], "loader aliases libc")
+    for field in fields:
+        require(manifest.get(field) == env[field], f"build manifest {field} mismatch")
+    for key in (("elf", "loader") if standalone else ("elf",)):
+        with artifact(root, env, key).open("rb") as stream:
+            header = stream.read(64)
+        machine = 62 if env["target_triple"].startswith("x86_64") else 183
+        require(len(header) == 64 and header.startswith(b"\x7fELF\x02\x01")
+                and int.from_bytes(header[16:18], "little") == 3
+                and int.from_bytes(header[18:20], "little") == machine, f"invalid {key} ELF")
+
+
+def validate_logs(root, env, receipts):
+    expected = {(symbol, mode) for symbol in receipts for mode in MODES}
+    for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
+        seen = set()
+        with artifact(root, env, key).open("rb") as stream:
+            for line in stream:
+                row = parse(line)
+                symbol, mode = row.get("symbol"), row.get("mode")
+                require(isinstance(symbol, str) and mode in MODES, f"{key} invalid identity")
+                identity = (symbol, mode)
+                require(identity in expected and identity not in seen, f"{key} unexpected {identity}")
+                seen.add(identity)
+                rec = receipts[symbol]
+                require(row.get("source_commit") == env["git_head_sha"]
+                        and row.get("artifact_sha256") == env["elf_sha256"]
+                        and row.get("trace_id") == rec["trace_id"], f"{identity} mixed run")
+                if key == "oracle_provider_dladdr":
+                    host = row.get("host_provider_sha256")
+                    require(row.get("dladdr_verified") is True
+                            and row.get("candidate_provider_sha256") == env["elf_sha256"]
+                            and isinstance(host, str) and re.fullmatch("[0-9a-f]{64}", host)
+                            and host != env["elf_sha256"], f"{identity} invalid providers")
+                else:
+                    require(row.get("oracle_provider_dladdr_sha256") == env["oracle_provider_dladdr_sha256"]
+                            and row.get("fixture_id") == rec["fixture_id"]
+                            and row.get("oracle") == rec["oracle"]
+                            and row.get("status") == "PASS" and row.get("errno_match") is True
+                            and type(row.get("passed")) is int and row["passed"] == rec[mode + "_passed"]
+                            and all(type(row.get(k)) is int and row[k] == 0
+                                    for k in ("failed", "skipped", "errors")),
+                            f"{identity} incomplete live execution")
+        require(seen == expected, f"{key} missing {len(expected - seen)} mode results")
+
+
+def validate(root, doc, *, require_live=True):
+    require(doc.get("schema_version") == "semantic_promotion_receipts.v1", "wrong receipt schema")
+    receipts = doc.get("receipts")
+    require(isinstance(receipts, dict), "invalid receipt map")
+    wraps = doc.get("wraps_host_promoted_symbols", [])
+    require(isinstance(wraps, list) and all(isinstance(s, str) and s in receipts for s in wraps)
+            and len(wraps) == len(set(wraps)), "invalid promoted symbol list")
+    if "summary" in doc:
+        summary = doc["summary"]
+        require(isinstance(summary, dict) and summary.get("total_receipt_symbols") == len(receipts)
+                and summary.get("wraps_host_promoted_count") == len(wraps), "incorrect promotion totals")
+    if not receipts:
+        require(not require_live, "no live promotion evidence, historical results quarantined")
+        require(isinstance(doc.get("quarantined_receipts"), dict) and doc["quarantined_receipts"]
+                and "build_provenance" not in doc, "expected explicit quarantine")
+        return receipts
+    for sym, rec in receipts.items():
+        require(isinstance(rec, dict) and rec.get("dladdr_verified") is True
+                and isinstance(rec.get("oracle"), str) and LIVE.fullmatch(rec["oracle"])
+                and isinstance(rec.get("fixture_id"), str) and rec["fixture_id"].strip()
+                and "conformance_matrix" not in rec["fixture_id"],
+                f"{sym} missing live oracle or provider")
+        require(rec.get("source_commit") == doc.get("source_commit")
+                and isinstance(rec.get("trace_id"), str) and rec["trace_id"].strip(),
+                f"{sym} missing or mixed run identity")
+        for mode in MODES:
+            passed, failed = rec.get(mode + "_passed"), rec.get(mode + "_failed")
+            require(type(passed) is int and passed > 0 and type(failed) is int and failed == 0,
+                    f"{sym} invalid {mode} totals")
+    env = doc.get("build_provenance")
+    require(isinstance(env, dict), "missing build provenance envelope")
+    require(len({rec["trace_id"] for rec in receipts.values()}) == 1, "mixed execution traces")
+    check_build(root, doc, env)
+    validate_logs(root, env, receipts)
+    return receipts
+
+
+def read_receipts(root, path, *, require_live=False):
+    return validate(root, parse(path.read_bytes()), require_live=require_live)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--receipts", type=Path, default=ROOT / RECEIPTS)
+    parser.add_argument("--inventory", action="store_true",
+                        help="allow explicitly quarantined history with zero active promotions")
+    args = parser.parse_args()
+    try:
+        rows = read_receipts(ROOT, args.receipts, require_live=not args.inventory)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"FAIL promotion provenance: {exc}", file=sys.stderr)
+        return 1
+    print(f"PASS promotion provenance: live_receipts={len(rows)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

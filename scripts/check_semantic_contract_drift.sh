@@ -263,7 +263,12 @@ elif receipts_path.is_file():
         )
     if isinstance(r_doc, dict) and r_doc.get("schema_version") == "semantic_promotion_receipts.v1" and isinstance(r_doc.get("receipts"), dict):
         receipts_doc = r_doc
-        receipts_map = r_doc["receipts"]
+        try:
+            receipts_map = source_census.verified_promotions(root, receipts_path)
+        except Exception as exc:
+            receipt_violations += 1
+            fail("promotion_receipt_anti_inflation", str(exc),
+                 failure_signature="invalid_promotion_provenance")
     elif r_doc is not None:
         receipt_violations += 1
         fail(
@@ -330,7 +335,7 @@ def _drift_valid_receipt(sym):
     return (
         sym not in direct_host_syms
         and sym not in hard_parts_wraps_syms
-        and isinstance(rec, dict)
+        and isinstance(rec, dict) and rec.get("dladdr_verified") is True
         and type(rec.get("strict_passed")) is int and rec["strict_passed"] > 0
         and type(rec.get("hardened_passed")) is int and rec["hardened_passed"] > 0
         and type(rec.get("strict_failed")) is int and rec["strict_failed"] == 0

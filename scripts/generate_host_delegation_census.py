@@ -12,6 +12,7 @@ import argparse
 from collections import deque
 from functools import lru_cache
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -5028,6 +5029,18 @@ def parse_data_exports(path: Path, text: str) -> list[tuple[str, str]]:
     return result
 
 
+def verified_promotions(root: Path, path: Path) -> dict[str, dict[str, Any]]:
+    # The shell gates load this module by path, without scripts/ on sys.path.
+    spec = importlib.util.spec_from_file_location(
+        "check_provenance_dag", Path(__file__).with_name("check_provenance_dag.py")
+    )
+    if spec is None or spec.loader is None:
+        raise ValueError("missing promotion provenance verifier")
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    return verifier.read_receipts(root, path)
+
+
 def build_semantic_export_surface(
     root: Path,
     abi_source_dir: Path,
@@ -5121,39 +5134,13 @@ def build_semantic_export_surface(
     else:
         receipts_path = root / "tests" / "conformance" / "semantic_promotion_receipts.v1.json"
 
-    def _is_hex40(val: Any) -> bool:
-        return isinstance(val, str) and len(val) == 40 and all(c in "0123456789abcdef" for c in val)
-
     verified_receipts: dict[str, dict[str, Any]] = {}
     receipts_sha256: str | None = None
     direct_host_census: set[str] = set()
     hard_parts_wraps: set[str] = set()
     if receipts_path.is_file():
-        receipts_doc = json.loads(receipts_path.read_text(encoding="utf-8"))
-        if not isinstance(receipts_doc, dict) or receipts_doc.get("schema_version") != "semantic_promotion_receipts.v1":
-            raise ValueError("semantic promotion receipts must declare schema_version=semantic_promotion_receipts.v1")
-        raw_receipts = receipts_doc.get("receipts")
-        if not isinstance(raw_receipts, dict):
-            raise ValueError("semantic promotion receipts must provide a receipts object")
+        verified_receipts = verified_promotions(root, receipts_path)
         receipts_sha256 = file_sha256(receipts_path)
-        for sym_name, rec in raw_receipts.items():
-            if not isinstance(rec, dict):
-                continue
-            sp = rec.get("strict_passed")
-            hp = rec.get("hardened_passed")
-            sf = rec.get("strict_failed")
-            hf = rec.get("hardened_failed")
-            fid = rec.get("fixture_id")
-            sc = rec.get("source_commit")
-            if (
-                type(sp) is int and sp > 0
-                and type(hp) is int and hp > 0
-                and type(sf) is int and sf == 0
-                and type(hf) is int and hf == 0
-                and isinstance(fid, str) and bool(fid.strip())
-                and _is_hex40(sc)
-            ):
-                verified_receipts[sym_name] = rec
         census_path = root / "tests" / "conformance" / "host_delegation_census.v1.json"
         if not census_path.is_file():
             raise ValueError(f"host_delegation_census.v1.json required when receipts are present: {census_path}")

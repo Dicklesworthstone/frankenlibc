@@ -13,6 +13,9 @@ REPORT_PATH="${OUT_DIR}/semantic_parity_burndown_verification.report.json"
 WORK_DIR="${OUT_DIR}/semantic_burndown_gate_work"
 mkdir -p "${OUT_DIR}" "${WORK_DIR}"
 
+# A missing or quarantined build cannot supply live threshold or boundary rows.
+python3 "$ROOT/scripts/check_provenance_dag.py"
+
 exec python3 - "${ROOT}" "${OUT_DIR}" "${LOG_PATH}" "${REPORT_PATH}" "${WORK_DIR}" <<'PY'
 import importlib.util
 import json

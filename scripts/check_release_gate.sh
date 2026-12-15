@@ -16,7 +16,7 @@
 # Use a subshell to keep the two replacement reports separate and avoid
 # leaking their paths into any subsequent invocation.
 check_repository_release() (
-  local root="$1" gate option rc
+  local root="$1" gate option rc runner
   local -a failures=()
   cd "$root" || return 1
   while read -r gate option; do
@@ -25,7 +25,9 @@ check_repository_release() (
       export FRANKENLIBC_REPLACEMENT_GUARD_REPORT="$PWD/target/conformance/replacement_guard.$option.report.json"
       export FRANKENLIBC_REPLACEMENT_GUARD_LOG="$PWD/target/conformance/replacement_guard.$option.log.jsonl"
     fi
-    if bash "scripts/$gate" ${option:+"$option"} </dev/null; then
+    runner=bash
+    if [[ "$gate" == *.py ]]; then runner=python3; fi
+    if "$runner" "scripts/$gate" ${option:+"$option"} </dev/null; then
       echo "PASS: $gate ${option}"
     else
       rc=$?
@@ -34,6 +36,7 @@ check_repository_release() (
   done <<'GATES'
 check_closure_gate.sh
 check_evidence_ledger.sh
+check_provenance_dag.py
 check_packaging.sh
 check_docs_semantic_claims.sh
 check_host_delegation_census.sh

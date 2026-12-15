@@ -295,3 +295,4 @@ if errors:
     sys.exit(1)
 print(f"PASS evidence ledger entries={len(rows)} head={head_chain}")
 PY
+python3 "$ROOT/scripts/check_provenance_dag.py" --inventory

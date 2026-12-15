@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BuildProvenanceEnvelope",
+  "description": "One release build per set of live differential receipts. Paths are relative to the repository. The provider and execution JSONL files contain one row per symbol and mode.",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": {
+    "git": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "path": {"type": "string", "minLength": 1}
+  },
+  "required": [
+    "git_head_sha", "git_tree_sha", "cargo_profile", "target_triple", "standalone",
+    "elf_sha256", "elf_path", "oracle_kind", "oracle_provider_dladdr_sha256",
+    "oracle_provider_dladdr_path", "execution_log_jsonl_sha256", "execution_log_jsonl_path",
+    "binary_build_manifest_sha256", "binary_build_manifest_path"
+  ],
+  "properties": {
+    "git_head_sha": {"$ref": "#/$defs/git"},
+    "git_tree_sha": {"$ref": "#/$defs/git"},
+    "cargo_profile": {"const": "release"},
+    "target_triple": {"enum": ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]},
+    "standalone": {"type": "boolean"},
+    "elf_sha256": {"$ref": "#/$defs/sha256"},
+    "elf_path": {"$ref": "#/$defs/path"},
+    "loader_sha256": {"$ref": "#/$defs/sha256"},
+    "loader_path": {"$ref": "#/$defs/path"},
+    "oracle_kind": {"const": "host_glibc_live"},
+    "oracle_provider_dladdr_sha256": {"$ref": "#/$defs/sha256"},
+    "oracle_provider_dladdr_path": {"$ref": "#/$defs/path"},
+    "execution_log_jsonl_sha256": {"$ref": "#/$defs/sha256"},
+    "execution_log_jsonl_path": {"$ref": "#/$defs/path"},
+    "binary_build_manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "binary_build_manifest_path": {"$ref": "#/$defs/path"}
+  },
+  "if": {"properties": {"standalone": {"const": true}}},
+  "then": {"required": ["loader_sha256", "loader_path"]},
+  "else": {"not": {"anyOf": [{"required": ["loader_sha256"]}, {"required": ["loader_path"]}]}}
+}

@@ -14,6 +14,7 @@ symbol that diverges or fails, and emits:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -27,10 +28,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+import check_provenance_dag as provenance
+
 ROOT = Path(__file__).resolve().parent.parent
 LIB_PATH = ROOT / "target/release/libfrankenlibc_abi.so"
 SUPPORT_MATRIX_PATH = ROOT / "support_matrix.json"
-CONFORMANCE_MATRIX_PATH = ROOT / "tests/conformance/conformance_matrix.v1.json"
 HOST_CENSUS_PATH = ROOT / "tests/conformance/host_delegation_census.v1.json"
 SEMANTIC_INVENTORY_PATH = ROOT / "tests/conformance/semantic_contract_inventory.v1.json"
 RECEIPTS_OUT = ROOT / "tests/conformance/semantic_promotion_receipts.v1.json"
@@ -96,7 +98,7 @@ def verify_symbols_dladdr(work_dir: Path, symbols: list[str], link_flags: list[s
         for line in r.stdout.splitlines():
             if line.startswith("PROV "):
                 _, sym, fname = line.split(" ", 2)
-                if "libfrankenlibc_abi.so" in fname:
+                if Path(fname).is_file() and LIB_PATH.samefile(fname):
                     mode_ok.add(sym)
         ok_sets.append(mode_ok)
     return ok_sets[0] & ok_sets[1]
@@ -341,6 +343,12 @@ def compare_math_token(a: str, b: str, max_ulp_override: int | None = None) -> t
     return True, max_u
 
 
+def providers_match(host: str, strict: str, hardened: str) -> bool:
+    # These probes emit dladdr basenames. File digests are checked separately
+    # against the retained provider log before publishing the promotions.
+    return host in {"libc.so.6", "libm.so.6"} and strict == hardened == LIB_PATH.name
+
+
 def run_sym_table_suite(
     work_dir: Path,
     name: str,
@@ -410,7 +418,7 @@ def run_sym_table_suite(
         g_prov, g_val = runs["glibc"][sym]
         s_prov, s_val = runs["strict"].get(sym, ("ABSENT", ""))
         h_prov, h_val = runs["hardened"].get(sym, ("ABSENT", ""))
-        if g_prov == "MISSING" or "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
+        if not providers_match(g_prov, s_prov, h_prov):
             diverged.append({"symbol": sym, "reason": f"provider g={g_prov} s={s_prov} h={h_prov}"})
             continue
         if s_val == g_val and h_val == g_val:
@@ -470,7 +478,7 @@ def run_x87_math_burndown_suite(work_dir: Path) -> tuple[list[tuple[str, int, in
         g_prov, g_vals = runs["glibc"][sym]
         s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
         h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
-        if g_prov == "MISSING" or "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
+        if not providers_match(g_prov, s_prov, h_prov):
             diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
             continue
         ok, max_u, reason = True, 0, ""
@@ -532,7 +540,7 @@ def run_math_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], lis
         g_prov, g_vals = runs["glibc"][sym]
         s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
         h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
-        if g_prov == "MISSING" or "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
+        if not providers_match(g_prov, s_prov, h_prov):
             diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
             continue
         ok, max_u, reason = True, 0, ""
@@ -606,7 +614,7 @@ def run_wave3_live_suite(work_dir: Path) -> tuple[list[tuple[str, int, int]], li
         g_prov, g_vals = runs["glibc"][sym]
         s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
         h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
-        if g_prov == "MISSING" or "libfrankenlibc_abi.so" not in s_prov or "libfrankenlibc_abi.so" not in h_prov:
+        if not providers_match(g_prov, s_prov, h_prov):
             diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
             continue
         ok, max_u, reason = True, 0, ""
@@ -648,6 +656,19 @@ def ensure_nonutf8_locales(locale_dir: Path) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provenance", type=Path, required=True,
+                        help="BuildProvenanceEnvelope with retained provider and execution JSONL")
+    parser.add_argument("--trace-id", required=True, help="run identity shared by both logs")
+    args = parser.parse_args()
+    envelope = provenance.parse(args.provenance.read_bytes())
+    provenance.check_build(ROOT, {
+        "source_commit": git_head(),
+        "candidate_libc_path": str(LIB_PATH.relative_to(ROOT)),
+        "candidate_libc_sha256": sha256_file(LIB_PATH),
+    }, envelope)
+    if envelope["standalone"]:
+        parser.error("LD_PRELOAD promotion requires an interpose build")
     LOG_OUT.parent.mkdir(parents=True, exist_ok=True)
     base_tmp = ROOT / "target/conformance/live_diff_work"
     base_tmp.mkdir(parents=True, exist_ok=True)
@@ -656,10 +677,10 @@ def main() -> int:
         locale_dir = Path(tmp_s) / "locales"
         work_dir.mkdir(parents=True, exist_ok=True)
         ensure_nonutf8_locales(locale_dir)
-        return _run_with_dirs(work_dir, locale_dir)
+        return _run_with_dirs(work_dir, locale_dir, envelope, args.trace_id)
 
 
-def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
+def _run_with_dirs(work_dir: Path, locale_dir: Path, envelope: dict, trace_id: str) -> int:
     source_commit = git_head()
     libc_sha = sha256_file(LIB_PATH)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -668,7 +689,6 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
     mat_by_sym = {row["symbol"]: row for row in matrix["symbols"]}
     census = json.loads(HOST_CENSUS_PATH.read_text(encoding="utf-8"))
     direct_host = {row["symbol"] for row in census.get("symbol_census", [])}
-    cm = json.loads(CONFORMANCE_MATRIX_PATH.read_text(encoding="utf-8"))
 
     # 1. Execute all live differential suites
     s_nonutf8 = run_exact_stdout_suite(
@@ -825,6 +845,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
         prev = receipts.get(sym)
         if prev is None:
             receipts[sym] = {
+                "trace_id": trace_id,
                 "module": mat_by_sym[sym]["module"],
                 "fixture_id": fixture_id,
                 "strict_passed": int(strict_p),
@@ -835,42 +856,11 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
                 "oracle": oracle,
                 "source_commit": source_commit,
             }
-        else:
+        elif prev["fixture_id"] == fixture_id and prev["oracle"] == oracle:
             prev["strict_passed"] += int(strict_p)
             prev["hardened_passed"] += int(hardened_p)
-            # Live dladdr-verified execution supersedes static conformance_matrix provenance.
-            if dladdr_ok and not prev["dladdr_verified"]:
-                prev["fixture_id"] = fixture_id
-                prev["oracle"] = oracle
-                prev["dladdr_verified"] = True
-            else:
-                prev["dladdr_verified"] = prev["dladdr_verified"] or bool(dladdr_ok)
-
-    # Seed from existing executed strict+hardened conformance_matrix.v1.json (0 failures, 0 errors)
-    cm_by_sym: dict[str, dict[str, dict]] = defaultdict(dict)
-    for row in cm.get("symbol_matrix", []):
-        cm_by_sym[row["symbol"]][row["mode"]] = row
-    cm_count = 0
-    for sym, modes in sorted(cm_by_sym.items()):
-        s_row = modes.get("strict", {})
-        h_row = modes.get("hardened", {})
-        if (
-            s_row.get("passed", 0) > 0
-            and s_row.get("failed", 1) == 0
-            and s_row.get("errors", 1) == 0
-            and h_row.get("passed", 0) > 0
-            and h_row.get("failed", 1) == 0
-            and h_row.get("errors", 1) == 0
-        ):
-            add_receipt(
-                sym,
-                "tests/conformance/conformance_matrix.v1.json",
-                s_row["passed"],
-                h_row["passed"],
-                "conformance_matrix_strict_hardened",
-                False,
-            )
-            cm_count += 1
+            prev["dladdr_verified"] = prev["dladdr_verified"] and dladdr_ok
+        # A second fixture cannot contribute to totals under the first one's ID.
 
     # Add freshly executed live differential suites
     for sym, max_u, case_cnt in math_passed:
@@ -983,6 +973,7 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
         "source_commit": source_commit,
         "candidate_libc_path": "target/release/libfrankenlibc_abi.so",
         "candidate_libc_sha256": libc_sha,
+        "build_provenance": envelope,
         "policy": {
             "require_strict_and_hardened_nonzero_pass": True,
             "require_zero_failures": True,
@@ -1065,13 +1056,6 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
                 "symbols_diverged_excluded": len(w8a_diverged),
                 "excluded_sample": [f"{d['symbol']}:{d['reason']}" for d in w8a_diverged[:15]],
             },
-            {
-                "suite_id": "conformance_matrix_v1",
-                "source": "tests/conformance/conformance_matrix.v1.json",
-                "symbols_passed": cm_count,
-                "strict_failed": 0,
-                "hardened_failed": 0,
-            },
         ],
         "summary": {
             "total_receipt_symbols": len(receipts),
@@ -1096,6 +1080,11 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path) -> int:
         "receipts": dict(sorted(receipts.items())),
     }
 
+    provenance.validate(ROOT, payload)
+    previous = provenance.parse(RECEIPTS_OUT.read_bytes())
+    for key, value in previous.items():
+        if key == "quarantine" or key.startswith("quarantined_"):
+            payload[key] = value
     RECEIPTS_OUT.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     # Emit structured JSONL promotion ledger per bd-reality-202609-lx578q.30

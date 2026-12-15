@@ -1,9 +1,6 @@
 {
   "bead": "bd-reality-202609-lx578q.29",
-  "candidate_libc_path": "target/release/libfrankenlibc_abi.so",
-  "candidate_libc_sha256": "b0240ce6168b4f979f63a66daeb8fe17f82d685e14f2a8eb9b6db3e41f469600",
   "companion_test_bead": "bd-reality-202609-lx578q.30",
-  "generated_at_utc": "2026-12-13T21:24:02Z",
   "policy": {
     "exclude_active_semantic_blockers_from_full_semantics": true,
     "exclude_direct_host_delegation_census": true,
@@ -12,7 +9,23 @@
     "require_true_x87_abi_for_wave3_long_double_math": true,
     "require_zero_failures": true
   },
-  "receipts": {
+  "quarantine": {
+    "bead": "bd-reality-202609-lx578q.94",
+    "source_commit": "653c84fc17f4f20458f48abc96afc8ea3fddde52",
+    "candidate_libc_path": "target/release/libfrankenlibc_abi.so",
+    "candidate_libc_sha256": "b0240ce6168b4f979f63a66daeb8fe17f82d685e14f2a8eb9b6db3e41f469600",
+    "generated_at_utc": "2026-12-13T21:24:02Z",
+    "reason": "The historical source and ELF lack a common build manifest. Matrix-only results also lack live provider evidence. No historical totals authorize promotion.",
+    "legacy_matrix_symbols": 872,
+    "other_unbound_symbols": 3405
+  },
+  "receipts": {},
+  "wraps_host_promoted_symbols": [],
+  "summary": {
+    "total_receipt_symbols": 0,
+    "wraps_host_promoted_count": 0
+  },
+  "quarantined_receipts": {
     "MD5Data": {
       "dladdr_verified": true,
       "fixture_id": "tests/integration/diff_burndown_unistd_part1.c",
@@ -47062,8 +47075,7 @@
     }
   },
   "schema_version": "semantic_promotion_receipts.v1",
-  "source_commit": "653c84fc17f4f20458f48abc96afc8ea3fddde52",
-  "suites": [
+  "quarantined_suites": [
     {
       "hardened_failed": 0,
       "hardened_passed": 19,
@@ -47370,7 +47382,7 @@
       "symbols_passed": 1146
     }
   ],
-  "summary": {
+  "quarantined_summary": {
     "live_burndown_waves4_to_8_passed": 1786,
     "live_math_diverged_excluded": 0,
     "live_math_passed": 898,
@@ -47385,7 +47397,7 @@
     "wraps_host_promoted_count": 2950,
     "wraps_host_remaining_after_promotion": 262
   },
-  "wraps_host_promoted_symbols": [
+  "quarantined_wraps_host_promoted_symbols": [
     "MD5Data",
     "MD5End",
     "MD5File",

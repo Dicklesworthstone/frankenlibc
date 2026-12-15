@@ -394,7 +394,9 @@ fn declared_surface_covers_both_census_profiles_with_receipt_backed_promotions()
                         ))
                     })?;
                     ensure(
-                        rec["strict_passed"].as_u64().unwrap_or(0) > 0
+                        rec["dladdr_verified"] == true
+                            && rec["source_commit"] == receipts_doc["build_provenance"]["git_head_sha"]
+                            && rec["strict_passed"].as_u64().unwrap_or(0) > 0
                             && rec["hardened_passed"].as_u64().unwrap_or(0) > 0
                             && rec["strict_failed"].as_u64() == Some(0)
                             && rec["hardened_failed"].as_u64() == Some(0),
@@ -512,6 +514,88 @@ fn declared_surface_covers_both_census_profiles_with_receipt_backed_promotions()
 }
 
 #[test]
+fn provenance_gate_rejects_unbound_build_and_legacy_provider() -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let root = workspace_root()?;
+    let schema =
+        load_json(&root.join("tests/conformance/build_provenance_envelope.schema.v1.json"))?;
+    let required = json_array(&schema["required"], "envelope fields")?;
+    for field in [
+        "git_head_sha",
+        "git_tree_sha",
+        "elf_sha256",
+        "binary_build_manifest_sha256",
+        "oracle_provider_dladdr_sha256",
+        "execution_log_jsonl_sha256",
+    ] {
+        ensure(
+            required.iter().any(|key| key == field),
+            format!("missing provenance field {field}"),
+        )?;
+    }
+
+    let source = match std::env::var("RCH_BUILD_SOURCE") {
+        Ok(revision) => revision,
+        Err(_) => {
+            let revision = Command::new("git")
+                .current_dir(&root)
+                .args(["rev-parse", "HEAD"])
+                .output()?;
+            ensure(revision.status.success(), "missing source revision")?;
+            String::from_utf8(revision.stdout)?.trim().to_owned()
+        }
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let retained = std::env::temp_dir().join(format!("frankenlibc-provenance-{stamp}"));
+    std::fs::create_dir(&retained)?;
+    for (case, expected) in [
+        ("matrix", "missing live oracle or provider"),
+        ("unbound", "missing or unexpected build provenance fields"),
+    ] {
+        let trace = format!("rc94-{stamp}-{case}");
+        let mut probe = serde_json::json!({
+            "schema_version": "semantic_promotion_receipts.v1",
+            "source_commit": source,
+            "build_provenance": {"standalone": false},
+            "receipts": {"strlen": {
+                "strict_passed": 1, "hardened_passed": 1,
+                "strict_failed": 0, "hardened_failed": 0,
+                "source_commit": source, "trace_id": trace,
+                "dladdr_verified": true, "fixture_id": "probe.c",
+                "oracle": "host_glibc_exact_live"
+            }}
+        });
+        if case == "matrix" {
+            probe["receipts"]["strlen"]["oracle"] = "conformance_matrix_strict_hardened".into();
+        }
+        let path = retained.join(format!("{case}.json"));
+        let bytes = serde_json::to_vec(&probe)?;
+        std::fs::write(&path, &bytes)?;
+        let output = Command::new("python3")
+            .current_dir(&root)
+            .args(["scripts/check_provenance_dag.py", "--receipts"])
+            .arg(path)
+            .output()?;
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        ensure(
+            output.status.code() == Some(1) && diagnostic.contains(expected),
+            format!("{case} failed for the wrong reason: {diagnostic}"),
+        )?;
+        let row = serde_json::json!({
+            "trace_id": trace, "bead_id": "bd-reality-202609-lx578q.94",
+            "source_commit": source,
+            "artifact_sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "rejection": expected
+        });
+        println!("{row}");
+    }
+    Ok(())
+}
+
+#[test]
 fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResult {
     let root = workspace_root()?;
     let canonical = load_json(&root.join("tests/conformance/semantic_contract_inventory.v1.json"))?;
@@ -524,8 +608,22 @@ fn actual_gate_rejects_incomplete_stale_and_promoted_export_groups() -> TestResu
     ));
     std::fs::create_dir(&retained)?;
     let mut observed = 0;
-    let receipts_canonical =
+    let mut receipts_canonical =
         load_json(&root.join("tests/conformance/semantic_promotion_receipts.v1.json"))?;
+    // Keep the failure-count and bad-commit controls active during quarantine.
+    // Use this row only in the two deliberately invalid test inputs.
+    if json_object(&receipts_canonical["receipts"], "receipts")?.is_empty() {
+        let (name, row) = json_object(&receipts_canonical["quarantined_receipts"], "history")?
+            .iter()
+            .find(|(_, rec)| rec["dladdr_verified"] == true)
+            .ok_or_else(|| failure("missing historical provider control"))?;
+        let name = name.clone();
+        let mut control = row.clone();
+        control["trace_id"] = "negative-control".into();
+        receipts_canonical["source_commit"] = control["source_commit"].clone();
+        receipts_canonical["summary"]["total_receipt_symbols"] = 1.into();
+        receipts_canonical["receipts"] = serde_json::json!({(name): control});
+    }
     for case in 0..12 {
         let mut mutant = canonical.clone();
         let mut receipts_override_path: Option<PathBuf> = None;

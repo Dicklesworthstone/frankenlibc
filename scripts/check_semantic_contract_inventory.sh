@@ -81,7 +81,12 @@ elif receipts_path.is_file():
         and isinstance(r_doc.get("receipts"), dict)
     ):
         receipts_doc = r_doc
-        receipts_map = r_doc["receipts"]
+        sys.path.insert(0, str(root / "scripts"))
+        from check_provenance_dag import read_receipts
+        try:
+            receipts_map = read_receipts(root, receipts_path)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            receipt_errors.append(f"promotion provenance: {exc}")
     else:
         receipt_errors.append("semantic_promotion_receipts: malformed receipts artifact or wrong schema_version")
 
@@ -128,7 +133,7 @@ def _has_active_blocker(sym):
 def _valid_receipt(sym):
     rec = receipts_map.get(sym)
     return (
-        isinstance(rec, dict)
+        isinstance(rec, dict) and rec.get("dladdr_verified") is True
         and type(rec.get("strict_passed")) is int and rec["strict_passed"] > 0
         and type(rec.get("hardened_passed")) is int and rec["hardened_passed"] > 0
         and type(rec.get("strict_failed")) is int and rec["strict_failed"] == 0
