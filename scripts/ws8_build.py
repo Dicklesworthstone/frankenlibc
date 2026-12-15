@@ -246,7 +246,7 @@ def verify_interpose_output(log, row, library):
             receipts.append(json.loads(line[len(marker):], object_pairs_hook=unique_fields))
         elif line.startswith(fingerprint):
             hashes.append(line[len(fingerprint):])
-        elif line.startswith('{"reason":'):
+        elif line.startswith("{") and line.endswith("}"):
             event = json.loads(line, object_pairs_hook=unique_fields)
             if event.get("reason") == "compiler-artifact" and event["target"]["name"] == "frankenlibc_abi":
                 outputs.append(event)
@@ -302,7 +302,10 @@ def build_interpose(directory, units=1):
     tree = subprocess.check_output(["git", "rev-parse", commit + "^{tree}"], cwd=ROOT, text=True).strip()
     capacity = release_preflight("x86_64", secrets.token_hex(16), commit)
     row = {key: capacity[key] for key in ("trace_id", "bead_id", "source_commit", "worker_id",
-                                         "profile", "target", "status", "reason")}
+                                         "profile", "target")}
+    # Admission is not a build result. An interrupted subprocess must never
+    # leave the preflight's pass in library_build.jsonl via the finally block.
+    row.update(status="blocked", reason="build_incomplete")
     row.update(event="interpose_build", git_head_sha=commit, git_tree_sha=tree,
                cargo_profile="release", target_triple=capacity["target"], standalone=False,
                codegen_units=units, features=[], target_dir=str(target), exit_code=None,
@@ -311,6 +314,7 @@ def build_interpose(directory, units=1):
     with (directory / "library_build.jsonl").open("x") as telemetry:
         try:
             if capacity["status"] != "pass":
+                row["reason"] = capacity["reason"]
                 return row
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
@@ -340,9 +344,11 @@ def build_interpose(directory, units=1):
             row.update(verify_interpose_output(log, row, library))
             if not release_measurement_ok(row["peak_rss_kib"], row["wall_ms"]):
                 raise ValueError("invalid_or_over_budget_release_measurement")
-            row.update(status="pass", reason="measured_interpose_build", elf_sha256=row["artifact_sha256"])
+            completed = dict(row, status="pass", reason="measured_interpose_build",
+                             elf_sha256=row["artifact_sha256"])
             with (directory / "binary_build_manifest.json").open("x") as manifest:
-                manifest.write(json.dumps(row, indent=2, sort_keys=True) + "\n")
+                manifest.write(json.dumps(completed, indent=2, sort_keys=True) + "\n")
+            row = completed
         except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
             row.update(status="blocked", reason=str(exc))
         finally:

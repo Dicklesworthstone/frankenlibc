@@ -23,6 +23,7 @@ from ws8_build import (
     REQUIRED_PROVIDERS,
     ROOT,
     RUSTC_WRAPPER,
+    build_interpose,
     build_outputs,
     check_build_outputs,
     corpus_summary,
@@ -139,8 +140,15 @@ class MeasuredInterpose(unittest.TestCase):
         self.library.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + bytes(44))
 
     def log(self):
-        return (f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output)
+        return (f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output, sort_keys=True)
                 + "\n[RCH] source content receipt: " + json.dumps(self.proof) + "\n")
+
+    def test_used_run_is_refused_before_dispatch(self):
+        before = digest(self.library)
+        with self.assertRaisesRegex(ValueError, "interpose_run_directory_not_empty"):
+            build_interpose(self.library.parent)
+        self.assertEqual(list(self.library.parent.iterdir()), [self.library])
+        self.assertEqual(digest(self.library), before)
 
     def test_worker_command_keeps_cargo_visible_and_limits_experiments(self):
         for units in (1, 4, 8, 16):

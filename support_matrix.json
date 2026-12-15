@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-12-15T02:54:59Z",
-  "source_commit": "721bdb862b289720a9c7d6a386040a56955f9644",
+  "generated_at_utc": "2026-12-15T05:03:15Z",
+  "source_commit": "c7fe1086db521427b0079928f4dda8c548dab44e",
   "library": "source-derived:crates/frankenlibc-abi/src",
   "total_exported": 4744,
   "taxonomy": {
