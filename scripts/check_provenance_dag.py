@@ -105,8 +105,8 @@ def check_build(root, doc, env):
                 and manifest.get("artifact_sha256") == env["elf_sha256"]
                 and manifest.get("artifact_bytes") == artifact(root, env, "elf").stat().st_size,
                 "interpose measurement mismatch")
-        # Cargo.lock is ignored by Git, so the clean source check above cannot
-        # detect a local dependency resolution change.
+        # Check the measured inputs too, including the compiler wrapper,
+        # which isn't part of the generic source comparison above.
         for key, path in (("cargo_lock_sha256", "Cargo.lock"), ("wrapper_sha256", "scripts/rch_build_preflight.sh")):
             require((root / path).is_file() and matches_digest(manifest.get(key), digest(root / path)),
                     f"interpose {path} mismatch")

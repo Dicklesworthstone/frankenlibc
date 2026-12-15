@@ -126,7 +126,7 @@ class MeasuredInterpose(unittest.TestCase):
                         target="x86_64-unknown-linux-gnu", git_tree_sha="c" * 40, cargo_lock_sha256="d" * 64,
                         wrapper_sha256="e" * 64, compiler_exit_code=0, exit_code=0)
         self.overlay = dict(base_commit=self.row["source_commit"], tree_object=self.row["git_tree_sha"],
-                            overlay_paths=["Cargo.lock", RUSTC_WRAPPER])
+                            overlay_paths=[])
         self.root = dict(is_primary=True, content_root="f" * 64, filter_policy=dict(clean_overlay=self.overlay),
                          files=[dict(path="Cargo.lock", sha256=self.row["cargo_lock_sha256"]),
                                 dict(path=RUSTC_WRAPPER, sha256=self.row["wrapper_sha256"])])
@@ -149,11 +149,15 @@ class MeasuredInterpose(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--") + 1], "cargo")
             self.assertIn("--locked", cmd)
             self.assertIn("--source-content-receipt", cmd)
+            self.assertIn("--no-overlay", cmd)
+            self.assertNotIn("--overlay-path", cmd)
             self.assertIn(f"profile.release.package.frankenlibc-abi.codegen-units={units}", cmd)
             self.assertEqual('profile.release.lto="thin"' in cmd, units != 1)
         for units in (True, 0, 3, 32):
             with self.assertRaises(ValueError):
                 interpose_args(self.row, units)
+        for cmd in (LIBRARY_COMMAND, ARM_LIBRARY_COMMAND):
+            self.assertIn("--locked", cmd)
         for change in (dict(status="blocked"), dict(target="aarch64-unknown-linux-gnu"),
                        dict(worker_id="--local"), dict(trace_id="invalid"), dict(source_commit="main")):
             with self.assertRaises(ValueError):
@@ -298,10 +302,14 @@ class StandalonePair(unittest.TestCase):
         (source / "Cargo.lock").write_bytes(b"generated")
         with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
             source_identity(request, root=source)
-        self.assertEqual(source_identity(request, root=source, generated_lock=True), request)
+        pinned = hashlib.sha256(b"Cargo.lock\0" + hashlib.sha256(b"generated").digest()
+                                + b"Cargo.toml\0" + hashlib.sha256(b"[workspace]\n").digest()
+                                + b"crates/sample/src/lib.rs\0" + hashlib.sha256(b"pub mod api;").digest())
+        request = dict(self.identity, source_hash=pinned.hexdigest())
+        self.assertEqual(source_identity(request, root=source), request)
         rust.write_bytes(b"pub mod abi;")
         with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
-            source_identity(request, root=source, generated_lock=True)
+            source_identity(request, root=source)
         with self.assertRaisesRegex(ValueError, "invalid requested source identity"):
             source_identity({}, root=source)
 

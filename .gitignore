@@ -1,6 +1,8 @@
 /target/
 legacy_glibc_code/
 Cargo.lock
+# Keep the release workspace reproducible on clean RCH workers.
+!/Cargo.lock
 *.swp
 *.swo
 *~

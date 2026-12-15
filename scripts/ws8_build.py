@@ -33,7 +33,7 @@ REQUIRED_CHECKS = {
 }
 FEATURES = ["owned-tls-cache", "owned-unwind-stub", "standalone"]
 LIBRARY_COMMAND = [
-    "cargo", "build", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
+    "cargo", "build", "--locked", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
     "--config", 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"',
     "-p", "frankenlibc-abi", "--lib", "--release", "--features", ",".join(FEATURES),
 ]
@@ -43,7 +43,7 @@ LOADER_COMMAND = [
 ]
 ARM_TARGET = "aarch64-unknown-linux-gnu"
 ARM_LIBRARY_COMMAND = [
-    "cargo", "build", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
+    "cargo", "build", "--locked", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
     "--target", ARM_TARGET, "--config", f'target.{ARM_TARGET}.linker="scripts/link_replacement.py"',
     "--config", f'target.{ARM_TARGET}.rustflags=["-Z","threads=4","-Cllvm-args=-enable-tlsdesc",'
     '"-Z","unstable-options","-C","linker-features=+lld","-Clink-arg=--frankenlibc-aarch64"]',
@@ -208,8 +208,7 @@ def interpose_args(capacity, units):
         raise ValueError("invalid_dispatch_identity")
     command = [
         "exec", "--require-remote", "--worker", capacity["worker_id"],
-        "--base", capacity["source_commit"], "--clean-overlay", "--overlay-path", "Cargo.lock",
-        "--overlay-path", RUSTC_WRAPPER, "--source-content-receipt", "--",
+        "--base", capacity["source_commit"], "--clean-overlay", "--no-overlay", "--source-content-receipt", "--",
         "cargo", "build", "-j", "1", "--release", "--lib", "--locked",
         "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--message-format=json-render-diagnostics",
         "--config", f'build.rustc-wrapper="./{RUSTC_WRAPPER}"',
@@ -262,11 +261,11 @@ def verify_interpose_output(log, row, library):
     root = proof["roots"][0]
     overlay = root["filter_policy"]["clean_overlay"]
     inputs = {"Cargo.lock": row["cargo_lock_sha256"], RUSTC_WRAPPER: row["wrapper_sha256"]}
-    overlays = [entry for entry in root["files"] if entry["path"] in inputs]
+    measured = [entry for entry in root["files"] if entry["path"] in inputs]
     if (root["is_primary"] is not True or overlay["base_commit"] != row["source_commit"]
-            or overlay["tree_object"] != row["git_tree_sha"] or sorted(overlay["overlay_paths"]) != sorted(inputs)
-            or overlay.get("overlay_deletions") or len(overlays) != len(inputs)
-            or {entry["path"]: entry["sha256"] for entry in overlays} != inputs):
+            or overlay["tree_object"] != row["git_tree_sha"] or overlay["overlay_paths"] != []
+            or overlay.get("overlay_deletions") or len(measured) != len(inputs)
+            or {entry["path"]: entry["sha256"] for entry in measured} != inputs):
         raise ValueError("wrong_build_inputs")
     if (output["fresh"] is not False or output["profile"]["opt_level"] != "3"
             or output["profile"]["test"] is not False or output["features"] not in ([], ["default"])
@@ -289,7 +288,7 @@ def verify_interpose_output(log, row, library):
 
 
 def build_interpose(directory, units=1):
-    """Build the committed source with an explicit lockfile and measuring wrapper."""
+    """Build one immutable revision including its lockfile and measuring wrapper."""
     if type(units) is not int or units not in CODEGEN_UNITS:
         raise ValueError("unsupported_codegen_units")
     directory = directory.resolve()
@@ -316,6 +315,8 @@ def build_interpose(directory, units=1):
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
                 raise ValueError("missing_or_indirect_lockfile")
+            subprocess.run(["git", "diff", "--quiet", commit, "--", "Cargo.lock", RUSTC_WRAPPER],
+                           cwd=ROOT, timeout=15, check=True)
             row.update(cargo_lock_sha256=digest(lock), wrapper_sha256=digest(ROOT / RUSTC_WRAPPER))
             args = interpose_args(capacity, units)
             row["command"] = ["rch", *args]
@@ -378,7 +379,7 @@ def source_paths(root):
     return paths
 
 
-def source_identity(requested=None, *, root=ROOT, generated_lock=False):
+def source_identity(requested=None, *, root=ROOT):
     """Only the caller needs Git. Both sides independently hash the source bytes."""
     if requested is not None and (not isinstance(requested, dict)
                                   or set(requested) != {"source_commit", "source_hash"}):
@@ -399,9 +400,6 @@ def source_identity(requested=None, *, root=ROOT, generated_lock=False):
                 raise ValueError(f"source input missing from transfer inventory: {min(missing)}")
         else:
             commit = requested["source_commit"]
-            if generated_lock:
-                # Only after a worker build that started without a root lockfile.
-                names.discard("Cargo.lock")
     except subprocess.SubprocessError as exc:
         raise ValueError(f"source_identity_unavailable: {exc}") from exc
     if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit) or not names:

@@ -124,11 +124,11 @@ def aggregate(rows: list[dict[str, Any]]) -> str:
     return "pass"
 
 
-def source_identity(*, generated_lock=False) -> dict[str, str]:
+def source_identity() -> dict[str, str]:
     requested = json.loads(os.environ["WS8_REQUESTED_SOURCE"]) if MODE == "--worker" else None
     if MODE == "--worker" and not isinstance(requested, dict):
         raise ValueError("invalid requested source identity")
-    return ws8_build.source_identity(requested, generated_lock=generated_lock)
+    return ws8_build.source_identity(requested)
 
 
 def inspect_artifact(path: pathlib.Path, arch: str) -> dict[str, Any]:
@@ -349,7 +349,6 @@ def build_standalone(arch) -> dict[str, Any]:
     available = ws8_build.worker_available_kib()
     if not ws8_build.worker_capacity_ok(base, available):
         return {"status": "blocked", "reason": "worker_capacity_changed", "available_kib": available}
-    generated_lock = not (ROOT / "Cargo.lock").exists()
     target = pathlib.Path(tempfile.mkdtemp(prefix=f"ws8-{arch}-", dir=base))
     env = {"CARGO_TARGET_DIR": str(target)}
     library_command, loader_command = ws8_build.LIBRARY_COMMAND, ws8_build.LOADER_COMMAND
@@ -387,7 +386,7 @@ def build_standalone(arch) -> dict[str, Any]:
     loader_build = run_cmd(loader_command, timeout=1800, env=env)
     if loader_build["exit_code"] != 0 or loader_build.get("timed_out"):
         return {"status": "blocked", "reason": "loader_build_did_not_succeed", "execution": loader_build}
-    if source_identity(generated_lock=generated_lock) != identity:
+    if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
     # RCH retrieves the result directory, not the worker's Cargo target tree.
     release = OUT_DIR / "release"
