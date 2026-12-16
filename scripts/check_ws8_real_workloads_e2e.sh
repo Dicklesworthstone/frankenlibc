@@ -645,22 +645,10 @@ int main(int argc, char **argv) {
     cli_reference = run_cmd(["cc", "-O2", str(cli_c), "-o", str(cli_glibc)])
     if cli_reference["exit_code"] != 0:
         raise ValueError(f"failed to build CLI reference: {cli_reference['stderr']}")
-    cli_build = run_cmd(
-        [
-            "python3",
-            str(ROOT / "scripts/link_standalone.py"),
-            "--interpreter",
-            str(inst_ld),
-            "--libc",
-            str(inst_libc),
-            "-o",
-            str(cli_standalone),
-            "--",
-            str(cli_c),
-            "-O2",
-        ]
-    )
-    if cli_build["exit_code"] != 0 or not valid_probe_elf(cli_standalone, "x86_64", inst_ld):
+    cli_build = run_cmd([*installed_link, "-o", str(cli_standalone), "--", str(cli_c), "-O2"],
+                        env=clean_env({"CC": "cc"}))
+    if cli_build["exit_code"] != 0 or not valid_probe_elf(
+            cli_standalone, "x86_64", inst_ld, dependencies=("libc.so.6",)):
         raise ValueError(f"failed to link or verify standalone CLI PIE: {cli_build['stderr']}")
 
     # Warmup + median of 3 runs for stable same-invocation ratio
@@ -1029,13 +1017,12 @@ int main(int argc, char **argv) {
     for command in (
         ["gcc", "-O2", "-fPIE", "-fno-builtin", "-c", str(quad_src), "-o", str(quad_obj)],
         ["gcc", str(quad_obj), "-lm", "-lgcc_s", "-o", str(quad_host)],
-        ["python3", str(ROOT / "scripts/link_standalone.py"), "--interpreter", str(inst_ld),
-         "--libc", str(inst_libc), "-o", str(quad_pie), "--", str(quad_obj)],
+        [*installed_link, "-o", str(quad_pie), "--", str(quad_obj)],
     ):
-        compiled = run_cmd(command, timeout=120)
+        compiled = run_cmd(command, env=clean_env({"CC": "gcc"}), timeout=120)
         if compiled["exit_code"] != 0:
             raise ValueError(f"binary128 compilation or link failed: {compiled['stderr']}")
-    if not valid_probe_elf(quad_pie, "x86_64", inst_ld):
+    if not valid_probe_elf(quad_pie, "x86_64", inst_ld, dependencies=("libc.so.6",)):
         raise ValueError("binary128 probe has incorrect ELF providers")
     required = {"__log_finite@GLIBC_2.15", "__pow_finite@GLIBC_2.15", "__sqrtf128_finite@GLIBC_2.26"}
     required.update(f"__{op}tf2@GCC_{version}" for op in ("lt", "gt", "ne") for version in ("3.0", "4.3.0"))
