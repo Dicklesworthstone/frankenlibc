@@ -74,7 +74,7 @@ LOG_PATH = pathlib.Path(sys.argv[5]).resolve()
 MODE = sys.argv[6]
 BUILD = MODE in ("--build", "--build-aarch64")
 
-trace_id = f"ws8-e2e-{int(time.time() * 1000)}"
+trace_id = secrets.token_hex(16) if BUILD else f"ws8-e2e-{int(time.time() * 1000)}"
 log_entries: list[dict[str, Any]] = []
 
 def emit_log(event: str, scenario_id: str, status: str, details: dict[str, Any]) -> None:
@@ -343,6 +343,9 @@ def compile_provider_probe(artifact, loader, probe, arch):
 def build_standalone(arch) -> dict[str, Any]:
     if arch not in ("x86_64", "aarch64"):
         return {"status": "blocked", "reason": "unsupported_build_architecture"}
+    worker_trace = sys.argv[9]
+    if not re.fullmatch(r"[a-f0-9]{32}", worker_trace):
+        return {"status": "blocked", "reason": "invalid_build_trace"}
     # Never issue a receipt for a cached output of some previous job. Use the
     # same freestanding std/panic configuration as the standalone artifact gate.
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
@@ -356,27 +359,23 @@ def build_standalone(arch) -> dict[str, Any]:
         library_command, loader_command = ws8_build.ARM_LIBRARY_COMMAND, ws8_build.ARM_LOADER_COMMAND
         env.update(CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc", AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar")
         target = target / ws8_build.ARM_TARGET
-    build = run_cmd(library_command, timeout=1800,
-                    env={**env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort"})
-    # This fresh worker process has run only the library build. On Linux
-    # ru_maxrss is the largest child RSS, not an aggregate over Cargo jobs.
-    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # Scope the wrapper to the library. It rechecks worker capacity after
+    # dependencies finish, immediately before running the ABI compiler.
+    build = run_cmd(library_command, timeout=1800, env={
+        **env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort",
+        "RUSTC_WRAPPER": str(ROOT / ws8_build.RUSTC_WRAPPER), "FLC_RELEASE_TRACE": worker_trace,
+    })
+    cargo_peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     compiled = target / "release/libfrankenlibc_abi.so"
-    success = build["exit_code"] == 0 and not build.get("timed_out") and compiled.is_file()
     metrics = {
-        "event": "library_build", "trace_id": sys.argv[9], "worker_id": sys.argv[8],
+        "event": "library_build", "trace_id": worker_trace, "worker_id": sys.argv[8],
         "bead_id": "bd-reality-202609-lx578q.88", **identity, "profile": "release",
         "target": f"{arch}-unknown-linux-gnu", "features": FEATURES, "target_dir": env["CARGO_TARGET_DIR"],
-        "peak_rss_kib": peak, "wall_ms": round(build["elapsed_seconds"] * 1000),
-        "artifact_sha256": digest(compiled) if success else None, "exit_code": build["exit_code"],
-        "artifact_bytes": compiled.stat().st_size if success else None,
-        "status": "built" if success else "failed",
+        **ws8_build.standalone_build_metrics(build, compiled, worker_trace, cargo_peak),
     }
-    if success and not ws8_build.release_measurement_ok(peak, metrics["wall_ms"]):
-        metrics.update(status="blocked", reason="invalid_or_over_budget_release_measurement")
     with (OUT_DIR / "library_build.jsonl").open("x") as stream:
         stream.write(json.dumps(metrics, sort_keys=True) + "\n")
-    if not success:
+    if metrics["status"] == "failed":
         return {"status": "blocked", "reason": "standalone_build_did_not_succeed", "execution": build}
     if metrics["status"] != "built":
         return metrics
@@ -406,7 +405,8 @@ def build_standalone(arch) -> dict[str, Any]:
         return audit
     receipt = dict(identity, artifact_sha256=library_sha, architecture=arch, features=FEATURES,
                    trace_id=metrics["trace_id"], worker_id=metrics["worker_id"],
-                   peak_rss_kib=peak, wall_ms=metrics["wall_ms"], artifact_bytes=metrics["artifact_bytes"],
+                   **{key: metrics[key] for key in ws8_build.STANDALONE_MEASUREMENTS},
+                   artifact_bytes=metrics["artifact_bytes"],
                    profile="release", command=build["command"], exit_code=build["exit_code"],
                    ld_so_sha256=digest(loader), loader_command=loader_build["command"],
                    loader_exit_code=loader_build["exit_code"],

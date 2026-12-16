@@ -2,19 +2,23 @@
 
 import ctypes
 import hashlib
+import io
 import json
 import os
 import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from ws8_build import (
     ARM_LIBRARY_COMMAND,
     ARM_LOADER_COMMAND,
+    COMPILER_DRIVER,
     FEATURES,
     INTERPOSE_LIB,
     LIBRARY_COMMAND,
@@ -26,20 +30,22 @@ from ws8_build import (
     build_interpose,
     build_outputs,
     check_build_outputs,
+    compiler_measurements,
     corpus_summary,
     dependency_issues,
     digest,
     evaluate_probe,
     installed_pair,
     interpose_args,
-    interpose_measurements,
     mapping_issues,
     median_sample,
     receive_build,
     release_measurement_ok,
     release_workers,
+    run_abi_compiler,
     select_release_worker,
     source_identity,
+    standalone_build_metrics,
     valid_probe_elf,
     verify_interpose_output,
     verify_pair,
@@ -125,12 +131,13 @@ class MeasuredInterpose(unittest.TestCase):
     def setUp(self):
         self.row = dict(status="pass", trace_id="a" * 32, worker_id="builder", source_commit="b" * 40,
                         target="x86_64-unknown-linux-gnu", git_tree_sha="c" * 40, cargo_lock_sha256="d" * 64,
-                        wrapper_sha256="e" * 64, compiler_exit_code=0, exit_code=0)
+                        wrapper_sha256="e" * 64, compiler_driver_sha256="1" * 64, compiler_exit_code=0, exit_code=0)
         self.overlay = dict(base_commit=self.row["source_commit"], tree_object=self.row["git_tree_sha"],
                             overlay_paths=[])
         self.root = dict(is_primary=True, content_root="f" * 64, filter_policy=dict(clean_overlay=self.overlay),
                          files=[dict(path="Cargo.lock", sha256=self.row["cargo_lock_sha256"]),
-                                dict(path=RUSTC_WRAPPER, sha256=self.row["wrapper_sha256"])])
+                                dict(path=RUSTC_WRAPPER, sha256=self.row["wrapper_sha256"]),
+                                dict(path=COMPILER_DRIVER, sha256=self.row["compiler_driver_sha256"])])
         self.proof = dict(schema="rch.source_content_receipt.v1", worker_id="builder", build_id=123,
                           command_exit_code=0, root_count=1, roots=[self.root])
         self.output = dict(reason="compiler-artifact", target=dict(name="frankenlibc_abi", crate_types=["cdylib"]),
@@ -166,6 +173,7 @@ class MeasuredInterpose(unittest.TestCase):
                 interpose_args(self.row, units)
         for cmd in (LIBRARY_COMMAND, ARM_LIBRARY_COMMAND):
             self.assertIn("--locked", cmd)
+            self.assertEqual(cmd[cmd.index("-j") + 1], "1")
         for change in (dict(status="blocked"), dict(target="aarch64-unknown-linux-gnu"),
                        dict(worker_id="--local"), dict(trace_id="invalid"), dict(source_commit="main")):
             with self.assertRaises(ValueError):
@@ -174,14 +182,33 @@ class MeasuredInterpose(unittest.TestCase):
     def test_worker_time_is_per_run_and_counts_hundredths(self):
         trace = self.row["trace_id"]
         sample = f"FLC_RELEASE:{trace}:123456:7.03:0\n"
-        self.assertEqual(interpose_measurements("other output\n" + sample, trace),
+        self.assertEqual(compiler_measurements("other output\n" + sample, trace),
                          dict(peak_rss_kib=123456, wall_ms=7030, compiler_exit_code=0))
-        for invalid in ("", sample + sample, sample.replace(trace, "other"), sample.replace("7.03", "nan")):
+        for invalid in ("", sample + sample, sample.replace(trace, "other"), sample.replace("7.03", "nan"),
+                        sample + sample.replace(trace, "other"), sample + "FLC_RELEASE:truncated"):
             with self.assertRaisesRegex(ValueError, "worker_measurement"):
-                interpose_measurements(invalid, trace)
+                compiler_measurements(invalid, trace)
         self.assertTrue(release_measurement_ok(MAX_RELEASE_RSS_KIB, 1))
         for rss, wall in ((MAX_RELEASE_RSS_KIB + 1, 1), (0, 1), (True, 1), (1, False), (1, 0), (1, None)):
             self.assertFalse(release_measurement_ok(rss, wall))
+
+    def test_worker_records_actual_child_exit_and_only_hashes_on_success(self):
+        trace = self.row["trace_id"]
+        for action, expected in (("pass", 0), ("raise SystemExit(17)", 17),
+                                 ("import signal; signal.raise_signal(signal.SIGTERM)", 143)):
+            with self.subTest(expected=expected):
+                command = [sys.executable, "-B", "-c", f"import time; time.sleep(0.02); {action}"]
+                with redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(run_abi_compiler(command, trace, self.library), expected)
+                log = output.getvalue()
+                sample = compiler_measurements(log, trace)
+                self.assertEqual(sample["compiler_exit_code"], expected)
+                self.assertGreater(sample["peak_rss_kib"], 0)
+                self.assertGreaterEqual(sample["wall_ms"], 20)
+                if expected == 0:
+                    self.assertIn(f"FLC_ELF:{trace}:{digest(self.library)}\n", log)
+                else:
+                    self.assertNotIn("FLC_ELF:", log)
 
     def test_measured_elf_requires_matching_worker_and_inputs(self):
         log = self.log()
@@ -189,14 +216,20 @@ class MeasuredInterpose(unittest.TestCase):
         self.assertEqual(result["artifact_sha256"], digest(self.library))
         self.assertEqual(result["artifact_bytes"], 64)
         for field in ("worker_id", "source_commit", "git_tree_sha", "cargo_lock_sha256", "wrapper_sha256",
-                      "exit_code", "compiler_exit_code"):
+                      "compiler_driver_sha256", "exit_code", "compiler_exit_code"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 verify_interpose_output(log, {**self.row, field: "different"}, self.library)
         for invalid in ("", log + log, "[RCH] local\n" + log, json.dumps(self.output)):
             with self.assertRaises(ValueError):
                 verify_interpose_output(invalid, self.row, self.library)
+        for line, kind in (("[RCH] source content receipt: []", "source_receipt"),
+                           ('{"reason":"a","reason":"b"}', "cargo_event")):
+            with self.assertRaisesRegex(ValueError, "invalid_" + kind):
+                verify_interpose_output(log + line, self.row, self.library)
         with self.assertRaisesRegex(ValueError, "worker_elf_mismatch"):
             verify_interpose_output(log.replace(digest(self.library), "a" * 64), self.row, self.library)
+        with self.assertRaisesRegex(ValueError, "worker_elf_mismatch"):
+            verify_interpose_output(log + f"FLC_ELF:other:{digest(self.library)}\n", self.row, self.library)
         self.overlay["overlay_paths"].append("Cargo.toml")
         with self.assertRaisesRegex(ValueError, "wrong_build_inputs"):
             verify_interpose_output(self.log(), self.row, self.library)
@@ -227,7 +260,8 @@ class StandalonePair(unittest.TestCase):
             **self.identity, "architecture": "x86_64", "features": FEATURES, "profile": "release",
             "exit_code": 0, "loader_exit_code": 0, "artifact_sha256": digest(self.library),
             "worker_id": "builder", "trace_id": "run", "peak_rss_kib": MAX_RELEASE_RSS_KIB,
-            "wall_ms": 1234, "artifact_bytes": self.library.stat().st_size,
+            "wall_ms": 1234, "compiler_exit_code": 0, "cargo_peak_rss_kib": MAX_RELEASE_RSS_KIB,
+            "cargo_wall_ms": 4567, "artifact_bytes": self.library.stat().st_size,
             "ld_so_sha256": digest(self.loader), "command": LIBRARY_COMMAND, "loader_command": LOADER_COMMAND,
             "artifact_state": {"path": str(self.library), "status": "current", "sha256": digest(self.library)},
             "build_provenance": {"cargo_profile": "release", "build_command": LIBRARY_COMMAND,
@@ -238,8 +272,46 @@ class StandalonePair(unittest.TestCase):
     def verify(self, path):
         return verify_pair(self.library, self.loader, path, self.identity)
 
+    def test_standalone_separates_abi_compiler_from_cargo_and_checks_both(self):
+        trace = "f" * 32
+        timing = f"FLC_RELEASE:{trace}:123456:7.03:0\n"
+        hashed = f"FLC_ELF:{trace}:{digest(self.library)}\n"
+        build = dict(stderr=timing + hashed, elapsed_seconds=25.65, exit_code=0)
+        metrics = standalone_build_metrics(build, self.library, trace, MAX_RELEASE_RSS_KIB)
+        self.assertEqual(metrics, dict(status="built", exit_code=0, compiler_exit_code=0,
+                                       peak_rss_kib=123456, wall_ms=7030, cargo_wall_ms=25650,
+                                       cargo_peak_rss_kib=MAX_RELEASE_RSS_KIB,
+                                       artifact_sha256=digest(self.library), artifact_bytes=self.library.stat().st_size))
+        for log, peak, error in (
+            (hashed, 234567, "missing_or_ambiguous_worker_measurement"),
+            (timing, 234567, "worker_elf_mismatch"),
+            (timing + hashed.replace(trace, "a" * 32), 234567, "worker_elf_mismatch"),
+            (timing + hashed.replace(digest(self.library), digest(self.loader)), 234567, "worker_elf_mismatch"),
+            (timing.replace(":0\n", ":1\n") + hashed, 234567, "invalid_or_over_budget_release_measurement"),
+            (timing + hashed, 123455, "invalid_or_over_budget_release_measurement"),
+            (timing + hashed, MAX_RELEASE_RSS_KIB + 1, "invalid_or_over_budget_release_measurement"),
+        ):
+            with self.subTest(log=log, peak=peak):
+                result = standalone_build_metrics(dict(build, stderr=log), self.library, trace, peak)
+                self.assertEqual((result["status"], result["reason"]), ("blocked", error))
+
+    def test_failed_build_retains_compiler_sample_without_promoting_leftover_elf(self):
+        trace = "d" * 32
+        log = f"FLC_RELEASE:{trace}:{MAX_RELEASE_RSS_KIB + 1}:9.02:137\n"
+        for failure in (dict(exit_code=101), dict(exit_code=0, timed_out=True)):
+            build = dict(stderr=log, elapsed_seconds=15, **failure)
+            result = standalone_build_metrics(build, self.library, trace, MAX_RELEASE_RSS_KIB + 1)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["compiler_exit_code"], 137)
+            self.assertEqual(result["peak_rss_kib"], MAX_RELEASE_RSS_KIB + 1)
+            self.assertIsNone(result["artifact_sha256"])
+            self.assertIsNone(result["artifact_bytes"])
+
     def test_pair_requires_release_budget_and_observed_size(self):
         for field, value in (("trace_id", ""), ("worker_id", None), ("wall_ms", 0), ("artifact_bytes", 10),
+                             ("compiler_exit_code", 1), ("compiler_exit_code", False), ("cargo_wall_ms", 0),
+                             ("cargo_wall_ms", 1233), ("wall_ms", 4568),
+                             ("cargo_peak_rss_kib", MAX_RELEASE_RSS_KIB + 1), ("cargo_peak_rss_kib", None),
                              ("peak_rss_kib", MAX_RELEASE_RSS_KIB + 1), ("peak_rss_kib", True)):
             with self.subTest(field=field):
                 path = self.root / f"{field}-{value}.json"
@@ -331,7 +403,7 @@ class StandalonePair(unittest.TestCase):
         for error in ("stale_source_commit", "source_hash_mismatch", "artifact_sha256_mismatch",
                       "ld_so_sha256_mismatch", "artifact_state_mismatch", "loader_command_mismatch",
                       "missing or indirect worker output", "wrong_worker_or_trace",
-                      "missing_worker_measurement", "worker_measurement_mismatch"):
+                      "missing_worker_measurement", "invalid_worker_measurement", "worker_measurement_mismatch"):
             with self.subTest(error=error):
                 transfer = self.root / error
                 library, loader, receipt, *_ = build_outputs(transfer)
@@ -356,15 +428,23 @@ class StandalonePair(unittest.TestCase):
                     data["loader_command"] = ARM_LOADER_COMMAND
                 elif error == "wrong_worker_or_trace":
                     data["trace_id"] = "previous-run"
-                elif error == "worker_measurement_mismatch":
-                    metrics = dict(data, status="built", event="library_build", target="x86_64-unknown-linux-gnu",
-                                   peak_rss_kib=MAX_RELEASE_RSS_KIB + 1)
-                    (transfer / "library_build.jsonl").write_text(json.dumps(metrics) + "\n")
+                elif error == "invalid_worker_measurement":
+                    (transfer / "library_build.jsonl").write_text('{"wall_ms":1,"wall_ms":2}\n')
                 receipt.write_text(json.dumps(data))
-                with self.assertRaisesRegex(ValueError, error):
-                    receive_build(destination, transfer, self.identity, "x86_64", None,
-                                  worker_id="builder", trace_id="run")
-                self.assertEqual(before, [(digest(p), p.stat().st_mtime_ns) for p in outputs])
+                changes = [None]
+                if error == "worker_measurement_mismatch":
+                    changes = [dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1), dict(wall_ms=1235),
+                               dict(compiler_exit_code=False), dict(cargo_peak_rss_kib=None), dict(cargo_wall_ms=4568)]
+                for change in changes:
+                    with self.subTest(change=change):
+                        if change:
+                            metrics = dict(data, status="built", event="library_build",
+                                           target="x86_64-unknown-linux-gnu", **change)
+                            (transfer / "library_build.jsonl").write_text(json.dumps(metrics) + "\n")
+                        with self.assertRaisesRegex(ValueError, error):
+                            receive_build(destination, transfer, self.identity, "x86_64", None,
+                                          worker_id="builder", trace_id="run")
+                        self.assertEqual(before, [(digest(p), p.stat().st_mtime_ns) for p in outputs])
 
     def test_build_rejects_indirect_output_files_and_directories(self):
         (self.root / "release").symlink_to(self.root, target_is_directory=True)
