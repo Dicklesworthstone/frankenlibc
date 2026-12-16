@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 
 from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
@@ -32,6 +32,7 @@ from ws8_build import (
     build_outputs,
     check_build_outputs,
     check_compiler_codegen,
+    cli_pipeline_workload,
     compiler_measurements,
     corpus_summary,
     dependency_issues,
@@ -44,6 +45,7 @@ from ws8_build import (
     measure_standalone,
     median_sample,
     package_inputs,
+    pipeline_programs,
     receive_build,
     release_measurement_ok,
     release_workers,
@@ -52,12 +54,17 @@ from ws8_build import (
     run_program,
     select_release_worker,
     source_identity,
+    sqlite_step,
+    sqlite_wal_workload,
+    stage_app_libraries,
     stage_runtime,
     standalone_build_metrics,
     standalone_commands,
     valid_probe_elf,
     verify_interpose_output,
     verify_pair,
+    workload_maps,
+    workload_process,
     wrong_libm_rejected,
 )
 
@@ -933,6 +940,86 @@ class StandalonePair(unittest.TestCase):
         self.assertFalse(accepted(bad=dict(failure, exit_code=0)))
         self.assertFalse(accepted(good=dict(recovery, stdout="")))
         self.assertFalse(accepted(good=dict(recovery, exit_code=127)))
+
+    @unittest.skipUnless(Path("/usr/bin/sqlite3").is_file(), "requires the SQLite CLI")
+    def test_live_sqlite_wal_snapshot_rollback_and_reopen(self):
+        work = self.root / "host database"
+        result = sqlite_wal_workload(work, "host")
+        self.assertGreater(result["wal_bytes"], 32)
+        self.assertGreater(result["shm_bytes"], 0)
+        self.assertEqual(result["observations"]["refresh"].splitlines(), ["1,2,3", "1,2,3,4"])
+        self.assertEqual(result["observations"]["reopened"].splitlines(), ["wal", "1,2,3,4", "ok"])
+        self.assertEqual(set(result["maps"]), {"reader", "writer", "reopened"})
+        for path in result["maps"].values():
+            snapshot = Path(path).read_text()
+            self.assertIn(str(Path("/usr/bin/sqlite3").resolve()), snapshot)
+            self.assertIn("missing_mapping:libfrankenlibc_replace.so", mapping_issues(snapshot, self.root))
+        # Independently inspect the committed bytes and reject reuse of the previous run.
+        with closing(sqlite3.connect((work / "items.db").as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT x FROM items ORDER BY x").fetchall(), [(1,), (2,), (3,), (4,)])
+        with self.assertRaises(FileExistsError):
+            sqlite_wal_workload(work, "host")
+
+    @unittest.skipUnless(Path("/usr/bin/sqlite3").is_file(), "requires the SQLite CLI")
+    def test_sqlite_rejects_memory_journal_wrong_rows_and_silent_queries(self):
+        with subprocess.Popen(["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null", ":memory:"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            with self.assertRaisesRegex(ValueError, "memory"):
+                sqlite_step(process, "journal", "PRAGMA journal_mode=WAL;", "wal\n")
+            with self.assertRaisesRegex(ValueError, "snapshot"):
+                sqlite_step(process, "snapshot", "SELECT 99;", "3\n")
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                sqlite_step(process, "missing", "BEGIN;", "ok\n", timeout=0.1)
+            self.assertEqual(process.communicate(timeout=5), (b"", b""))
+            self.assertEqual(process.returncode, 0)
+
+    def test_sqlite_wal_requires_separate_providers_and_fresh_app_directory(self):
+        for mode, directory, app in (("strict", None, None), ("hardened", self.root, None),
+                                     ("host", self.root, self.root), ("unknown", None, None)):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                sqlite_wal_workload(self.root / mode, mode, directory=directory, app_lib=app)
+            self.assertFalse((self.root / mode).exists())
+        with self.assertRaises(FileExistsError):
+            stage_app_libraries(self.root, ("/usr/bin/sqlite3",))
+        with self.assertRaisesRegex(ValueError, "cannot resolve"):
+            stage_app_libraries(self.root / "app", (self.root / "missing-program",))
+
+    @unittest.skipUnless(all(p.is_file() for p in pipeline_programs()), "requires grep, sort and wc")
+    def test_real_cli_pipeline_and_isolated_application_libraries(self):
+        programs = pipeline_programs()
+        apps = self.root / "applications"
+        stage_app_libraries(apps, programs)
+        self.assertFalse(any((apps / name).exists() for name in PACKAGED_SONAMES))
+        work = self.root / "pipeline"
+        result = cli_pipeline_workload(work, "host")
+        self.assertEqual(result["input_bytes"], 232000)
+        self.assertEqual(result["exit_codes"], [0, 0, 0])
+        self.assertEqual(result["observations"]["wc"].split(), ["2000", "4000", "36000"])
+        for program in programs:
+            snapshot = Path(result["maps"][program.name]).read_text()
+            self.assertIn(str(program.resolve()), snapshot)
+        with self.assertRaises(FileExistsError):
+            cli_pipeline_workload(work, "host")
+
+    def test_live_maps_reject_early_exit_and_host_provider(self):
+        path = self.root / "child.maps"
+        with workload_process(["/bin/dash", "-c", "exit 17"], self.root, {}) as child:
+            self.assertEqual(child.wait(timeout=5), 17)
+            with self.assertRaisesRegex(ValueError, "exited before mapping inspection: 17"):
+                workload_maps(child, path, self.root, ())
+        with self.assertRaisesRegex(ValueError, "child mappings"):
+            with workload_process(["/bin/dash", "-c", "read line"], self.root, {}) as child:
+                workload_maps(child, path, self.root, (Path("/bin/dash"),))
+        self.assertIsNotNone(child.poll())
+        self.assertFalse(path.exists())
+
+    def test_live_maps_require_a_reader_before_capturing_the_process(self):
+        path = self.root / "not-ready.maps"
+        with workload_process([sys.executable, "-B", "-c", "import time; time.sleep(10)"], self.root, {}) as child:
+            with self.assertRaisesRegex(ValueError, "did not reach a read on stdin"):
+                workload_maps(child, path, None, (), timeout=0.1)
+        self.assertIsNotNone(child.poll())
+        self.assertFalse(path.exists())
 
     def test_corpus_summary_sorts_across_repetitions_and_hashes_newlines(self):
         chunk = "z MATCH_TARGET\nnoise\na MATCH_TARGET\n"

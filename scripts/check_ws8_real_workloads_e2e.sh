@@ -9,9 +9,9 @@
 # libgcc_s.so.1, or ld-linux mappings in /proc/self/maps:
 #   1. fixture_malloc --ws8-case (4 cases in both modes, error handling in hardened)
 #   2. Real SQLite3 (libsqlite3.so.0 -nostdlib -pie + unmodified /usr/bin/sqlite3,
-#      byte-exact parity vs host /usr/bin/sqlite3)
-#   3. Real POSIX CLI pipeline (unmodified /usr/bin/grep + -nostdlib -pie sort/wc
-#      corpus, same-invocation incumbent timing, hardened ratio <= 2.5x)
+#      byte-exact parity vs host /usr/bin/sqlite3 and live WAL snapshot isolation)
+#   3. Real grep | sort -u | wc processes and a -nostdlib -pie streaming CLI
+#      corpus with same-invocation incumbent timing and hardened ratio <= 2.5x
 #   4. Real C++20/dlopen runtime stress (unmodified libstdc++.so.6 fixture_cxx_runtime
 #      + -nostdlib -pie DF_STATIC_TLS dlopen, dlmopen(LM_ID_NEWLM), AVX2 libmvec,
 #      yescrypt, rseq sched_getcpu, pthread_cancel, fork()/waitpid(), 10k RSS bound)
@@ -49,8 +49,9 @@ from typing import Any
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
 from ws8_build import (
-    PACKAGED_SONAMES, corpus_summary, dependency_issues, evaluate_probe, installed_pair, mapping_issues, median_sample,
-    probe_command, runtime_mappings, source_identity, valid_probe_elf, validate_outputs, verify_pair, wrong_libm_rejected,
+    compare_installed_workload, corpus_summary, dependency_issues, evaluate_probe, installed_pair, mapping_issues,
+    median_sample, pipeline_programs, probe_command, runtime_mappings, source_identity, stage_app_libraries,
+    valid_probe_elf, validate_outputs, verify_pair, wrong_libm_rejected,
 )
 REPLACE_SO = pathlib.Path(sys.argv[2]).resolve()
 LD_SO = pathlib.Path(sys.argv[3]).resolve()
@@ -212,16 +213,7 @@ def main() -> int:
 
     # Third-party non-libc app libraries (libsqlite3, libpcre2, libstdc++, libz, libreadline, libtinfo)
     app_lib = run_dir / "app_lib"
-    app_lib.mkdir(parents=True, exist_ok=True)
-    skip_libc = set(PACKAGED_SONAMES)
-    for probe_bin in ("/usr/bin/sqlite3", "/usr/bin/grep"):
-        if os.path.exists(probe_bin):
-            ldd_out = run_cmd(["ldd", probe_bin])["stdout"]
-            for line in ldd_out.splitlines():
-                if "=> /" in line:
-                    p = pathlib.Path(line.split("=>", 1)[1].strip().split()[0])
-                    if p.name not in skip_libc and not p.name.startswith("ld-linux"):
-                        shutil.copy2(p, app_lib / p.name)
+    stage_app_libraries(app_lib, ("/usr/bin/sqlite3", *pipeline_programs()))
     for extra_lib in (
         "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
         "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
@@ -374,9 +366,19 @@ def main() -> int:
                 detail={"parity": st_u["stdout"] == want, "host_hits": u_host_hits},
             )
 
+    # Observe the stock programs while they are communicating. The existing
+    # timed corpus runs below exclude process inspection and synchronization.
+    for name, workload in (("wal", "sqlite3_wal_snapshot_isolation"), ("pipeline", "posix_cli_kernel_pipes")):
+        for mode, elapsed, detail in compare_installed_workload(run_dir, inst_dir, app_lib, name):
+            # Recheck the retained maps against the installation after all three processes exit.
+            paths = detail["installed"]["maps"]
+            hits = [issue for path in paths.values()
+                    for issue in mapping_issues(pathlib.Path(path).read_text(), inst_dir)]
+            record(workload, mode, host_mappings_count=len(hits), glibc_ms=None, standalone_ms=elapsed,
+                   status="pass" if len(paths) == 3 and not hits else "fail", detail={**detail, "host_hits": hits})
+
     # =========================================================================
     # Workload 2: Real SQLite3 (-nostdlib -pie libsqlite3.so.0 + /usr/bin/sqlite3)
-    # Includes: t(x) 3,2,1 + sqrt(16) + integrity_check, 500-row GROUP BY, AND persisted DB reload!
     # =========================================================================
     sql_math_script = (
         "CREATE TABLE t(x INTEGER);"

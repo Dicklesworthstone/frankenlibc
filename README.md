@@ -3366,6 +3366,17 @@ packaging/test-deb-install.sh --from-build target/conformance/ws8_e2e target/sta
 
 The installation test extracts the package into a private directory under `target/` and runs `/bin/dash` with the extracted loader in strict and hardened modes. It checks which files the shell actually mapped. Only run it on a trusted package. Omitting `--from-build` from the installation test checks runtime behavior without asserting that the package matches the current source.
 
+For a deeper installation test using distribution binaries, run
+
+```sh
+packaging/test-deb-install.sh --sqlite --pipeline target/standalone.deb
+```
+
+- `--sqlite` runs `/usr/bin/sqlite3` with write-ahead logging. A reader keeps its snapshot while a writer rolls back one change and commits another. The reader then starts a new transaction and checks the updated rows. After a truncating checkpoint, a third process reopens the database and runs an integrity check.
+- `--pipeline` connects `grep | sort -u | wc` with kernel pipes. It checks all three exit codes and verifies the line, word and byte counts after filtering and deduplication.
+
+Each option compares both runtime modes with the host programs and retains process maps under the extraction directory. The test needs permission to read its own children’s `/proc/<pid>/syscall` and `/proc/<pid>/maps` on Linux. The full WS8 workload suite runs both checks automatically.
+
 To link a program against an extracted standalone Debian package, point `--runtime-dir` at its installed loader and library directory. For example, with the package extracted under `/opt/fl`, a SQLite application can link through the project CRT using
 
 ```sh

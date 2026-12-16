@@ -19,6 +19,8 @@ from link_standalone import installed_runtime, link_providers
 parser = argparse.ArgumentParser(prog="test-deb-install.sh", description="Extract and run a trusted FrankenLibC package.")
 parser.add_argument("package", nargs="?", type=Path, default=root / "target/libfrankenlibc_0.1.0-1_amd64.deb")
 parser.add_argument("--from-build", type=Path, help="Require a byte match with a current WS8 build")
+parser.add_argument("--sqlite", action="store_true", help="Test live WAL transactions with /usr/bin/sqlite3")
+parser.add_argument("--pipeline", action="store_true", help="Run grep, sort -u and wc over kernel pipes")
 args = parser.parse_args()
 
 
@@ -78,6 +80,20 @@ while IFS= read -r line; do printf '%s\n' "$line" || exit 2; done </proc/self/ma
         if issues:
             raise ValueError(f"{mode} runtime mappings: {issues}")
         print(f"{mode} dash passed with the installed interpreter and library")
+    if args.sqlite or args.pipeline:
+        app_lib = prefix / "app_lib"
+        workloads = {}
+        if args.sqlite:
+            workloads["wal"] = ("/usr/bin/sqlite3",)
+        if args.pipeline:
+            workloads["pipeline"] = ws8.pipeline_programs()
+        ws8.stage_app_libraries(app_lib, [p for group in workloads.values() for p in group])
+        for name in workloads:
+            for mode, _, detail in ws8.compare_installed_workload(prefix, directory, app_lib, name):
+                result = detail["installed"]
+                label = (f"SQLite WAL ({result['wal_bytes']} bytes before checkpoint)" if name == "wal"
+                         else f"grep | sort -u | wc ({result['observations']['wc'].strip()})")
+                print(f"{mode} {label} passed, maps in {prefix / (name + '-' + mode)}")
     if ws8.digest(package) != sha or ws8.installed_pair(prefix, *hashes) != (library, loader):
         raise ValueError("package or installed runtime changed during execution")
     if args.from_build and (ws8.source_identity() != identity or ws8.package_inputs(build, identity)[2] != receipt):

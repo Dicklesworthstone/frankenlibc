@@ -8,13 +8,14 @@ import os
 import pathlib
 import re
 import secrets
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf
@@ -1099,6 +1100,213 @@ def mapping_issues(maps, directory, *, additional=()):
         return ["malformed_maps"]
     paths = {path for _, _, path in executable}
     return host + [f"missing_mapping:{p.name}" for p in (library, loader, *required) if p not in paths]
+
+
+def stage_app_libraries(directory, programs):
+    """Copy application dependencies of trusted distro binaries, keeping libc in the package."""
+    directory.mkdir()
+    providers = {}
+    for program in programs:
+        result = run_cmd(["ldd", str(program)])
+        if result["exit_code"] != 0 or result.get("timed_out") or "=> not found" in result["stdout"]:
+            raise ValueError(f"cannot resolve application dependencies for {program}")
+        for line in result["stdout"].splitlines():
+            name, sep, location = line.strip().partition(" => /")
+            if not sep or name in PACKAGED_SONAMES or name.startswith("ld-linux"):
+                continue
+            source = pathlib.Path("/" + location.rsplit(" (", 1)[0])
+            if name != source.name or HOST_LIBRARY.match(name):
+                raise ValueError(f"unexpected application dependency: {line}")
+            if name in providers:
+                if not source.samefile(providers[name]):
+                    raise ValueError(f"conflicting providers for {name}")
+                continue
+            providers[name] = source
+            shutil.copy2(source, directory / name)
+
+
+def workload_command(program, work, mode, directory, app_lib):
+    """Keep the live host command independent of the installed loader and runtime."""
+    env = {"LC_ALL": "C", "HOME": str(work), "TMPDIR": str(work)}
+    if mode == "host" and directory is None and app_lib is None:
+        return [program], env
+    if mode not in ("strict", "hardened") or directory is None or app_lib is None:
+        raise ValueError("invalid workload mode or providers")
+    directory, app_lib = directory.resolve(strict=True), app_lib.resolve(strict=True)
+    _, loader = installed_runtime(directory)
+    env["FRANKENLIBC_MODE"] = mode
+    command = [loader, "--library-path", f"{directory}:{app_lib}"]
+    listing = subprocess.run([*command, "--list", program], env=env, text=True, capture_output=True, timeout=10)
+    issues = dependency_issues({"exit_code": listing.returncode, "stdout": listing.stdout}, directory, app_lib)
+    if issues:
+        raise ValueError(f"{program} {mode} dependencies: {issues}")
+    return [*command, program], env
+
+
+@contextmanager
+def workload_process(command, work, env, stdin=subprocess.PIPE):
+    with subprocess.Popen(command, cwd=work, env=env, stdin=stdin, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def workload_maps(process, path, directory, additional, *, timeout=5):
+    """Wait for the program's read on the empty input pipe before sampling its mappings."""
+    # Popen returns during loader startup. Reading maps across a concurrent
+    # mmap/mprotect can splice together rows from different mapping states.
+    # We own the write end (or the only upstream producer is also blocked).
+    read_number = {"x86_64": "0", "aarch64": "63"}.get(os.uname().machine)
+    if read_number is None:
+        raise ValueError("unsupported architecture for the stdin readiness check")
+    task = pathlib.Path(f"/proc/{process.pid}")
+    deadline = time.monotonic() + timeout
+    while True:
+        if process.poll() is not None:
+            raise ValueError(f"{path.stem} exited before mapping inspection: {process.returncode}")
+        call = (task / "syscall").read_text().split()
+        if len(call) >= 2 and call[0] == read_number and int(call[1], 0) == 0:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{path.stem} did not reach a read on stdin")
+        time.sleep(0.001)
+    snapshot = (task / "maps").read_text()
+    issues = mapping_issues(snapshot, directory, additional=additional) if directory else []
+    if issues:
+        raise ValueError(f"{path.stem} mappings: {issues}")
+    path.write_text(snapshot)
+    return str(path)
+
+
+def sqlite_step(process, phase, sql, expected, *, timeout=10):
+    """Synchronize on the CLI's actual reply, keeping the connection and transaction open."""
+    process.stdin.write((sql + "\n").encode())
+    process.stdin.flush()
+    deadline = time.monotonic() + timeout
+    reply = bytearray()
+    while reply.count(b"\n") < expected.count("\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            raise ValueError(f"SQLite {phase} timed out after {reply!r}")
+        chunk = os.read(process.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        reply.extend(chunk)
+    if reply != expected.encode():
+        raise ValueError(f"SQLite {phase} expected {expected!r}, got {reply!r}")
+    return reply.decode()
+
+
+def sqlite_wal_workload(work, mode, *, directory=None, app_lib=None):
+    """Exercise live WAL snapshots, a rollback, checkpoint and reopen with stock sqlite3."""
+    program = pathlib.Path("/usr/bin/sqlite3")
+    work = work.resolve()
+    command, env = workload_command(program, work, mode, directory, app_lib)
+    work.mkdir()
+    database = work / "items.db"
+    command.extend(["-batch", "-bail", "-init", "/dev/null", database])
+    observations = {}
+    maps = {}
+
+    @contextmanager
+    def connection(role):
+        with workload_process(command, work, env) as process:
+            yield process
+            # Inspect the same process after its final reply but before closing stdin.
+            required = (program, app_lib / "libsqlite3.so.0") if app_lib else ()
+            maps[role] = workload_maps(process, work / f"{role}.maps", directory, required)
+            extra, errors = process.communicate(timeout=10)
+            if process.returncode or extra or errors:
+                raise ValueError(f"SQLite {role} exit {process.returncode}: {extra!r} {errors!r}")
+
+    query = "SELECT group_concat(x) FROM (SELECT x FROM items ORDER BY x);"
+    wal = work / "items.db-wal"
+    with connection("writer") as writer:
+        observations["uncommitted"] = sqlite_step(writer, "setup",
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE items(x INTEGER);"
+            "BEGIN IMMEDIATE; INSERT INTO items VALUES(3),(2),(1); COMMIT;"
+            "BEGIN IMMEDIATE; INSERT INTO items VALUES(99);" + query, "wal\n0\n1,2,3,99\n")
+        wal_bytes = wal.stat().st_size
+        shm_bytes = (work / "items.db-shm").stat().st_size
+        if wal_bytes <= 32 or not shm_bytes:
+            raise ValueError("SQLite did not create an active WAL and shared index")
+        with connection("reader") as reader:
+            observations["snapshot"] = sqlite_step(reader, "snapshot",
+                "BEGIN; PRAGMA journal_mode;" + query, "wal\n1,2,3\n")
+            observations["committed"] = sqlite_step(writer, "commit",
+                "ROLLBACK; BEGIN IMMEDIATE; INSERT INTO items VALUES(4); COMMIT;" + query, "1,2,3,4\n")
+            observations["refresh"] = sqlite_step(reader, "refresh",
+                query + "COMMIT;" + query, "1,2,3\n1,2,3,4\n")
+        observations["checkpoint"] = sqlite_step(writer, "checkpoint",
+            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA integrity_check;", "0|0|0\nok\n")
+        if wal.stat().st_size != 0:
+            raise ValueError("SQLite checkpoint left a nonempty WAL")
+    with connection("reopened") as reopened:
+        observations["reopened"] = sqlite_step(reopened, "reopen",
+            "PRAGMA journal_mode;" + query + "PRAGMA integrity_check;", "wal\n1,2,3,4\nok\n")
+    return {"observations": observations, "wal_bytes": wal_bytes, "shm_bytes": shm_bytes, "maps": maps}
+
+
+def pipeline_programs():
+    # Some distributions install GNU coreutils alongside a multicall executable.
+    def utility(name):
+        explicit = pathlib.Path("/usr/bin/gnu" + name)
+        return explicit if explicit.is_file() else pathlib.Path("/usr/bin") / name
+
+    return pathlib.Path("/usr/bin/grep"), utility("sort"), utility("wc")
+
+
+def cli_pipeline_workload(work, mode, *, directory=None, app_lib=None):
+    """Run grep | sort -u | wc with real kernel pipes, backpressure and per-stage exit checks."""
+    work = work.resolve()
+    programs = pipeline_programs()
+    grep, sort, wc = programs
+    work.mkdir()
+    # Nonadjacent duplicate matches require sorting. The input exceeds a normal pipe buffer.
+    rows = [f"{i:04d} {'MATCH_TARGET' if i % 2 else 'noise'}\n" for i in reversed(range(4000))]
+    payload = "".join(rows).encode("ascii") * 4
+    maps = {}
+
+    def stage(program, *args, stdin=subprocess.PIPE):
+        command, env = workload_command(program, work, mode, directory, app_lib)
+        return workload_process([*command, *args], work, env, stdin)
+
+    with (stage(grep, "-F", "MATCH_TARGET") as matches,
+          stage(sort, "-u", stdin=matches.stdout) as unique,
+          stage(wc, "-lwc", stdin=unique.stdout) as counts):
+        # Only the downstream processes should own the read ends.
+        matches.stdout.close()
+        unique.stdout.close()
+        processes = matches, unique, counts
+        # All three programs are waiting on input. Do not feed the first stage
+        # until the actual processes, including short-lived wc, have been seen.
+        for program, process in zip(programs, processes, strict=True):
+            maps[program.name] = workload_maps(process, work / f"{program.name}.maps", directory, (program,))
+        for index, process in enumerate(processes):
+            output, errors = process.communicate(payload if index == 0 else None, timeout=10)
+            if process.returncode or errors:
+                raise ValueError(f"{programs[index]} exit {process.returncode}: {errors!r}")
+    # 2,000 distinct odd-numbered matches, two words and 18 bytes per line.
+    if output.split() != [b"2000", b"4000", b"36000"]:
+        raise ValueError(f"incorrect pipeline counts: {output!r}")
+    return {"observations": {"wc": output.decode()}, "input_bytes": len(payload), "maps": maps,
+            "exit_codes": [p.returncode for p in processes]}
+
+
+def compare_installed_workload(work, directory, app_lib, name):
+    """Use separate run directories. Synchronization time is not a benchmark."""
+    execute = {"wal": sqlite_wal_workload, "pipeline": cli_pipeline_workload}[name]
+    host = execute(work / f"{name}-host", "host")
+    for mode in ("strict", "hardened"):
+        start = time.monotonic()
+        result = execute(work / f"{name}-{mode}", mode, directory=directory, app_lib=app_lib)
+        if result["observations"] != host["observations"]:
+            raise ValueError(f"{name} {mode} observations differ from the host")
+        yield mode, (time.monotonic() - start) * 1000, {"host": host, "installed": result}
 
 
 def corpus_summary(chunk: str, repetitions: int) -> str:
