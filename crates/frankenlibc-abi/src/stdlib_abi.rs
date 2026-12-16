@@ -7036,6 +7036,16 @@ pub unsafe extern "C" fn cfmakeraw(termios: *mut libc::termios) {
     t.c_cc[libc::VTIME] = 0;
 }
 
+// The numeric default must be versioned in the object defining it. The
+// legacy B* implementation and its non-default alias live in termios_abi.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(debug_assertions),
+    not(test),
+    target_os = "linux"
+))]
+core::arch::global_asm!(".symver cfsetspeed, cfsetspeed@@GLIBC_2.42, remove");
+
 /// `cfsetspeed` — set both input and output baud rate.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn cfsetspeed(termios: *mut libc::termios, speed: libc::speed_t) -> c_int {

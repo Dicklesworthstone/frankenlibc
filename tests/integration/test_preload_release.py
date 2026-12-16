@@ -340,8 +340,30 @@ def domain():
     assert result != result and c.get_errno() == errno.EDOM
 
 
+def versioned_function_offsets(library):
+    """Translate ELF symbol values to file offsets, independent of the loader."""
+    table = subprocess.check_output(["readelf", "-Wl", "--dyn-syms", library],
+                                    text=True, env=BASE, timeout=10)
+    segments = []
+    offsets = {}
+    for row in table.splitlines():
+        fields = row.split()
+        if fields[:1] == ["LOAD"] and "E" in "".join(fields[6:-1]):
+            segments.append(tuple(int(fields[i], 16) for i in (1, 2, 4)))
+        if (len(fields) != 8 or fields[3] != "FUNC" or not fields[6].isdigit()
+                or not fields[7].startswith(("fromfp", "ufromfp"))):
+            continue
+        value = int(fields[1], 16)
+        matches = [offset + value - base for offset, base, size in segments if base <= value < base + size]
+        assert len(matches) == 1 and fields[7] not in offsets, row
+        offsets[fields[7]] = matches[0]
+    return offsets
+
+
 def fromfp():
     """Exercise versioned global lookup even on hosts without a C23 libm oracle."""
+    library = os.environ["LD_PRELOAD"]
+    offsets = versioned_function_offsets(library)
     scope = c.CDLL(None)
     resolve = scope.dlvsym
     resolve.argtypes, resolve.restype = (P, S, S), P
@@ -356,8 +378,14 @@ def fromfp():
             new = resolve(None, name.encode(), b"GLIBC_2.43")
             assert old and new and old != new, (name, old, new)
             assert c.cast(getattr(scope, name), P).value == new, name
-            for address in (old, new):
-                check_provider(name, address, os.environ["LD_PRELOAD"])
+            for address, symbol in ((old, name + "@GLIBC_" + version.decode()), (new, name + "@@GLIBC_2.43")):
+                check_provider(name, address, library)
+                # The interposer owns both dlsym and dlvsym. Even two distinct
+                # pointers into the right DSO can point at the wrong functions.
+                _, _, line = mapping(Path("/proc/self/maps").read_text().splitlines(), address)
+                bounds, _, offset, *_ = line.split()
+                actual = int(offset, 16) + address - int(bounds.split("-")[0], 16)
+                assert actual == offsets[symbol], (symbol, actual, offsets[symbol])
             if scalar is None:
                 # ctypes has no binary128 calling convention. The full C
                 # fixture calls these entries with the native _Float128 type.

@@ -1105,42 +1105,55 @@ fn legacy_b_const_to_baud(speed: libc::speed_t) -> Option<u32> {
     }
 }
 
-// Both interposition and replacement need distinct definitions for actual
-// ELF relocations. Keep the same dispatch as dlvsym in dlfcn_io.
+// Keep the aliases in this module so the assembler sees the definitions
+// even when rustc partitions submodules into separate codegen units.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(debug_assertions),
     not(test),
     target_os = "linux"
 ))]
-mod speed_exports {
-    macro_rules! bind_speed {
-        ($name:ident, $body:ident, $version:literal) => {
-            core::arch::global_asm!(
-                concat!(".globl ", stringify!($body)),
-                concat!(".set ", stringify!($body), ", {implementation}"),
-                concat!(".symver ", stringify!($body), ", ", stringify!($name), "@", $version, ", remove"),
-                concat!(".symver ", stringify!($name), ", ", stringify!($name), "@@GLIBC_2.42, remove"),
-                implementation = sym super::$body,
-            );
-        };
-    }
+macro_rules! bind_speeds {
+    ($version:literal) => {
+        macro_rules! bind_compat {
+            ($name:ident, $body:ident) => {
+                core::arch::global_asm!(
+                    concat!(".globl ", stringify!($body)),
+                    concat!(".set ", stringify!($body), ", {implementation}"),
+                    concat!(".symver ", stringify!($body), ", ", stringify!($name), "@", $version, ", remove"),
+                    implementation = sym $body,
+                );
+            };
+        }
+        bind_compat!(cfgetispeed, old_cfgetispeed_compat);
+        bind_compat!(cfgetospeed, old_cfgetospeed_compat);
+        bind_compat!(cfsetispeed, old_cfsetispeed_compat);
+        bind_compat!(cfsetospeed, old_cfsetospeed_compat);
+        bind_compat!(cfsetspeed, old_cfsetspeed_compat);
 
-    macro_rules! bind_all {
-        ($version:literal) => {
-            bind_speed!(cfgetispeed, old_cfgetispeed_compat, $version);
-            bind_speed!(cfgetospeed, old_cfgetospeed_compat, $version);
-            bind_speed!(cfsetispeed, old_cfsetispeed_compat, $version);
-            bind_speed!(cfsetospeed, old_cfsetospeed_compat, $version);
-            bind_speed!(cfsetspeed, old_cfsetspeed_compat, $version);
-        };
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    bind_all!("GLIBC_2.2.5");
-    #[cfg(target_arch = "aarch64")]
-    bind_all!("GLIBC_2.17");
+        // The fifth numeric definition, cfsetspeed, lives in stdlib_abi.
+        core::arch::global_asm!(
+            ".symver cfgetispeed, cfgetispeed@@GLIBC_2.42, remove",
+            ".symver cfgetospeed, cfgetospeed@@GLIBC_2.42, remove",
+            ".symver cfsetispeed, cfsetispeed@@GLIBC_2.42, remove",
+            ".symver cfsetospeed, cfsetospeed@@GLIBC_2.42, remove",
+        );
+    };
 }
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
+bind_speeds!("GLIBC_2.2.5");
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    not(debug_assertions),
+    not(test)
+))]
+bind_speeds!("GLIBC_2.17");
 
 /// Pre-glibc-2.42 output speed code from `c_cflag & CBAUD`.
 pub(crate) unsafe extern "C" fn old_cfgetospeed_compat(termios_p: *const libc::termios) -> u32 {

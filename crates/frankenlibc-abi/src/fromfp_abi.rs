@@ -1,9 +1,8 @@
 //! C23 floating-return exports alongside the original integer-return ABI.
 //!
-//! This module is enabled only in deployed x86-64 ELF interposer builds. The
-//! single ABI codegen unit keeps each .symver directive with its definition;
-//! `remove` also rewrites references within that object to the legacy version.
-//! The public Rust facade separately pins cross-object legacy calls.
+//! Each .symver must be assembled in the object defining its source symbol.
+//! This module owns only the floating-return defaults. The legacy scalar
+//! functions and x87 shims apply their versions in their own modules.
 
 use frankenlibc_core::math::fromfp::{Format, Rounded, round_to_width};
 
@@ -24,8 +23,21 @@ fn finish(result: Rounded, signal_inexact: bool) -> u128 {
     result.bits
 }
 
+macro_rules! c23_version {
+    ($name:ident) => {
+        core::arch::global_asm!(concat!(
+            ".symver __frankenlibc_c23_",
+            stringify!($name),
+            ",",
+            stringify!($name),
+            "@@GLIBC_2.43,remove",
+        ));
+    };
+}
+
 macro_rules! floating {
     ($name:ident, $ty:ty, $bits:ty, $format:ident, $unsigned:expr, $inexact:expr) => {
+        c23_version!($name);
         #[unsafe(export_name = concat!("__frankenlibc_c23_", stringify!($name)))]
         pub extern "C" fn $name(x: $ty, direction: i32, width: u32) -> $ty {
             let rounded = round_to_width(
@@ -107,6 +119,7 @@ unsafe extern "C" fn long_double(
 
 macro_rules! extended {
     ($name:ident, $unsigned:literal, $inexact:literal) => {
+        c23_version!($name);
         // Rust has no binary80 type. The naked entry's actual C ABI is
         // (long double, int, unsigned) -> long double: stack input, ST(0) output.
         #[unsafe(naked)]
@@ -142,23 +155,40 @@ extended!(fromfpxf64x, 0, 1);
 extended!(ufromfpf64x, 1, 0);
 extended!(ufromfpxf64x, 1, 1);
 
-macro_rules! versions {
-    ($version:literal; $($name:ident),+ $(,)?) => {
-        $(core::arch::global_asm!(concat!(
-            ".symver ", stringify!($name), ",", stringify!($name), "@", $version, ",remove\n",
-            ".symver __frankenlibc_c23_", stringify!($name), ",", stringify!($name),
-            "@@GLIBC_2.43,remove\n",
-        ));)+
-    };
+/// Take the actual ELF addresses for dlvsym. The assembler removes the
+/// private C23 labels, and an unqualified reference to an integer entry
+/// from another codegen unit would resolve to the floating-point default.
+pub(crate) fn addresses(name: &str) -> Option<(*const (), *const (), &'static str)> {
+    macro_rules! pair {
+        ($name:ident, $version:literal, x87, $ret:ty) => {{
+            // Address only. Mirror the naked shim declarations.
+            unsafe extern "C" {
+                #[link_name = concat!(stringify!($name), "@", $version)]
+                fn old(slot: *const std::ffi::c_void) -> $ret;
+                #[link_name = concat!(stringify!($name), "@GLIBC_2.43")]
+                fn current();
+            }
+            (current as *const (), old as *const (), $version)
+        }};
+        ($name:ident, $version:literal, $ty:ident, $ret:ty) => {{
+            unsafe extern "C" {
+                #[link_name = concat!(stringify!($name), "@", $version)]
+                fn old(x: $ty, direction: i32, width: u32) -> $ret;
+                #[link_name = concat!(stringify!($name), "@GLIBC_2.43")]
+                fn current(x: $ty, direction: i32, width: u32) -> $ty;
+            }
+            (current as *const (), old as *const (), $version)
+        }};
+    }
+    macro_rules! lookup {
+        ($($ty:ident, $ret:ty, $version:literal => $($entry:ident),+;)+) => {
+            match name {
+                $($(stringify!($entry) => return Some(pair!($entry, $version, $ty, $ret)),)+)+
+                _ => {}
+            }
+        };
+    }
+    crate::math_abi::fromfp_scalars!(lookup);
+    crate::math_abi::fromfp_x87!(lookup);
+    None
 }
-versions!("GLIBC_2.25";
-    fromfp, fromfpf, fromfpl, fromfpx, fromfpxf, fromfpxl,
-    ufromfp, ufromfpf, ufromfpl, ufromfpx, ufromfpxf, ufromfpxl,
-);
-versions!("GLIBC_2.26"; fromfpf128, fromfpxf128, ufromfpf128, ufromfpxf128);
-versions!("GLIBC_2.27";
-    fromfpf32, fromfpf64, fromfpf32x, fromfpf64x,
-    fromfpxf32, fromfpxf64, fromfpxf32x, fromfpxf64x,
-    ufromfpf32, ufromfpf64, ufromfpf32x, ufromfpf64x,
-    ufromfpxf32, ufromfpxf64, ufromfpxf32x, ufromfpxf64x,
-);

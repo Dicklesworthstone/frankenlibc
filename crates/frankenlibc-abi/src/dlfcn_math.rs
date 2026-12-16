@@ -27,6 +27,28 @@ use crate::fromfp_abi as c23_fromfp;
 mod c23_fromfp {
     use frankenlibc_core::math::fromfp::{Format, Rounded, round_to_width};
 
+    // No versioned ELF definitions in this configuration. Select the two
+    // local implementations directly. AArch64 introduced binary128 in 2.27.
+    pub(super) fn addresses(name: &str) -> Option<(*const (), *const (), &'static str)> {
+        macro_rules! lookup {
+            ($($ty:ident, $ret:ty, $version:literal => $($entry:ident),+;)+) => {
+                match name {
+                    $($(stringify!($entry) => Some((
+                        $entry as *const (),
+                        super::legacy_math::$entry as *const (),
+                        if cfg!(target_arch = "aarch64") && $version == "GLIBC_2.26" {
+                            "GLIBC_2.27"
+                        } else {
+                            $version
+                        },
+                    )),)+)+
+                    _ => None,
+                }
+            };
+        }
+        crate::math_abi::fromfp_scalars!(lookup)
+    }
+
     const FE_INVALID: std::ffi::c_int = 0x01;
     #[cfg(target_arch = "aarch64")]
     const FE_INEXACT: std::ffi::c_int = 0x10;
@@ -1174,234 +1196,7 @@ pub(super) fn address(name: &str, version: Option<&str>) -> Option<u64> {
     // Dual-ABI C23 `fromfp*` family: legacy `@GLIBC_2.25`/`@GLIBC_2.26`/`@GLIBC_2.27`
     // returns `intmax_t`/`uintmax_t` in GPRs, whereas default `@@GLIBC_2.43` (and
     // unversioned `dlsym`) returns the floating-point type in XMM/ST(0)/V0.
-    let fromfp_dual: Option<(*const (), *const (), &'static str)> = match name {
-        "fromfp" => Some((
-            c23_fromfp::fromfp as *const (),
-            legacy_math::fromfp as *const (),
-            "GLIBC_2.25",
-        )),
-        "fromfpf" => Some((
-            c23_fromfp::fromfpf as *const (),
-            legacy_math::fromfpf as *const (),
-            "GLIBC_2.25",
-        )),
-        "fromfpx" => Some((
-            c23_fromfp::fromfpx as *const (),
-            legacy_math::fromfpx as *const (),
-            "GLIBC_2.25",
-        )),
-        "fromfpxf" => Some((
-            c23_fromfp::fromfpxf as *const (),
-            legacy_math::fromfpxf as *const (),
-            "GLIBC_2.25",
-        )),
-        "ufromfp" => Some((
-            c23_fromfp::ufromfp as *const (),
-            legacy_math::ufromfp as *const (),
-            "GLIBC_2.25",
-        )),
-        "ufromfpf" => Some((
-            c23_fromfp::ufromfpf as *const (),
-            legacy_math::ufromfpf as *const (),
-            "GLIBC_2.25",
-        )),
-        "ufromfpx" => Some((
-            c23_fromfp::ufromfpx as *const (),
-            legacy_math::ufromfpx as *const (),
-            "GLIBC_2.25",
-        )),
-        "ufromfpxf" => Some((
-            c23_fromfp::ufromfpxf as *const (),
-            legacy_math::ufromfpxf as *const (),
-            "GLIBC_2.25",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "fromfpl" => Some((
-            c23_fromfp::fromfpl as *const (),
-            legacy_math::x87_math_entry::fromfpl as *const (),
-            "GLIBC_2.25",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "fromfpxl" => Some((
-            c23_fromfp::fromfpxl as *const (),
-            legacy_math::x87_math_entry::fromfpxl as *const (),
-            "GLIBC_2.25",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "ufromfpl" => Some((
-            c23_fromfp::ufromfpl as *const (),
-            legacy_math::x87_math_entry::ufromfpl as *const (),
-            "GLIBC_2.25",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "ufromfpxl" => Some((
-            c23_fromfp::ufromfpxl as *const (),
-            legacy_math::x87_math_entry::ufromfpxl as *const (),
-            "GLIBC_2.25",
-        )),
-        "fromfpf128" => Some((
-            c23_fromfp::fromfpf128 as *const (),
-            legacy_math::fromfpf128 as *const (),
-            if cfg!(target_arch = "aarch64") {
-                "GLIBC_2.27"
-            } else {
-                "GLIBC_2.26"
-            },
-        )),
-        "fromfpxf128" => Some((
-            c23_fromfp::fromfpxf128 as *const (),
-            legacy_math::fromfpxf128 as *const (),
-            if cfg!(target_arch = "aarch64") {
-                "GLIBC_2.27"
-            } else {
-                "GLIBC_2.26"
-            },
-        )),
-        "ufromfpf128" => Some((
-            c23_fromfp::ufromfpf128 as *const (),
-            legacy_math::ufromfpf128 as *const (),
-            if cfg!(target_arch = "aarch64") {
-                "GLIBC_2.27"
-            } else {
-                "GLIBC_2.26"
-            },
-        )),
-        "ufromfpxf128" => Some((
-            c23_fromfp::ufromfpxf128 as *const (),
-            legacy_math::ufromfpxf128 as *const (),
-            if cfg!(target_arch = "aarch64") {
-                "GLIBC_2.27"
-            } else {
-                "GLIBC_2.26"
-            },
-        )),
-        "fromfpf32" => Some((
-            c23_fromfp::fromfpf32 as *const (),
-            legacy_math::fromfpf32 as *const (),
-            "GLIBC_2.27",
-        )),
-        "fromfpxf32" => Some((
-            c23_fromfp::fromfpxf32 as *const (),
-            legacy_math::fromfpxf32 as *const (),
-            "GLIBC_2.27",
-        )),
-        "ufromfpf32" => Some((
-            c23_fromfp::ufromfpf32 as *const (),
-            legacy_math::ufromfpf32 as *const (),
-            "GLIBC_2.27",
-        )),
-        "ufromfpxf32" => Some((
-            c23_fromfp::ufromfpxf32 as *const (),
-            legacy_math::ufromfpxf32 as *const (),
-            "GLIBC_2.27",
-        )),
-        "fromfpf64" => Some((
-            c23_fromfp::fromfpf64 as *const (),
-            legacy_math::fromfpf64 as *const (),
-            "GLIBC_2.27",
-        )),
-        "fromfpxf64" => Some((
-            c23_fromfp::fromfpxf64 as *const (),
-            legacy_math::fromfpxf64 as *const (),
-            "GLIBC_2.27",
-        )),
-        "ufromfpf64" => Some((
-            c23_fromfp::ufromfpf64 as *const (),
-            legacy_math::ufromfpf64 as *const (),
-            "GLIBC_2.27",
-        )),
-        "ufromfpxf64" => Some((
-            c23_fromfp::ufromfpxf64 as *const (),
-            legacy_math::ufromfpxf64 as *const (),
-            "GLIBC_2.27",
-        )),
-        "fromfpf32x" => Some((
-            c23_fromfp::fromfpf32x as *const (),
-            legacy_math::fromfpf32x as *const (),
-            "GLIBC_2.27",
-        )),
-        "fromfpxf32x" => Some((
-            c23_fromfp::fromfpxf32x as *const (),
-            legacy_math::fromfpxf32x as *const (),
-            "GLIBC_2.27",
-        )),
-        "ufromfpf32x" => Some((
-            c23_fromfp::ufromfpf32x as *const (),
-            legacy_math::ufromfpf32x as *const (),
-            "GLIBC_2.27",
-        )),
-        "ufromfpxf32x" => Some((
-            c23_fromfp::ufromfpxf32x as *const (),
-            legacy_math::ufromfpxf32x as *const (),
-            "GLIBC_2.27",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "fromfpf64x" => Some((
-            c23_fromfp::fromfpf64x as *const (),
-            legacy_math::x87_math_entry::fromfpf64x as *const (),
-            "GLIBC_2.27",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "fromfpxf64x" => Some((
-            c23_fromfp::fromfpxf64x as *const (),
-            legacy_math::x87_math_entry::fromfpxf64x as *const (),
-            "GLIBC_2.27",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "ufromfpf64x" => Some((
-            c23_fromfp::ufromfpf64x as *const (),
-            legacy_math::x87_math_entry::ufromfpf64x as *const (),
-            "GLIBC_2.27",
-        )),
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            not(debug_assertions),
-            not(test)
-        ))]
-        "ufromfpxf64x" => Some((
-            c23_fromfp::ufromfpxf64x as *const (),
-            legacy_math::x87_math_entry::ufromfpxf64x as *const (),
-            "GLIBC_2.27",
-        )),
-        _ => None,
-    };
-    if let Some((c23_fn, legacy_fn, legacy_ver)) = fromfp_dual {
+    if let Some((c23_fn, legacy_fn, legacy_ver)) = c23_fromfp::addresses(name) {
         return match version {
             None | Some("GLIBC_2.43") => Some(c23_fn as usize as u64),
             Some(v) if v == legacy_ver => Some(legacy_fn as usize as u64),

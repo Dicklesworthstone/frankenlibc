@@ -2881,6 +2881,11 @@ pub unsafe extern "C" fn __frankenlibc_nexttowardl_x86_64(
 /// Release, non-test builds only, like `long_double_entry`.
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(test)))]
 pub(crate) mod x87_math_entry {
+    #[cfg(target_os = "linux")]
+    use crate::math_abi::bind_integer_versions;
+    #[cfg(target_os = "linux")]
+    crate::math_abi::fromfp_x87!(bind_integer_versions);
+
     use frankenlibc_core::float128::{
         binary128_to_x87, binary128_to_x87_rounded, x87_to_binary128,
     };
@@ -3262,14 +3267,16 @@ pub(crate) mod x87_math_entry {
         fdimf128, floorf128, fmaf128, fmaxf128, fmaximum_mag_numf128, fmaximum_magf128,
         fmaximum_numf128, fmaximumf128, fmaxmagf128, fminf128, fminimum_mag_numf128,
         fminimum_magf128, fminimum_numf128, fminimumf128, fminmagf128, fmodf128, frexpf128,
-        fromfpf128, fromfpxf128, hypotf128, ilogbf128, j0f128, ldexpf128, lgammaf128, lgammaf128_r,
-        llogbf128, llrintf128, llroundf128, log1pf128, log2f128, log2p1f128, log10f128,
-        log10p1f128, logbf128, logf128, logp1f128, lrintf128, lroundf128, modff128, nanf128,
-        nearbyintf128, powf128, pownf128, powrf128, remainderf128, remquof128, rintf128, rootnf128,
-        roundevenf128, roundf128, rsqrtf128, scalblnf128, scalbnf128, sincosf128, sinf128,
-        sinhf128, sinpif128, sqrtf128, tanf128, tanhf128, tanpif128, truncf128, ufromfpf128,
-        ufromfpxf128, y0f128,
+        hypotf128, ilogbf128, j0f128, ldexpf128, lgammaf128, lgammaf128_r, llogbf128, llrintf128,
+        llroundf128, log1pf128, log2f128, log2p1f128, log10f128, log10p1f128, logbf128, logf128,
+        logp1f128, lrintf128, lroundf128, modff128, nanf128, nearbyintf128, powf128, pownf128,
+        powrf128, remainderf128, remquof128, rintf128, rootnf128, roundevenf128, roundf128,
+        rsqrtf128, scalblnf128, scalbnf128, sincosf128, sinf128, sinhf128, sinpif128, sqrtf128,
+        tanf128, tanhf128, tanpif128, truncf128, y0f128,
     };
+    // The binary128 integer entry can live in another object. Resolve it
+    // through the version-pinned Rust facade, including for ThinLTO builds.
+    use crate::math_abi::{fromfpf128, fromfpxf128, ufromfpf128, ufromfpxf128};
 
     unary! {
         acosl acosf64x h_acos = |x| acosf128(x);
@@ -8908,6 +8915,23 @@ fn ufromfpf_impl(x: f32, rnd: c_int, width: u32) -> u64 {
 fn ufromfpxf_impl(x: f32, rnd: c_int, width: u32) -> u64 {
     ufromfp_core(x as f64, rnd, width, true)
 }
+
+// An assembler can only rename definitions in its own object. Keep these
+// directives with the integer implementations, separate from the C23 module.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
+use crate::math_abi::bind_integer_versions;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(debug_assertions),
+    not(test)
+))]
+crate::math_abi::fromfp_scalars!(bind_integer_versions);
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn fromfp(x: f64, rnd: c_int, width: u32) -> i64 {
