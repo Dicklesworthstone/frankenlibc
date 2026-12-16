@@ -27,6 +27,7 @@ from typing import Any
 root = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root / "scripts"))
 from link_standalone import PACKAGED_SONAMES
+from ws8_build import digest, installed_pair, mapping_issues
 
 contract_path = Path(sys.argv[2]).resolve()
 packaging_path = Path(sys.argv[3]).resolve()
@@ -383,6 +384,7 @@ def main() -> int:
         (install_root / "var/lib/dpkg/status").write_text("", encoding="utf-8")
 
         payload_artifact = payload_dir / source_artifact.name
+        source_digest = digest(source_artifact)
         shutil.copy2(source_artifact, payload_artifact)
         loader_env = os.environ.get("FRANKENLIBC_DISTRIBUTION_LOADER", "").strip()
         source_loader: Path | None = None
@@ -394,6 +396,7 @@ def main() -> int:
                 errors.append(f"missing_source_loader: {loader_env}")
             else:
                 source_loader = cand_loader
+                loader_digest = digest(source_loader)
                 shutil.copy2(source_loader, payload_dir / "ld-frankenlibc.so")
                 os.chmod(payload_dir / "ld-frankenlibc.so", 0o755)
                 for soname in PACKAGED_SONAMES:
@@ -584,9 +587,14 @@ def main() -> int:
                     installed_loader = installed_artifact.parent / "ld-frankenlibc.so"
                     exec_ok = False
                     exec_detail: dict[str, Any] = {"installed_loader": rel(installed_loader)}
-                    if not installed_loader.is_file():
-                        errors.append("installed_execution_failed: ld-frankenlibc.so missing from installed prefix")
+                    try:
+                        pair = installed_pair(install_root, source_digest, loader_digest)
+                        if pair != (installed_artifact, installed_loader):
+                            raise ValueError("unexpected installed provider paths")
+                    except (OSError, RuntimeError, ValueError) as error:
+                        errors.append(f"installed_execution_failed: {error}")
                     else:
+                        exec_detail.update(library_sha256=source_digest, loader_sha256=loader_digest)
                         probe_src = work_dir / "deb_exec_probe.c"
                         probe_bin = work_dir / "deb_exec_probe"
                         probe_src.write_text(
@@ -602,8 +610,8 @@ def main() -> int:
                             "    FILE *f = fopen(\"/proc/self/maps\", \"r\");\n"
                             "    if (!f) return 12;\n"
                             "    char line[512];\n"
-                            "    while (fgets(line, sizeof(line), f)) fputs(line, stdout);\n"
-                            "    fclose(f);\n"
+                            "    while (fgets(line, sizeof(line), f)) if (fputs(line, stdout) == EOF) return 13;\n"
+                            "    if (ferror(f) || fclose(f) || fflush(stdout)) return 14;\n"
                             "    return 0;\n"
                             "}\n",
                             encoding="utf-8",
@@ -673,12 +681,14 @@ def main() -> int:
                                     )
                                     has_loader = str(installed_loader.resolve()) in proc.stdout
                                     has_libc = str(installed_artifact.resolve()) in proc.stdout
+                                    issues = mapping_issues(proc.stdout, installed_artifact.parent)
                                     has_build_tree_fallback = (
                                         str(source_artifact.resolve()) in proc.stdout
                                         or str(source_loader.resolve()) in proc.stdout
                                     )
                                     mode_ok = (
                                         proc.returncode == 0
+                                        and not issues
                                         and not host_hits
                                         and has_loader
                                         and has_libc
@@ -687,6 +697,7 @@ def main() -> int:
                                     mode_results[f"{fl_mode}:{launch_kind}"] = {
                                         "exit_code": proc.returncode,
                                         "host_mappings": host_hits,
+                                        "mapping_issues": issues,
                                         "installed_loader_mapped": has_loader,
                                         "installed_libc_mapped": has_libc,
                                         "build_tree_fallback": has_build_tree_fallback,

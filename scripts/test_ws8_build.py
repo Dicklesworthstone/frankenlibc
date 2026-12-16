@@ -625,6 +625,10 @@ class StandalonePair(unittest.TestCase):
         library = self.mapping("1000-2000", self.library)
         loader = self.mapping("3000-4000", self.loader)
         self.assertEqual(mapping_issues(library + loader, self.root), [])
+        # A package upgrade can reuse both paths while an old inode is still mapped.
+        for path in (self.library, self.loader):
+            stale = (library + loader).replace(f" {path.stat().st_ino} {path}", f" 0 {path}")
+            self.assertEqual(mapping_issues(stale, self.root), ["malformed_maps"])
         cxx = self.root / "libstdc++.so.6"
         cxx.touch()
         cxx_map = self.mapping("5000-6000", cxx)
