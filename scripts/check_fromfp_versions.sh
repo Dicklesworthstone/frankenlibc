@@ -31,38 +31,16 @@ if errors:
     raise SystemExit("\n".join(errors))
 print("fromfp ELF versions: 64 exports checked")
 PY
-# Only the standalone C caller needs to travel to the worker. Exclude its
-# generated executable from the source set RCH checks again after compilation.
 build="$OUT/caller"
-mkdir "$build"
-cp -- "$src" "$build/caller.c"
-printf '%s\n' '/probe' > "$build/.rchignore"
-(
-    cd "$build" || exit 2
-    RCH_CANONICAL_PROJECT_ROOT="$OUT" RCH_ALIAS_PROJECT_ROOT="$OUT" RCH_REQUIRE_REMOTE=1 \
-        rch exec --require-remote --source-content-receipt -- \
-        gcc -std=gnu11 -O2 -Wall -Wextra -Werror caller.c -ldl -o probe
-) 2>&1 | tee "$OUT/rch.log"
-[[ ! -L "$build" && -f "$build/probe" && -x "$build/probe" && ! -L "$build/probe" ]]
-python3 - "$OUT/rch.log" "$src" <<'PY'
-import hashlib
+python3 -B - "$OUT" "$src" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-marker = "[RCH] source content receipt: "
-with open(sys.argv[1]) as log:
-    receipts = [json.loads(line[len(marker):]) for line in log if line.startswith(marker)]
-if len(receipts) != 1:
-    raise SystemExit("fromfp: expected one worker source receipt")
-receipt = receipts[0]
-if (receipt["schema"] != "rch.source_content_receipt.v1" or receipt["command_exit_code"] != 0
-        or receipt["root_count"] != 1 or len(receipt["roots"]) != 1):
-    raise SystemExit("fromfp: invalid worker source receipt")
-root = receipt["roots"][0]
-digests = [item["sha256"] for item in root["files"] if item["path"] == "caller.c"]
-if root["is_primary"] is not True or digests != [hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()]:
-    raise SystemExit("fromfp: worker caller.c digest mismatch")
+sys.path.insert(0, "scripts")
+from ws8_build import build_c_caller
+
+print(json.dumps(build_c_caller(Path(sys.argv[2]), Path(sys.argv[1]), "-std=gnu11")))
 PY
 sha256sum -- "$build/probe" >> "$OUT/inputs.sha256"
 sha256sum --check --strict "$OUT/inputs.sha256"

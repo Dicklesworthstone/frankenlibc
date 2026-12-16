@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 337,
+          "line": 368,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 397,
+          "line": 438,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -1198,21 +1198,21 @@
           "snippet": "require(\"FRANKENLIBC_EXTENDED_GATES\" in ci_script, \"ci.sh must keep extended gate switch\")"
         },
         {
-          "line": 151,
+          "line": 62,
+          "operation": "read",
+          "path": "scripts/ci.sh",
+          "scope": "scripts",
+          "snippet": "if [[ \"$rc\" == 0 && \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
+        },
+        {
+          "line": 216,
           "operation": "read",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 172,
-          "operation": "read",
-          "path": "scripts/ci.sh",
-          "scope": "scripts",
-          "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
-        },
-        {
-          "line": 676,
+          "line": 720,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -1747,7 +1747,7 @@
       "write_count": 5
     },
     {
-      "access_count": 51,
+      "access_count": 52,
       "accesses": [
         {
           "line": 606,
@@ -2105,6 +2105,13 @@
           "path": "tests/gentoo/test_security_validation.py",
           "scope": "tests",
           "snippet": "env={**dict(__import__(\"os\").environ), \"FRANKENLIBC_LIB\": str(fake_debug_so)},"
+        },
+        {
+          "line": 40,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
         }
       ],
       "env_key": "FRANKENLIBC_LIB",
@@ -2121,7 +2128,7 @@
       },
       "read_count": 39,
       "reference_count": 3,
-      "write_count": 10
+      "write_count": 11
     },
     {
       "access_count": 52,
@@ -2288,7 +2295,7 @@
           "snippet": "\"FRANKENLIBC_LOG\", \"FRANKENLIBC_ALLOCATOR_PROVIDER\","
         },
         {
-          "line": 783,
+          "line": 872,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -2508,7 +2515,7 @@
       "write_count": 14
     },
     {
-      "access_count": 13,
+      "access_count": 14,
       "accesses": [
         {
           "line": 46,
@@ -2600,6 +2607,13 @@
           "path": "tests/gentoo/test-build-runner.py",
           "scope": "tests",
           "snippet": "printf '{\"call\":\"malloc\",\"action\":\"ClampSize\"}\\n' >> \"${FRANKENLIBC_LOG_DIR}/app-misc__hello/src_test.jsonl\""
+        },
+        {
+          "line": 41,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "FRANKENLIBC_LOG_DIR=str(tmp_path), FRANKENLIBC_PORTAGE_LOG=str(log),"
         }
       ],
       "env_key": "FRANKENLIBC_LOG_DIR",
@@ -2616,7 +2630,7 @@
       },
       "read_count": 11,
       "reference_count": 0,
-      "write_count": 3
+      "write_count": 4
     },
     {
       "access_count": 30,
@@ -2849,7 +2863,7 @@
       "write_count": 11
     },
     {
-      "access_count": 689,
+      "access_count": 696,
       "accesses": [
         {
           "line": 196,
@@ -5169,11 +5183,11 @@
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 34,
+          "line": 58,
           "operation": "write",
           "path": "scripts/check_fromfp_versions.sh",
           "scope": "scripts",
-          "snippet": "timeout 30s env FRANKENLIBC_MODE=\"$mode\" LD_PRELOAD=\"$LIB\" \"$OUT/probe\" \"$LIB\""
+          "snippet": "timeout 30s env -i PATH=/usr/bin:/bin LC_ALL=C FRANKENLIBC_MODE=\"$mode\" LD_PRELOAD=\"$LIB\" \\"
         },
         {
           "line": 65,
@@ -5274,28 +5288,28 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
-          "line": 103,
+          "line": 146,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 296,
+          "line": 363,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 460,
+          "line": 528,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 812,
+          "line": 897,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -6772,140 +6786,140 @@
           "snippet": "ALLOWED_ENV_KEYS = {\"LD_PRELOAD\", \"FRANKENLIBC_MODE\"}"
         },
         {
-          "line": 202,
+          "line": 174,
           "operation": "write",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "return run_cmd([*runner, \"-E\", f\"FRANKENLIBC_MODE={mode}\", *command])"
         },
         {
-          "line": 203,
+          "line": 175,
           "operation": "reference",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "return run_cmd(command, env={\"FRANKENLIBC_MODE\": mode})"
         },
         {
-          "line": 293,
+          "line": 290,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 326,
+          "line": 323,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 365,
+          "line": 360,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 481,
+          "line": 468,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 497,
+          "line": 484,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 514,
+          "line": 501,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 519,
+          "line": 506,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 530,
+          "line": 517,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 703,
+          "line": 678,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 707,
+          "line": 682,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 728,
+          "line": 704,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 751,
+          "line": 727,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 776,
+          "line": 752,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "st_cxx = run_cmd([*command, \"--maps\", str(maps)], env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}))"
         },
         {
-          "line": 1037,
+          "line": 990,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 1103,
+          "line": 1055,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}))"
         },
         {
-          "line": 1129,
+          "line": 1081,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LD_PRELOAD\": \"/lib/x86_64-linux-gnu/libc.so.6\"}),"
         },
         {
-          "line": 1182,
+          "line": 1134,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "control_env = clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"})"
         },
         {
-          "line": 1205,
+          "line": 1157,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
@@ -7325,6 +7339,20 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
+          "line": 1344,
+          "operation": "reference",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
+        },
+        {
+          "line": 1548,
+          "operation": "reference",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "env = {\"LC_ALL\": \"C\", \"FRANKENLIBC_MODE\": mode}"
+        },
+        {
           "line": 1913,
           "operation": "reference",
           "path": "tests/cve_arena/libarchive_qualification.py",
@@ -7647,6 +7675,41 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
+          "line": 40,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
+        },
+        {
+          "line": 102,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "cwd=work, env=dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode),"
+        },
+        {
+          "line": 241,
+          "operation": "read",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "assert os.environ[\"FRANKENLIBC_MODE\"] == \"hardened\""
+        },
+        {
+          "line": 262,
+          "operation": "read",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
+        },
+        {
+          "line": 407,
+          "operation": "read",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "print(workload, os.environ[\"FRANKENLIBC_MODE\"], \"passed\")"
+        },
+        {
           "line": 14,
           "operation": "reference",
           "path": "tests/integration/test_stdio_read_window_stress.sh",
@@ -7693,9 +7756,9 @@
         "parse_rule": "case-insensitive parser in membrane config; unknown values resolve to strict",
         "safety_impact": "high"
       },
-      "read_count": 54,
-      "reference_count": 216,
-      "write_count": 424
+      "read_count": 57,
+      "reference_count": 218,
+      "write_count": 426
     },
     {
       "access_count": 3,
@@ -9154,7 +9217,7 @@
       "write_count": 12
     },
     {
-      "access_count": 9,
+      "access_count": 10,
       "accesses": [
         {
           "line": 72,
@@ -9218,6 +9281,13 @@
           "path": "tests/gentoo/test-build-runner.py",
           "scope": "tests",
           "snippet": "printf '{\"event\":\"enable\",\"message\":\"enabled: fake emerge\"}\\n' >> \"${FRANKENLIBC_PORTAGE_LOG}\""
+        },
+        {
+          "line": 41,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "FRANKENLIBC_LOG_DIR=str(tmp_path), FRANKENLIBC_PORTAGE_LOG=str(log),"
         }
       ],
       "env_key": "FRANKENLIBC_PORTAGE_LOG",
@@ -9234,7 +9304,7 @@
       },
       "read_count": 7,
       "reference_count": 0,
-      "write_count": 3
+      "write_count": 4
     },
     {
       "access_count": 2,
@@ -9800,28 +9870,28 @@
           "snippet": "\"FRANKENLIBC_THREAD_NATIVE\": native, \"FRANKENLIBC_RUNTIME_MATH\": \"off\","
         },
         {
-          "line": 103,
+          "line": 146,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 296,
+          "line": 363,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 460,
+          "line": 528,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 812,
+          "line": 897,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -10439,7 +10509,7 @@
           "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
         },
         {
-          "line": 115,
+          "line": 113,
           "operation": "write",
           "path": "scripts/check_ld_preload_smoke_regeneration.sh",
           "scope": "scripts",
@@ -10773,7 +10843,7 @@
       "write_count": 2
     },
     {
-      "access_count": 83,
+      "access_count": 86,
       "accesses": [
         {
           "line": 93,
@@ -11355,6 +11425,27 @@
           "path": "scripts/check_stdio_read_cancellation.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
+        },
+        {
+          "line": 59,
+          "operation": "write",
+          "path": "scripts/ci.sh",
+          "scope": "scripts",
+          "snippet": "env -u PYTEST_ADDOPTS -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
+        },
+        {
+          "line": 1,
+          "operation": "reference",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "\"\"\"Linux release checks. Set FRANKENLIBC_TEST_LIBRARY to the exact interposer."
+        },
+        {
+          "line": 24,
+          "operation": "read",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "path = Path(os.environ[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True)"
         }
       ],
       "env_key": "FRANKENLIBC_TEST_LIBRARY",
@@ -11369,9 +11460,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 8,
-      "reference_count": 28,
-      "write_count": 47
+      "read_count": 9,
+      "reference_count": 29,
+      "write_count": 48
     },
     {
       "access_count": 7,

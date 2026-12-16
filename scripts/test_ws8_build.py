@@ -15,6 +15,7 @@ import unittest
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 
+from check_membrane_access import paired_latency
 from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
 from ws8_build import (
     ARM_LIBRARY_COMMAND,
@@ -31,6 +32,7 @@ from ws8_build import (
     audit_staged_library,
     build_interpose,
     build_outputs,
+    caller_receipt,
     check_build_outputs,
     check_compiler_codegen,
     check_dpkg_ownership,
@@ -65,6 +67,7 @@ from ws8_build import (
     standalone_build_metrics,
     standalone_commands,
     valid_probe_elf,
+    verify_codegen_pair,
     verify_installed_runtime,
     verify_interpose_build,
     verify_interpose_output,
@@ -190,8 +193,11 @@ class MeasuredInterpose(unittest.TestCase):
         self.library = Path(tempfile.mkdtemp(prefix="interpose-")) / INTERPOSE_LIB
         self.library.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + bytes(44))
 
-    def log(self):
-        settings = '["codegen-units=1", "llvm-args=-enable-tlsdesc", "opt-level=3"]'
+    def log(self, units=1):
+        options = [f"codegen-units={units}", "llvm-args=-enable-tlsdesc", "opt-level=3"]
+        if units != 1:
+            options.insert(2, "lto=thin")
+        settings = json.dumps(options)
         return (f"FLC_CODEGEN:{self.row['trace_id']}:{settings}\n"
                 + f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output, sort_keys=True)
                 + "\n[RCH] source content receipt: " + json.dumps(self.proof) + "\n")
@@ -225,21 +231,25 @@ class MeasuredInterpose(unittest.TestCase):
         self.overlay.update(base_commit=commit, tree_object=tree)
         for entry in self.root["files"]:
             entry["sha256"] = digest(source / entry["path"])
-        run = self.library.parent / "run"
+        return self.write_run(source, "run", 1)
+
+    def write_run(self, source, name, units):
+        commit, tree = self.overlay["base_commit"], self.overlay["tree_object"]
+        run = self.library.parent / name
         target = run / "cargo-target"
         (target / "release").mkdir(parents=True)
         library = target / "release" / INTERPOSE_LIB
         shutil.copy2(self.library, library)
         log = run / "rch_build.log"
-        log.write_text(self.log() + f"FLC_RELEASE:{self.row['trace_id']}:123456:7.03:0\n")
+        log.write_text(self.log(units) + f"FLC_RELEASE:{self.row['trace_id']}:123456:7.03:0\n")
         self.row.update(event="interpose_build", reason="measured_interpose_build",
                         source_commit=commit, git_head_sha=commit, git_tree_sha=tree,
-                        features=[], standalone=False, profile="release", cargo_profile="release",
+                        features=[], standalone=False, profile="release", cargo_profile="release", codegen_units=units,
                         target_triple=self.row["target"], target_dir=str(target), log_sha256=digest(log),
                         peak_rss_kib=123456, wall_ms=7030, rch_build_id=self.proof["build_id"],
                         source_content_root=self.root["content_root"], artifact_bytes=library.stat().st_size,
                         artifact_sha256=digest(library), elf_sha256=digest(library))
-        self.row["command"] = ["rch", *interpose_args(self.row, 1)]
+        self.row["command"] = ["rch", *interpose_args(self.row, units)]
         inventory = run / "abi_audit.json"
         inventory.write_text(json.dumps({
             "schema_version": "abi_audit.v1", "profile": "interpose-release-linux-x86_64", "arch": "x86_64",
@@ -249,6 +259,75 @@ class MeasuredInterpose(unittest.TestCase):
         }))
         self.row["abi_audit_sha256"] = digest(inventory)
         return source, run, library
+
+    def test_codegen_pair_requires_distinct_measured_inputs_and_does_not_authorize_release(self):
+        def retain(run):
+            for name in ("binary_build_manifest.json", "library_build.jsonl"):
+                (run / name).write_text(json.dumps(self.row))
+
+        source, baseline, _ = self.retained_interpose()
+        retain(baseline)
+        one = dict(self.row)
+        self.row["trace_id"] = "f" * 32
+        self.proof["build_id"] += 1
+        _, same, _ = self.write_run(source, "same", 4)
+        retain(same)
+        with self.assertRaisesRegex(ValueError, "distinct libraries"):
+            verify_codegen_pair(same, baseline, 4, root=source)
+        with self.library.open("ab") as stream:
+            stream.write(b"candidate")
+        for units in (4, 8, 16):
+            _, run, _ = self.write_run(source, f"thin{units}", units)
+            retain(run)
+            pair = verify_codegen_pair(run, baseline, units, root=source)
+            self.assertEqual(pair, {"baseline": one, "candidate": self.row})
+            with self.assertRaisesRegex(ValueError, "codegen_units"):
+                verify_interpose_build(run, root=source)
+            with self.assertRaisesRegex(ValueError, "codegen_units"):
+                verify_codegen_pair(run, baseline, 4 if units != 4 else 8, root=source)
+            log = run / "rch_build.log"
+            log.write_text(log.read_text().replace("lto=thin", "lto=fat"))
+            self.row["log_sha256"] = digest(log)
+            retain(run)
+            with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
+                verify_codegen_pair(run, baseline, units, root=source)
+        with self.assertRaisesRegex(ValueError, "ThinLTO candidate"):
+            verify_codegen_pair(baseline, baseline, 1, root=source)
+
+    def test_caller_requires_one_remote_receipt_for_the_compiled_source(self):
+        sha = digest(self.library)
+        marker = "[RCH] source content receipt: "
+        self.root["files"] = [dict(path="caller.c", sha256=sha)]
+        log = marker + json.dumps(self.proof) + "\n"
+        self.assertEqual(caller_receipt(log, sha), self.proof)
+        for bad in ("", log + log, "[RCH] local\n" + log, log.replace(sha, "0" * 64),
+                    log.replace("caller.c", "other.c"),
+                    marker + json.dumps(dict(self.proof, command_exit_code=False)),
+                    marker + json.dumps(dict(self.proof, command_exit_code=1)),
+                    marker + json.dumps(dict(self.proof, worker_id=None))):
+            with self.assertRaises(ValueError):
+                caller_receipt(bad, sha)
+
+    def test_latency_budget_is_paired_per_round_mode_and_workload(self):
+        cases = [("memcmp-heap", 63), ("sort100k-numeric", 100000), ("python3-json-regex", 6000)]
+        arms = ("strict", "hardened", "incumbent-strict", "incumbent-hardened", "glibc")
+        samples = {(name, length, arm): [100, 200, 300] for name, length in cases for arm in arms}
+        # A ratio of medians would report 200/200 and miss two slow pairs.
+        samples["memcmp-heap", 63, "strict"] = [103, 200, 309]
+        samples["sort100k-numeric", 100000, "hardened"] = [102, 204, 306]
+        samples["python3-json-regex", 6000, "hardened"] = [90, 206, 310]
+        samples["memcmp-heap", 63, "glibc"] = [50, 100, 150]
+        results = paired_latency(samples, cases, 3)
+        self.assertEqual(len(results), 6)
+        self.assertEqual([(r["operation"], r["mode"]) for r in results if not r["passed"]],
+                         [("memcmp-heap", "strict"), ("python3-json-regex", "hardened")])
+        self.assertEqual(results[0]["candidate_over_baseline"], 1.03)
+        self.assertEqual(results[0]["candidate_over_glibc"], 2.06)
+        self.assertEqual(results[0]["baseline_over_glibc"], 2)
+        for bad in ([], [1, 2], [1, 0, 3], [1, True, 3], [1, 2, 3, 4]):
+            samples["memcmp-heap", 63, "glibc"] = bad
+            with self.assertRaisesRegex(ValueError, "incomplete paired"):
+                paired_latency(samples, cases, 3)
 
     def test_interpose_replay_rejects_replaced_audits_and_rehashed_drift(self):
         source, run, _ = self.retained_interpose()
@@ -347,6 +426,23 @@ class MeasuredInterpose(unittest.TestCase):
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("missing or indirect interpose input", proc.stdout + proc.stderr)
                 self.assertNotIn("release caller and promotion checks", proc.stdout)
+
+    def test_comparison_refuses_unmeasured_runs_and_self_comparisons_before_dispatch(self):
+        run = self.library.parent
+        out = run / "output"
+        script = ROOT / "scripts/check_membrane_access.py"
+        for args, reason in (
+            ([run, "--compare-codegen", "4", "--incumbent", run], "missing or indirect interpose input"),
+            ([run, "--compare-codegen", "8"], "requires --incumbent"),
+            ([self.library, "--benchmark", "--incumbent", self.library], "requires distinct libraries"),
+            ([self.library, "--incumbent", self.library], "requires a benchmark"),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-B", script, *args, "--output", out],
+                                        cwd=run, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(out.exists())
 
     def test_worker_command_keeps_cargo_visible_and_limits_experiments(self):
         for units in (1, 4, 8, 16):

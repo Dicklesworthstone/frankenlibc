@@ -185,7 +185,7 @@ The repair actions are deterministic for the validated input and state. Hardened
 ## Checked Taxonomy State
 
 **Source of truth: `support_matrix.json`** for the checked taxonomy. Replacement levels are declared in `tests/conformance/replacement_levels.json`.
-`tests/conformance/reality_report.v1.json` records the support matrix at `c7fe1086d` (generated `2026-12-15T05:03:15Z`).
+`tests/conformance/reality_report.v1.json` records the support matrix at `b42ee6425` (generated `2026-12-16T23:22:30Z`).
 The matrix includes conditional host-backed cancellation and identity helpers, plus installed NSS modules that use the host dynamic loader. All 4,744 classifications passed source and host-delegation checks (`status_invalid = 0`). Only 1,205 have a linked fixture. Semantic parity still requires separate testing. The semantic inventory also tracks six conditional GCC version declarations outside the matrix as unqualified.
 
 The [host dependency census](tests/conformance/host_delegation_census.v1.json) also follows calls through helpers for each build profile. For example, interposed `__nss_lookup`, `__nss_next2`, and the four database-specific `__nss_*_lookup2` functions use glibc to traverse glibc-owned action lists. Standalone builds use the native traversal in [nss_host_compat.rs](crates/frankenlibc-abi/src/nss_host_compat.rs). Use the profile graph when assessing host independence.
@@ -2377,7 +2377,7 @@ Each kind has a different cost / signal trade-off. Cheap kinds (unit, property) 
 
 ## Cargo Profile and Build Configuration
 
-The workspace inherits Cargo's release defaults (`opt-level = 3`, `lto = false`, `codegen-units = 16`, `strip = false`), with a package override setting **`codegen-units = 1` for `frankenlibc-abi`** so versioned math entries share an ELF object. LTO and stripping are not enabled for the default release artifact.
+The workspace inherits Cargo's release defaults (`opt-level = 3`, `lto = false`, `codegen-units = 16`, `strip = false`). The `frankenlibc-abi` package keeps **`codegen-units = 1`** as its release baseline. Each math and terminal speed implementation now emits its symbol version in the same module, so experiments can split modules across ELF objects.
 
 To compare ABI compiler memory use, run one build at a time from the repository root. Start with `units=1` and use a fresh output directory for each run. Counts of `4`, `8` or `16` enable ThinLTO for the library build. The standalone loader keeps its own profile.
 
@@ -2399,6 +2399,18 @@ scripts/abi_audit.sh \
 ```
 
 For a standalone pair, add `--profile standalone-replace` and use the two `release/libfrankenlibc_replace.so` paths. The audit checks the candidate against the current inventory even if both files export exactly the same symbols. The report’s `comparison.changes` lists changes in public bindings, data and TLS sizes, version definitions, SONAME and ordered dependencies. Function addresses and code sizes can differ.
+
+For the x86-64 interposer, compare the measured runs from the same commit before choosing a codegen setting. Use an empty output directory.
+
+```bash
+python3 -B scripts/check_membrane_access.py target/conformance/interpose-4 \
+  --compare-codegen 4 --incumbent target/conformance/interpose-1 \
+  --output target/conformance/latency-4
+```
+
+The runner verifies both builds and compares ELF bindings before timing. RCH compiles the C caller. Each round runs host glibc and both interposers in strict and hardened modes. The runner checks providers and output, then compares each candidate time with the baseline time from the same round. A median ratio above 1.02 fails that case. The 54 comparisons cover stack and heap `strlen` and `memcmp` at six lengths, two 100,000-line sorts and a Python JSON and regex workload. The original short-call and sort budgets still apply.
+
+`benchmark.raw.jsonl` contains the timings, including two excluded warmup rounds. `benchmark.json` records the paired ratios, live glibc comparisons, compiler measurements and post-run build checks. For exploratory comparisons, `--benchmark --incumbent` takes two library files in place of run directories and leaves `codegen_builds` empty. Only the one-unit build can enter release replay and promotion.
 
 The default target is **baseline x86-64** (`.cargo/config.toml` adds no target features). Its SSE4.2/AVX/AVX2/AVX-512 string and memory kernels and AVX2+FMA math variants require runtime dispatch. `scripts/check_baseline_isa.sh` qualifies an actual artifact using an objdump allow-list, C fixtures and selected programs under `qemu-x86_64 -cpu Nehalem` and `-cpu qemu64`. Source configuration alone is not that artifact qualification. The `release-x86-64-v3` profile (`cargo build -p frankenlibc-abi --profile release-x86-64-v3`, output in `target/release-x86-64-v3/`) enables `+avx2,+fma` for A/B benchmarking and requires those CPU extensions; it is not the default release artifact.
 
@@ -4170,7 +4182,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,957 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 308,034 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 307,966 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,510 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,050 lines including generated codec tables |
 | Runtime math controllers | 72 modules |

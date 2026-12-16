@@ -5,12 +5,14 @@ Usage: python3 scripts/check_membrane_access.py LIBRARY [--output DIRECTORY]
 Add --benchmark for the deployed overhead group (also used by the bench crate
 and ld_preload_smoke.sh). It returns 1 on unmet performance targets, 2 on setup
 or behavior/provider failure, and never calls a partial measurement a pass.
+Use --compare-codegen with two measured run directories for a paired comparison.
 No missing compiler, missing library, timeout, wrong provider, or failed case is
 counted as a pass. The gate never uses a reference libc for invalid accesses.
 """
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -21,11 +23,25 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+
+from audit_abi_exports import linkage_changes, read_library
+from ws8_build import INTERPOSE_LIB, build_c_caller, verify_codegen_pair
 
 OPERATIONS = (
     "memcpy-dst", "memcpy-src", "memmove-dst", "memmove-src", "memset",
     "strlen", "strnlen", "memcmp-lhs", "memcmp-rhs",
+)
+
+PYTHON_WORKLOAD = (
+    "import hashlib, json, re\n"
+    "rx = re.compile(r'[a-z]+_[0-9]+')\n"
+    "items = [{'id': i, 'tag': f'item_{i % 997}', 'vals': [i, i * 3, i ^ 0x5a5a]} for i in range(6000)]\n"
+    "blob = json.dumps(items, separators=(',', ':'))\n"
+    "parsed = json.loads(blob)\n"
+    "hits = sum(1 for row in parsed if rx.fullmatch(row['tag']))\n"
+    "print(f'{hits}:{hashlib.sha256(blob.encode()).hexdigest()[:16]}')\n"
 )
 
 
@@ -37,14 +53,37 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def deployed_benchmark(args, library, source, executable, output, env) -> int:
+def paired_latency(samples, cases, count):
+    """Compare within each measured round. Independent arm medians can hide a regression."""
+    rows = []
+    for operation, length in cases:
+        def times(arm):
+            values = samples.get((operation, length, arm), ())
+            if len(values) != count or any(type(v) is not int or v <= 0 for v in values):
+                raise ValueError(f"incomplete paired timings for {operation}/{length}/{arm}")
+            return values
+
+        def ratio(left, right):
+            return statistics.median(Fraction(x, y) for x, y in zip(left, right, strict=True))
+
+        host = times("glibc")
+        for mode in ("strict", "hardened"):
+            candidate, baseline = times(mode), times("incumbent-" + mode)
+            relative = ratio(candidate, baseline)
+            rows.append(dict(operation=operation, length=length, mode=mode, pairs=count,
+                             candidate_over_baseline=float(relative),
+                             candidate_over_glibc=float(ratio(candidate, host)),
+                             baseline_over_glibc=float(ratio(baseline, host)),
+                             passed=relative <= Fraction(102, 100)))
+    return rows
+
+
+def deployed_benchmark(args, library, source, executable, output, env, *, incumbent, builds, caller) -> int:
     """Measure the deployed ABI, not representative Rust or an rlib.
 
     A failed budget is a real gate failure. Raw warmups, order, checksums and
     timings remain available even when no performance claim can be made.
     """
-    if args.samples < 3 or not 1 <= args.iterations <= 100_000_000:
-        raise ValueError("benchmark needs >=3 samples and 1..100000000 iterations")
     if sys.platform != "linux":
         raise ValueError("deployed benchmark requires Linux/GNU libc")
     allowed = sorted(os.sched_getaffinity(0))
@@ -53,16 +92,15 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
     if not sort:
         raise ValueError("sort executable is required")
     env = dict(env, LC_ALL="C")
-    env.pop("LD_DEBUG", None)
-    env.pop("LD_AUDIT", None)
     arms = [("glibc", None, "strict"), ("strict", library, "strict"),
             ("hardened", library, "hardened")]
-    if args.incumbent:
-        incumbent = args.incumbent.resolve(strict=True)
-        if not incumbent.is_file():
-            raise ValueError("incumbent must be a regular file")
+    if incumbent:
         arms.extend((("incumbent-strict", incumbent, "strict"),
                      ("incumbent-hardened", incumbent, "hardened")))
+    artifacts = {path: sha256(path) for path in (library, incumbent) if path}
+    if builds and (artifacts[library] != builds["candidate"]["elf_sha256"]
+                   or artifacts[incumbent] != builds["baseline"]["elf_sha256"]):
+        raise ValueError("codegen library changed during caller compilation")
     # An unpreloaded process must reject the requested artifact, not merely
     # return an arbitrary nonzero status or time out.
     control = subprocess.run(
@@ -87,6 +125,11 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
     corpus.write_text("".join(f"{rng.uniform(-1e6, 1e6):.17g}\n" for _ in range(100_000)))
     operations = ("strlen-stack", "strlen-heap", "memcmp-stack", "memcmp-heap")
     lengths = (0, 1, 7, 15, 31, 63)
+    workloads = [("sort100k-lexical", 100_000, [sort, str(corpus)]),
+                 ("sort100k-numeric", 100_000, [sort, "-g", str(corpus)])]
+    if incumbent:
+        workloads.append(("python3-json-regex", 6000, [sys.executable, "-I", "-c", PYTHON_WORKLOAD]))
+    programs = {command[0]: sha256(Path(command[0])) for _, _, command in workloads}
     samples = {}
     raw_count = 0
     providers = {}
@@ -110,6 +153,8 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
             warmup = round_index < 0
             offset = round_index % len(arms)
             order = arms[offset:] + arms[:offset]
+            if incumbent and round_index % 2:
+                order.reverse()
             for operation in operations:
                 for length in lengths:
                     for arm, path, mode in order:
@@ -127,7 +172,7 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
                         if (row.get("operation") != operation or row.get("length") != length or
                             row.get("iterations") != args.iterations or
                             row.get("checksum") != expected_checksum or
-                            not isinstance(row.get("elapsed_ns"), int) or row["elapsed_ns"] <= 0):
+                            type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] <= 0):
                             raise ValueError(f"invalid measured result: {row}")
                         provider = Path(row["provider"]).resolve(strict=True)
                         if path is not None and not provider.samefile(path):
@@ -142,62 +187,69 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
                         raw.flush()
                         raw_count += 1
                         if not warmup:
-                            samples.setdefault((operation, length, arm), []).append(row["ns_per_call"])
-            for kind, flags in (("lexical", []), ("numeric", ["-g"])):
-                reference = subprocess.run([sort, *flags, str(corpus)], env=env,
-                                           capture_output=True, timeout=30)
+                            samples.setdefault((operation, length, arm), []).append(row["elapsed_ns"])
+            for operation, length, command in workloads:
+                reference = subprocess.run(command, env=env, capture_output=True, timeout=30)
                 if reference.returncode or reference.stderr:
-                    raise ValueError(f"host sort failed: {reference}")
+                    raise ValueError(f"host {operation} failed: {reference}")
                 reference_hash = hashlib.sha256(reference.stdout).hexdigest()
                 if round_index == -2:
-                    (output / f"sort100k-{kind}.expected").write_bytes(reference.stdout)
+                    (output / f"{operation}.expected").write_bytes(reference.stdout)
                 for arm, path, mode in order:
                     child_env = arm_env(path, mode)
                     if round_index == -2:
                         child_env["LD_DEBUG"] = "bindings"
                     host = host_sample()
                     start = time.perf_counter_ns()
-                    result = subprocess.run([sort, *flags, str(corpus)], env=child_env,
-                                            capture_output=True, timeout=30)
+                    result = subprocess.run(command, env=child_env, capture_output=True, timeout=30)
                     elapsed = time.perf_counter_ns() - start
                     if result.returncode or result.stdout != reference.stdout:
-                        (output / f"sort100k-{kind}-{arm}-failure.stdout").write_bytes(result.stdout)
-                        (output / f"sort100k-{kind}-{arm}-failure.stderr").write_bytes(result.stderr)
-                        raise ValueError(f"sort parity failed: {kind}/{arm}, returncode={result.returncode}")
+                        (output / f"{operation}-{arm}-failure.stdout").write_bytes(result.stdout)
+                        (output / f"{operation}-{arm}-failure.stderr").write_bytes(result.stderr)
+                        raise ValueError(f"parity failed: {operation}/{arm}, returncode={result.returncode}")
                     if round_index == -2:
-                        (output / f"sort100k-{kind}-{arm}.bindings").write_bytes(result.stderr)
+                        (output / f"{operation}-{arm}.bindings").write_bytes(result.stderr)
                         found = {}
                         for line in result.stderr.decode(errors="replace").splitlines():
                             match = re.search(r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `([^']+)'", line)
-                            if match and Path(match[1]).name == Path(sort).name and match[3] in (
-                                "malloc", "free", "memcmp", "strlen", "memcpy",
-                            ):
-                                provider = Path(match[2]).resolve(strict=True)
-                                if not provider.samefile(providers[arm]):
-                                    raise ValueError(f"sort provider mismatch: {line}")
-                                found[match[3]] = str(provider)
+                            if not match or match[3] not in ("malloc", "free", "memcmp", "strlen", "memcpy"):
+                                continue
+                            owner = Path(match[1]).name
+                            python = operation == "python3-json-regex"
+                            if owner != Path(command[0]).name and not (python and owner.startswith("libpython3.")):
+                                continue
+                            provider = Path(match[2]).resolve(strict=True)
+                            # Python can bind its own PLT before resolving
+                            # malloc/free externally. Only count the latter.
+                            if python and provider.samefile(command[0]):
+                                continue
+                            if not provider.samefile(providers[arm]):
+                                raise ValueError(f"{operation} provider mismatch: {line}")
+                            found[match[3]] = str(provider)
                         if not {"malloc", "free"} <= found.keys():
-                            raise ValueError(f"sort allocation bindings not observed: {kind}/{arm}")
-                        bindings.append(dict(kind=kind, arm=arm, symbols=found))
+                            raise ValueError(f"allocation bindings not observed: {operation}/{arm}")
+                        bindings.append(dict(kind=operation.removeprefix("sort100k-"), arm=arm, symbols=found))
                     elif result.stderr:
-                        raise ValueError(f"unexpected sort stderr: {result.stderr!r}")
-                    row = dict(operation=f"sort100k-{kind}", arm=arm, round=round_index,
+                        raise ValueError(f"unexpected {operation} stderr: {result.stderr!r}")
+                    row = dict(operation=operation, length=length, arm=arm, round=round_index,
                                warmup=warmup, elapsed_ns=elapsed, output_sha256=reference_hash, host=host)
                     raw.write(json.dumps(row) + "\n")
                     raw.flush()
                     raw_count += 1
                     if not warmup:
-                        samples.setdefault((row["operation"], 100_000, arm), []).append(elapsed)
+                        samples.setdefault((operation, length, arm), []).append(elapsed)
             print(f"deployed overhead: round {round_index + 1}/{args.samples}", flush=True)
     summaries = []
     failures = []
     for (operation, length, arm), values in sorted(samples.items()):
         if len(values) != args.samples:
             raise ValueError("missing measured samples")
+        if operation in operations:
+            values = [value / args.iterations for value in values]
         summary = dict(operation=operation, length=length, arm=arm, samples=len(values),
                        median=statistics.median(values), maximum=max(values), minimum=min(values))
         summaries.append(summary)
-        if arm == "hardened" and not operation.startswith("sort100k") and max(values) > 200:
+        if arm == "hardened" and operation in operations and max(values) > 200:
             failures.append(dict(operation=operation, length=length,
                                  target="max_batch_mean_ns<=200", observed=max(values)))
     macro_ratios = []
@@ -210,20 +262,35 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
         for target, maximum in (("hardened_over_glibc", 3), ("hardened_over_strict", 2)):
             if ratios[target] > maximum:
                 failures.append(dict(operation=operation, target=f"{target}<={maximum}", observed=ratios[target]))
+    paired = []
+    if incumbent:
+        cases = [(operation, length) for operation in operations for length in lengths]
+        cases.extend((name, length) for name, length, _ in workloads)
+        paired = paired_latency(samples, cases, args.samples)
+        failures.extend(dict(operation=row["operation"], length=row["length"], mode=row["mode"],
+                             target="median_paired_candidate_over_baseline<=1.02",
+                             observed=row["candidate_over_baseline"]) for row in paired if not row["passed"])
+    if (any(sha256(path) != expected for path, expected in artifacts.items())
+            or any(sha256(Path(path)) != expected for path, expected in programs.items())
+            or sha256(source) != caller["source_sha256"] or sha256(executable) != caller["executable_sha256"]):
+        raise ValueError("benchmark input changed during measurement")
+    if builds and verify_codegen_pair(args.library, args.incumbent, args.compare_codegen) != builds:
+        raise ValueError("codegen builds changed during measurement")
     report = dict(schema="frankenlibc.deployed_overhead.v1", passed=not failures,
-                  scope="warmed deployed short-call batch means and 100k sort; not universal latency or safety",
-                  library=str(library), library_sha256=sha256(library),
-                  fixture_sha256=sha256(source), runner_sha256=sha256(Path(__file__)),
-                  executable_sha256=sha256(executable), sort=str(Path(sort).resolve()),
-                  sort_sha256=sha256(Path(sort)), corpus_sha256=sha256(corpus), corpus_rows=100_000,
+                  scope="short-call batch means and 100k sort, plus Python for paired comparisons",
+                  library=str(library), library_sha256=artifacts[library],
+                  fixture_sha256=caller["source_sha256"], runner_sha256=sha256(Path(__file__)),
+                  executable_sha256=caller["executable_sha256"], sort=str(Path(sort).resolve()),
+                  sort_sha256=programs[sort], workload_programs=programs, corpus_sha256=sha256(corpus), corpus_rows=100_000,
                   seed=20261022, samples=args.samples, warmups=2, iterations=args.iterations,
                   lengths=lengths, operations=operations, runtime_math="on", cpu=allowed[0],
                   allowed_cpus_before=allowed, platform=list(os.uname()),
                   cpuinfo=Path("/proc/cpuinfo").read_text(),
-                  compiler=subprocess.check_output(["cc", "--version"], env=env, text=True).splitlines()[0],
+                  compiler=caller["compiler"], caller_build=caller, codegen_builds=builds,
+                  paired_latency=paired, raw_sha256=sha256(output / "benchmark.raw.jsonl"),
                   load_before=load_before, load_after=Path("/proc/loadavg").read_text().strip(),
                   raw_records=raw_count, providers=providers, glibc_versions=versions, bindings=bindings,
-                  arm_libraries={arm: dict(path=str(path), sha256=sha256(path))
+                  arm_libraries={arm: dict(path=str(path), sha256=artifacts[path])
                                  for arm, path, _ in arms if path is not None},
                   provider_control=dict(passed=provider_rejected, returncode=control.returncode,
                                         stdout=control.stdout, stderr=control.stderr),
@@ -231,7 +298,7 @@ def deployed_benchmark(args, library, source, executable, output, env) -> int:
                   failures=failures)
     (output / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(dict(deployed_overhead_passed=not failures, raw_records=raw_count,
-                         macro_ratios=macro_ratios, failures=failures)), flush=True)
+                         macro_ratios=macro_ratios, paired_checks=len(paired), failures=failures)), flush=True)
     return 0 if not failures else 1
 
 
@@ -372,8 +439,9 @@ def multithread_sort_gate(args, library: Path, output: Path, env: dict[str, str]
 
     root = Path(__file__).resolve().parent.parent
     try:
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL).strip()
-    except OSError:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True,
+                                         stderr=subprocess.DEVNULL, timeout=15).strip()
+    except (OSError, subprocess.SubprocessError):
         commit = "unknown"
 
     record = dict(
@@ -550,15 +618,7 @@ def owned_tls_cache_gate(
         sort_strace[arm] = parse_strace_syscall_counts(res.stderr.decode(errors="replace")).get("gettid", 0)
 
     # 3. `python3` JSON + regex workload.
-    py_script = (
-        "import hashlib, json, re\n"
-        "rx = re.compile(r'[a-z]+_[0-9]+')\n"
-        "items = [{'id': i, 'tag': f'item_{i % 997}', 'vals': [i, i * 3, i ^ 0x5a5a]} for i in range(6000)]\n"
-        "blob = json.dumps(items, separators=(',', ':'))\n"
-        "parsed = json.loads(blob)\n"
-        "hits = sum(1 for row in parsed if rx.fullmatch(row['tag']))\n"
-        "print(f'{hits}:{hashlib.sha256(blob.encode()).hexdigest()[:16]}')\n"
-    )
+    py_script = PYTHON_WORKLOAD
     py_ref = subprocess.run([py, "-c", py_script], env=env, capture_output=True, text=True, timeout=60)
     if py_ref.returncode != 0 or py_ref.stderr:
         raise ValueError(f"host python3 workload failed: {py_ref}")
@@ -747,12 +807,15 @@ def owned_tls_cache_gate(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("library", type=Path)
+    parser.add_argument("library", type=Path, help="DSO path, or measured candidate run directory with --compare-codegen")
     parser.add_argument("--output", type=Path, default=Path("target/membrane-access"))
-    parser.add_argument("--benchmark", action="store_true", help="enforce deployed short-call and sort100k budgets")
-    parser.add_argument("--multithread-sort-gate", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--benchmark", action="store_true", help="enforce deployed short-call and sort100k budgets")
+    modes.add_argument("--compare-codegen", type=int, choices=(4, 8, 16),
+                       help="benchmark a measured ThinLTO run against a measured one-unit --incumbent run")
+    modes.add_argument("--multithread-sort-gate", action="store_true",
                         help="enforce multithreaded sort100k latency and gettid syscall ceiling")
-    parser.add_argument("--owned-tls-cache-gate", action="store_true",
+    modes.add_argument("--owned-tls-cache-gate", action="store_true",
                         help="enforce owned-tls-cache sort100k, python3, memcmp(63), gettid, and warm canary gate")
     parser.add_argument("--feature-set", default="owned-tls-cache",
                         help="feature label recorded in owned-tls-cache JSONL verification log")
@@ -766,36 +829,58 @@ def main() -> int:
                         default=Path("target/conformance/hardened_reentry_perf_gate.log.jsonl"))
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--iterations", type=int, default=200_000)
-    parser.add_argument("--incumbent", type=Path, help="optional same-invocation comparison artifact")
+    parser.add_argument("--incumbent", type=Path, help="comparison DSO, or one-unit run directory with --compare-codegen")
     args = parser.parse_args()
+    benchmark = args.benchmark or args.compare_codegen is not None
+    builds = None
+    incumbent = None
     library = args.library.resolve(strict=True)
+    if args.compare_codegen:
+        if not args.incumbent:
+            parser.error("--compare-codegen requires --incumbent ONE_UNIT_RUN_DIR")
+        builds = verify_codegen_pair(library, args.incumbent, args.compare_codegen)
+        library = Path(builds["candidate"]["target_dir"]) / "release" / INTERPOSE_LIB
+        incumbent = Path(builds["baseline"]["target_dir"]) / "release" / INTERPOSE_LIB
+        baseline_sha, before = read_library(incumbent)
+        candidate_sha, after = read_library(library)
+        if baseline_sha != builds["baseline"]["elf_sha256"] or candidate_sha != builds["candidate"]["elf_sha256"]:
+            raise ValueError("codegen library changed before comparison")
+        changes = linkage_changes(before, after)
+        if changes:
+            raise ValueError(f"codegen ABI drift: {changes[:10]}")
+    elif args.benchmark and args.incumbent:
+        incumbent = args.incumbent.resolve(strict=True)
+    elif args.incumbent and not (args.owned_tls_cache_gate or args.multithread_sort_gate):
+        parser.error("--incumbent requires a benchmark or performance gate")
     if not library.is_file():
         raise ValueError("library must be a regular file")
+    if benchmark:
+        if args.samples < 3 or not 1 <= args.iterations <= 100_000_000:
+            parser.error("benchmark needs >=3 samples and 1..100000000 iterations")
+        if incumbent and (not incumbent.is_file() or sha256(library) == sha256(incumbent)):
+            raise ValueError("benchmark requires distinct libraries")
     root = Path(__file__).resolve().parent.parent
     source = root / "tests/integration/fixture_membrane_access.c"
     output = args.output.resolve()
-    if args.benchmark and output.exists() and any(output.iterdir()):
+    if benchmark and output.exists() and any(output.iterdir()):
         raise ValueError("benchmark output directory must be empty; preserve earlier evidence")
     output.mkdir(parents=True, exist_ok=True)
-    executable = output / "fixture_membrane_access"
     env = os.environ.copy()
     env.pop("LD_PRELOAD", None)
+    env.pop("LD_AUDIT", None)
+    env.pop("LD_DEBUG", None)
     env.pop("FRANKENLIBC_LOG", None)
     env.pop("FRANKENLIBC_INTEGRITY_BOUNDS_CHILD", None)
     if args.multithread_sort_gate:
         return multithread_sort_gate(args, library, output, env)
-    build = subprocess.run(
-        ["cc", "-std=c11", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror", str(source), "-ldl", "-o", str(executable)],
-        env=env, capture_output=True, text=True, timeout=120,
-    )
-    (output / "compile.log").write_text(build.stdout + build.stderr)
-    if build.returncode:
-        print(build.stdout + build.stderr, file=sys.stderr)
-        return 2
+    build = output if benchmark else Path(tempfile.mkdtemp(prefix="build-", dir=output))
+    caller = build_c_caller(source, build, "-std=c11", "-fno-builtin", log_name="compile.log")
+    executable = build / "caller/probe"
     if args.owned_tls_cache_gate:
         return owned_tls_cache_gate(args, library, source, executable, output, env)
-    if args.benchmark:
-        return deployed_benchmark(args, library, source, executable, output, env)
+    if benchmark:
+        return deployed_benchmark(args, library, source, executable, output, env,
+                                  incumbent=incumbent, builds=builds, caller=caller)
     cases = []
     for math in ("on", "off"):
         for mode in ("strict", "hardened"):
@@ -843,6 +928,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"membrane access gate error: {exc}", file=sys.stderr)
         raise SystemExit(2)

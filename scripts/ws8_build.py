@@ -507,8 +507,10 @@ def interpose_revision(root):
     return commit, tree
 
 
-def verify_interpose_build(directory, *, root=ROOT):
-    """Recheck a measured interposer before or after executing release callers."""
+def verify_interpose_build(directory, *, root=ROOT, units=1):
+    """Recheck the requested configuration. Release callers always require one unit."""
+    if type(units) is not int or units not in CODEGEN_UNITS:
+        raise ValueError("unsupported_codegen_units")
     directory = directory.resolve(strict=True)
     target = directory / "cargo-target"
     library = target / "release" / INTERPOSE_LIB
@@ -532,13 +534,13 @@ def verify_interpose_build(directory, *, root=ROOT):
                     profile="release", cargo_profile="release", features=[], standalone=False,
                     target="x86_64-unknown-linux-gnu", target_triple="x86_64-unknown-linux-gnu",
                     source_commit=commit, git_head_sha=commit, git_tree_sha=tree, target_dir=str(target),
-                    codegen_units=1, exit_code=0, compiler_exit_code=0,
+                    codegen_units=units, exit_code=0, compiler_exit_code=0,
                     cargo_lock_sha256=digest(root / "Cargo.lock"), wrapper_sha256=digest(root / RUSTC_WRAPPER),
                     compiler_driver_sha256=digest(root / COMPILER_DRIVER))
     for key, value in expected.items():
         if type(row.get(key)) is not type(value) or row[key] != value:
             raise ValueError(f"wrong interpose release field: {key}")
-    if row.get("command") != ["rch", *interpose_args(row, 1)]:
+    if row.get("command") != ["rch", *interpose_args(row, units)]:
         raise ValueError("wrong_interpose_release_command")
     if not release_measurement_ok(row.get("peak_rss_kib"), row.get("wall_ms")):
         raise ValueError("invalid_or_over_budget_release_measurement")
@@ -557,6 +559,21 @@ def verify_interpose_build(directory, *, root=ROOT):
         if type(row.get(key)) is not type(value) or row[key] != value:
             raise ValueError(f"interpose worker evidence mismatch: {key}")
     return row
+
+
+def verify_codegen_pair(candidate, baseline, units, *, root=ROOT):
+    """Bind the comparison to two independent builds of the same committed inputs."""
+    if units == 1:
+        raise ValueError("expected a ThinLTO candidate")
+    current = verify_interpose_build(candidate, root=root, units=units)
+    previous = verify_interpose_build(baseline, root=root)
+    if current["source_commit"] != previous["source_commit"]:
+        raise ValueError("codegen builds are from different revisions")
+    if (current["trace_id"] == previous["trace_id"]
+            or current["rch_build_id"] == previous["rch_build_id"]
+            or current["elf_sha256"] == previous["elf_sha256"]):
+        raise ValueError("codegen comparison requires independent builds and distinct libraries")
+    return {"candidate": current, "baseline": previous}
 
 
 def source_paths(root):
@@ -654,6 +671,60 @@ def worker_record(raw, kind):
     if not isinstance(record, dict):
         raise ValueError(f"invalid_{kind}: expected a JSON object")
     return record
+
+
+def caller_receipt(log, source_sha):
+    marker = "[RCH] source content receipt: "
+    receipts = [worker_record(line[len(marker):], "caller_receipt")
+                for line in log.splitlines() if line.startswith(marker)]
+    if len(receipts) != 1 or "[RCH] local" in log:
+        raise ValueError("expected one remote caller receipt")
+    receipt = receipts[0]
+    if (receipt.get("schema") != "rch.source_content_receipt.v1" or not receipt.get("worker_id")
+            or not receipt.get("build_id") or type(receipt.get("command_exit_code")) is not int
+            or receipt["command_exit_code"] != 0 or type(receipt.get("root_count")) is not int
+            or receipt["root_count"] != 1 or not isinstance(receipt.get("roots"), list)
+            or len(receipt["roots"]) != 1):
+        raise ValueError("invalid remote caller receipt")
+    root = receipt["roots"][0]
+    if (not isinstance(root, dict) or root.get("is_primary") is not True
+            or not isinstance(root.get("files"), list) or not all(isinstance(item, dict) for item in root["files"])):
+        raise ValueError("invalid remote caller root")
+    hashes = [item.get("sha256") for item in root["files"] if item.get("path") == "caller.c"]
+    if len(hashes) != 1 or not matches_digest(hashes[0], source_sha):
+        raise ValueError("worker caller.c digest mismatch")
+    return receipt
+
+
+def build_c_caller(source, directory, *flags, log_name="rch.log"):
+    """Ship just the C fixture. The generated probe is excluded from RCH's source recheck."""
+    directory = directory.resolve(strict=True)
+    build = directory / "caller"
+    build.mkdir()
+    source_sha = digest(source)
+    shutil.copyfile(source, build / "caller.c")
+    (build / ".rchignore").write_text("/probe\n")
+    command = ["gcc", *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
+    log_path = directory / log_name
+    env = dict(os.environ, RCH_CANONICAL_PROJECT_ROOT=str(directory), RCH_ALIAS_PROJECT_ROOT=str(directory),
+               RCH_REQUIRE_REMOTE="1", LC_ALL="C")
+    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"):
+        env.pop(key, None)
+    with log_path.open("xb") as log:
+        rc = subprocess.run(["rch", "exec", "--require-remote", "--source-content-receipt", "--", *command],
+                            cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
+    if rc:
+        raise ValueError(f"remote caller compilation failed (exit {rc}), see {log_path}")
+    receipt = caller_receipt(log_path.read_text(errors="replace"), source_sha)
+    probe = build / "probe"
+    if not probe.is_file() or probe.resolve() != probe or not os.access(probe, os.X_OK):
+        raise ValueError("missing or indirect caller executable")
+    if not all(matches_digest(digest(path), source_sha) for path in (source, build / "caller.c")):
+        raise ValueError("caller source changed during compilation")
+    comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True, timeout=10)
+    compiler = next((line.split("]", 1)[1].strip() for line in comments.splitlines() if "]  GCC:" in line), "gcc")
+    return dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
+                source_sha256=source_sha, executable_sha256=digest(probe), log_sha256=digest(log_path))
 
 
 def check_abi_inventory(inventory, library_sha, arch, profile):
