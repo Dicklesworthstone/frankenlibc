@@ -16,7 +16,7 @@ if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "Requires explicit WS8_E2E_X86_ARTIFACT, WS8_E2E_AARCH64_ARTIFACT and matching .ws8-build.json receipts."
     echo "WS8_E2E_X86_PROBE / WS8_E2E_AARCH64_PROBE select provider-aware fixture_malloc executables."
     echo "WS8_E2E_X86_INTERPRETER / WS8_E2E_AARCH64_INTERPRETER / WS8_E2E_INTERPRETER select ld-frankenlibc.so for -nostdlib standalone linking."
-    echo "WS8_E2E_PACKAGE selects the Debian package to extract and execute."
+    echo "WS8_E2E_PACKAGE selects a trusted amd64 .deb. Its loader must run dash, sqlite3 and grep | sort -u | wc in both modes."
     echo "WS8_E2E_PACKAGE_PROBE optionally selects a second source-bound x86 probe. The extracted loader runs it."
     echo "Cross execution needs WS8_E2E_QEMU_SYSROOT (--build-aarch64 defaults to /usr/aarch64-linux-gnu)."
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
@@ -277,8 +277,14 @@ def package_result() -> dict[str, Any]:
         return {"status": "blocked", "reason": "package_missing"}
     if MODE == "--preflight":
         return {"status": "blocked", "reason": "preflight_does_not_execute"}
+    if os.uname().machine != "x86_64":
+        return {"status": "blocked", "reason": "native_amd64_package_host_required"}
     package_hash = digest(pathlib.Path(package))
-    prefix = pathlib.Path(tempfile.mkdtemp(prefix="package-", dir=OUT_DIR))
+    architecture = run_cmd(["dpkg-deb", "--field", str(pathlib.Path(package).resolve()), "Architecture"])
+    if architecture["exit_code"] != 0 or architecture.get("timed_out") or architecture["stdout"].strip() != "amd64":
+        return {"status": "fail", "reason": "invalid_package_architecture", "execution": architecture}
+    work = pathlib.Path(tempfile.mkdtemp(prefix="package-", dir=OUT_DIR))
+    prefix = work / "root"
     extract = run_cmd(["dpkg-deb", "--extract", str(pathlib.Path(package).resolve()), str(prefix)])
     if extract["exit_code"] != 0 or extract.get("timed_out"):
         return {"status": "fail", "reason": "package_extraction_failed", "execution": extract}
@@ -286,14 +292,20 @@ def package_result() -> dict[str, Any]:
         candidates = list(prefix.rglob(name))
         if len(candidates) != 1 or not candidates[0].resolve().is_relative_to(prefix):
             return {"status": "fail", "reason": "package_artifact_missing_ambiguous_or_external", "prefix": str(prefix)}
+    row = {"package_sha256": package_hash, "prefix": str(prefix), "extraction": extract}
     try:
         execution = run_architecture("x86_64", installed_prefix=prefix)
-    except (OSError, ValueError) as exc:
-        return {"status": "fail", "reason": str(exc), "prefix": str(prefix)}
+        row["installed_execution"] = execution
+        if execution["status"] == "pass":
+            build = execution["inspection"]["build"]
+            row["workloads"] = ws8_build.verify_installed_runtime(
+                prefix, work / "runtime", build["artifact_sha256"], build["ld_so_sha256"]
+            )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return dict(row, status="fail", reason="installed_execution_failed", detail=str(exc))
     if digest(pathlib.Path(package)) != package_hash:
-        return {"status": "fail", "reason": "package_changed_during_execution"}
-    return {"status": execution["status"], "package_sha256": package_hash,
-            "prefix": str(prefix), "extraction": extract, "installed_execution": execution}
+        return dict(row, status="fail", reason="package_changed_during_execution")
+    return dict(row, status=execution["status"])
 
 
 def compile_provider_probe(artifact, loader, probe, arch):

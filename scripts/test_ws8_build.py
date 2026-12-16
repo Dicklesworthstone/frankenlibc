@@ -32,8 +32,11 @@ from ws8_build import (
     build_outputs,
     check_build_outputs,
     check_compiler_codegen,
+    check_dpkg_ownership,
+    check_workload_maps,
     cli_pipeline_workload,
     compiler_measurements,
+    coreutils_program,
     corpus_summary,
     dependency_issues,
     digest,
@@ -61,6 +64,7 @@ from ws8_build import (
     standalone_build_metrics,
     standalone_commands,
     valid_probe_elf,
+    verify_installed_runtime,
     verify_interpose_output,
     verify_pair,
     workload_maps,
@@ -800,6 +804,44 @@ class StandalonePair(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         installed_pair(*args)
 
+    @unittest.skipUnless(shutil.which("dpkg-query"), "requires dpkg-query")
+    def test_isolated_dpkg_query_requires_configured_version_and_every_runtime_file(self):
+        name, version = "frankenlibc-replace", "0.0.0+ws8.3.fixture"
+        leaves = ["libfrankenlibc_replace.so", "ld-frankenlibc.so", *PACKAGED_SONAMES]
+        with self.assertRaisesRegex(ValueError, "missing isolated dpkg"):
+            check_dpkg_ownership(self.root, name, version)
+        cases = [("unpacked", None), ("installed", None)] + [("installed", p) for p in leaves]
+        for state, missing in cases:
+            with self.subTest(state=state, missing=missing):
+                prefix = self.root / "installations" / (missing or state)
+                admin = prefix / "var/lib/dpkg"
+                (admin / "info").mkdir(parents=True)
+                (admin / "status").write_text(
+                    f"Package: {name}\nStatus: install ok {state}\nArchitecture: amd64\nVersion: {version}\n"
+                    "Maintainer: Test <test@example.invalid>\nDescription: isolated ownership test\n\n"
+                )
+                files = [f"/usr/lib/frankenlibc/{p}\n" for p in leaves if p != missing]
+                (admin / "info" / f"{name}.list").write_text("".join(files))
+                if missing:
+                    with self.assertRaisesRegex(ValueError, "not owned"):
+                        check_dpkg_ownership(prefix, name, version)
+                elif state == "unpacked":
+                    with self.assertRaisesRegex(ValueError, "not installed"):
+                        check_dpkg_ownership(prefix, name, version)
+                else:
+                    check_dpkg_ownership(prefix, name, version)
+                    with self.assertRaisesRegex(ValueError, "not installed"):
+                        check_dpkg_ownership(prefix, name, "1.0")
+
+    def test_installed_workloads_reject_changed_bytes_before_starting_any_program(self):
+        prefix = self.root / "install-root"
+        stage_runtime(prefix / "usr/lib/frankenlibc", self.library, self.loader)
+        work = self.root / "work"
+        for hashes in ((digest(self.library), "0" * 64), ("1" * 64, digest(self.loader))):
+            with self.subTest(hashes=hashes), self.assertRaisesRegex(ValueError, "differs from its build receipt"):
+                verify_installed_runtime(prefix, work, *hashes)
+            self.assertFalse(work.exists())
+
     @staticmethod
     def mapping(bounds, path):
         info = path.stat()
@@ -961,6 +1003,26 @@ class StandalonePair(unittest.TestCase):
             sqlite_wal_workload(work, "host")
 
     @unittest.skipUnless(Path("/usr/bin/sqlite3").is_file(), "requires the SQLite CLI")
+    def test_retained_wal_maps_require_each_role_and_the_staged_sqlite_library(self):
+        paths = {role: self.root / f"{role}.maps" for role in ("reader", "writer", "reopened")}
+        sqlite = self.root / "libsqlite3.so.0"
+        sqlite.touch()
+        common = (self.mapping("1000-2000", self.library) + self.mapping("3000-4000", self.loader)
+                  + self.mapping("5000-6000", Path("/usr/bin/sqlite3").resolve()))
+        for path in paths.values():
+            path.write_text(common + self.mapping("7000-8000", sqlite))
+        args = self.root, self.root, self.root
+        check_workload_maps("wal", paths, *args)
+        for role in paths:
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "incomplete wal"):
+                check_workload_maps("wal", {r: p for r, p in paths.items() if r != role}, *args)
+        with self.assertRaisesRegex(ValueError, "unexpected wal writer"):
+            check_workload_maps("wal", dict(paths, writer=paths["reader"]), *args)
+        paths["reopened"].write_text(common)
+        with self.assertRaisesRegex(ValueError, "missing_mapping:libsqlite3"):
+            check_workload_maps("wal", paths, *args)
+
+    @unittest.skipUnless(Path("/usr/bin/sqlite3").is_file(), "requires the SQLite CLI")
     def test_sqlite_rejects_memory_journal_wrong_rows_and_silent_queries(self):
         with subprocess.Popen(["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null", ":memory:"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -998,8 +1060,27 @@ class StandalonePair(unittest.TestCase):
         for program in programs:
             snapshot = Path(result["maps"][program.name]).read_text()
             self.assertIn(str(program.resolve()), snapshot)
+        with self.assertRaisesRegex(ValueError, "missing_mapping:libfrankenlibc_replace.so"):
+            check_workload_maps("pipeline", result["maps"], work, self.root, apps)
+        with self.assertRaisesRegex(ValueError, "incomplete pipeline"):
+            check_workload_maps("pipeline", dict(result["maps"], unknown="unexpected"), work, self.root, apps)
         with self.assertRaises(FileExistsError):
             cli_pipeline_workload(work, "host")
+
+    def test_gnu_wc_uses_both_distribution_layouts_and_rejects_another_program(self):
+        program = coreutils_program("wc")
+        if not program.is_file() or not run_cmd([str(program), "--version"])["stdout"].startswith("wc (GNU coreutils) "):
+            self.skipTest("requires GNU wc")
+        plain = self.root / "wc"
+        plain.symlink_to(program)
+        self.assertEqual(coreutils_program("wc", require_gnu=True, bindir=self.root), plain)
+        mixed = self.root / "mixed"
+        mixed.mkdir()
+        (mixed / "wc").symlink_to("/usr/bin/true")
+        with self.assertRaisesRegex(ValueError, "expected GNU coreutils wc"):
+            coreutils_program("wc", require_gnu=True, bindir=mixed)
+        (mixed / "gnuwc").symlink_to(program)
+        self.assertEqual(coreutils_program("wc", require_gnu=True, bindir=mixed), mixed / "gnuwc")
 
     def test_live_maps_reject_early_exit_and_host_provider(self):
         path = self.root / "child.maps"
@@ -1049,19 +1130,30 @@ class StandalonePair(unittest.TestCase):
                    WS8_E2E_X86_ARTIFACT=str(self.root / "absent-x86"),
                    WS8_E2E_AARCH64_ARTIFACT=str(self.root / "absent-arm"),
                    WS8_E2E_PACKAGE=str(self.root / "absent.deb"))
-        run = subprocess.run(["bash", str(script), "--preflight"], text=True, capture_output=True,
-                             env=env, timeout=15, check=False)
-        self.assertEqual(run.returncode, 2, run.stderr)
-        try:
-            data = json.loads(report.read_text())
-            self.assertEqual(data, json.loads(run.stdout))
-        except ValueError as exc:
-            self.fail(f"invalid preflight report in {self.root}: {exc}")
+
+        def preflight():
+            run = subprocess.run(["bash", str(script), "--preflight"], text=True, capture_output=True,
+                                 env=env, timeout=15, check=False)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            try:
+                data = json.loads(report.read_text())
+                self.assertEqual(data, json.loads(run.stdout))
+                return data
+            except ValueError as exc:
+                self.fail(f"invalid preflight report in {self.root}: {exc}")
+
+        data = preflight()
         self.assertEqual(data["status"], "blocked")
         for arch in ("x86_64", "aarch64"):
             self.assertEqual(data["architectures"][arch]["inspection"]["reason"], "artifact_missing_or_empty")
         self.assertEqual(data["summary"]["workload_processes_executed"], 0)
         self.assertEqual(data["summary"]["scenarios_passed"], 0)
+        self.assertEqual(data["distro_package"]["reason"], "package_missing")
+        # A supplied .deb must not trigger dpkg, extraction or runtime execution in preflight.
+        Path(env["WS8_E2E_PACKAGE"]).write_bytes(b"not a Debian archive")
+        self.assertEqual(preflight()["distro_package"],
+                         {"status": "blocked", "reason": "preflight_does_not_execute"})
+        self.assertFalse(list(self.root.glob("package-*")))
 
     def test_preflight_guards_manifest_implicit_loader_and_probe_receipts(self):
         script = str(ROOT / "scripts/check_ws8_e2e_standalone_verification.sh")

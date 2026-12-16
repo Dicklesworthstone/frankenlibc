@@ -5,7 +5,7 @@
   "parent_bead": "bd-38x82",
   "prerequisite_beads": ["bd-38x82.1"],
   "generated_utc": "2026-05-25T00:00:00Z",
-  "purpose": "Fail-closed distribution packaging contract for the WS-8 L3 standalone replacement path. The checker builds an installable Debian binary package from the current libfrankenlibc_replace.so artifact, installs it into an isolated dpkg root, and runs prefix-based ELF/symbol/dependency smoke checks against the installed artifact.",
+  "purpose": "Build a Debian binary package and inspect the installed ELF files, symbols and dependencies under an isolated dpkg root. When FRANKENLIBC_DISTRIBUTION_LOADER is supplied, verify dpkg ownership of the runtime and execute the linked C probe, dash, SQLite WAL transactions and a grep, sort and wc pipeline in strict and hardened modes.",
   "source_artifact": {
     "packaging_spec": "tests/conformance/packaging_spec.json",
     "artifact_id": "replace",
@@ -88,7 +88,8 @@
     "package_build_failed",
     "package_install_failed",
     "installed_artifact_missing",
-    "installed_smoke_failed"
+    "installed_smoke_failed",
+    "installed_execution_failed"
   ],
   "evidence": {
     "checker": "scripts/check_distribution_packaging_contract.sh",

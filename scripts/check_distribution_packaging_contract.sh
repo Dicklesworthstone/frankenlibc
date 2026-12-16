@@ -26,7 +26,7 @@ from typing import Any
 
 root = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root / "scripts"))
-from ws8_build import digest, installed_pair, mapping_issues, stage_runtime
+from ws8_build import digest, installed_dpkg_pair, mapping_issues, stage_runtime, verify_installed_runtime
 
 contract_path = Path(sys.argv[2]).resolve()
 packaging_path = Path(sys.argv[3]).resolve()
@@ -263,6 +263,7 @@ def failure_signature(errors: list[str]) -> str:
         "package_install_failed",
         "installed_artifact_missing",
         "installed_smoke_failed",
+        "installed_execution_failed",
     ]
     for error in errors:
         for signature in known:
@@ -466,6 +467,7 @@ def main() -> int:
                     f"--root={install_root}",
                     f"--admindir={install_root / 'var/lib/dpkg'}",
                     f"--instdir={install_root}",
+                    f"--log={work_dir / 'dpkg.log'}",
                     "--force-not-root",
                     "--force-script-chrootless",
                     "--install",
@@ -586,10 +588,10 @@ def main() -> int:
                     exec_ok = False
                     exec_detail: dict[str, Any] = {"installed_loader": rel(installed_loader)}
                     try:
-                        pair = installed_pair(install_root, source_digest, loader_digest)
+                        pair = installed_dpkg_pair(install_root, package_path, source_digest, loader_digest)
                         if pair != (installed_artifact, installed_loader):
                             raise ValueError("unexpected installed provider paths")
-                    except (OSError, RuntimeError, ValueError) as error:
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                         errors.append(f"installed_execution_failed: {error}")
                     else:
                         exec_detail.update(library_sha256=source_digest, loader_sha256=loader_digest)
@@ -704,9 +706,20 @@ def main() -> int:
                                     if not mode_ok:
                                         all_modes_ok = False
                             exec_detail["modes"] = mode_results
-                            exec_ok = all_modes_ok
                             if not all_modes_ok:
                                 errors.append("installed_execution_failed: standalone execution from .deb prefix failed")
+                    if not errors:
+                        # Exercise the actual dpkg installation before a caller
+                        # can extract another copy of the archive for its own tests.
+                        try:
+                            exec_detail["workloads"] = verify_installed_runtime(
+                                install_root, work_dir / "runtime", source_digest, loader_digest
+                            )
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                            exec_detail["workload_error"] = str(error)
+                            errors.append(f"installed_execution_failed: {error}")
+                        else:
+                            exec_ok = True
                     checks["installed_prefix_execution"] = exec_detail
                     emit(
                         events,

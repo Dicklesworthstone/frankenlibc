@@ -3,8 +3,8 @@
 # (bd-reality-202609-lx578q.6.16 / .6.17)
 #
 # Packages fresh HEAD libfrankenlibc_replace.so + ld-frankenlibc.so into a .deb
-# via scripts/check_distribution_packaging_contract.sh, extracts it into an
-# isolated prefix, and executes real standalone workloads directly from that
+# via scripts/check_distribution_packaging_contract.sh, checks an independent
+# extraction, and executes real standalone workloads directly from the dpkg
 # installed prefix in BOTH strict and hardened modes with ZERO host glibc,
 # libgcc_s.so.1, or ld-linux mappings in /proc/self/maps:
 #   1. fixture_malloc --ws8-case (4 cases in both modes, error handling in hardened)
@@ -49,8 +49,9 @@ from typing import Any
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
 from ws8_build import (
-    compare_installed_workload, corpus_summary, dependency_issues, evaluate_probe, installed_pair, mapping_issues,
-    median_sample, pipeline_programs, probe_command, runtime_mappings, source_identity, stage_app_libraries,
+    compare_installed_workload, coreutils_program, corpus_summary, dependency_issues, evaluate_probe, installed_dpkg_pair,
+    installed_pair, mapping_issues,
+    median_sample, probe_command, runtime_mappings, source_identity, stage_app_libraries,
     valid_probe_elf, validate_outputs, verify_pair, wrong_libm_rejected,
 )
 REPLACE_SO = pathlib.Path(sys.argv[2]).resolve()
@@ -175,7 +176,7 @@ def main() -> int:
     run_dir.mkdir(parents=True, exist_ok=False)
     os.environ["TMPDIR"] = str(run_dir)
 
-    # 1. Package libfrankenlibc_replace.so + ld-frankenlibc.so into a .deb and extract
+    # 1. Package libfrankenlibc_replace.so + ld-frankenlibc.so and install into an isolated dpkg root.
     pkg_dir = run_dir / "pkg_gate"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     pkg_report_path = pkg_dir / "distribution_packaging_contract.report.json"
@@ -197,9 +198,18 @@ def main() -> int:
         print(f"FAIL: .deb packaging contract failed:\n{pkg_run['stdout']}\n{pkg_run['stderr']}", file=sys.stderr)
         return 1
     pkg_report = json.loads(pkg_report_path.read_text(encoding="utf-8"))
+    if pkg_report["status"] != "pass" or pkg_report["source_commit"] != source_commit:
+        raise ValueError("distribution package did not pass for this source revision")
     deb_path = (ROOT / pkg_report["package"]["path"]).resolve()
+    install_root = (ROOT / pkg_report["package"]["install_root"]).resolve()
+    if not deb_path.is_relative_to(pkg_dir) or install_root != deb_path.parent / "install-root":
+        raise ValueError("distribution package or installation outside this run")
     deb_sha = sha256_file(deb_path)
+    inst_libc, inst_ld = installed_dpkg_pair(install_root, deb_path, replace_sha, ld_sha)
+    inst_dir = inst_libc.parent
 
+    # Verify a second unpack of the archive independently. Never link probes
+    # against this copy, even when its files have the same digest.
     extracted = run_dir / "extracted_deb"
     extracted.mkdir(parents=True, exist_ok=True)
     ext_run = run_cmd(["dpkg-deb", "--extract", str(deb_path), str(extracted)])
@@ -207,13 +217,12 @@ def main() -> int:
         print(f"FAIL: dpkg-deb --extract failed: {ext_run['stderr']}", file=sys.stderr)
         return 1
 
-    inst_dir = extracted / "usr/lib/frankenlibc"
-    # Verify packaged SONAME symlinks live directly in the extracted .deb prefix
-    inst_libc, inst_ld = installed_pair(extracted, replace_sha, ld_sha)
+    extracted_pair = installed_pair(extracted, replace_sha, ld_sha)
 
     # Third-party non-libc app libraries (libsqlite3, libpcre2, libstdc++, libz, libreadline, libtinfo)
     app_lib = run_dir / "app_lib"
-    stage_app_libraries(app_lib, ("/usr/bin/sqlite3", *pipeline_programs()))
+    gnu = {name: str(coreutils_program(name, require_gnu=True)) for name in ("echo", "cat", "head", "wc", "sort")}
+    stage_app_libraries(app_lib, ("/usr/bin/sqlite3", "/usr/bin/grep", *gnu.values()))
     for extra_lib in (
         "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
         "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
@@ -222,7 +231,7 @@ def main() -> int:
         ep = pathlib.Path(extra_lib)
         if ep.is_file() and not (app_lib / ep.name).exists():
             shutil.copy2(ep, app_lib / ep.name)
-    # Library search path resolves libc/libm/libpthread/libgcc_s directly from the extracted .deb prefix first
+    # Resolve libc/libm/libpthread/libgcc_s directly from the dpkg installation first.
     iso_lib_path = f"{inst_dir}:{app_lib}"
     iso_lib = app_lib
 
@@ -334,15 +343,13 @@ def main() -> int:
             )
 
     gnu_utils = [
-        ("gnuecho", ["/usr/bin/gnuecho", "franken-gnu-ok"], "franken-gnu-ok\n"),
-        ("gnucat", ["/usr/bin/gnucat", "/dev/null"], ""),
-        ("gnuhead", ["/usr/bin/gnuhead", "-n", "1", "/etc/hostname"], None),
-        ("gnuwc", ["/usr/bin/gnuwc", "-l", "/etc/hostname"], None),
-        ("gnusort", ["/usr/bin/gnusort"], "a\nb\nc\n"),
+        ("gnuecho", [gnu["echo"], "franken-gnu-ok"], "franken-gnu-ok\n"),
+        ("gnucat", [gnu["cat"], "/dev/null"], ""),
+        ("gnuhead", [gnu["head"], "-n", "1", "/etc/hostname"], None),
+        ("gnuwc", [gnu["wc"], "-l", "/etc/hostname"], None),
+        ("gnusort", [gnu["sort"]], "a\nb\nc\n"),
     ]
     for util_name, argv, expected in gnu_utils:
-        if not os.path.exists(argv[0]):
-            continue
         stdin_val = "c\na\nb\n" if util_name == "gnusort" else None
         host_ref = run_cmd(argv, input_text=stdin_val, env=clean_env({"LC_ALL": "C"}))
         want = expected if expected is not None else host_ref["stdout"]
@@ -363,7 +370,7 @@ def main() -> int:
                 glibc_ms=host_ref["elapsed_ms"],
                 standalone_ms=st_u["elapsed_ms"],
                 status="pass" if u_ok else "fail",
-                detail={"parity": st_u["stdout"] == want, "host_hits": u_host_hits},
+                detail={"program": argv[0], "parity": st_u["stdout"] == want, "host_hits": u_host_hits},
             )
 
     # Observe the stock programs while they are communicating. The existing
@@ -688,14 +695,15 @@ int main(int argc, char **argv) {
             detail={"parity": parity, "stdout": st_res["stdout"].strip(), "ratio_bound_2_5x": bound_ok, "host_hits": host_hits},
         )
 
-    # 3b. Unmodified /usr/bin/gnuwc + /usr/bin/grep on the 21 MB corpus under installed ld-frankenlibc.so
-    glibc_wc_res, glibc_wc_ms = bench_median(["/usr/bin/gnuwc", "-lwc", str(corpus_file)], clean_env({"LC_ALL": "C"}))
+    # 3b. Use the same unmodified GNU wc binary for both sides of the comparison.
+    wc_command = [gnu["wc"], "-lwc", str(corpus_file)]
+    glibc_wc_res, glibc_wc_ms = bench_median(wc_command, clean_env({"LC_ALL": "C"}))
     for fl_mode in ("strict", "hardened"):
         st_wc, st_wc_ms = bench_median(
-            [str(inst_ld), "--library-path", iso_lib_path, "/usr/bin/gnuwc", "-lwc", str(corpus_file)],
+            [str(inst_ld), "--library-path", iso_lib_path, *wc_command],
             clean_env({"FRANKENLIBC_MODE": fl_mode, "LC_ALL": "C"}),
         )
-        wc_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", "/usr/bin/gnuwc"])
+        wc_list = run_cmd([str(inst_ld), "--library-path", iso_lib_path, "--list", gnu["wc"]])
         wc_host_hits = dependency_issues(wc_list, inst_dir, app_lib)
         parity = st_wc["exit_code"] == 0 and st_wc["stdout"] == glibc_wc_res["stdout"]
         ratio = st_wc_ms / max(glibc_wc_ms, 0.001)
@@ -707,7 +715,7 @@ int main(int argc, char **argv) {
             glibc_ms=glibc_wc_ms,
             standalone_ms=st_wc_ms,
             status="pass" if (parity and not wc_host_hits and bound_ok) else "fail",
-            detail={"parity": parity, "stdout": st_wc["stdout"].strip(), "ratio_bound_2_5x": bound_ok},
+            detail={"program": gnu["wc"], "parity": parity, "stdout": st_wc["stdout"].strip(), "ratio_bound_2_5x": bound_ok},
         )
 
     grep_corpus_file = run_dir / "grep_corpus.txt"
@@ -1163,7 +1171,8 @@ int main(int argc, char **argv) {
 
     if (source_identity() != identity or sha256_file(RECEIPT) != receipt_sha or sha256_file(deb_path) != deb_sha
             or sha256_file(REPLACE_SO) != replace_sha or sha256_file(LD_SO) != ld_sha
-            or installed_pair(extracted, replace_sha, ld_sha) != (inst_libc, inst_ld)):
+            or installed_pair(extracted, replace_sha, ld_sha) != extracted_pair
+            or installed_dpkg_pair(install_root, deb_path, replace_sha, ld_sha) != (inst_libc, inst_ld)):
         raise ValueError("source, receipt or binaries changed during the workload run")
     LOG_PATH.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
     summary = {
@@ -1177,6 +1186,7 @@ int main(int argc, char **argv) {
         "ld_so_sha256": ld_sha,
         "deb_path": os.path.relpath(deb_path, ROOT),
         "deb_sha256": deb_sha,
+        "install_root": os.path.relpath(install_root, ROOT),
         "total_workloads": len(records),
         "passed": sum(1 for r in records if r["status"] == "pass"),
         "failed": len(failures),

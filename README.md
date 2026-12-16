@@ -3375,7 +3375,13 @@ packaging/test-deb-install.sh --sqlite --pipeline target/standalone.deb
 - `--sqlite` runs `/usr/bin/sqlite3` with write-ahead logging. A reader keeps its snapshot while a writer rolls back one change and commits another. The reader then starts a new transaction and checks the updated rows. After a truncating checkpoint, a third process reopens the database and runs an integrity check.
 - `--pipeline` connects `grep | sort -u | wc` with kernel pipes. It checks all three exit codes and verifies the line, word and byte counts after filtering and deduplication.
 
-Each option compares both runtime modes with the host programs and retains process maps under the extraction directory. The test needs permission to read its own children’s `/proc/<pid>/syscall` and `/proc/<pid>/maps` on Linux. The full WS8 workload suite runs both checks automatically.
+Each option compares both runtime modes with the host programs. The test keeps the extracted package in `root/` and the databases, application libraries and process maps in a sibling `runtime/` directory. It needs permission to read its own children’s `/proc/<pid>/syscall` and `/proc/<pid>/maps` on Linux.
+
+The WS8 `--check` and `--json` modes require a trusted amd64 package in `WS8_E2E_PACKAGE` and an x86-64 host with dash, sqlite3, grep, sort and wc. After the provider and termios probes pass, the gate runs the shell and both workloads on the extracted runtime. The report records the observations and map paths under `distro_package.workloads`. The `--preflight` mode leaves the package unopened.
+
+With `FRANKENLIBC_DISTRIBUTION_LOADER` set, `scripts/check_distribution_packaging_contract.sh` runs the same programs in addition to its linked C probe. It queries the isolated dpkg database for the installed version and ownership of both binaries and all eight library aliases. The WS8 `--real-workloads` suite uses that installation for its linked programs, including the C++ fixtures, and independently checks a second extraction against the build hashes.
+
+The full suite also requires GNU coreutils for `echo`, `cat`, `head`, `wc` and `sort`. It prefers `/usr/bin/gnu<name>` where available and otherwise checks `/usr/bin/<name>`. It verifies each program’s GNU version banner before using the same executable for the host and packaged runs.
 
 To link a program against an extracted standalone Debian package, point `--runtime-dir` at its installed loader and library directory. For example, with the package extracted under `/opt/fl`, a SQLite application can link through the project CRT using
 

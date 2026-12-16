@@ -57,7 +57,7 @@
     },
     {
       "id": "distro_package_prefix_inspection",
-      "description": "Distribution package installs to prefix and passes glibc dependency, undefined symbol, and symbol count checks",
+      "description": "Extract the amd64 package, verify its providers, dependencies and symbols, then run the provider and termios probes, dash, SQLite WAL transactions and a three-process pipeline using the packaged runtime in both modes",
       "coverage": "happy_path",
       "architectures": ["x86_64"]
     },

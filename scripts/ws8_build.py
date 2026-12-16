@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager
 from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf
-from link_standalone import PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime
+from link_standalone import PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime, link_providers
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
@@ -656,6 +656,35 @@ def installed_pair(prefix, library_sha, loader_sha, sonames=PACKAGED_SONAMES):
     return library, loader
 
 
+def check_dpkg_ownership(prefix, name, version):
+    """Require dpkg to own both binaries and all aliases in this isolated installation."""
+    admin = prefix / "var/lib/dpkg"
+    status = admin / "status"
+    if not status.is_file() or not status.resolve().is_relative_to(prefix.resolve()):
+        raise ValueError("missing isolated dpkg database")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) or not version:
+        raise ValueError("invalid Debian package name or version")
+    query = subprocess.check_output([
+        "dpkg-query", f"--admindir={admin}", "--show", r"--showformat=${Status}\n${Version}\n${db-fsys:Files}", name,
+    ], text=True, timeout=30)
+    fields = query.splitlines()
+    if fields[:2] != ["install ok installed", version]:
+        raise ValueError(f"{name} {version} is not installed in {prefix}")
+    leaves = ("libfrankenlibc_replace.so", "ld-frankenlibc.so", *PACKAGED_SONAMES)
+    expected = {f"/usr/lib/frankenlibc/{leaf}" for leaf in leaves}
+    if missing := expected - {line.strip() for line in fields[2:]}:
+        raise ValueError(f"runtime files not owned by {name}: {sorted(missing)}")
+
+
+def installed_dpkg_pair(prefix, package, library_sha, loader_sha):
+    name, version = [
+        subprocess.check_output(["dpkg-deb", "--field", package, field], text=True, timeout=30).strip()
+        for field in ("Package", "Version")
+    ]
+    check_dpkg_ownership(prefix, name, version)
+    return installed_pair(prefix, library_sha, loader_sha)
+
+
 def stage_runtime(directory, library, loader):
     """Populate an unused Debian payload directory with the two release files and all aliases."""
     directory.mkdir(parents=True, exist_ok=False)
@@ -1251,13 +1280,19 @@ def sqlite_wal_workload(work, mode, *, directory=None, app_lib=None):
     return {"observations": observations, "wal_bytes": wal_bytes, "shm_bytes": shm_bytes, "maps": maps}
 
 
-def pipeline_programs():
-    # Some distributions install GNU coreutils alongside a multicall executable.
-    def utility(name):
-        explicit = pathlib.Path("/usr/bin/gnu" + name)
-        return explicit if explicit.is_file() else pathlib.Path("/usr/bin") / name
+def coreutils_program(name, *, require_gnu=False, bindir=pathlib.Path("/usr/bin")):
+    """Prefer the separate GNU binary on systems that also ship a multicall implementation."""
+    explicit = bindir / ("gnu" + name)
+    program = explicit if explicit.is_file() else bindir / name
+    if require_gnu:
+        version = run_cmd([str(program), "--version"])
+        if version["exit_code"] != 0 or not version["stdout"].startswith(f"{name} (GNU coreutils) "):
+            raise ValueError(f"expected GNU coreutils {name} at {program}")
+    return program
 
-    return pathlib.Path("/usr/bin/grep"), utility("sort"), utility("wc")
+
+def pipeline_programs():
+    return pathlib.Path("/usr/bin/grep"), coreutils_program("sort"), coreutils_program("wc")
 
 
 def cli_pipeline_workload(work, mode, *, directory=None, app_lib=None):
@@ -1307,6 +1342,98 @@ def compare_installed_workload(work, directory, app_lib, name):
         if result["observations"] != host["observations"]:
             raise ValueError(f"{name} {mode} observations differ from the host")
         yield mode, (time.monotonic() - start) * 1000, {"host": host, "installed": result}
+
+
+def check_workload_maps(name, paths, work, directory, app_lib):
+    """Recheck the retained files for each distinct role after the processes exit."""
+    if name == "wal":
+        required = {role: (pathlib.Path("/usr/bin/sqlite3"), app_lib / "libsqlite3.so.0")
+                    for role in ("reader", "writer", "reopened")}
+    elif name == "pipeline":
+        required = {program.name: (program,) for program in pipeline_programs()}
+    else:
+        raise ValueError(f"unknown installed workload: {name}")
+    if paths.keys() != required.keys():
+        raise ValueError(f"incomplete {name} process maps: {sorted(paths)}")
+    for role, providers in required.items():
+        path = work / f"{role}.maps"
+        if pathlib.Path(paths[role]) != path or path.is_symlink():
+            raise ValueError(f"unexpected {name} {role} maps path: {paths[role]}")
+        if issues := mapping_issues(path.read_text(), directory, additional=providers):
+            raise ValueError(f"{name} {role} mappings: {issues}")
+
+
+def check_installed_dash(directory, loader, work, mode):
+    """Use only shell builtins so /proc/self/maps describes dash itself."""
+    shell = pathlib.Path("/bin/dash").resolve(strict=True)
+    command = [loader, "--library-path", directory]
+    env = {"LC_ALL": "C", "FRANKENLIBC_MODE": mode}
+    listing = subprocess.run([*command, "--list", shell], env=env, text=True, capture_output=True,
+                             timeout=15, check=True)
+    issues = dependency_issues({"exit_code": listing.returncode, "stdout": listing.stdout}, directory, directory)
+    if issues:
+        raise ValueError(f"{mode} loader resolutions: {issues}")
+    script = r"""test "$((6 * 7))" = 42 || exit 1
+while IFS= read -r line; do printf '%s\n' "$line" || exit 2; done </proc/self/maps"""
+    probe = subprocess.run([*command, shell, "-c", script], env=env, text=True, capture_output=True,
+                           timeout=15, check=True)
+    issues = mapping_issues(probe.stdout, directory, additional=(shell,))
+    if issues:
+        raise ValueError(f"{mode} dash mappings: {issues}")
+    maps = work / f"dash-{mode}.maps"
+    maps.write_text(probe.stdout)
+    return {"dependencies": listing.stdout.splitlines(), "exit_code": probe.returncode, "maps": str(maps)}
+
+
+def verify_installed_runtime(prefix, work, library_sha, loader_sha, *, sqlite=True, pipeline=True):
+    """Run trusted distro programs against the exact installed pair in both modes."""
+    library, loader = installed_pair(prefix, library_sha, loader_sha)
+    directory = library.parent
+    arch, _, _ = link_providers(["readelf"], loader, directory / "libc.so.6", [], packaged=True)
+    native = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
+    if arch[2] != native.get(os.uname().machine):
+        raise ValueError(f"wrong packaged ELF architecture: {arch[2]}")
+    for path in (library, loader):
+        for flags in ([], ["-D"]):
+            undefined = subprocess.check_output(["nm", *flags, "--undefined-only", path], text=True, timeout=30)
+            if "GLIBC" in undefined or "posix_spawn_file_actions_addchdir" in undefined:
+                raise ValueError(f"{path} has forbidden undefined symbols: {undefined}")
+    symbols = subprocess.check_output(["nm", "-D", "--defined-only", library], text=True, timeout=30)
+    names = {line.split()[-1].split("@")[0] for line in symbols.splitlines() if line.strip()}
+    if missing := REQUIRED_PROVIDERS - names:
+        raise ValueError(f"missing runtime exports: {sorted(missing)}")
+    work = work.resolve()
+    if work.is_relative_to(prefix.resolve()):
+        raise ValueError("runtime scratch directory must be outside the installation")
+    work.mkdir()
+    report = {"dynamic_exports": len(names), "library_sha256": library_sha, "loader_sha256": loader_sha}
+    for option, prefix_text in (("--help", "Usage: ld-frankenlibc.so "), ("--version", "ld-frankenlibc ")):
+        text = subprocess.check_output([loader, option], env={"LC_ALL": "C"}, text=True, timeout=15)
+        if not text.startswith(prefix_text):
+            raise ValueError(f"unexpected loader response to {option}: {text!r}")
+        report[option[2:]] = text.splitlines()[0]
+    report["dash"] = {mode: check_installed_dash(directory, loader, work, mode) for mode in ("strict", "hardened")}
+    workloads = {}
+    if sqlite:
+        workloads["wal"] = ("/usr/bin/sqlite3",)
+    if pipeline:
+        workloads["pipeline"] = pipeline_programs()
+    if workloads:
+        app_lib = work / "app_lib"
+        stage_app_libraries(app_lib, [p for group in workloads.values() for p in group])
+        for name in workloads:
+            results = {}
+            for mode, _, detail in compare_installed_workload(work, directory, app_lib, name):
+                if mode in results:
+                    raise ValueError(f"duplicate {name} mode: {mode}")
+                check_workload_maps(name, detail["installed"]["maps"], work / f"{name}-{mode}", directory, app_lib)
+                results[mode] = detail
+            if results.keys() != {"strict", "hardened"}:
+                raise ValueError(f"incomplete {name} modes: {sorted(results)}")
+            report[name] = results
+    if installed_pair(prefix, library_sha, loader_sha) != (library, loader):
+        raise ValueError("installed runtime changed during execution")
+    return report
 
 
 def corpus_summary(chunk: str, repetitions: int) -> str:
