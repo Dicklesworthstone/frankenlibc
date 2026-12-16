@@ -390,6 +390,16 @@ Symbol table '.symtab' contains 3 entries:
         with self.assertRaisesRegex(ValueError, "missing termios imports"):
             verify_termios_imports(binary, "aarch64" if arch == "x86_64" else "x86_64")
 
+    def assert_distinct_versions(self, profile, old, new):
+        self.assertEqual({k for k in profile if k.name == old.name}, {old, new})
+        pair = {old: profile[old], new: profile[new]}
+        actual = {old: 16, new: 16}
+        nodes = {old.version, new.version}
+        self.assertEqual(compare(actual, nodes, pair, addresses={old: 1, new: 2}), [])
+        for bad in (None, {old: 1}, {new: 1}, {old: 1, new: 1}):
+            errors = compare(actual, nodes, pair, addresses=bad)
+            self.assertEqual(errors, [f"missing distinct implementation for {old.label()}"])
+
     def test_profile_boundaries(self):
         for arch in ("x86_64", "aarch64"):
             interpose, _ = expected_exports(arch, "interpose")
@@ -405,13 +415,7 @@ Symbol table '.symtab' contains 3 entries:
             for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
                 old, new = Export(name, baseline), Export(name, "GLIBC_2.42", True)
                 for profile in (replace, interpose):
-                    self.assertEqual({k for k in profile if k.name == name}, {old, new})
-                    pair = {old: profile[old], new: profile[new]}
-                    actual = {old: 16, new: 16}
-                    nodes = {baseline, "GLIBC_2.42"}
-                    self.assertEqual(compare(actual, nodes, pair, addresses={old: 1, new: 2}), [])
-                    for bad in (None, {new: 1}, {old: 1, new: 1}):
-                        self.assertIn("missing distinct implementation", compare(actual, nodes, pair, addresses=bad)[0])
+                    self.assert_distinct_versions(profile, old, new)
             errno_node = "GLIBC_2.2.5" if arch == "x86_64" else "GLIBC_PRIVATE"
             self.assertIn(Export("errno", errno_node, True, "TLS"), replace)
             self.assertFalse(any(key.name in {"errno", "__tls_get_addr", "_Unwind_GetIPInfo"}
@@ -427,8 +431,14 @@ Symbol table '.symtab' contains 3 entries:
                 self.assertNotIn(Export("pthread_cond_init", "GLIBC_2.2.5"), replace)
                 self.assertIn(Export("pthread_cond_init", "GLIBC_2.3.2", True), replace)
                 self.assertIn(Export("memcpy"), interpose)
-                self.assertIn(Export("fromfpf128", "GLIBC_2.26"), interpose)
-                self.assertIn(Export("fromfpf128", "GLIBC_2.43", True), interpose)
+                for version, suffixes in (("2.25", ("", "f", "l")), ("2.26", ("f128",)),
+                                          ("2.27", ("f32", "f64", "f32x", "f64x"))):
+                    for suffix in suffixes:
+                        for stem in ("fromfp", "fromfpx", "ufromfp", "ufromfpx"):
+                            name = stem + suffix
+                            old, new = Export(name, "GLIBC_" + version), Export(name, "GLIBC_2.43", True)
+                            for profile in (interpose, replace):
+                                self.assert_distinct_versions(profile, old, new)
                 self.assertIn(Export("__eqtf2", "GCC_4.3.0", True), replace)
                 for name in ("__umodti3", "__addtf3", "__subtf3", "__multf3", "__divtf3",
                              "__fixunstfdi", "__floatunditf"):
