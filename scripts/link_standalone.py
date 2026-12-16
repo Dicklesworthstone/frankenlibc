@@ -208,12 +208,18 @@ def main():
 
     with tempfile.TemporaryDirectory(dir=args.o.absolute().parent) as work:
         binary = Path(work) / "application"
-        crt_obj = Path(work) / "crt1.o"
-        subprocess.run([*cc, "-fPIE", "-c", crt, "-o", crt_obj], check=True, timeout=60)
+        # A compiler wrapper may dispatch to a separate worker on every call.
+        # Assemble start.S in the same invocation as the PIE so no intermediate
+        # object needs to cross workers. Only PT_INTERP and RPATH need absolute paths.
+        cwd = Path.cwd()
+        if binary.is_relative_to(cwd):
+            binary = binary.relative_to(cwd)
+        if crt.is_relative_to(cwd):
+            crt = crt.relative_to(cwd)
         link = [*cc, "-fPIE"]
         for directory in dirs:
             link.extend(["-L", directory, "-Xlinker", "-rpath", "-Xlinker", directory])
-        link.extend([crt_obj, *inputs, "-nostdlib", "-pie", "-Wl,-e,_start,-z,now,--no-as-needed",
+        link.extend([crt, *inputs, "-nostdlib", "-pie", "-Wl,-e,_start,-z,now,--no-as-needed",
                      "-Xlinker", "--dynamic-linker", "-Xlinker", interp])
         if args.runtime_dir:
             # SQLite and libstdc++ need the same replacement for their own
