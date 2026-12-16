@@ -18,12 +18,10 @@ from contextlib import closing
 from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf
-from link_standalone import executable_entry, inspect, inspect_interpreter
+from link_standalone import PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
-PACKAGED_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
-                    "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1")
 REQUIRED_PROVIDERS = {"malloc", "free", "calloc", "realloc", "strlen", "memcpy", "memmove", "strcmp", "snprintf",
                       "__frankenlibc_healing_action_count", "__frankenlibc_is_runtime_ready"}
 REQUIRED_CHECKS = {
@@ -594,15 +592,10 @@ def verify_pair_data(library, loader, receipt, identity, architecture):
 
 def installed_pair(prefix, library_sha, loader_sha, sonames=PACKAGED_SONAMES):
     """Resolve the actual installed providers before handing them to the probes."""
-    directory = prefix / "usr/lib/frankenlibc"
-    library = (directory / "libfrankenlibc_replace.so").resolve()
-    loader = (directory / "ld-frankenlibc.so").resolve()
+    library, loader = installed_runtime(prefix / "usr/lib/frankenlibc", sonames)
     for path, expected in ((library, library_sha), (loader, loader_sha)):
         if not path.is_relative_to(prefix.resolve()) or not path.is_file() or not matches_digest(digest(path), expected):
             raise ValueError(f"installed artifact differs from its build receipt: {path}")
-    wrong = [name for name in sonames if (directory / name).resolve() != library]
-    if wrong:
-        raise ValueError(f"missing or incorrect packaged SONAME links: {wrong}")
     return library, loader
 
 

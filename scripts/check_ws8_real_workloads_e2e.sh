@@ -234,11 +234,7 @@ def main() -> int:
     iso_lib_path = f"{inst_dir}:{app_lib}"
     iso_lib = app_lib
 
-    crt_obj = run_dir / "crt1.o"
-    crt_build = run_cmd(["cc", "-fPIE", "-c", str(ROOT / "tools/crt/start.S"), "-o", str(crt_obj)])
-    if crt_build["exit_code"] != 0:
-        print(f"FAIL: start.S compile failed: {crt_build['stderr']}", file=sys.stderr)
-        return 1
+    installed_link = ["python3", str(ROOT / "scripts/link_standalone.py"), "--runtime-dir", str(inst_dir)]
 
     records: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -451,26 +447,8 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     sqlite_bin = run_dir / "standalone_sqlite"
-    cc_sql = run_cmd(
-        [
-            "cc",
-            "-fPIE",
-            str(crt_obj),
-            str(sqlite_c),
-            "-O2",
-            "-nostdlib",
-            "-pie",
-            "-Wl,-e,_start,-z,now,--no-as-needed,--no-allow-shlib-undefined,--disable-new-dtags",
-            f"-Wl,--dynamic-linker={inst_ld}",
-            f"-L{inst_dir}",
-            f"-L{app_lib}",
-            f"-Wl,-rpath,{iso_lib_path}",
-            "-l:libsqlite3.so.0",
-            "-l:libc.so.6",
-            "-o",
-            str(sqlite_bin),
-        ]
-    )
+    cc_sql = run_cmd([*installed_link, "--library", str(app_lib / "libsqlite3.so.0"),
+                      "-o", str(sqlite_bin), "--", str(sqlite_c), "-O2"], env=clean_env({"CC": "cc"}))
     if cc_sql["exit_code"] != 0 or not valid_probe_elf(
             sqlite_bin, "x86_64", inst_ld, dependencies=("libsqlite3.so.0", "libc.so.6"), library_dirs=(inst_dir, app_lib)):
         raise ValueError(f"failed to link or verify standalone SQLite PIE: {cc_sql['stderr']}")
@@ -811,13 +789,8 @@ int main(int argc, char **argv) {
         run_cxx(f"cxx20_libstdcxx_{check}", cxx_bin, [*loader_args, str(cxx_bin)], glibc_cxx)
         # Require the installed providers to satisfy the DSO's versioned
         # imports at link time as well as running the resulting executable.
-        pie_build = run_cmd([
-            *cxx, "-fPIE", str(crt_obj), source, "-nostdlib", "-pie",
-            "-Wl,-e,_start,-z,now,--no-as-needed,--no-allow-shlib-undefined,--disable-new-dtags",
-            "-Xlinker", "--dynamic-linker", "-Xlinker", str(inst_ld),
-            f"-L{inst_dir}", f"-L{app_lib}", "-Xlinker", "-rpath", "-Xlinker", iso_lib_path,
-            "-l:libstdc++.so.6", "-l:libc.so.6", "-o", str(cxx_pie),
-        ])
+        pie_build = run_cmd([*installed_link, "--library", str(app_lib / "libstdc++.so.6"),
+                             "-o", str(cxx_pie), "--", *cxx[1:], source], env=clean_env({"CC": cxx[0]}))
         if pie_build["exit_code"] != 0 or not valid_probe_elf(
                 cxx_pie, "x86_64", inst_ld, dependencies=("libstdc++.so.6", "libc.so.6"), library_dirs=(inst_dir, app_lib)):
             raise ValueError(f"failed to link or verify {fixture} standalone PIE: {pie_build['stderr']}")
@@ -1007,28 +980,10 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     stress_bin = run_dir / "standalone_runtime_stress"
-    stress_build = run_cmd(
-        [
-            "cc",
-            "-fPIE",
-            "-mavx2",
-            str(crt_obj),
-            str(stress_c),
-            "-O2",
-            "-nostdlib",
-            "-pie",
-            "-Wl,-e,_start,-z,now,--no-as-needed,--disable-new-dtags",
-            f"-Wl,--dynamic-linker={inst_ld}",
-            f"-L{inst_dir}",
-            f"-L{app_lib}",
-            f"-Wl,-rpath,{iso_lib_path}",
-            "-l:libc.so.6",
-            "-o",
-            str(stress_bin),
-        ]
-    )
+    stress_build = run_cmd([*installed_link, "-o", str(stress_bin), "--", "-mavx2", str(stress_c), "-O2"],
+                           env=clean_env({"CC": "cc"}))
     if stress_build["exit_code"] != 0 or not valid_probe_elf(
-            stress_bin, "x86_64", inst_ld, dependencies=("libc.so.6",), library_dirs=(inst_dir, app_lib)):
+            stress_bin, "x86_64", inst_ld, dependencies=("libc.so.6",), library_dirs=(inst_dir,)):
         raise ValueError(f"failed to link or verify standalone stress PIE: {stress_build['stderr']}")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"stress_{fl_mode}.maps"

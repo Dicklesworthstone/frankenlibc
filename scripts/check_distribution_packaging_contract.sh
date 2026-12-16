@@ -11,7 +11,7 @@ LOG="${FRANKENLIBC_DISTRIBUTION_PACKAGE_LOG:-${ROOT}/target/conformance/distribu
 
 mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 
-python3 - "${ROOT}" "${CONTRACT}" "${PACKAGING}" "${OUT_DIR}" "${REPORT}" "${LOG}" <<'PY'
+python3 -B - "${ROOT}" "${CONTRACT}" "${PACKAGING}" "${OUT_DIR}" "${REPORT}" "${LOG}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -25,6 +25,9 @@ from pathlib import Path
 from typing import Any
 
 root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root / "scripts"))
+from link_standalone import PACKAGED_SONAMES
+
 contract_path = Path(sys.argv[2]).resolve()
 packaging_path = Path(sys.argv[3]).resolve()
 out_dir = Path(sys.argv[4]).resolve()
@@ -393,16 +396,7 @@ def main() -> int:
                 source_loader = cand_loader
                 shutil.copy2(source_loader, payload_dir / "ld-frankenlibc.so")
                 os.chmod(payload_dir / "ld-frankenlibc.so", 0o755)
-                for soname in (
-                    "libc.so.6",
-                    "libm.so.6",
-                    "libpthread.so.0",
-                    "libdl.so.2",
-                    "librt.so.1",
-                    "libgcc_s.so.1",
-                    "libcrypt.so.1",
-                    "libmvec.so.1",
-                ):
+                for soname in PACKAGED_SONAMES:
                     os.symlink(payload_artifact.name, payload_dir / soname)
         installed_bytes = payload_artifact.stat().st_size + (
             (payload_dir / "ld-frankenlibc.so").stat().st_size if source_loader is not None else 0
@@ -618,10 +612,8 @@ def main() -> int:
                             [
                                 "python3",
                                 str(root / "scripts/link_standalone.py"),
-                                "--interpreter",
-                                str(installed_loader),
-                                "--libc",
-                                str(installed_artifact),
+                                "--runtime-dir",
+                                str(installed_artifact.parent),
                                 "-o",
                                 str(probe_bin),
                                 "--",
