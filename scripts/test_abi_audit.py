@@ -11,7 +11,7 @@ from pathlib import Path
 
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
-    non_exported_definitions, parse_elf,
+    linkage_changes, non_exported_definitions, parse_elf,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
@@ -89,15 +89,24 @@ class AbiAudit(unittest.TestCase):
                 ".type pthread_join,@function\\n pthread_join: ret\\n"
                 ".type memcpy,@function\\n memcpy: ret\\n");
         """
-        binary = work / "probe.so"
-        subprocess.run(
-            [str(Path(__file__).with_name("link_replacement.py").resolve()), "-shared", "-nostdlib", "-fPIC",
-             f"-Wl,--version-script={visibility}", "-Wl,--no-undefined-version",
-             f"-Wl,--version-script={MAP}", "-Wl,--undefined-version", "-x", "c", "-", "-o", str(binary)],
-            text=True, input=source, check=True, timeout=30,
-        )
-        table = subprocess.check_output(["readelf", "-Wh", "--dyn-syms", "--version-info", str(binary)],
-                                        text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30)
+        def link(script, binary):
+            subprocess.run(
+                [str(Path(__file__).with_name("link_replacement.py").resolve()), "-shared", "-nostdlib", "-fPIC",
+                 f"-Wl,--version-script={script}", "-Wl,--no-undefined-version",
+                 f"-Wl,--version-script={MAP}", "-Wl,--undefined-version", "-x", "c", "-", "-o", str(binary)],
+                text=True, input=source, check=True, timeout=30,
+            )
+            return subprocess.check_output(["readelf", "-Whd", "--dyn-syms", "--version-info", str(binary)],
+                                           text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30)
+
+        table = link(visibility, work / "probe.so")
+        # A compiler export list leaking a helper must fail even when the
+        # public definitions survive unchanged in the second linked file.
+        leaked = work / "leaked-list"
+        leaked.write_text(visibility.read_text().replace("extra;", "extra; internal;"))
+        with_helper = link(leaked, work / "leaked.so")
+        self.assertEqual(linkage_changes(table, with_helper), ["added internal OBJECT GLOBAL DEFAULT"])
+        self.assertEqual(linkage_changes(with_helper, table), ["lost internal OBJECT GLOBAL DEFAULT"])
         addresses = {}
         _, actual, nodes = parse_elf(table, addresses=addresses)
         current = Export("pthread_join", "GLIBC_2.34", True)
@@ -292,6 +301,28 @@ class AbiAudit(unittest.TestCase):
                 errors = compare(actual, {"V1", "V2"}, {key: {}})
                 self.assertIn(f"missing {key.label()}", errors)
                 self.assertTrue(any(error.startswith("unexpected ") for error in errors))
+
+    def test_compare_release_linkage_ignores_code_layout_but_detects_abi_changes(self):
+        baseline = HEADER.replace("Cnt: 1 Name: V2", "Cnt: 2 Name: V2\n  0x14: Parent 1: V1")
+        baseline += "  0x01 (NEEDED) Shared library: [libc.so.6]\n"
+        changed_layout = baseline.replace("1000 8 FUNC", "8040 24 FUNC").replace("Index: 2", "Index: 20")
+        self.assertEqual(linkage_changes(baseline, changed_layout), [])
+        for before, after, needle in (
+            ("convert@V1", "helper", "added helper"),
+            ("convert@@V2", "convert@V2", "lost convert@@V2"),
+            ("GLOBAL DEFAULT 1", "WEAK PROTECTED 1", "WEAK PROTECTED"),
+            ("4 TLS", "8 TLS", "size of errno"),
+            ("Parent 1: V1", "Parent 1: BASELINE", "lost VERDEF V2 none V1"),
+            ("Flags: none", "Flags: WEAK", "added VERDEF V1 WEAK"),
+            ("libc.so.6", "libm.so.6", "DT_NEEDED changed"),
+        ):
+            with self.subTest(change=after):
+                changes = linkage_changes(baseline, changed_layout.replace(before, after))
+                self.assertIn(needle, "\n".join(changes))
+        with self.assertRaisesRegex(ValueError, "architectures"):
+            linkage_changes(baseline, baseline.replace("Advanced Micro Devices X86-64", "AArch64"))
+        with self.assertRaisesRegex(ValueError, "version definition"):
+            linkage_changes(baseline, baseline.replace("Parent 1: V1", ""))
 
     def test_duplicate_truncated_and_malformed_rows_fail(self):
         for text in (HEADER.replace("convert@V1", "convert@@V2"),

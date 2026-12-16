@@ -331,15 +331,22 @@ def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set
     return machines[machine[1]], result, nodes
 
 
+def x86_fromfp_legacy() -> dict[str, str]:
+    versions = {}
+    for family in ("fromfp", "ufromfp", "fromfpx", "ufromfpx"):
+        for suffix in ("", "f", "l", "f128", "f32", "f64", "f32x", "f64x"):
+            old = "2.25" if suffix in ("", "f", "l") else "2.26" if suffix == "f128" else "2.27"
+            versions[family + suffix] = f"GLIBC_{old}"
+    return versions
+
+
 def x86_versions() -> dict[str, list[tuple[str, bool]]]:
     # .symver overrides the shared map for these aliases on x86-64.
     versions = {"__isnanf128": [("GLIBC_2.26", False), ("GLIBC_2.34", True)]}
     for name in ("environ", "_environ", "_IO_2_1_stdin_", "_IO_2_1_stdout_", "_IO_2_1_stderr_"):
         versions[name] = [("GLIBC_2.2.5", True)]
-    for family in ("fromfp", "ufromfp", "fromfpx", "ufromfpx"):
-        for suffix in ("", "f", "l", "f128", "f32", "f64", "f32x", "f64x"):
-            old = "2.25" if suffix in ("", "f", "l") else "2.26" if suffix == "f128" else "2.27"
-            versions[family + suffix] = [(f"GLIBC_{old}", False), ("GLIBC_2.43", True)]
+    for name, old in x86_fromfp_legacy().items():
+        versions[name] = [(old, False), ("GLIBC_2.43", True)]
     return versions
 
 
@@ -478,6 +485,11 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     baseline = "GLIBC_2.17" if arch == "aarch64" else "GLIBC_2.2.5"
     same_address = {}
     distinct_address = {}
+    if arch == "x86_64":
+        # The old ABI returns an integer, the C23 ABI a floating-point
+        # value. Matching both symbol names at one address is not sufficient.
+        for name, old in x86_fromfp_legacy().items():
+            distinct_address[name, old] = "GLIBC_2.43"
     if replacement:
         # Read the reference separately from the linker. The resulting ELF
         # must retain the default bit and every reviewed compatibility alias.
@@ -659,7 +671,7 @@ def arm_binding_errors(table: str) -> list[str]:
     return errors
 
 
-def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
+def read_library(library: pathlib.Path) -> tuple[str, str]:
     digest = hashlib.sha256(library.read_bytes()).hexdigest()
     result = subprocess.run(
         ["readelf", "--wide", "--file-header", "--dyn-syms", "--syms",
@@ -668,14 +680,70 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
     )
     if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
         raise ValueError("library changed during inspection")
+    return digest, result.stdout
+
+
+def version_graph(text: str) -> set[tuple[str, ...]]:
+    """Keep definition flags and parents, ignoring table order and the build-specific BASE path."""
+    section = text.partition("Version definition section")[2].partition("Version needs section")[0]
+    if not section:
+        return set()
+    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
+    entries = re.split(r"\bRev:\s+\d+\s+Flags:\s+", section)[1:]
+    if not count or len(entries) != int(count[1]):
+        raise ValueError("incomplete version definition section")
+    result = set()
+    for entry in entries:
+        header = re.match(r"(\S+)\s+Index:\s+\d+\s+Cnt:\s+(\d+)\s+Name:\s+(\S+)", entry)
+        parents = re.findall(r"Parent \d+:\s+(\S+)", entry)
+        if not header or int(header[2]) != len(parents) + 1:
+            raise ValueError("invalid version definition")
+        flags, _, name = header.groups()
+        if flags != "BASE":
+            result.add((name, flags, *parents))
+    return result
+
+
+def linkage_changes(before: str, after: str) -> list[str]:
+    """Compare two real link outputs. Function lengths and virtual addresses can change freely."""
+    arch, old, _ = parse_elf(before)
+    new_arch, new, _ = parse_elf(after)
+    if arch != new_arch:
+        raise ValueError(f"cannot compare release architectures {arch} and {new_arch}")
+    changes = [f"lost {key.label()}" for key in sorted(old.keys() - new.keys())]
+    changes.extend(f"added {key.label()}" for key in sorted(new.keys() - old.keys()))
+    for key in sorted(old.keys() & new.keys()):
+        if key.kind in {"TLS", "OBJECT"} and old[key] != new[key]:
+            changes.append(f"size of {key.label()} changed from {old[key]} to {new[key]}")
+    previous, current = version_graph(before), version_graph(after)
+    changes.extend(f"lost VERDEF {' '.join(row)}" for row in sorted(previous - current))
+    changes.extend(f"added VERDEF {' '.join(row)}" for row in sorted(current - previous))
+    for tag in ("NEEDED", "SONAME"):
+        pattern = rf"\({tag}\)[^\n]*?\[([^\]]+)\]"
+        left, right = re.findall(pattern, before), re.findall(pattern, after)
+        if left != right:
+            changes.append(f"DT_{tag} changed from {left} to {right}")
+    return changes
+
+
+def audit_library(library: pathlib.Path, profile: str, json_only: bool,
+                  baseline: pathlib.Path | None = None) -> int:
+    digest, table = read_library(library)
     addresses = {}
-    arch, actual, nodes = parse_elf(result.stdout, addresses=addresses)
+    arch, actual, nodes = parse_elf(table, addresses=addresses)
     expected, context = expected_exports(arch, profile)
     errors = context["inventory_errors"] + compare(actual, nodes, expected, addresses=addresses)
     if arch == "aarch64" and profile == "standalone-replace":
-        errors.extend(arm_binding_errors(result.stdout))
+        errors.extend(arm_binding_errors(table))
+    if baseline is not None:
+        if baseline.samefile(library):
+            raise ValueError("comparison requires two different library files")
+        old_digest, reference = read_library(baseline)
+        changes = linkage_changes(reference, table)
+        context["comparison"] = {"baseline_sha256": old_digest, "changes": changes}
+        errors.extend(f"baseline: {change}" for change in changes)
     drift = name_drift(set(actual), set(expected))
-    local = non_exported_definitions(result.stdout, drift["missing"])
+    local = non_exported_definitions(table, drift["missing"])
     owners = {key.name: data["module"] for key, data in expected.items()}
     rows = [{**key._asdict(), "size": actual[key], "matched": key in expected,
              "module": owners.get(key.name), **expected.get(key, {})} for key in sorted(actual)]
@@ -698,6 +766,8 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
         print(output)
     else:
         print(f"{context['profile']} {library} sha256={digest}")
+        if baseline is not None:
+            print(f"Compared with {baseline} sha256={old_digest}: {len(changes)} linkage changes")
         print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
         for category, names in drift.items():
             if names:
@@ -714,6 +784,7 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--library", type=pathlib.Path, help="release shared object to inspect")
+    parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
     parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
                         default="interpose")
     parser.add_argument("--json-only", action="store_true", help="print only the new report path")
@@ -721,8 +792,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.library:
-            return audit_library(args.library.resolve(strict=True), args.profile, args.json_only)
-        if args.json_only or args.deterministic or args.profile != "interpose":
+            return audit_library(args.library.resolve(strict=True), args.profile, args.json_only, args.compare_to)
+        if args.json_only or args.deterministic or args.profile != "interpose" or args.compare_to:
             parser.error("ELF options require --library")
         return check_source()
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
