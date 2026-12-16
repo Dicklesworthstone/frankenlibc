@@ -28,6 +28,7 @@ from ws8_build import (
     REQUIRED_PROVIDERS,
     ROOT,
     RUSTC_WRAPPER,
+    audit_staged_library,
     build_interpose,
     build_outputs,
     check_build_outputs,
@@ -68,6 +69,7 @@ from ws8_build import (
     verify_interpose_build,
     verify_interpose_output,
     verify_pair,
+    worker_record,
     workload_maps,
     workload_process,
     wrong_libm_rejected,
@@ -238,7 +240,54 @@ class MeasuredInterpose(unittest.TestCase):
                         source_content_root=self.root["content_root"], artifact_bytes=library.stat().st_size,
                         artifact_sha256=digest(library), elf_sha256=digest(library))
         self.row["command"] = ["rch", *interpose_args(self.row, 1)]
+        inventory = run / "abi_audit.json"
+        inventory.write_text(json.dumps({
+            "schema_version": "abi_audit.v1", "profile": "interpose-release-linux-x86_64", "arch": "x86_64",
+            "library_sha256": digest(library), "exports": [{"name": "fromfp", "matched": True}],
+            "errors": [], "missing": [], "inventory_errors": [],
+            "summary": {"entries": 1, "expected_entries": 1, "errors": 0},
+        }))
+        self.row["abi_audit_sha256"] = digest(inventory)
         return source, run, library
+
+    def test_interpose_replay_rejects_replaced_audits_and_rehashed_drift(self):
+        source, run, _ = self.retained_interpose()
+        inventory = run / "abi_audit.json"
+        original = worker_record(inventory.read_bytes(), "test_inventory")
+        for change, error in (
+            ({"exports": [{"name": "other", "matched": True}]}, "abi_audit_sha256"),
+            ({"exports": [{"name": "other", "matched": False}]}, "version_audit_failed"),
+            ({"missing": [{"name": "fromfp"}]}, "version_audit_failed"),
+            ({"inventory_errors": ["mismatched version script"]}, "version_audit_failed"),
+            ({"summary": dict(original["summary"], expected_entries=True)}, "invalid_interpose_audit"),
+            ({"profile": "standalone-replace-release-linux-x86_64"}, "audit_identity_mismatch"),
+            ({"library_sha256": "0" * 64}, "audit_identity_mismatch"),
+            ({"errors": ["hidden failure"]}, "invalid_interpose_audit"),
+            ({"exports": []}, "invalid_interpose_audit"),
+            ({"errors": ["version loss"], "summary": dict(original["summary"], errors=1)}, "version_audit_failed"),
+        ):
+            with self.subTest(change=change):
+                inventory.write_text(json.dumps(dict(original, **change)))
+                row = self.row.copy()
+                if error != "abi_audit_sha256":
+                    row["abi_audit_sha256"] = digest(inventory)
+                for name in ("binary_build_manifest.json", "library_build.jsonl"):
+                    (run / name).write_text(json.dumps(row))
+                with self.assertRaisesRegex(ValueError, error):
+                    verify_interpose_build(run, root=source)
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 interposer audit")
+    def test_real_host_library_fails_measured_interpose_audit_and_retains_inventory(self):
+        host = next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        directory = self.library.parent
+        result = audit_staged_library(host, digest(host), "x86_64", directory, run_cmd, profile="interpose")
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["reason"], "interpose_version_audit_failed")
+        inventory = worker_record((directory / "abi_audit.json").read_bytes(), "host_inventory")
+        self.assertEqual(inventory["library_sha256"], digest(host))
+        self.assertGreater(result["summary"]["errors"], 0)
+        self.assertIn("__frankenlibc_healing_action_count", inventory["name_drift"]["missing"])
 
     def test_interpose_replay_rechecks_worker_evidence_even_if_both_reports_change(self):
         source, run, library = self.retained_interpose()

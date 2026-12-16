@@ -460,7 +460,19 @@ def build_interpose(directory, units=1):
             row.update(verify_interpose_output(log, row, library))
             if not release_measurement_ok(row["peak_rss_kib"], row["wall_ms"]):
                 raise ValueError("invalid_or_over_budget_release_measurement")
+            # A different CGU count can change which .symver directives reach
+            # the linker. Keep the measurements on drift, but no pass manifest.
+            if interpose_revision(ROOT) != (commit, tree):
+                raise ValueError("source_changed_during_interpose_build")
+            audit = audit_staged_library(library, row["artifact_sha256"], "x86_64", directory,
+                                         run_cmd, profile="interpose")
+            if audit["status"] != "pass":
+                row.update(status="fail", reason=audit["reason"], audit=audit)
+                return row
+            if interpose_revision(ROOT) != (commit, tree):
+                raise ValueError("source_changed_during_interpose_audit")
             completed = dict(row, status="pass", reason="measured_interpose_build",
+                             abi_audit_sha256=audit["sha256"],
                              elf_sha256=row["artifact_sha256"])
             with (directory / "binary_build_manifest.json").open("x") as manifest:
                 manifest.write(json.dumps(completed, indent=2, sort_keys=True) + "\n")
@@ -472,6 +484,29 @@ def build_interpose(directory, units=1):
     return row
 
 
+def interpose_revision(root):
+    """Local source and inventory inputs must match the pinned remote checkout."""
+    commit, tree = subprocess.check_output(
+        ["git", "log", "-1", "--format=%H%n%T", "HEAD"], cwd=root, text=True, timeout=15
+    ).splitlines()
+    # --no-overlay builds HEAD. A clean remote tree cannot validate a local
+    # edit that never reached the compiler, including a new Rust module.
+    inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.rs", "crates",
+              "support_matrix.json", "tests/conformance/host_delegation_census.v1.json",
+              "tests/conformance/packaging_spec.json", "tests/conformance/replacement_profile.json",
+              "tests/conformance/reality_report.v1.json", "tests/conformance/semantic_contract_inventory.v1.json",
+              "tests/conformance/runtime_env_inventory.v1.json", "scripts/audit_abi_exports.py",
+              "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
+              "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER]
+    dirty = subprocess.check_output(
+        ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--", *inputs],
+        cwd=root, text=True, timeout=30
+    )
+    if dirty:
+        raise ValueError(f"uncommitted interpose inputs: {dirty.splitlines()[0]}")
+    return commit, tree
+
+
 def verify_interpose_build(directory, *, root=ROOT):
     """Recheck a measured interposer before or after executing release callers."""
     directory = directory.resolve(strict=True)
@@ -480,7 +515,8 @@ def verify_interpose_build(directory, *, root=ROOT):
     manifest = directory / "binary_build_manifest.json"
     telemetry = directory / "library_build.jsonl"
     log_path = directory / "rch_build.log"
-    for path in (manifest, telemetry, log_path, library):
+    inventory = directory / "abi_audit.json"
+    for path in (manifest, telemetry, log_path, library, inventory):
         if not path.is_file() or path.resolve() != path:
             raise ValueError(f"missing or indirect interpose input: {path}")
     if re.search(r"[:\s$]", str(library)):
@@ -491,21 +527,7 @@ def verify_interpose_build(directory, *, root=ROOT):
     sample = worker_record(telemetry.read_bytes(), "interpose_telemetry")
     if json.dumps(row, sort_keys=True) != json.dumps(sample, sort_keys=True):
         raise ValueError("interpose_manifest_telemetry_mismatch")
-    commit, tree = subprocess.check_output(
-        ["git", "log", "-1", "--format=%H%n%T", "HEAD"], cwd=root, text=True, timeout=15
-    ).splitlines()
-    # --no-overlay builds HEAD. A clean remote tree cannot validate a local
-    # edit that never reached the compiler, including a new Rust module.
-    inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.rs", "crates",
-              "support_matrix.json", "tests/conformance/host_delegation_census.v1.json",
-              "tests/conformance/packaging_spec.json", "tests/conformance/replacement_profile.json",
-              "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER]
-    dirty = subprocess.check_output(
-        ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--", *inputs],
-        cwd=root, text=True, timeout=30
-    )
-    if dirty:
-        raise ValueError(f"uncommitted interpose inputs: {dirty.splitlines()[0]}")
+    commit, tree = interpose_revision(root)
     expected = dict(event="interpose_build", status="pass", reason="measured_interpose_build",
                     profile="release", cargo_profile="release", features=[], standalone=False,
                     target="x86_64-unknown-linux-gnu", target_triple="x86_64-unknown-linux-gnu",
@@ -527,6 +549,10 @@ def verify_interpose_build(directory, *, root=ROOT):
     observed = compiler_measurements(log, row["trace_id"])
     observed.update(verify_interpose_output(log, row, library))
     observed["elf_sha256"] = observed["artifact_sha256"]
+    audit = check_abi_inventory(inventory, observed["elf_sha256"], "x86_64", "interpose")
+    if audit["status"] != "pass":
+        raise ValueError(audit["reason"])
+    observed["abi_audit_sha256"] = audit["sha256"]
     for key, value in observed.items():
         if type(row.get(key)) is not type(value) or row[key] != value:
             raise ValueError(f"interpose worker evidence mismatch: {key}")
@@ -630,30 +656,50 @@ def worker_record(raw, kind):
     return record
 
 
-def audit_staged_library(artifact, library_sha, arch, directory, run_cmd):
+def check_abi_inventory(inventory, library_sha, arch, profile):
+    kind = "standalone" if profile == "standalone-replace" else profile
+    try:
+        raw = inventory.read_bytes()
+        report = worker_record(raw, "abi_audit")
+        if (report["schema_version"] != "abi_audit.v1"
+                or report["profile"] != f"{profile}-release-linux-{arch}"
+                or not matches_digest(report["library_sha256"], library_sha)
+                or report["arch"] != arch):
+            return {"status": "fail", "reason": f"{kind}_audit_identity_mismatch"}
+        summary = report["summary"]
+        if (type(summary["errors"]) is not int or not isinstance(report["errors"], list)
+                or summary["errors"] != len(report["errors"])
+                or type(summary["entries"]) is not int or summary["entries"] <= 0
+                or type(summary["expected_entries"]) is not int
+                or not isinstance(report["exports"], list) or summary["entries"] != len(report["exports"])):
+            raise ValueError("inconsistent audit totals")
+        if (summary["errors"] or summary["entries"] != summary["expected_entries"]
+                or report["missing"] != [] or report["inventory_errors"] != []
+                or not all(isinstance(item, dict) and item.get("matched") is True for item in report["exports"])):
+            return {"status": "fail", "reason": f"{kind}_version_audit_failed", "summary": summary}
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"status": "fail", "reason": f"invalid_{kind}_audit", "detail": str(exc)}
+    return {"status": "pass", "summary": summary, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def audit_staged_library(artifact, library_sha, arch, directory, run_cmd, *, profile="standalone-replace"):
     """Audit the staged bytes and return the full inventory to the caller even on drift."""
-    audit = run_cmd(["python3", "-B", "scripts/audit_abi_exports.py", "--profile", "standalone-replace",
+    audit = run_cmd(["python3", "-B", "scripts/audit_abi_exports.py", "--profile", profile,
                      "--library", str(artifact), "--json-only"], timeout=120)
+    kind = "standalone" if profile == "standalone-replace" else profile
     if audit["exit_code"] not in (0, 3) or audit.get("timed_out"):
-        return {"status": "fail", "reason": "standalone_version_audit_failed", "execution": audit}
+        return {"status": "fail", "reason": f"{kind}_version_audit_failed", "execution": audit}
     inventory = directory / "abi_audit.json"
     try:
         shutil.copy2(audit["stdout"].strip(), inventory)
-        with inventory.open() as handle:
-            report = json.load(handle, object_pairs_hook=unique_fields)
-        if (report["schema_version"] != "abi_audit.v1"
-                or report["profile"] != f"standalone-replace-release-linux-{arch}"
-                or not matches_digest(report["library_sha256"], library_sha)
-                or report["arch"] != arch or not matches_digest(digest(artifact), library_sha)):
-            return {"status": "fail", "reason": "standalone_audit_identity_mismatch"}
-        errors = report["summary"]["errors"]
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        return {"status": "fail", "reason": "invalid_standalone_audit", "detail": str(exc)}
-    if type(errors) is not int:
-        return {"status": "fail", "reason": "invalid_standalone_audit"}
-    if audit["exit_code"] or errors:
-        return {"status": "fail", "reason": "standalone_version_audit_failed", "summary": report["summary"]}
-    return {"status": "pass", "summary": report["summary"]}
+        if not matches_digest(digest(artifact), library_sha):
+            return {"status": "fail", "reason": f"{kind}_audit_identity_mismatch"}
+    except OSError as exc:
+        return {"status": "fail", "reason": f"invalid_{kind}_audit", "detail": str(exc)}
+    result = check_abi_inventory(inventory, library_sha, arch, profile)
+    if audit["exit_code"] and result["status"] == "pass":
+        return {"status": "fail", "reason": f"{kind}_version_audit_failed", "execution": audit}
+    return result
 
 
 def verify_pair(library, loader, receipt_path, identity, architecture="x86_64", *, units=1):
