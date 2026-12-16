@@ -46,7 +46,7 @@ if [[ "$MODE" != "--worker" ]]; then
     mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 fi
 
-python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" "${4:-}" "${5:-}" <<'PY'
+python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" "${4:-}" "${5:-}" "${6:-1}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -318,6 +318,8 @@ def build_standalone(arch) -> dict[str, Any]:
     worker_trace = sys.argv[9]
     if not re.fullmatch(r"[a-f0-9]{32}", worker_trace):
         return {"status": "blocked", "reason": "invalid_build_trace"}
+    units = int(sys.argv[10])
+    library_command, loader_command = ws8_build.standalone_commands(arch, units)
     # Never issue a receipt for a cached output of some previous job. Use the
     # same freestanding std/panic configuration as the standalone artifact gate.
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")
@@ -326,9 +328,7 @@ def build_standalone(arch) -> dict[str, Any]:
         return {"status": "blocked", "reason": "worker_capacity_changed", "available_kib": available}
     target = pathlib.Path(tempfile.mkdtemp(prefix=f"ws8-{arch}-", dir=base))
     env = {"CARGO_TARGET_DIR": str(target)}
-    library_command, loader_command = ws8_build.LIBRARY_COMMAND, ws8_build.LOADER_COMMAND
     if arch == "aarch64":
-        library_command, loader_command = ws8_build.ARM_LIBRARY_COMMAND, ws8_build.ARM_LOADER_COMMAND
         env.update(CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc", AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar")
         target = target / ws8_build.ARM_TARGET
     # Scope the wrapper to the library. It rechecks worker capacity after
@@ -342,8 +342,9 @@ def build_standalone(arch) -> dict[str, Any]:
     metrics = {
         "event": "library_build", "trace_id": worker_trace, "worker_id": sys.argv[8],
         "bead_id": "bd-reality-202609-lx578q.88", **identity, "profile": "release",
+        "command": build["command"], "codegen_units": units,
         "target": f"{arch}-unknown-linux-gnu", "features": FEATURES, "target_dir": env["CARGO_TARGET_DIR"],
-        **ws8_build.standalone_build_metrics(build, compiled, worker_trace, cargo_peak),
+        **ws8_build.standalone_build_metrics(build, compiled, worker_trace, cargo_peak, units=units),
     }
     with (OUT_DIR / "library_build.jsonl").open("x") as stream:
         stream.write(json.dumps(metrics, sort_keys=True) + "\n")
@@ -378,7 +379,7 @@ def build_standalone(arch) -> dict[str, Any]:
     receipt = dict(identity, artifact_sha256=library_sha, architecture=arch, features=FEATURES,
                    trace_id=metrics["trace_id"], worker_id=metrics["worker_id"],
                    **{key: metrics[key] for key in ws8_build.STANDALONE_MEASUREMENTS},
-                   artifact_bytes=metrics["artifact_bytes"],
+                   artifact_bytes=metrics["artifact_bytes"], codegen_units=units,
                    profile="release", command=build["command"], exit_code=build["exit_code"],
                    ld_so_sha256=digest(loader), loader_command=loader_build["command"],
                    loader_exit_code=loader_build["exit_code"],

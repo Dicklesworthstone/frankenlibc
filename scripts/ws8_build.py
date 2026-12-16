@@ -200,32 +200,79 @@ def worker_capacity_ok(base, available_kib):
             and space.total > 0 and space.free / space.total >= MIN_DISK_RATIO)
 
 
-def interpose_args(capacity, units):
-    """Measure the ABI compiler on the worker, excluding dependency builds and transfer."""
+def codegen_args(units):
+    """Keep the same release experiment across the interpose and standalone builds."""
     if type(units) is not int or units not in CODEGEN_UNITS:
         raise ValueError("unsupported_codegen_units")
+    args = ["--config", f"profile.release.package.frankenlibc-abi.codegen-units={units}"]
+    if units != 1:
+        args.extend(["--config", 'profile.release.lto="thin"'])
+    return args
+
+
+def standalone_commands(arch, units):
+    if arch == "x86_64":
+        library, loader = LIBRARY_COMMAND, LOADER_COMMAND
+    elif arch == "aarch64":
+        library, loader = ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND
+    else:
+        raise ValueError("unsupported_build_architecture")
+    args = codegen_args(units)
+    # Keep the canonical command (one CGU in Cargo.toml) and the independently
+    # built dynamic loader unchanged. Only the ABI build is under comparison.
+    return (library + args if units != 1 else library), loader
+
+
+def interpose_args(capacity, units):
+    """Measure the ABI compiler on the worker, excluding dependency builds and transfer."""
     if capacity["status"] != "pass" or capacity["target"] != "x86_64-unknown-linux-gnu":
         raise ValueError("interpose_requires_x86_64_capacity")
     if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", capacity["worker_id"])
             or not re.fullmatch(r"[0-9a-f]{40}", capacity["source_commit"])
             or not re.fullmatch(r"[0-9a-f]{32}", capacity["trace_id"])):
         raise ValueError("invalid_dispatch_identity")
-    command = [
+    return [
         "exec", "--require-remote", "--worker", capacity["worker_id"],
         "--base", capacity["source_commit"], "--clean-overlay", "--no-overlay", "--source-content-receipt", "--",
         "cargo", "build", "-j", "1", "--release", "--lib", "--locked",
         "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--message-format=json-render-diagnostics",
         "--config", f'build.rustc-wrapper="./{RUSTC_WRAPPER}"',
         "--config", f'env.FLC_RELEASE_TRACE="{capacity["trace_id"]}"',
-        "--config", f"profile.release.package.frankenlibc-abi.codegen-units={units}",
+        *codegen_args(units),
     ]
+
+
+def compiler_codegen(command):
+    """Keep repeated options visible, including overrides appended through RUSTFLAGS."""
+    options = []
+    args = iter(command[1:])
+    for arg in args:
+        if arg in ("-C", "--codegen"):
+            option = next(args, "")
+        elif arg.startswith("-C"):
+            option = arg[2:]
+        elif arg.startswith("--codegen="):
+            option = arg.split("=", 1)[1]
+        else:
+            continue
+        if option.partition("=")[0] in ("opt-level", "codegen-units", "lto", "linker-plugin-lto", "llvm-args"):
+            options.append(option)
+    return sorted(options)
+
+
+def check_compiler_codegen(log, trace, units):
+    # Cargo's requested profile alone cannot show what reached the ABI compiler.
+    expected = [f"codegen-units={units}", "llvm-args=-enable-tlsdesc", "opt-level=3"]
     if units != 1:
-        command.extend(["--config", 'profile.release.lto="thin"'])
-    return command
+        expected.append("lto=thin")
+    samples = [line for line in log.splitlines() if line.startswith("FLC_CODEGEN:")]
+    if samples != [f"FLC_CODEGEN:{trace}:{json.dumps(sorted(expected))}"]:
+        raise ValueError(f"worker_codegen_mismatch: expected {expected}, observed {samples}")
 
 
 def run_abi_compiler(command, trace, library):
     """Run the worker's compiler with Cargo's standard streams and jobserver FDs."""
+    print(f"FLC_CODEGEN:{trace}:{json.dumps(compiler_codegen(command))}", file=sys.stderr, flush=True)
     start = time.monotonic_ns()
     pid = os.posix_spawnp(command[0], command, os.environ, setsigdef=(signal.SIGPIPE,))
     _, status, usage = os.wait4(pid, 0)
@@ -272,7 +319,7 @@ def standalone_measurement_ok(row):
             and row["peak_rss_kib"] <= row["cargo_peak_rss_kib"])
 
 
-def standalone_build_metrics(build, compiled, trace, cargo_peak):
+def standalone_build_metrics(build, compiled, trace, cargo_peak, *, units=1):
     """Preserve available measurements on failure without certifying a partial library."""
     success = build["exit_code"] == 0 and not build.get("timed_out") and compiled.is_file()
     row = dict(status="blocked" if success else "failed", exit_code=build["exit_code"],
@@ -284,6 +331,7 @@ def standalone_build_metrics(build, compiled, trace, cargo_peak):
         row.update(compiler_measurements(build["stderr"], trace))
         if success:
             check_compiler_elf(build["stderr"], trace, row["artifact_sha256"])
+            check_compiler_codegen(build["stderr"], trace, units)
             if not standalone_measurement_ok(row):
                 raise ValueError("invalid_or_over_budget_release_measurement")
             row["status"] = "built"
@@ -339,6 +387,7 @@ def verify_interpose_output(log, row, library):
         raise ValueError("invalid_x86_64_shared_object")
     sha = digest(library)
     check_compiler_elf(log, row["trace_id"], sha)
+    check_compiler_codegen(log, row["trace_id"], row["codegen_units"])
     return {"rch_build_id": proof["build_id"], "source_content_root": root["content_root"],
             "artifact_sha256": sha, "artifact_bytes": library.stat().st_size}
 
@@ -375,6 +424,9 @@ def build_interpose(directory, units=1):
             if capacity["status"] != "pass":
                 row["reason"] = capacity["reason"]
                 return row
+            space = run_program("sbh", ["check", "--need", "20G"])
+            if space["exit_code"] != 0 or space.get("timed_out"):
+                raise ValueError("dispatcher_disk_check_failed")
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
                 raise ValueError("missing_or_indirect_lockfile")
@@ -542,18 +594,18 @@ def audit_staged_library(artifact, library_sha, arch, directory, run_cmd):
     return {"status": "pass", "summary": report["summary"]}
 
 
-def verify_pair(library, loader, receipt_path, identity, architecture="x86_64"):
-    """Only a successful build of these two specific outputs can authorize packaging."""
+def verify_pair(library, loader, receipt_path, identity, architecture="x86_64", *, units=1):
+    """Verify against the caller's command, never a profile chosen by the receipt."""
     if not receipt_path.is_file():
         return False, "receipt_missing"
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     except (OSError, ValueError):
         return False, "receipt_invalid"
-    return verify_pair_data(library, loader, receipt, identity, architecture)
+    return verify_pair_data(library, loader, receipt, identity, architecture, units=units)
 
 
-def verify_pair_data(library, loader, receipt, identity, architecture):
+def verify_pair_data(library, loader, receipt, identity, architecture, *, units=1):
     if not isinstance(receipt, dict):
         return False, "receipt_invalid"
     if receipt.get("source_commit") != identity["source_commit"]:
@@ -563,8 +615,9 @@ def verify_pair_data(library, loader, receipt, identity, architecture):
         return False, "invalid_artifact_pair"
     if architecture not in ("x86_64", "aarch64"):
         return False, "unsupported_architecture"
-    command, ld_command = ((ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND) if architecture == "aarch64"
-                           else (LIBRARY_COMMAND, LOADER_COMMAND))
+    command, ld_command = standalone_commands(architecture, units)
+    if type(receipt.get("codegen_units")) is not int or receipt["codegen_units"] != units:
+        return False, "codegen_units_mismatch"
     expected = {
         "source_hash": identity["source_hash"], "architecture": architecture, "profile": "release",
         "features": FEATURES, "command": command, "loader_command": ld_command,
@@ -692,8 +745,9 @@ def run_program(program, arguments, *, cwd=None, env=None, timeout=30):
     return result
 
 
-def build_release_pair(directory, identity, arch, trace_id):
+def build_release_pair(directory, identity, arch, trace_id, *, units=1):
     """Only return success after the measured RCH transfer passes the local ABI audit."""
+    command, _ = standalone_commands(arch, units)
     relative = f"target/conformance/ws8-transfer-{secrets.token_hex(16)}"
     transfer = ROOT / relative
     if transfer.exists() or transfer.is_symlink():
@@ -703,23 +757,80 @@ def build_release_pair(directory, identity, arch, trace_id):
         return capacity
     space = run_program("sbh", ["check", "--need", "20G"])
     if space["exit_code"] != 0 or space.get("timed_out"):
-        return {"status": "blocked", "reason": "dispatcher_disk_check_failed", "execution": space}
+        return {"status": "blocked", "reason": "dispatcher_disk_check_failed",
+                "worker_id": capacity["worker_id"], "execution": space}
     worker_id = capacity["worker_id"]
     worker = run_program("rch", [
         "exec", "--require-remote", "--worker", worker_id, "--job", "--result-dir", relative, "--",
         "env", f"WS8_E2E_OUT_DIR={relative}", "bash", "scripts/check_ws8_e2e_standalone_verification.sh",
-        "--worker", json.dumps(identity), arch, worker_id, trace_id,
+        "--worker", json.dumps(identity), arch, worker_id, trace_id, str(units),
     ], env={"RCH_REQUIRE_REMOTE": "1", "RCH_BUILD_TIMEOUT_SEC": "1800"}, timeout=3900)
     if worker["exit_code"] != 0 or worker.get("timed_out"):
+        request = dict(identity, worker_id=worker_id, trace_id=trace_id, command=command,
+                       codegen_units=units, target=f"{arch}-unknown-linux-gnu")
         return {"status": "fail" if worker["exit_code"] == 1 else "blocked",
-                "reason": "remote_build_unsuccessful", "execution": worker}
-    receive_build(directory, transfer, identity, arch, run_cmd, worker_id=worker_id, trace_id=trace_id)
-    return {"status": "pass", "worker_id": worker_id, "trace_id": trace_id}
+                "reason": "remote_build_unsuccessful", "worker_id": worker_id, "execution": worker,
+                "metrics": failed_standalone_sample(transfer, request)}
+    metrics = receive_build(directory, transfer, identity, arch, run_cmd,
+                            worker_id=worker_id, trace_id=trace_id, units=units)
+    return {"status": "pass", "worker_id": worker_id, "trace_id": trace_id, "metrics": metrics}
 
 
-def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, trace_id):
+def failed_standalone_sample(transfer, request):
+    """RCH can return a partial result directory. Recover timings only, never a pass or ELF."""
+    path = transfer / "library_build.jsonl"
+    if not path.is_file():
+        return {}
+    if path.resolve() != path or path.stat().st_nlink != 1:
+        raise ValueError("indirect_worker_measurement")
+    sample = worker_record(path.read_bytes(), "worker_measurement")
+    for key, value in request.items():
+        if type(sample.get(key)) is not type(value) or sample[key] != value:
+            raise ValueError("worker_measurement_mismatch")
+    return {key: sample[key] for key in STANDALONE_MEASUREMENTS if type(sample.get(key)) is int}
+
+
+def measure_standalone(directory, arch, units=1):
+    """Run one isolated experiment without replacing WS8's installed pair or issuing a WS8 pass."""
+    command, _ = standalone_commands(arch, units)
+    directory = directory.resolve()
+    if directory == ROOT or not directory.is_relative_to(ROOT):
+        raise ValueError("build output must be a subdirectory of the repository")
+    directory.mkdir(parents=True, exist_ok=False)
+    trace = secrets.token_hex(16)
+    row = dict(event="standalone_build", status="blocked", reason="build_incomplete",
+               trace_id=trace, bead_id="bd-reality-202609-lx578q.88", worker_id=None,
+               profile="release", features=FEATURES, target=f"{arch}-unknown-linux-gnu",
+               codegen_units=units, command=command, peak_rss_kib=None, wall_ms=None, artifact_sha256=None)
+    with (directory / "library_build.jsonl").open("x") as telemetry:
+        try:
+            identity = source_identity()
+            row.update(identity)
+            result = build_release_pair(directory, identity, arch, trace, units=units)
+            row["worker_id"] = result.get("worker_id")
+            metrics = result.get("metrics", {})
+            row.update({key: metrics[key] for key in STANDALONE_MEASUREMENTS if key in metrics})
+            if result["status"] == "pass":
+                row.update({key: metrics[key] for key in ("artifact_sha256", "artifact_bytes", "exit_code", "target_dir")})
+                row.update(status="pass", reason="measured_standalone_build")
+            else:
+                row.update(status=result["status"], reason=result["reason"])
+                if "execution" in result:
+                    execution = result["execution"]
+                    log = execution["stdout"] + "\n" + execution["stderr"]
+                    with (directory / "rch_build.log").open("x") as stream:
+                        stream.write(log)
+                    row.update(exit_code=execution["exit_code"])
+        except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            row.update(status="blocked", reason=str(exc))
+        finally:
+            telemetry.write(json.dumps(row, sort_keys=True) + "\n")
+    return row
+
+
+def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, trace_id, units=1):
     """Validate the transferred pair before publishing it. Link PT_INTERP on the caller."""
-    library, loader, receipt, probe, *_ = check_build_outputs(directory)
+    library, loader, receipt, *_ = check_build_outputs(directory)
     src, ld, stamp, *_ = build_outputs(transfer)
     for path in (src, ld, stamp):
         if (path.is_symlink() or not path.is_file() or path.resolve().parent != transfer / "release"
@@ -730,7 +841,7 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
         build = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     except ValueError as exc:
         raise ValueError("receipt_invalid") from exc
-    valid, reason = verify_pair_data(src, ld, build, identity, arch)
+    valid, reason = verify_pair_data(src, ld, build, identity, arch, units=units)
     if not valid:
         raise ValueError(reason)
     if build["worker_id"] != worker_id or build["trace_id"] != trace_id:
@@ -740,10 +851,11 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
         raise ValueError("missing_worker_measurement")
     metrics = worker_record(metrics_path.read_bytes(), "worker_measurement")
     expected = {key: build[key] for key in ("worker_id", "trace_id", "source_commit", "source_hash",
-                                           "profile", "features", *STANDALONE_MEASUREMENTS,
+                                           "profile", "features", "command", "codegen_units", *STANDALONE_MEASUREMENTS,
                                            "artifact_sha256", "artifact_bytes", "exit_code")}
     expected.update(event="library_build", target=f"{arch}-unknown-linux-gnu", status="built")
-    if any(type(metrics.get(k)) is not type(v) or metrics[k] != v for k, v in expected.items()):
+    if (not isinstance(metrics.get("target_dir"), str) or not metrics["target_dir"]
+            or any(type(metrics.get(k)) is not type(v) or metrics[k] != v for k, v in expected.items())):
         raise ValueError("worker_measurement_mismatch")
     machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
     _, sonames = inspect_interpreter(["readelf"], ld, machine=machine)
@@ -772,10 +884,10 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
     os.replace(src, library)
     os.replace(ld, loader)
     os.replace(new_receipt, receipt)
-    valid, reason = verify_pair(library, loader, receipt, identity, arch)
+    valid, reason = verify_pair(library, loader, receipt, identity, arch, units=units)
     if not valid:
         raise ValueError(reason)
-    return library, loader, probe
+    return metrics
 
 
 def probe_command(probe, library, loader):

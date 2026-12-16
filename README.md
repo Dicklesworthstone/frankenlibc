@@ -2379,6 +2379,17 @@ Each kind has a different cost / signal trade-off. Cheap kinds (unit, property) 
 
 The workspace inherits Cargo's release defaults (`opt-level = 3`, `lto = false`, `codegen-units = 16`, `strip = false`), with a package override setting **`codegen-units = 1` for `frankenlibc-abi`** so versioned math entries share an ELF object. LTO and stripping are not enabled for the default release artifact.
 
+To compare ABI compiler memory use, run one build at a time from the repository root. Start with `units=1` and use a fresh output directory for each run. Counts of `4`, `8` or `16` enable ThinLTO for the library build. The standalone loader keeps its own profile.
+
+```bash
+units=1
+scripts/rch_build_preflight.sh --build-interpose "target/conformance/interpose-$units" "$units"
+scripts/rch_build_preflight.sh --build-standalone x86_64 "target/conformance/standalone-x86-$units" "$units"
+scripts/rch_build_preflight.sh --build-standalone aarch64 "target/conformance/standalone-arm-$units" "$units"
+```
+
+Each command checks capacity before dispatching to RCH. Read `library_build.jsonl` in the run directory for the result, compiler peak RSS in KiB, wall time in milliseconds and library size in bytes. An unavailable measurement stays empty. Standalone comparisons also verify the loader and audit the library’s versioned exports. WS8 verification and Debian packaging require the one-unit release configuration. A successful comparison alone does not qualify a release.
+
 The default target is **baseline x86-64** (`.cargo/config.toml` adds no target features). Its SSE4.2/AVX/AVX2/AVX-512 string and memory kernels and AVX2+FMA math variants require runtime dispatch. `scripts/check_baseline_isa.sh` qualifies an actual artifact using an objdump allow-list, C fixtures and selected programs under `qemu-x86_64 -cpu Nehalem` and `-cpu qemu64`. Source configuration alone is not that artifact qualification. The `release-x86-64-v3` profile (`cargo build -p frankenlibc-abi --profile release-x86-64-v3`, output in `target/release-x86-64-v3/`) enables `+avx2,+fma` for A/B benchmarking and requires those CPU extensions; it is not the default release artifact.
 
 `Cargo.toml` declares the workspace edition as **Rust 2024** (nightly required, pinned via `rust-toolchain.toml` to `nightly-2026-08-31`). The membrane and core crates set `#![deny(unsafe_code)]` at the crate root and selectively `#[allow]` it per-module with mandatory `// SAFETY:` comments.

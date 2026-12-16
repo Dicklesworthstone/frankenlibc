@@ -31,14 +31,17 @@ from ws8_build import (
     build_interpose,
     build_outputs,
     check_build_outputs,
+    check_compiler_codegen,
     compiler_measurements,
     corpus_summary,
     dependency_issues,
     digest,
     evaluate_probe,
+    failed_standalone_sample,
     installed_pair,
     interpose_args,
     mapping_issues,
+    measure_standalone,
     median_sample,
     package_inputs,
     receive_build,
@@ -51,6 +54,7 @@ from ws8_build import (
     source_identity,
     stage_runtime,
     standalone_build_metrics,
+    standalone_commands,
     valid_probe_elf,
     verify_interpose_output,
     verify_pair,
@@ -155,6 +159,7 @@ class ReleasePreflight(unittest.TestCase):
 class MeasuredInterpose(unittest.TestCase):
     def setUp(self):
         self.row = dict(status="pass", trace_id="a" * 32, worker_id="builder", source_commit="b" * 40,
+                        codegen_units=1,
                         target="x86_64-unknown-linux-gnu", git_tree_sha="c" * 40, cargo_lock_sha256="d" * 64,
                         wrapper_sha256="e" * 64, compiler_driver_sha256="1" * 64, compiler_exit_code=0, exit_code=0)
         self.overlay = dict(base_commit=self.row["source_commit"], tree_object=self.row["git_tree_sha"],
@@ -172,7 +177,9 @@ class MeasuredInterpose(unittest.TestCase):
         self.library.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + bytes(44))
 
     def log(self):
-        return (f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output, sort_keys=True)
+        settings = '["codegen-units=1", "llvm-args=-enable-tlsdesc", "opt-level=3"]'
+        return (f"FLC_CODEGEN:{self.row['trace_id']}:{settings}\n"
+                + f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output, sort_keys=True)
                 + "\n[RCH] source content receipt: " + json.dumps(self.proof) + "\n")
 
     def test_used_run_is_refused_before_dispatch(self):
@@ -235,13 +242,31 @@ class MeasuredInterpose(unittest.TestCase):
                 else:
                     self.assertNotIn("FLC_ELF:", log)
 
+    def test_worker_observes_actual_codegen_arguments_including_overrides(self):
+        trace = self.row["trace_id"]
+        args = ["-C", "opt-level=3", "-Cllvm-args=-enable-tlsdesc", "--codegen=codegen-units=4",
+                "--codegen", "lto=thin", "-C", "metadata=unrelated"]
+        # Exercise argv capture through the real wrapper with a lightweight child.
+        with redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(run_abi_compiler([sys.executable, "-B", "-c", "pass", *args],
+                                              trace, self.library), 0)
+        log = output.getvalue()
+        check_compiler_codegen(log, trace, 4)
+        for invalid in ("", log + log, log.replace(trace, "b" * 32), log.replace("opt-level=3", "opt-level=1"),
+                        log.replace("lto=thin", "lto=fat"), log.replace("llvm-args=-enable-tlsdesc", ""),
+                        log.replace("codegen-units=4", 'codegen-units=4", "codegen-units=8')):
+            with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
+                check_compiler_codegen(invalid, trace, 4)
+        with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
+            check_compiler_codegen(log, trace, 8)
+
     def test_measured_elf_requires_matching_worker_and_inputs(self):
         log = self.log()
         result = verify_interpose_output(log, self.row, self.library)
         self.assertEqual(result["artifact_sha256"], digest(self.library))
         self.assertEqual(result["artifact_bytes"], 64)
         for field in ("worker_id", "source_commit", "git_tree_sha", "cargo_lock_sha256", "wrapper_sha256",
-                      "compiler_driver_sha256", "exit_code", "compiler_exit_code"):
+                      "compiler_driver_sha256", "exit_code", "compiler_exit_code", "codegen_units"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 verify_interpose_output(log, {**self.row, field: "different"}, self.library)
         for invalid in ("", log + log, "[RCH] local\n" + log, json.dumps(self.output)):
@@ -283,6 +308,7 @@ class StandalonePair(unittest.TestCase):
         self.identity = {"source_commit": "a" * 40, "source_hash": "b" * 64}
         self.data = {
             **self.identity, "architecture": "x86_64", "features": FEATURES, "profile": "release",
+            "codegen_units": 1,
             "exit_code": 0, "loader_exit_code": 0, "artifact_sha256": digest(self.library),
             "worker_id": "builder", "trace_id": "run", "peak_rss_kib": MAX_RELEASE_RSS_KIB,
             "wall_ms": 1234, "compiler_exit_code": 0, "cargo_peak_rss_kib": MAX_RELEASE_RSS_KIB,
@@ -297,9 +323,76 @@ class StandalonePair(unittest.TestCase):
     def verify(self, path):
         return verify_pair(self.library, self.loader, path, self.identity)
 
+    def test_standalone_variants_change_only_the_library_profile(self):
+        for arch, base, loader in (("x86_64", LIBRARY_COMMAND, LOADER_COMMAND),
+                                   ("aarch64", ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND)):
+            self.assertEqual(standalone_commands(arch, 1), (base, loader))
+            for units in (4, 8, 16):
+                with self.subTest(arch=arch, units=units):
+                    command, ld = standalone_commands(arch, units)
+                    self.assertEqual(ld, loader)
+                    self.assertEqual(command, [*base, "--config",
+                                               f"profile.release.package.frankenlibc-abi.codegen-units={units}",
+                                               "--config", 'profile.release.lto="thin"'])
+            self.assertNotIn('profile.release.lto="thin"', base)
+        for arch, count in (("arm", 4), ("x86_64", True), ("aarch64", 2), ("aarch64", "8")):
+            with self.assertRaises(ValueError):
+                measure_standalone(self.root, arch, count)
+
+    def test_experiment_cannot_authorize_default_ws8_or_debian_release(self):
+        library, loader, receipt, *_ = build_outputs(self.root)
+        library.parent.mkdir()
+        shutil.copy2(self.library, library)
+        shutil.copy2(self.loader, loader)
+        loader.chmod(0o755)
+        command, _ = standalone_commands("x86_64", 4)
+        experiment = dict(self.data, command=command, codegen_units=4,
+                          artifact_state=dict(self.data["artifact_state"], path=str(library)),
+                          build_provenance=dict(self.data["build_provenance"], build_command=command))
+        receipt.write_text(json.dumps(experiment))
+        self.assertEqual(verify_pair(library, loader, receipt, self.identity, units=4), (True, "ok"))
+        for units in (1, 8):
+            self.assertEqual(verify_pair(library, loader, receipt, self.identity, units=units),
+                             (False, "codegen_units_mismatch"))
+        for units, reason in ((4, "codegen_units"), (True, "codegen_units"), (1, "command")):
+            receipt.write_text(json.dumps(dict(experiment, codegen_units=units)))
+            with self.assertRaisesRegex(ValueError, reason + "_mismatch"):
+                package_inputs(self.root, self.identity)
+
+    def test_failed_comparison_recovers_only_matching_worker_timings(self):
+        request = dict(self.identity, worker_id="builder", trace_id="run", codegen_units=8,
+                       target="aarch64-unknown-linux-gnu", command=standalone_commands("aarch64", 8)[0])
+        self.assertEqual(failed_standalone_sample(self.root, request), {})
+        path = self.root / "library_build.jsonl"
+        timings = dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1, compiler_exit_code=137, wall_ms=900)
+        sample = dict(request, **timings, status="built", artifact_sha256=digest(self.library))
+        path.write_text(json.dumps(sample))
+        self.assertEqual(failed_standalone_sample(self.root, request), timings)
+        for key in request:
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "worker_measurement_mismatch"):
+                failed_standalone_sample(self.root, dict(request, **{key: "wrong"}))
+        with path.open("a") as stream:
+            stream.write("\n" + json.dumps(sample))
+        with self.assertRaisesRegex(ValueError, "invalid_worker_measurement"):
+            failed_standalone_sample(self.root, request)
+
+    def test_standalone_cli_rejects_bad_requests_and_reused_output_before_dispatch(self):
+        base = ROOT / "target/conformance"
+        base.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(dir=base))
+        sentinel = directory / "library_build.jsonl"
+        sentinel.write_bytes(b"previous run")
+        for args in (["x86_64", str(directory), "8"], ["aarch64", str(directory), "3"],
+                     ["other", str(directory), "4"], ["x86_64"]):
+            run = run_cmd(["bash", RUSTC_WRAPPER, "--build-standalone", *args])
+            self.assertEqual(run["exit_code"], 2, run)
+            self.assertEqual(sentinel.read_bytes(), b"previous run")
+            self.assertEqual(list(directory.iterdir()), [sentinel])
+
     def test_standalone_separates_abi_compiler_from_cargo_and_checks_both(self):
         trace = "f" * 32
-        timing = f"FLC_RELEASE:{trace}:123456:7.03:0\n"
+        timing = (f'FLC_CODEGEN:{trace}:["codegen-units=1", "llvm-args=-enable-tlsdesc", "opt-level=3"]\n'
+                  f"FLC_RELEASE:{trace}:123456:7.03:0\n")
         hashed = f"FLC_ELF:{trace}:{digest(self.library)}\n"
         build = dict(stderr=timing + hashed, elapsed_seconds=25.65, exit_code=0)
         metrics = standalone_build_metrics(build, self.library, trace, MAX_RELEASE_RSS_KIB)
@@ -307,6 +400,9 @@ class StandalonePair(unittest.TestCase):
                                        peak_rss_kib=123456, wall_ms=7030, cargo_wall_ms=25650,
                                        cargo_peak_rss_kib=MAX_RELEASE_RSS_KIB,
                                        artifact_sha256=digest(self.library), artifact_bytes=self.library.stat().st_size))
+        wrong_profile = standalone_build_metrics(build, self.library, trace, MAX_RELEASE_RSS_KIB, units=8)
+        self.assertEqual(wrong_profile["status"], "blocked")
+        self.assertTrue(wrong_profile["reason"].startswith("worker_codegen_mismatch:"))
         for log, peak, error in (
             (hashed, 234567, "missing_or_ambiguous_worker_measurement"),
             (timing, 234567, "worker_elf_mismatch"),
@@ -458,13 +554,15 @@ class StandalonePair(unittest.TestCase):
                 receipt.write_text(json.dumps(data))
                 changes = [None]
                 if error == "worker_measurement_mismatch":
-                    changes = [dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1), dict(wall_ms=1235),
+                    changes = [dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1), dict(wall_ms=1235), dict(target_dir=""),
+                               dict(codegen_units=True), dict(codegen_units=4), dict(command=ARM_LIBRARY_COMMAND),
                                dict(compiler_exit_code=False), dict(cargo_peak_rss_kib=None), dict(cargo_wall_ms=4568)]
                 for change in changes:
                     with self.subTest(change=change):
                         if change:
                             metrics = dict(data, status="built", event="library_build",
-                                           target="x86_64-unknown-linux-gnu", **change)
+                                           target="x86_64-unknown-linux-gnu", target_dir="/worker/target")
+                            metrics.update(change)
                             (transfer / "library_build.jsonl").write_text(json.dumps(metrics) + "\n")
                         with self.assertRaisesRegex(ValueError, error):
                             receive_build(destination, transfer, self.identity, "x86_64", None,

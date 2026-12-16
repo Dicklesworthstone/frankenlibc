@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check release capacity. Only --build-interpose dispatches a measured build.
+# Check release capacity. Only explicit --build-* modes dispatch a measured build.
 set -euo pipefail
 # Cargo on the worker invokes this script as its rustc wrapper. Keep cargo
 # visible to RCH's toolchain selector and time just the ABI compiler process.
@@ -30,21 +30,32 @@ sys.exit(run_abi_compiler(sys.argv[4:], sys.argv[3], out / INTERPOSE_LIB))
     fi
     exec "$@"
 fi
-if [[ "${1:-}" == --build-interpose ]]; then
+if [[ "${1:-}" == --build-interpose || "${1:-}" == --build-standalone ]]; then
+    script_dir="$(dirname "${BASH_SOURCE[0]}")"
+    arch=""
+    if [[ "$1" == --build-standalone ]]; then
+        [[ "${2:-}" == x86_64 || "${2:-}" == aarch64 ]] || {
+            echo "usage: $0 --build-standalone x86_64|aarch64 NEW_RUN_DIR [1|4|8|16]" >&2
+            exit 2
+        }
+        arch="$2"
+        shift
+    fi
     [[ $# -ge 2 && $# -le 3 && -n "$2" ]] || {
-        echo "usage: $0 --build-interpose NEW_RUN_DIR [1|4|8|16]" >&2
+        echo "usage: $0 (--build-interpose | --build-standalone ARCH) NEW_RUN_DIR [1|4|8|16]" >&2
         exit 2
     }
-    python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "$2" "${3:-1}" <<'PY'
+    python3 -B - "$script_dir" "$2" "${3-1}" "$arch" <<'PY'
 import json
 import pathlib
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from ws8_build import build_interpose
+from ws8_build import build_interpose, measure_standalone
 
 try:
-    result = build_interpose(pathlib.Path(sys.argv[2]), int(sys.argv[3]))
+    directory, units, arch = pathlib.Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+    result = measure_standalone(directory, arch, units) if arch else build_interpose(directory, units)
 except (OSError, ValueError) as exc:
     result = {"status": "blocked", "reason": str(exc)}
 print(json.dumps(result, sort_keys=True))
