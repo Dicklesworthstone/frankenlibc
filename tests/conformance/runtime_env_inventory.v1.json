@@ -6786,140 +6786,140 @@
           "snippet": "ALLOWED_ENV_KEYS = {\"LD_PRELOAD\", \"FRANKENLIBC_MODE\"}"
         },
         {
-          "line": 174,
+          "line": 190,
           "operation": "write",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "return run_cmd([*runner, \"-E\", f\"FRANKENLIBC_MODE={mode}\", *command])"
         },
         {
-          "line": 175,
+          "line": 191,
           "operation": "reference",
           "path": "scripts/check_ws8_e2e_standalone_verification.sh",
           "scope": "scripts",
           "snippet": "return run_cmd(command, env={\"FRANKENLIBC_MODE\": mode})"
         },
         {
-          "line": 290,
+          "line": 288,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 323,
+          "line": 321,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 360,
+          "line": 358,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 468,
+          "line": 466,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 484,
+          "line": 482,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 501,
+          "line": 499,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 506,
+          "line": 504,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 517,
+          "line": 515,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 678,
+          "line": 676,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 682,
+          "line": 680,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 704,
+          "line": 702,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 727,
+          "line": 725,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 752,
+          "line": 750,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "st_cxx = run_cmd([*command, \"--maps\", str(maps)], env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}))"
         },
         {
-          "line": 990,
+          "line": 988,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode}),"
         },
         {
-          "line": 1055,
+          "line": 1053,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": fl_mode, \"LC_ALL\": \"C\"}))"
         },
         {
-          "line": 1081,
+          "line": 1079,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LD_PRELOAD\": \"/lib/x86_64-linux-gnu/libc.so.6\"}),"
         },
         {
-          "line": 1134,
+          "line": 1132,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
           "snippet": "control_env = clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"})"
         },
         {
-          "line": 1157,
+          "line": 1155,
           "operation": "reference",
           "path": "scripts/check_ws8_real_workloads_e2e.sh",
           "scope": "scripts",
@@ -7339,14 +7339,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1344,
+          "line": 1440,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 1548,
+          "line": 1644,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
