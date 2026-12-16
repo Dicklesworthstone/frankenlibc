@@ -7,7 +7,7 @@ LIB="$(realpath -- "$LIB")"
 [[ -f "$LIB" ]] || { echo "Missing release library: $LIB" >&2; exit 2; }
 cd "$ROOT" || exit 2
 mkdir -p target/conformance
-OUT="$(mktemp -d target/conformance/fromfp-XXXXXXXX)"
+OUT="$(mktemp -d "$ROOT/target/conformance/fromfp-XXXXXXXX")"
 echo "fromfp results: $OUT"
 src=tests/integration/fixture_fromfp_versions.c
 sha256sum -- "$LIB" "$src" > "$OUT/inputs.sha256"
@@ -31,27 +31,41 @@ if errors:
     raise SystemExit("\n".join(errors))
 print("fromfp ELF versions: 64 exports checked")
 PY
-build="$OUT/build"
-# Keep the large release ELF on the caller. Only the small C consumer
-# travels back from RCH, together with the hashes observed by its compiler job.
-# shellcheck disable=SC2016
-rch exec --require-remote --job --result-dir "$build" -- bash -c '
-    set -euo pipefail
-    mkdir -p "$(dirname "$1")"
-    mkdir "$1"
-    sha256sum -- "$2"
-    gcc -std=gnu11 -O2 -Wall -Wextra -Werror "$2" -ldl -o "$1/probe"
-    sha256sum -- "$1/probe"
-' fromfp "$build" "$src" 2>&1 | tee "$OUT/rch.log"
+# Only the standalone C caller needs to travel to the worker. Exclude its
+# generated executable from the source set RCH checks again after compilation.
+build="$OUT/caller"
+mkdir "$build"
+cp -- "$src" "$build/caller.c"
+printf '%s\n' '/probe' > "$build/.rchignore"
+(
+    cd "$build" || exit 2
+    RCH_CANONICAL_PROJECT_ROOT="$OUT" RCH_ALIAS_PROJECT_ROOT="$OUT" RCH_REQUIRE_REMOTE=1 \
+        rch exec --require-remote --source-content-receipt -- \
+        gcc -std=gnu11 -O2 -Wall -Wextra -Werror caller.c -ldl -o probe
+) 2>&1 | tee "$OUT/rch.log"
 [[ ! -L "$build" && -f "$build/probe" && -x "$build/probe" && ! -L "$build/probe" ]]
+python3 - "$OUT/rch.log" "$src" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+marker = "[RCH] source content receipt: "
+with open(sys.argv[1]) as log:
+    receipts = [json.loads(line[len(marker):]) for line in log if line.startswith(marker)]
+if len(receipts) != 1:
+    raise SystemExit("fromfp: expected one worker source receipt")
+receipt = receipts[0]
+if (receipt["schema"] != "rch.source_content_receipt.v1" or receipt["command_exit_code"] != 0
+        or receipt["root_count"] != 1 or len(receipt["roots"]) != 1):
+    raise SystemExit("fromfp: invalid worker source receipt")
+root = receipt["roots"][0]
+digests = [item["sha256"] for item in root["files"] if item["path"] == "caller.c"]
+if root["is_primary"] is not True or digests != [hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()]:
+    raise SystemExit("fromfp: worker caller.c digest mismatch")
+PY
+sha256sum -- "$build/probe" >> "$OUT/inputs.sha256"
 sha256sum --check --strict "$OUT/inputs.sha256"
-for path in "$src" "$build/probe"; do
-    hash="$(sha256sum -- "$path")"
-    grep -Fx -- "$hash" "$OUT/rch.log" >/dev/null || {
-        echo "fromfp: worker digest mismatch for $path" >&2
-        exit 1
-    }
-done
 echo "fromfp oracle=host libm"
 timeout 30s env -i PATH=/usr/bin:/bin LC_ALL=C "$build/probe" "$LIB" "$OUT/host.bin" --host \
     | tee "$OUT/host.log"
