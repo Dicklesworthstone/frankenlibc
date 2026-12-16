@@ -15,6 +15,7 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
+from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
 from ws8_build import (
     ARM_LIBRARY_COMMAND,
     ARM_LOADER_COMMAND,
@@ -510,6 +511,87 @@ class StandalonePair(unittest.TestCase):
             self.assertFalse(valid_probe_elf(probe, arch, new, dependencies=("libm.so.6",)))
             self.assertEqual(valid_probe_elf(probe, arch, new, dependencies=("libm.so.6",),
                                              library_dirs=(moved, original)), search == f"{moved}:{original}")
+
+    def test_installed_runtime_requires_every_alias_to_resolve_to_the_same_file(self):
+        names = {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+                 "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1"}
+        self.assertEqual(set(PACKAGED_SONAMES), names)
+        for missing in [None, *sorted(names)]:
+            with self.subTest(missing=missing):
+                directory = self.root / (missing or "complete")
+                directory.mkdir()
+                library = directory / self.library.name
+                loader = directory / self.loader.name
+                shutil.copy2(self.library, library)
+                shutil.copy2(self.loader, loader)
+                for alias in names - {missing}:
+                    (directory / alias).symlink_to(library.name)
+                if missing is None:
+                    self.assertEqual(installed_runtime(directory), (library, loader))
+                    continue
+                with self.assertRaisesRegex(ValueError, "incorrect packaged SONAME"):
+                    installed_runtime(directory)
+                # Identical bytes outside the selected installation are still the wrong provider.
+                (directory / missing).symlink_to(self.library)
+                with self.assertRaisesRegex(ValueError, "incorrect packaged SONAME"):
+                    installed_runtime(directory)
+
+    @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
+                         "requires a native Linux ELF compiler")
+    def test_runtime_directory_links_transitive_dsos_with_inherited_search_path(self):
+        # A small link-only test. Real SQLite and C++ execution lives in the WS8 workload suite.
+        runtime = self.root / "installed"
+        app = self.root / "application"
+        runtime.mkdir()
+        app.mkdir()
+        loader = runtime / self.loader.name
+        library = runtime / self.library.name
+        binary = self.root / "probe"
+
+        def shared(path, code, *flags):
+            subprocess.run(["gcc", "-nostdlib", "-shared", "-fPIC", "-o", str(path),
+                            "-x", "c", "-", "-Wl,--no-as-needed", *flags],
+                           input=code, text=True, timeout=30, check=True)
+
+        shared(loader, "void entry(void) {}", "-Wl,-e,entry,-soname,ld-frankenlibc.so")
+        shared(library, "void __libc_start_main(void) {}")
+        for alias in PACKAGED_SONAMES:
+            (runtime / alias).symlink_to(library.name)
+        arch = os.uname().machine
+        native = "ld-linux-x86-64.so.2" if arch == "x86_64" else "ld-linux-aarch64.so.1"
+        consumer = app / "libconsumer.so"
+        shared(consumer, "int query(void) { return 7; }", "-l:libm.so.6", "-l:libgcc_s.so.1", "-l:" + native)
+        needed = subprocess.check_output(["readelf", "-dW", consumer], text=True, timeout=10)
+        for name in ("libm.so.6", "libgcc_s.so.1", native):
+            self.assertIn(f"[{name}]", needed)
+        source = self.root / "application.c"
+        source.write_text("extern int query(void); int main(void) { return query(); }\n")
+        command = [sys.executable, "-B", str(ROOT / "scripts/link_standalone.py"), "--runtime-dir", str(runtime),
+                   "--library", str(consumer), "-o", str(binary), "--", str(source)]
+        subprocess.run(command, env={**os.environ, "CC": "gcc"}, check=True, timeout=60)
+        self.assertTrue(valid_probe_elf(binary, arch, loader, dependencies=("libconsumer.so", "libc.so.6"),
+                                        library_dirs=(runtime, app)))
+        table = subprocess.check_output(["readelf", "-dW", binary], text=True, timeout=10)
+        self.assertIn("(RPATH)", table)
+        self.assertNotIn("(RUNPATH)", table)
+        before = digest(binary)
+        with self.assertRaisesRegex(ValueError, "undeclared DSOs"):
+            link_providers(["readelf"], loader, runtime / "libc.so.6", [consumer])
+        other = next(alias for alias in INTERPRETER_ALIASES.values() if alias != native)
+        shared(app / other, "int unused(void) { return 0; }")
+        wrong = app / "wrong.so"
+        shared(wrong, "int query(void) { return 1; }", f"-L{app}", "-l:" + other)
+        with self.assertRaisesRegex(ValueError, "undeclared DSOs"):
+            link_providers(["readelf"], loader, runtime / "libc.so.6", [wrong], packaged=True)
+        redirect = app / "redirect.so"
+        shared(redirect, "int query(void) { return 2; }", f"-Wl,-rpath,{app}", "-l:libm.so.6")
+        with self.assertRaisesRegex(ValueError, "search path overrides"):
+            link_providers(["readelf"], loader, runtime / "libc.so.6", [redirect], packaged=True)
+        shared(runtime / consumer.name, "int query(void) { return 3; }")
+        refused = subprocess.run(command, text=True, capture_output=True, timeout=60)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("shadows", refused.stderr)
+        self.assertEqual(digest(binary), before)
 
     def test_installed_pair_rejects_substitution_and_links_outside_prefix(self):
         for case in ("valid", "other-loader", "other-library", "external", "wrong-link", "missing"):

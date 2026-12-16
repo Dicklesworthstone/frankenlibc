@@ -3346,6 +3346,15 @@ scripts/abi_audit.sh --library "$so"
 
 On x86-64 Linux, `scripts/check_ws8_e2e_standalone_verification.sh --build` selects `scripts/link_replacement.py` for the standalone library and checks the ELF before issuing the build receipt. For a manual build with `standalone,owned-tls-cache,owned-unwind-stub`, use a fresh target directory and add `--config 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"'` to the Cargo build from the repository root. Set `replacement_so` to the resulting library path.
 
+To link a program against an extracted standalone Debian package, point `--runtime-dir` at its installed loader and library directory. For example, with the package extracted under `/opt/fl`, a SQLite application can link through the project CRT using
+
+```sh
+python3 scripts/link_standalone.py --runtime-dir /opt/fl/usr/lib/frankenlibc \
+    --library /opt/app/lib/libsqlite3.so.0 -o query -- query.c -O2
+```
+
+Supply each application library with a separate `--library`. For C++ set `CC=g++` and include `libstdc++.so.6`. The driver checks that the package's runtime aliases, including `libm.so.6` and `libgcc_s.so.1`, resolve to the installed replacement. It embeds absolute paths, with the runtime directory first in the inherited ELF `RPATH`. Link in the final installation location and relink after moving the files. This mode rejects libraries with their own `RPATH` or `RUNPATH`. The separate `--interpreter` and `--libc` options still require explicit providers for every dependency.
+
 The driver uses `cc` and LLD. It separates rustc's unversioned exports from the names assigned by `libc.map`. The x86-64 overrides in `crates/frankenlibc-abi/version_scripts/x86_64.json` come from the public dynamic symbol tables of glibc 2.43's `libc.so.6` and `libm.so.6`. Linking uses the checked-in data. To compare it with another reference, run `scripts/link_replacement.py --capture DIR NEW_FILE` with both libraries in `DIR`. Functions with a single historical version and no default, such as `__log_finite@GLIBC_2.15`, retain that binding. For names with a default, the driver adds compatibility aliases only for functions sharing the default's address in the reference. Older versions with distinct entry points still need individual implementations and tests.
 
 For AArch64, `packaging/build-aarch64.sh --standalone` and the cross-compile gate select the same driver with `aarch64-linux-gnu-gcc`, LLD and `rust-objcopy` or `llvm-objcopy` supporting `--set-symbol-visibility`. The driver uses `version_scripts/aarch64.json` and a GLIBC_2.17 baseline. To compare versions, run `scripts/link_replacement.py --capture-aarch64 /usr/aarch64-linux-gnu/lib NEW_FILE`. When hidden weak compiler fallbacks collide with public Rust functions, the driver adjusts only those bindings in a temporary archive copy. The stack guard initializer binds locally so it cannot overwrite the host loader's read-only guard. Run `python3 scripts/test_abi_audit.py -v` with the cross tools and QEMU installed to exercise the linker and a small AArch64 consumer.
