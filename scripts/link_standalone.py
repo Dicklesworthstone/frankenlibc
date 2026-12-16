@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Link a PIE with FrankenLibC's CRT, a chosen ELF interpreter, and explicit DSOs.
+r"""Link a PIE with FrankenLibC's CRT, a chosen ELF interpreter, and explicit DSOs.
 
     python3 scripts/link_standalone.py --interpreter /opt/fl/ld-frankenlibc.so \
         --libc /opt/fl/libfrankenlibc_replace.so -o hello -- hello.c -O2
