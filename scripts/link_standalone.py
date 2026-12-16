@@ -175,6 +175,21 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     return interp_identity, providers, dirs
 
 
+def pie_command(cc, crt, inputs, interp, providers, dirs, output, *, packaged=False, link_dirs=None):
+    """Keep installed ELF paths separate from the build machine's library search path."""
+    link = [*cc, "-fPIE"]
+    for directory, runtime in zip(dirs if link_dirs is None else link_dirs, dirs, strict=True):
+        link.extend(["-L", directory, "-Xlinker", "-rpath", "-Xlinker", runtime])
+    link.extend([crt, *inputs, "-nostdlib", "-pie", "-Wl,-e,_start,-z,now,--no-as-needed",
+                 "-Xlinker", "--dynamic-linker", "-Xlinker", interp])
+    if packaged:
+        # SQLite and libstdc++ need the same replacement for their own
+        # dependencies. DT_RUNPATH alone only covers the PIE's direct DSOs.
+        link.append("-Wl,--disable-new-dtags,--no-allow-shlib-undefined")
+    link.extend(f"-l:{path.name}" for path in providers)
+    return [*map(str, link), "-o", str(output)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -216,17 +231,8 @@ def main():
             binary = binary.relative_to(cwd)
         if crt.is_relative_to(cwd):
             crt = crt.relative_to(cwd)
-        link = [*cc, "-fPIE"]
-        for directory in dirs:
-            link.extend(["-L", directory, "-Xlinker", "-rpath", "-Xlinker", directory])
-        link.extend([crt, *inputs, "-nostdlib", "-pie", "-Wl,-e,_start,-z,now,--no-as-needed",
-                     "-Xlinker", "--dynamic-linker", "-Xlinker", interp])
-        if args.runtime_dir:
-            # SQLite and libstdc++ need the same replacement for their own
-            # dependencies. DT_RUNPATH alone only covers the PIE's direct DSOs.
-            link.append("-Wl,--disable-new-dtags,--no-allow-shlib-undefined")
-        link.extend(f"-l:{path.name}" for path in providers.values())
-        subprocess.run([*link, "-o", binary], check=True, timeout=600)
+        link = pie_command(cc, crt, inputs, interp, providers.values(), dirs, binary, packaged=bool(args.runtime_dir))
+        subprocess.run(link, check=True, timeout=600)
         headers = inspect(readelf, "-hlW", binary)
         if not executable_entry(headers) or not re.search(r"Type:\s+DYN\b", headers) or (
                 f"[Requesting program interpreter: {interp}]" not in headers):

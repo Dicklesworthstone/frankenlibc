@@ -14,12 +14,15 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import closing, contextmanager
 from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf
-from link_standalone import PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime, link_providers
+from link_standalone import (
+    PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime, link_providers, pie_command,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
@@ -56,7 +59,8 @@ ARM_LOADER_COMMAND = [
 INPUTS = [
     "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", "support_matrix.json",
     "packaging_spec.json", ".cargo", "crates", "tools", "tests/conformance",
-    "tests/integration/fixture_malloc.c", "tests/integration/fixture_termios_versions.c",
+    "tests/integration/fixture_malloc.c", "tests/integration/allocator_provider.h",
+    "tests/integration/fixture_termios_versions.c",
     "tests/integration/fixture_cxx_runtime.cpp",
     "tests/integration/fixture_cancel_forced_unwind.cpp", "tests/integration/ws8_maps.hpp",
     "scripts/generate_host_delegation_census.py", "scripts/check_distribution_packaging_contract.sh",
@@ -673,15 +677,22 @@ def worker_record(raw, kind):
     return record
 
 
-def caller_receipt(log, source_sha):
+def valid_caller_job(row):
+    worker = row.get("worker_id")
+    job = row.get("build_id")
+    return (isinstance(worker, str) and bool(worker.strip())
+            and ((type(job) is int and job > 0) or (isinstance(job, str) and bool(job.strip()))))
+
+
+def caller_receipt(log, hashes):
     marker = "[RCH] source content receipt: "
     receipts = [worker_record(line[len(marker):], "caller_receipt")
                 for line in log.splitlines() if line.startswith(marker)]
     if len(receipts) != 1 or "[RCH] local" in log:
         raise ValueError("expected one remote caller receipt")
     receipt = receipts[0]
-    if (receipt.get("schema") != "rch.source_content_receipt.v1" or not receipt.get("worker_id")
-            or not receipt.get("build_id") or type(receipt.get("command_exit_code")) is not int
+    if (receipt.get("schema") != "rch.source_content_receipt.v1" or not valid_caller_job(receipt)
+            or type(receipt.get("command_exit_code")) is not int
             or receipt["command_exit_code"] != 0 or type(receipt.get("root_count")) is not int
             or receipt["root_count"] != 1 or not isinstance(receipt.get("roots"), list)
             or len(receipt["roots"]) != 1):
@@ -690,21 +701,30 @@ def caller_receipt(log, source_sha):
     if (not isinstance(root, dict) or root.get("is_primary") is not True
             or not isinstance(root.get("files"), list) or not all(isinstance(item, dict) for item in root["files"])):
         raise ValueError("invalid remote caller root")
-    hashes = [item.get("sha256") for item in root["files"] if item.get("path") == "caller.c"]
-    if len(hashes) != 1 or not matches_digest(hashes[0], source_sha):
-        raise ValueError("worker caller.c digest mismatch")
+    remaining = dict(hashes)
+    if "caller.c" not in remaining:
+        raise ValueError("missing caller source")
+    for item in root["files"]:
+        name = item.get("path")
+        if name == ".rchignore":
+            continue
+        if (not isinstance(name, str) or name not in remaining
+                or not matches_digest(item.get("sha256"), remaining.pop(name))):
+            raise ValueError(f"unexpected or changed worker input: {name}")
+    if remaining:
+        raise ValueError(f"missing worker inputs: {sorted(remaining)}")
     return receipt
 
 
-def build_c_caller(source, directory, *flags, log_name="rch.log"):
-    """Ship just the C fixture. The generated probe is excluded from RCH's source recheck."""
+def remote_caller(directory, inputs, command, log_name="rch.log"):
+    """Stage a closed set of link inputs. Only the probe is a build output."""
     directory = directory.resolve(strict=True)
     build = directory / "caller"
     build.mkdir()
-    source_sha = digest(source)
-    shutil.copyfile(source, build / "caller.c")
+    hashes = {name: digest(path) for name, path in inputs.items()}
+    for name, path in inputs.items():
+        shutil.copyfile(path, build / name)
     (build / ".rchignore").write_text("/probe\n")
-    command = ["gcc", *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
     log_path = directory / log_name
     env = dict(os.environ, RCH_CANONICAL_PROJECT_ROOT=str(directory), RCH_ALIAS_PROJECT_ROOT=str(directory),
                RCH_REQUIRE_REMOTE="1", LC_ALL="C")
@@ -715,16 +735,25 @@ def build_c_caller(source, directory, *flags, log_name="rch.log"):
                             cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
     if rc:
         raise ValueError(f"remote caller compilation failed (exit {rc}), see {log_path}")
-    receipt = caller_receipt(log_path.read_text(errors="replace"), source_sha)
+    receipt = caller_receipt(log_path.read_text(errors="replace"), hashes)
     probe = build / "probe"
-    if not probe.is_file() or probe.resolve() != probe or not os.access(probe, os.X_OK):
+    if (not probe.is_file() or probe.resolve() != probe or probe.stat().st_nlink != 1
+            or not os.access(probe, os.X_OK)):
         raise ValueError("missing or indirect caller executable")
-    if not all(matches_digest(digest(path), source_sha) for path in (source, build / "caller.c")):
-        raise ValueError("caller source changed during compilation")
+    for name, source in inputs.items():
+        if not all(matches_digest(digest(path), hashes[name]) for path in (source, build / name)):
+            raise ValueError(f"caller input changed during compilation: {name}")
     comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True, timeout=10)
-    compiler = next((line.split("]", 1)[1].strip() for line in comments.splitlines() if "]  GCC:" in line), "gcc")
+    compiler = next((line.split("]", 1)[1].strip() for line in comments.splitlines()
+                     if "]  GCC:" in line or ("]" in line and "clang version" in line)), command[0])
     return dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
-                source_sha256=source_sha, executable_sha256=digest(probe), log_sha256=digest(log_path))
+                input_sha256=hashes, source_sha256=hashes["caller.c"], executable_sha256=digest(probe),
+                log_sha256=digest(log_path))
+
+
+def build_c_caller(source, directory, *flags, log_name="rch.log"):
+    command = ["gcc", *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
+    return remote_caller(directory, {"caller.c": source}, command, log_name)
 
 
 def check_abi_inventory(inventory, library_sha, arch, profile):
@@ -1036,8 +1065,39 @@ def measure_standalone(directory, arch, units=1):
     return row
 
 
+def check_standalone_metrics(metrics, build, arch, **expected):
+    for key in ("worker_id", "trace_id", "source_commit", "source_hash", "profile", "features",
+                "command", "codegen_units", *STANDALONE_MEASUREMENTS, "artifact_sha256", "artifact_bytes", "exit_code"):
+        expected[key] = build[key]
+    expected["target"] = f"{arch}-unknown-linux-gnu"
+    if (not isinstance(metrics.get("target_dir"), str) or not metrics["target_dir"]
+            or any(type(metrics.get(k)) is not type(v) or metrics[k] != v for k, v in expected.items())):
+        raise ValueError("worker_measurement_mismatch")
+
+
+def verify_standalone_build(directory, identity, arch, units):
+    """Check a measured run against the requested profile before and after executing probes."""
+    library, loader, receipt, _, _, inventory = build_outputs(directory)
+    sample = directory / "library_build.jsonl"
+    if library.parent.is_symlink() or any(
+        p.is_symlink() or not p.is_file() for p in (library, loader, receipt, inventory, sample)
+    ):
+        raise ValueError("missing or indirect measured standalone input")
+    build = worker_record(receipt.read_bytes(), "receipt")
+    valid, reason = verify_pair_data(library, loader, build, identity, arch, units=units)
+    if not valid:
+        raise ValueError(reason)
+    metrics = worker_record(sample.read_bytes(), "standalone_measurement")
+    check_standalone_metrics(metrics, build, arch, event="standalone_build", status="pass",
+                             reason="measured_standalone_build", bead_id="bd-reality-202609-lx578q.88")
+    audit = check_abi_inventory(inventory, build["artifact_sha256"], arch, "standalone-replace")
+    if audit["status"] != "pass":
+        raise ValueError(audit["reason"])
+    return dict(measurement=metrics, build=build, abi_audit_sha256=audit["sha256"])
+
+
 def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, trace_id, units=1):
-    """Validate the transferred pair before publishing it. Link PT_INTERP on the caller."""
+    """Validate the transferred pair before publishing it at the caller's runtime paths."""
     library, loader, receipt, *_ = check_build_outputs(directory)
     src, ld, stamp, *_ = build_outputs(transfer)
     for path in (src, ld, stamp):
@@ -1058,13 +1118,7 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
     if metrics_path.is_symlink() or not metrics_path.is_file():
         raise ValueError("missing_worker_measurement")
     metrics = worker_record(metrics_path.read_bytes(), "worker_measurement")
-    expected = {key: build[key] for key in ("worker_id", "trace_id", "source_commit", "source_hash",
-                                           "profile", "features", "command", "codegen_units", *STANDALONE_MEASUREMENTS,
-                                           "artifact_sha256", "artifact_bytes", "exit_code")}
-    expected.update(event="library_build", target=f"{arch}-unknown-linux-gnu", status="built")
-    if (not isinstance(metrics.get("target_dir"), str) or not metrics["target_dir"]
-            or any(type(metrics.get(k)) is not type(v) or metrics[k] != v for k, v in expected.items())):
-        raise ValueError("worker_measurement_mismatch")
+    check_standalone_metrics(metrics, build, arch, event="library_build", status="built")
     machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
     _, sonames = inspect_interpreter(["readelf"], ld, machine=machine)
     if sonames != ["ld-frankenlibc.so"]:
@@ -1098,12 +1152,54 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
     return metrics
 
 
-def probe_command(probe, library, loader):
-    return [
-        "python3", str(ROOT / "scripts/link_standalone.py"), "--interpreter", str(loader),
-        "--libc", str(library), "-o", str(probe), "--", "tests/integration/fixture_malloc.c",
-        "-O0", "-fno-builtin", "-Wall", "-Wextra",
-    ]
+def probe_link(arch, library, loader, *, termios=False):
+    """Only the linker search is worker-relative. PT_INTERP and RUNPATH belong to the caller."""
+    if library.name != "libfrankenlibc_replace.so" or not library.is_absolute() or not loader.is_absolute():
+        raise ValueError("expected absolute standalone runtime paths")
+    # RCH recognizes the clang driver for cross compilation. The worker
+    # supplies the Linux target headers and binutils, never a target libc.
+    cc = {"x86_64": ["gcc"], "aarch64": ["clang", "--target=aarch64-linux-gnu"]}[arch]
+    fixtures = ROOT / "tests/integration"
+    inputs = {"start.S": ROOT / "tools/crt/start.S", library.name: library}
+    if termios:
+        inputs["caller.c"] = fixtures / "fixture_termios_versions.c"
+        flags = ["-O2", "-fno-builtin"]
+    else:
+        inputs["caller.c"] = fixtures / "fixture_malloc.c"
+        inputs["allocator_provider.h"] = fixtures / "allocator_provider.h"
+        flags = ["-O0", "-fno-builtin", "-Wall", "-Wextra"]
+    command = pie_command(cc, "start.S", ["caller.c", *flags], loader, [library], [library.parent],
+                          "probe", link_dirs=["."])
+    return command, inputs
+
+
+def build_standalone_probe(probe, arch, library, loader, *, termios=False):
+    command, inputs = probe_link(arch, library, loader, termios=termios)
+    if probe.is_symlink() or any(probe.exists() and probe.samefile(path) for path in (loader, *inputs.values())):
+        raise ValueError("unsafe standalone probe output")
+    loader_sha = digest(loader)
+    link_providers(["readelf"], loader, library, [])
+    work = pathlib.Path(tempfile.mkdtemp(prefix="probe-link-", dir=probe.parent))
+    result = remote_caller(work, inputs, command)
+    binary = work / "caller/probe"
+    if not valid_probe_elf(binary, arch, loader, library_dirs=(library.parent,)):
+        raise ValueError("wrong standalone probe ELF")
+    if (not matches_digest(digest(loader), loader_sha)
+            or not matches_digest(digest(binary), result["executable_sha256"])):
+        raise ValueError("standalone probe or loader changed during verification")
+    os.replace(binary, probe)
+    return dict(result, ld_so_sha256=loader_sha, library_sha256=result["input_sha256"][library.name],
+                log_path=str(work / "rch.log"), exit_code=0)
+
+
+def probe_build_matches(receipt, probe, arch, library, loader):
+    command, inputs = probe_link(arch, library, loader)
+    hashes = receipt.get("input_sha256")
+    return (receipt.get("command") == command and valid_caller_job(receipt)
+            and matches_digest(receipt.get("executable_sha256"), digest(probe))
+            and matches_digest(receipt.get("ld_so_sha256"), digest(loader))
+            and isinstance(hashes, dict) and hashes.keys() == inputs.keys()
+            and all(matches_digest(hashes[name], digest(path)) for name, path in inputs.items()))
 
 
 def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",), library_dirs=None):

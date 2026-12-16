@@ -2390,6 +2390,15 @@ scripts/rch_build_preflight.sh --build-standalone aarch64 "target/conformance/st
 
 Each command checks capacity before dispatching to RCH. Read `library_build.jsonl` in the run directory for the result, compiler peak RSS in KiB, wall time in milliseconds and library size in bytes. An unavailable measurement stays empty. All three builds audit the library’s versioned exports. Standalone builds also verify the loader. WS8 verification and Debian packaging require the one-unit release configuration. A successful comparison alone does not qualify a release.
 
+To exercise the retained standalone builds without rebuilding Rust, run the following from the same revision with the same `units` value.
+
+```bash
+scripts/check_ws8_e2e_standalone_verification.sh --probe-measured x86_64 "target/conformance/standalone-x86-$units" "$units"
+scripts/check_ws8_e2e_standalone_verification.sh --probe-measured aarch64 "target/conformance/standalone-arm-$units" "$units"
+```
+
+Each command checks the measurement against the selected build, reruns the ABI audit, then links and executes the provider and versioned termios probes. It checks the inputs again after execution. Each run prints a fresh report path under `target/conformance/ws8-probe-*`. Read `build.status` for the individual experiment. The overall release status stays blocked pending full verification.
+
 To check whether a compiler change altered what programs can link against, compare two builds of the same profile and architecture. For example, after building with one and four codegen units, run
 
 ```bash
@@ -3431,7 +3440,9 @@ The replacement library's linker driver, `scripts/link_replacement.py`, uses `cc
 
 For AArch64, `packaging/build-aarch64.sh --standalone` and the cross-compile gate select the same driver with `aarch64-linux-gnu-gcc`, LLD and `rust-objcopy` or `llvm-objcopy` supporting `--set-symbol-visibility`. The driver uses `version_scripts/aarch64.json` and a GLIBC_2.17 baseline. To compare versions, run `scripts/link_replacement.py --capture-aarch64 /usr/aarch64-linux-gnu/lib NEW_FILE`. When hidden weak compiler fallbacks collide with public Rust functions, the driver adjusts only those bindings in a temporary archive copy. The stack guard initializer binds locally so it cannot overwrite the host loader's read-only guard. Run `python3 scripts/test_abi_audit.py -v` with the cross tools and QEMU installed to exercise the linker and a small AArch64 consumer.
 
-`bash scripts/check_ws8_e2e_standalone_verification.sh --build-aarch64` requests the AArch64 library and loader from an RCH worker with the cross tools and Rust sources for the pinned nightly. The caller verifies the pair under `target/conformance/ws8_e2e_aarch64` and uses `aarch64-linux-gnu-gcc` to link a probe with the installed loader path. Cross execution needs `qemu-aarch64` and a sysroot (default `/usr/aarch64-linux-gnu` for this build).
+`bash scripts/check_ws8_e2e_standalone_verification.sh --build-aarch64` requests the AArch64 library and loader from an RCH worker with the cross tools and Rust sources for the pinned nightly. The caller verifies the pair under `target/conformance/ws8_e2e_aarch64`. Cross execution needs `qemu-aarch64` and a sysroot (default `/usr/aarch64-linux-gnu` for this build).
+
+Both WS8 builds link the allocator and termios probes through RCH. The worker needs GCC for x86-64 or Clang with AArch64 Linux headers and binutils for AArch64. WS8 checks the worker's hashes for the fixture, its local headers, the startup assembly and the replacement library. Before execution it verifies the returned executable's interpreter, library search path and dependencies against the caller's installation. Moving the runtime requires relinking the probes.
 
 Both build modes run nine cases using the probe’s embedded library search path. Each case checks the loaded files’ device and inode numbers and matches 11 function addresses to the library’s default ELF definitions and executable file offsets. A second probe calls all five `cf*speed` functions with both the baseline speed codes and the numeric baud rates introduced in GLIBC_2.42. Both probes contribute to `build.status`. The overall status stays blocked until a separate `--check` run verifies both architectures, the distribution package and the companion tests. See `--help` for the required paths.
 

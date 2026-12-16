@@ -13,6 +13,7 @@ LOG="${WS8_E2E_LOG:-${OUT_DIR}/ws8_e2e_standalone_verification.log.jsonl}"
 
 if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "Usage: $0 [--build|--build-aarch64|--check|--json|--preflight|--real-workloads|--help]"
+    echo "       $0 --probe-measured x86_64|aarch64 RUN_DIR 1|4|8|16"
     echo "Requires explicit WS8_E2E_X86_ARTIFACT, WS8_E2E_AARCH64_ARTIFACT and matching .ws8-build.json receipts."
     echo "WS8_E2E_X86_PROBE / WS8_E2E_AARCH64_PROBE select provider-aware fixture_malloc executables."
     echo "WS8_E2E_X86_INTERPRETER / WS8_E2E_AARCH64_INTERPRETER / WS8_E2E_INTERPRETER select ld-frankenlibc.so for -nostdlib standalone linking."
@@ -22,7 +23,8 @@ if [[ "${MODE}" == "--help" || "${MODE}" == "-h" ]]; then
     echo "--preflight never builds or promotes; --check/--json execute probes and RCH companion tests."
     echo "--build builds the native standalone library and interpreter on RCH. The pair and receipt go in WS8_E2E_OUT_DIR/release (default target/conformance/ws8_e2e/release)."
     echo "--build-aarch64 builds the AArch64 pair under target/conformance/ws8_e2e_aarch64."
-    echo "Both link and run a provider probe on the caller. Full qualification requires --check."
+    echo "Both link the probes on RCH with the caller's runtime paths and execute them on the caller. Full qualification requires --check."
+    echo "--probe-measured exercises a retained --build-standalone run separately. It cannot qualify a release."
     echo "--real-workloads runs the full real-world standalone workload E2E suite (sqlite3, CLI, C++20/dlopen, .deb install, negative controls)."
     exit 0
 fi
@@ -30,7 +32,20 @@ if [[ "${MODE}" == "--real-workloads" ]]; then
     shift || true
     exec bash "${ROOT}/scripts/check_ws8_real_workloads_e2e.sh" "$@"
 fi
-if [[ "${MODE}" == "--worker" ]]; then
+args=()
+if [[ "$MODE" == "--probe-measured" ]]; then
+    [[ $# == 4 && "$2" =~ ^(x86_64|aarch64)$ && -d "$3" && "$4" =~ ^(1|4|8|16)$ ]] || {
+        echo "Usage: $0 --probe-measured x86_64|aarch64 RUN_DIR 1|4|8|16" >&2
+        exit 2
+    }
+    args=("$2" "$3" "$4")
+    # Never overwrite the measured run or the release gate's reports.
+    mkdir -p "$ROOT/target/conformance"
+    OUT_DIR="$(mktemp -d "$ROOT/target/conformance/ws8-probe-XXXXXXXX")"
+    REPORT="$OUT_DIR/report.json"
+    LOG="$OUT_DIR/log.jsonl"
+    echo "Measured standalone probe report: $REPORT"
+elif [[ "$MODE" == "--worker" ]]; then
     # Claim an unused transfer directory. Never reuse or rotate another
     # worker's results, even if a caller repeats an old invocation.
     [[ "$OUT_DIR" =~ ^target/conformance/ws8-transfer-[0-9a-f]{32}$ ]] || exit 2
@@ -39,14 +54,15 @@ if [[ "${MODE}" == "--worker" ]]; then
     mkdir "$OUT_DIR"
     sbh check --need 20G || exit 2
     export WS8_REQUESTED_SOURCE="${2:?missing caller source identity}"
+    args=("${3:-}" "${4:-}" "${5:-}" "${6:-1}")
 fi
-case "${MODE}" in --check|--json|--preflight|--worker|--build|--build-aarch64) ;; *) echo "Unknown mode: ${MODE}" >&2; exit 1 ;; esac
+case "${MODE}" in --check|--json|--preflight|--worker|--build|--build-aarch64|--probe-measured) ;; *) echo "Unknown mode: ${MODE}" >&2; exit 1 ;; esac
 
 if [[ "$MODE" != "--worker" ]]; then
     mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 fi
 
-python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${3:-}" "${4:-}" "${5:-}" "${6:-1}" <<'PY'
+python3 -B - "${ROOT}" "${MANIFEST}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${MODE}" "${args[@]}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -180,26 +196,23 @@ def run_termios_versions(arch, artifact, loader, runner):
     # an unversioned DSO would not prove the actual relocation requirements.
     work = pathlib.Path(tempfile.mkdtemp(prefix="termios-", dir=OUT_DIR))
     binary = work / "termios"
-    command = ["python3", str(ROOT / "scripts/link_standalone.py"), "--interpreter", str(loader),
-               "--libc", str(artifact), "-o", str(binary), "--",
-               "tests/integration/fixture_termios_versions.c", "-O2", "-fno-builtin"]
-    cc = f"{arch}-linux-gnu-gcc" if runner else "cc"
-    build = run_cmd(command, env={"CC": cc}, timeout=120)
-    if build["exit_code"] or build.get("timed_out") or not build["executed"]:
-        return {"status": "fail", "reason": "termios_link_failed", "execution": build}
     try:
-        if not ws8_build.valid_probe_elf(binary, arch, loader, library_dirs=(artifact.parent,)):
-            raise ValueError("wrong termios ELF providers")
+        build = ws8_build.build_standalone_probe(binary, arch, artifact, loader, termios=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"status": "fail", "reason": "termios_link_failed", "detail": str(error)}
+    try:
         expected = ws8_build.verify_termios_imports(binary, arch)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return {"status": "fail", "reason": "termios_imports_failed", "detail": str(error)}
+        return {"status": "fail", "reason": "termios_imports_failed", "detail": str(error), "build": build}
     executions = {mode: run_in_mode([str(binary)], mode, runner) for mode in ("strict", "hardened")}
     ok = all(r["executed"] and r["exit_code"] == 0 and not r.get("timed_out") and r["stdout"] == expected
              for r in executions.values())
-    return {"status": "pass" if ok else "fail", "executions": executions, "probe_sha256": digest(binary)}
+    sha = digest(binary)
+    ok = ok and sha == build["executable_sha256"]
+    return {"status": "pass" if ok else "fail", "executions": executions, "probe_sha256": sha, "build": build}
 
 
-def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) -> dict[str, Any]:
+def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None, *, units=1) -> dict[str, Any]:
     prefix = "WS8_E2E_X86" if arch == "x86_64" else "WS8_E2E_AARCH64"
     selected = os.environ.get(prefix + "_ARTIFACT")
     if not selected:
@@ -238,11 +251,11 @@ def run_architecture(arch: str, installed_prefix: pathlib.Path | None = None) ->
         runner = [executable, "-L", str(pathlib.Path(sysroot).resolve())]
     loader = selected_loader(prefix, artifact)
     pair_receipt = pathlib.Path(str(artifact) + ".ws8-build.json")
-    valid, reason = ws8_build.verify_pair(artifact, loader, pair_receipt, identity, arch)
+    valid, reason = ws8_build.verify_pair(artifact, loader, pair_receipt, identity, arch, units=units)
     if not valid:
         return dict(row, status="fail", reason=reason)
     build = inspection["build"]
-    if (receipt["command"] != ws8_build.probe_command(probe, artifact, loader)
+    if (not ws8_build.probe_build_matches(receipt, probe, arch, artifact, loader)
             or receipt.get("library_sha256") != build["artifact_sha256"]
             or receipt.get("ld_so_sha256") != build["ld_so_sha256"]):
         return dict(row, status="fail", reason="wrong_probe_build_inputs")
@@ -309,17 +322,13 @@ def package_result() -> dict[str, Any]:
 
 
 def compile_provider_probe(artifact, loader, probe, arch):
-    command = ws8_build.probe_command(probe, artifact, loader)
-    compilation = run_cmd(command, timeout=120, env={"CC": "aarch64-linux-gnu-gcc"} if arch == "aarch64" else None)
-    if compilation["exit_code"] != 0 or compilation.get("timed_out"):
-        return {"status": "fail", "reason": "probe_compilation_failed", "execution": compilation}
-    if not ws8_build.valid_probe_elf(probe, arch, loader, library_dirs=(artifact.parent,)):
-        return {"status": "fail", "reason": "wrong_probe_elf"}
+    try:
+        compilation = ws8_build.build_standalone_probe(probe, arch, artifact, loader)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"status": "fail", "reason": "probe_compilation_failed", "detail": str(error)}
     if source_identity() != identity:
         return {"status": "fail", "reason": "source_changed_during_build"}
-    receipt = dict(identity, artifact_sha256=digest(probe), architecture=arch,
-                   library_sha256=digest(artifact), ld_so_sha256=digest(loader),
-                   command=compilation["command"], exit_code=compilation["exit_code"])
+    receipt = dict(identity, **compilation, artifact_sha256=compilation["executable_sha256"], architecture=arch)
     pathlib.Path(str(probe) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return {"status": "pass", "execution": compilation}
 
@@ -404,13 +413,10 @@ def build_standalone(arch) -> dict[str, Any]:
     return {"status": "pass", "reason": "worker_pair_built", "execution": build, "loader_build": loader_build}
 
 
-def build_and_probe(arch):
-    pair = ws8_build.build_release_pair(OUT_DIR, identity, arch, trace_id)
-    if pair["status"] != "pass":
-        return pair
-    # PT_INTERP and RUNPATH are absolute. A probe linked on the worker
-    # would still name its filesystem after the caller retrieved it.
-    artifact, loader, _, probe, *_ = ws8_build.build_outputs(OUT_DIR)
+def probe_pair(directory, arch, units):
+    # Only the final installation determines the absolute PT_INTERP and RUNPATH.
+    artifact, loader, *_ = ws8_build.build_outputs(directory)
+    probe = ws8_build.build_outputs(OUT_DIR)[3]
     compile_probe = compile_provider_probe(artifact, loader, probe, arch)
     if compile_probe["status"] != "pass":
         return compile_probe
@@ -422,7 +428,26 @@ def build_and_probe(arch):
     os.environ[prefix + "_PROBE"] = str(probe)
     if arch == "aarch64":
         os.environ.setdefault("WS8_E2E_QEMU_SYSROOT", "/usr/aarch64-linux-gnu")
-    return run_architecture(arch)
+    return run_architecture(arch, units=units)
+
+
+def build_and_probe(arch):
+    pair = ws8_build.build_release_pair(OUT_DIR, identity, arch, trace_id)
+    if pair["status"] != "pass":
+        return pair
+    return probe_pair(OUT_DIR, arch, 1)
+
+
+def probe_measured(arch, directory, units):
+    before = ws8_build.verify_standalone_build(directory, identity, arch, units)
+    library = ws8_build.build_outputs(directory)[0]
+    audit = ws8_build.audit_staged_library(library, before["build"]["artifact_sha256"], arch, OUT_DIR, run_cmd)
+    if audit["status"] != "pass":
+        return audit
+    result = probe_pair(directory, arch, units)
+    if ws8_build.verify_standalone_build(directory, identity, arch, units) != before:
+        raise ValueError("measured standalone build changed during execution")
+    return dict(result, retained=before, replay_audit=audit)
 
 
 # Execution entrypoint. Unit tests load only the helpers above this boundary.
@@ -465,11 +490,15 @@ try:
         if build["status"] != "pass":
             print(json.dumps(build), file=sys.stderr)
         sys.exit({"pass": 0, "fail": 1, "blocked": 2}[build["status"]])
-    if BUILD:
-        arch = "aarch64" if MODE == "--build-aarch64" else os.uname().machine
-        if arch not in ("x86_64", "aarch64"):
-            raise ValueError(f"unsupported build architecture: {arch}")
-        result = build_and_probe(arch)
+    if BUILD or MODE == "--probe-measured":
+        if BUILD:
+            arch = "aarch64" if MODE == "--build-aarch64" else os.uname().machine
+            if arch not in ("x86_64", "aarch64"):
+                raise ValueError(f"unsupported build architecture: {arch}")
+            result = build_and_probe(arch)
+        else:
+            arch, directory, units = sys.argv[7:10]
+            result = probe_measured(arch, pathlib.Path(directory).resolve(strict=True), int(units))
         if source_identity() != identity:
             result.update(status="fail", source_changed=True)
         # A successful single-architecture build can be consumed by --check.
@@ -478,7 +507,7 @@ try:
                                            "reason": "full_verification_required", "build": result}, indent=2) + "\n")
         emit_log("build", arch, result["status"], result)
         LOG_PATH.write_text(json.dumps(log_entries[-1]) + "\n")
-        print(f"WS-8 {arch} build and probe: {result['status'].upper()} (report: {REPORT_PATH})")
+        print(f"WS-8 {arch} {MODE}: {result['status'].upper()} (report: {REPORT_PATH})")
         sys.exit({"pass": 0, "fail": 1, "blocked": 2}[result["status"]])
     architectures = {arch: run_architecture(arch) for arch in ("x86_64", "aarch64")}
     scenarios["standalone_boot_isolation"] = architectures["x86_64"]

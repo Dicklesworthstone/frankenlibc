@@ -32,6 +32,7 @@ from ws8_build import (
     audit_staged_library,
     build_interpose,
     build_outputs,
+    build_standalone_probe,
     caller_receipt,
     check_build_outputs,
     check_compiler_codegen,
@@ -52,6 +53,8 @@ from ws8_build import (
     median_sample,
     package_inputs,
     pipeline_programs,
+    probe_build_matches,
+    probe_link,
     receive_build,
     release_measurement_ok,
     release_workers,
@@ -72,6 +75,7 @@ from ws8_build import (
     verify_interpose_build,
     verify_interpose_output,
     verify_pair,
+    verify_standalone_build,
     worker_record,
     workload_maps,
     workload_process,
@@ -299,14 +303,32 @@ class MeasuredInterpose(unittest.TestCase):
         marker = "[RCH] source content receipt: "
         self.root["files"] = [dict(path="caller.c", sha256=sha)]
         log = marker + json.dumps(self.proof) + "\n"
-        self.assertEqual(caller_receipt(log, sha), self.proof)
+        expected = {"caller.c": sha}
+        self.assertEqual(caller_receipt(log, expected), self.proof)
         for bad in ("", log + log, "[RCH] local\n" + log, log.replace(sha, "0" * 64),
                     log.replace("caller.c", "other.c"),
                     marker + json.dumps(dict(self.proof, command_exit_code=False)),
                     marker + json.dumps(dict(self.proof, command_exit_code=1)),
                     marker + json.dumps(dict(self.proof, worker_id=None))):
             with self.assertRaises(ValueError):
-                caller_receipt(bad, sha)
+                caller_receipt(bad, expected)
+
+    def test_remote_link_requires_each_input_exactly_once(self):
+        names = ("caller.c", "allocator_provider.h", "start.S", "libfrankenlibc_replace.so")
+        expected = {name: hashlib.sha256(name.encode()).hexdigest() for name in names}
+        files = [dict(path=name, sha256=value) for name, value in expected.items()]
+
+        def verify(rows):
+            self.root["files"] = [dict(path=".rchignore"), *rows]
+            return caller_receipt("[RCH] source content receipt: " + json.dumps(self.proof), expected)
+
+        self.assertEqual(verify(files), self.proof)
+        for item in files:
+            rest = [row for row in files if row is not item]
+            for bad in (rest, [*files, item], [*rest, dict(item, sha256="0" * 64)],
+                        [*files, dict(item, path="foreign.h")]):
+                with self.subTest(item=item["path"], files=bad), self.assertRaises(ValueError):
+                    verify(bad)
 
     def test_latency_budget_is_paired_per_round_mode_and_workload(self):
         cases = [("memcmp-heap", 63), ("sort100k-numeric", 100000), ("python3-json-regex", 6000)]
@@ -595,7 +617,7 @@ class StandalonePair(unittest.TestCase):
                 measure_standalone(self.root, arch, count)
 
     def test_experiment_cannot_authorize_default_ws8_or_debian_release(self):
-        library, loader, receipt, *_ = build_outputs(self.root)
+        library, loader, receipt, _, _, inventory = build_outputs(self.root)
         library.parent.mkdir()
         shutil.copy2(self.library, library)
         shutil.copy2(self.loader, loader)
@@ -606,13 +628,56 @@ class StandalonePair(unittest.TestCase):
                           build_provenance=dict(self.data["build_provenance"], build_command=command))
         receipt.write_text(json.dumps(experiment))
         self.assertEqual(verify_pair(library, loader, receipt, self.identity, units=4), (True, "ok"))
+        measurement = self.root / "library_build.jsonl"
+        row = dict(experiment, event="standalone_build", status="pass", reason="measured_standalone_build",
+                   bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/target")
+        audit = dict(schema_version="abi_audit.v1", profile="standalone-replace-release-linux-x86_64",
+                     arch="x86_64", library_sha256=digest(library), exports=[dict(name="malloc", matched=True)],
+                     errors=[], missing=[], inventory_errors=[], summary=dict(entries=1, expected_entries=1, errors=0))
+        measurement.write_text(json.dumps(row))
+        inventory.write_text(json.dumps(audit))
+        verified = verify_standalone_build(self.root, self.identity, "x86_64", 4)
+        self.assertEqual(verified["measurement"], row)
+        self.assertEqual(verified["abi_audit_sha256"], digest(inventory))
+        for change in (dict(worker_id="other"), dict(peak_rss_kib=1), dict(codegen_units=1),
+                       dict(target="aarch64-unknown-linux-gnu"), dict(status="blocked"), dict(exit_code=False),
+                       dict(trace_id="other"), dict(artifact_sha256="0" * 64)):
+            measurement.write_text(json.dumps(dict(row, **change)))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "worker_measurement_mismatch"):
+                verify_standalone_build(self.root, self.identity, "x86_64", 4)
+        measurement.write_text(json.dumps(row))
+        inventory.write_text(json.dumps(dict(audit, library_sha256="0" * 64)))
+        with self.assertRaisesRegex(ValueError, "standalone_audit_identity_mismatch"):
+            verify_standalone_build(self.root, self.identity, "x86_64", 4)
         for units in (1, 8):
             self.assertEqual(verify_pair(library, loader, receipt, self.identity, units=units),
                              (False, "codegen_units_mismatch"))
+            with self.assertRaisesRegex(ValueError, "codegen_units_mismatch"):
+                verify_standalone_build(self.root, self.identity, "x86_64", units)
         for units, reason in ((4, "codegen_units"), (True, "codegen_units"), (1, "command")):
             receipt.write_text(json.dumps(dict(experiment, codegen_units=units)))
             with self.assertRaisesRegex(ValueError, reason + "_mismatch"):
                 package_inputs(self.root, self.identity)
+
+    def test_measured_probe_rejects_incomplete_input_and_preserves_release_outputs(self):
+        run = self.root / "measured"
+        run.mkdir()
+        sentinel = run / "library_build.jsonl"
+        sentinel.write_bytes(b"previous run")
+        gate = ["bash", "scripts/check_ws8_e2e_standalone_verification.sh", "--probe-measured"]
+        env = {"WS8_E2E_REPORT": str(sentinel), "WS8_E2E_LOG": str(sentinel)}
+        for args in ([], ["x86_64", str(run), "2"], ["other", str(run), "4"]):
+            self.assertEqual(run_cmd([*gate, *args], env=env)["exit_code"], 2)
+        result = run_cmd([*gate, "aarch64", str(run), "4"], env=env, timeout=90)
+        self.assertEqual(result["exit_code"], 1, result)
+        report = Path(result["stdout"].splitlines()[0].removeprefix("Measured standalone probe report: "))
+        self.assertNotEqual(report.parent, run)
+        row = worker_record(report.read_bytes(), "probe_report")
+        self.assertEqual(row["status"], "fail")
+        expected = "missing or indirect measured standalone input" if (ROOT / ".git").exists() else "source_identity_unavailable"
+        self.assertIn(expected, row["scenarios"]["input_validation"]["reason"])
+        self.assertEqual(sentinel.read_bytes(), b"previous run")
+        self.assertEqual(list(run.iterdir()), [sentinel])
 
     def test_failed_comparison_recovers_only_matching_worker_timings(self):
         request = dict(self.identity, worker_id="builder", trace_id="run", codegen_units=8,
@@ -768,6 +833,61 @@ class StandalonePair(unittest.TestCase):
             source_identity(request, root=source)
         with self.assertRaisesRegex(ValueError, "invalid requested source identity"):
             source_identity({}, root=source)
+
+    def test_remote_pie_uses_staged_library_and_installed_runtime_paths(self):
+        for arch, cc in (("x86_64", ["gcc"]), ("aarch64", ["clang", "--target=aarch64-linux-gnu"])):
+            for termios in (True, False):
+                with self.subTest(arch=arch, termios=termios):
+                    command, inputs = probe_link(arch, self.library, self.loader, termios=termios)
+                    self.assertEqual(command[:len(cc)], cc)
+                    self.assertEqual(command[command.index("-L") + 1], ".")
+                    self.assertEqual(command[command.index("-rpath") + 2], str(self.library.parent))
+                    self.assertEqual(command[command.index("--dynamic-linker") + 2], str(self.loader))
+                    self.assertIn("-l:libfrankenlibc_replace.so", command)
+                    self.assertIn("-nostdlib", command)
+                    self.assertIn("-fno-builtin", command)
+                    self.assertEqual(inputs[self.library.name], self.library)
+                    self.assertEqual(inputs["start.S"], ROOT / "tools/crt/start.S")
+                    self.assertEqual(inputs["caller.c"].name, "fixture_termios_versions.c" if termios else "fixture_malloc.c")
+                    self.assertEqual("allocator_provider.h" in inputs, not termios)
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            probe_link("x86_64", self.library, Path("ld-frankenlibc.so"))
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            build_standalone_probe(self.library, "x86_64", self.library, self.loader)
+
+    def test_provider_evidence_binds_worker_command_and_link_inputs(self):
+        probe = self.root / "probe"
+        probe.write_bytes(b"fixture")
+        command, inputs = probe_link("x86_64", self.library, self.loader)
+        hashes = {name: digest(path) for name, path in inputs.items()}
+        row = dict(self.data, command=command, input_sha256=hashes, build_id=7, executable_sha256=digest(probe))
+
+        def matches(**changes):
+            return probe_build_matches(dict(row, **changes), probe, "x86_64", self.library, self.loader)
+
+        self.assertTrue(matches())
+        self.assertFalse(matches(command=[*command, "-lc"]))
+        self.assertFalse(matches(build_id=None))
+        self.assertFalse(matches(build_id=True))
+        self.assertFalse(matches(worker_id=""))
+        self.assertFalse(matches(worker_id=["other"]))
+        self.assertFalse(matches(input_sha256=None))
+        for name in hashes:
+            with self.subTest(name=name):
+                self.assertFalse(matches(input_sha256={**hashes, name: "0" * 64}))
+        probe.write_bytes(b"other executable")
+        self.assertFalse(matches())
+
+    def test_allocator_header_is_part_of_workspace_identity(self):
+        header = self.root / "tests/integration/allocator_provider.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"original")
+        expected = hashlib.sha256(b"tests/integration/allocator_provider.h\0" + hashlib.sha256(b"original").digest())
+        request = dict(self.identity, source_hash=expected.hexdigest())
+        self.assertEqual(source_identity(request, root=self.root), request)
+        header.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
+            source_identity(request, root=self.root)
 
     def test_bad_transfers_leave_the_installed_pair_and_probe_untouched(self):
         destination = self.root / "installed"

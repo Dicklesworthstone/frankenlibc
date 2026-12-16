@@ -49,9 +49,9 @@ from typing import Any
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
 from ws8_build import (
-    compare_installed_workload, coreutils_program, corpus_summary, dependency_issues, evaluate_probe, installed_dpkg_pair,
-    installed_pair, mapping_issues,
-    median_sample, probe_command, runtime_mappings, source_identity, stage_app_libraries,
+    build_standalone_probe, compare_installed_workload, coreutils_program, corpus_summary, dependency_issues,
+    evaluate_probe, installed_dpkg_pair, installed_pair, mapping_issues,
+    median_sample, runtime_mappings, source_identity, stage_app_libraries,
     valid_probe_elf, validate_outputs, verify_pair, wrong_libm_rejected,
 )
 REPLACE_SO = pathlib.Path(sys.argv[2]).resolve()
@@ -279,9 +279,7 @@ def main() -> int:
     # Workload 1: fixture_malloc --ws8-case from installed .deb prefix
     # =========================================================================
     ws8_probe = run_dir / "ws8_fixture_malloc_probe"
-    link_probe = run_cmd(probe_command(ws8_probe, inst_libc, inst_ld), timeout=120)
-    if link_probe["exit_code"] != 0 or not valid_probe_elf(ws8_probe, "x86_64", inst_ld):
-        raise ValueError(f"failed to link or verify installed malloc probe: {link_probe['stderr']}")
+    link_probe = build_standalone_probe(ws8_probe, "x86_64", inst_libc, inst_ld)
     for case in ("string_pipeline", "memory_lifecycle", "format_stdio", "edge_boundary", "error_handling"):
         modes = ("hardened",) if case == "error_handling" else ("strict", "hardened")
         for fl_mode in modes:
@@ -1171,6 +1169,7 @@ int main(int argc, char **argv) {
 
     if (source_identity() != identity or sha256_file(RECEIPT) != receipt_sha or sha256_file(deb_path) != deb_sha
             or sha256_file(REPLACE_SO) != replace_sha or sha256_file(LD_SO) != ld_sha
+            or sha256_file(ws8_probe) != link_probe["executable_sha256"]
             or installed_pair(extracted, replace_sha, ld_sha) != extracted_pair
             or installed_dpkg_pair(install_root, deb_path, replace_sha, ld_sha) != (inst_libc, inst_ld)):
         raise ValueError("source, receipt or binaries changed during the workload run")
@@ -1187,6 +1186,7 @@ int main(int argc, char **argv) {
         "deb_path": os.path.relpath(deb_path, ROOT),
         "deb_sha256": deb_sha,
         "install_root": os.path.relpath(install_root, ROOT),
+        "provider_probe_build": link_probe,
         "total_workloads": len(records),
         "passed": sum(1 for r in records if r["status"] == "pass"),
         "failed": len(failures),
