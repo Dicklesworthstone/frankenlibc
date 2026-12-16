@@ -62,7 +62,10 @@ def test_preload_phase_lifecycle(tmp_path):
         assert not any(line.startswith(b"LD_PRELOAD=") for line in lines[len(names):]), mode
         assert any(b"binding file /usr/bin/ls " in line and b" to " + os.fsencode(library) + b" " in line
                    and b"symbol `readdir" in line for line in result.stderr.splitlines()), mode
-        events = [json.loads(row) for row in log.read_text().splitlines()]
+        try:
+            events = [json.loads(row) for row in log.read_text().splitlines()]
+        except ValueError as exc:
+            raise AssertionError(f"invalid {mode} phase log {log}: {exc}") from exc
         assert [(row["phase"], row["event"]) for row in events] == [
             ("compile", "skip"), ("compile", "disable"), ("test", "enable"), ("test", "disable"),
         ]
@@ -80,7 +83,11 @@ def test_reject_host_libc(tmp_path):
     audit = subprocess.run([*command, str(host)], cwd=tmp_path, env=BASE,
                            text=True, capture_output=True, timeout=30)
     assert audit.returncode == 3, (audit.returncode, audit.stderr)
-    report = json.loads(Path(audit.stdout.strip()).read_bytes())
+    report_path = Path(audit.stdout.strip())
+    try:
+        report = json.loads(report_path.read_bytes())
+    except ValueError as exc:
+        raise AssertionError(f"invalid host ABI audit {report_path}: {exc}") from exc
     assert report["library_sha256"] == hashlib.sha256(host.read_bytes()).hexdigest()
     assert report["summary"]["errors"] == len(report["errors"]) > 0
     assert "__frankenlibc_healing_action_count" in report["name_drift"]["missing"]
@@ -145,21 +152,67 @@ def test_math_domain(tmp_path):
 P, S, N, I = c.c_void_p, c.c_char_p, c.c_size_t, c.c_int
 
 
-def abi(name, returns, *arguments):
-    fn = getattr(c.CDLL(None, use_errno=True), name)
-    address = c.cast(fn, P).value
-    expected = os.stat(os.environ["LD_PRELOAD"])
-    for line in Path("/proc/self/maps").read_text().splitlines():
+def mapping(maps, address, size=1):
+    for line in maps:
         bounds, perms, _, device, inode, *_ = line.split()
         low, high = (int(value, 16) for value in bounds.split("-"))
-        if low <= address < high:
+        if low <= address and address + size <= high:
             major, minor = (int(value, 16) for value in device.split(":"))
-            assert "x" in perms and (os.makedev(major, minor), int(inode)) == (
-                expected.st_dev, expected.st_ino
-            ), (name, "wrong provider", line)
-            fn.argtypes, fn.restype = arguments, returns
-            return fn
-    raise AssertionError(f"{name} has no executable mapping")
+            return (os.makedev(major, minor), int(inode)), perms, line
+    raise AssertionError(f"unmapped address {address:#x}")
+
+
+def check_provider(name, address, library):
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    owner, perms, line = mapping(maps, address)
+    exe = os.stat("/proc/self/exe")
+    if owner == (exe.st_dev, exe.st_ino):
+        # A non-PIE executable may supply the canonical function address for
+        # an imported symbol. Its PLT entry is not itself the implementation.
+        # Require the exact named relocation and inspect the live slot. An
+        # unresolved slot pointing back into the executable also fails below.
+        assert "x" in perms and os.path.samefile(sys.executable, "/proc/self/exe"), (name, line)
+        relocations = subprocess.check_output(["readelf", "-rW", sys.executable],
+                                              text=True, env=BASE, timeout=5)
+        slots = []
+        for row in relocations.splitlines():
+            fields = row.split()
+            if (len(fields) >= 5 and fields[2] == "R_X86_64_JUMP_SLOT"
+                    and fields[4].split("@")[0] == name and int(fields[3], 16) == address):
+                slots.append(int(fields[0], 16))
+        assert len(slots) == 1, (name, "missing or ambiguous PLT binding", line)
+        slot_owner, slot_perms, slot_line = mapping(maps, slots[0], c.sizeof(P))
+        assert slot_owner == owner and "r" in slot_perms, (name, "invalid jump slot", slot_line)
+        target = P.from_address(slots[0]).value
+        assert target, (name, "unresolved jump slot")
+        owner, perms, line = mapping(maps, target)
+    expected = os.stat(library)
+    assert "x" in perms and owner == (expected.st_dev, expected.st_ino), (name, "wrong provider", line)
+
+
+def test_unpreloaded_host_bindings_cannot_qualify_the_candidate():
+    # This observer runs without the candidate. Exercise ordinary function
+    # addresses and, on non-PIE Python builds, canonical allocator PLT entries.
+    import pytest
+
+    library = candidate()
+    scope = c.CDLL(None)
+    exe = os.stat("/proc/self/exe")
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    for name in ("malloc", "free", "memcpy"):
+        address = c.cast(getattr(scope, name), P).value
+        with pytest.raises(AssertionError, match="wrong provider"):
+            check_provider(name, address, library)
+        if mapping(maps, address)[0] == (exe.st_dev, exe.st_ino):
+            with pytest.raises(AssertionError, match="missing or ambiguous PLT binding"):
+                check_provider("not_the_requested_symbol", address, library)
+
+
+def abi(name, returns, *arguments):
+    fn = getattr(c.CDLL(None, use_errno=True), name)
+    check_provider(name, c.cast(fn, P).value, os.environ["LD_PRELOAD"])
+    fn.argtypes, fn.restype = arguments, returns
+    return fn
 
 
 def grow():

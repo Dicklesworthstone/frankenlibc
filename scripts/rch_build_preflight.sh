@@ -30,9 +30,14 @@ sys.exit(run_abi_compiler(sys.argv[4:], sys.argv[3], out / INTERPOSE_LIB))
     fi
     exec "$@"
 fi
-if [[ "${1:-}" == --build-interpose || "${1:-}" == --build-standalone ]]; then
+if [[ "${1:-}" == --build-interpose || "${1:-}" == --build-standalone || "${1:-}" == --verify-interpose ]]; then
     script_dir="$(dirname "${BASH_SOURCE[0]}")"
     arch=""
+    operation="$1"
+    if [[ "$operation" == --verify-interpose && $# != 2 ]]; then
+        echo "usage: $0 --verify-interpose RUN_DIR" >&2
+        exit 2
+    fi
     if [[ "$1" == --build-standalone ]]; then
         [[ "${2:-}" == x86_64 || "${2:-}" == aarch64 ]] || {
             echo "usage: $0 --build-standalone x86_64|aarch64 NEW_RUN_DIR [1|4|8|16]" >&2
@@ -45,18 +50,24 @@ if [[ "${1:-}" == --build-interpose || "${1:-}" == --build-standalone ]]; then
         echo "usage: $0 (--build-interpose | --build-standalone ARCH) NEW_RUN_DIR [1|4|8|16]" >&2
         exit 2
     }
-    python3 -B - "$script_dir" "$2" "${3-1}" "$arch" <<'PY'
+    python3 -B - "$script_dir" "$2" "${3-1}" "$arch" "$operation" <<'PY'
 import json
 import pathlib
+import subprocess
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from ws8_build import build_interpose, measure_standalone
+from ws8_build import build_interpose, measure_standalone, verify_interpose_build
 
 try:
     directory, units, arch = pathlib.Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-    result = measure_standalone(directory, arch, units) if arch else build_interpose(directory, units)
-except (OSError, ValueError) as exc:
+    if sys.argv[5] == "--verify-interpose":
+        result = verify_interpose_build(directory)
+    elif arch:
+        result = measure_standalone(directory, arch, units)
+    else:
+        result = build_interpose(directory, units)
+except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
     result = {"status": "blocked", "reason": str(exc)}
 print(json.dumps(result, sort_keys=True))
 sys.exit(0 if result["status"] == "pass" else 2)

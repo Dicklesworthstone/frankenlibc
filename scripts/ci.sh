@@ -26,27 +26,49 @@ run_remote_cargo() {
 
     local -x RCH_REQUIRE_REMOTE=1 RCH_VISIBILITY="${RCH_VISIBILITY:-summary}"
     if [[ "$1" == build ]]; then
-        # Cargo's worker target can differ from the caller's. Return only the
-        # release ELF and its digest, under a path unique to this invocation.
-        # Expand the target path and positional arguments on the worker.
-        # shellcheck disable=SC2016
-        rch exec --require-remote --job --result-dir "$abi_result" -- bash -c '
-            set -euo pipefail
-            sbh check --need 20G
-            out="$1"
-            target="${2:-${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_ci}"
-            shift 2
-            cargo "$@" --target-dir "$target"
-            mkdir -p target
-            mkdir "$out"
-            cp "$target/release/libfrankenlibc_abi.so" "$out/"
-            cd "$out"
-            sha256sum libfrankenlibc_abi.so > library.sha256
-        ' abi-release "$abi_result" "${FRANKENLIBC_CI_RCH_TARGET_DIR:-}" "$@"
+        # The measured driver owns the locked ABI build and its isolated
+        # worker target. Never silently discard other package or profile flags.
+        if [[ $# != 5 || "$*" != "build -p frankenlibc-abi --release --locked" ]]; then
+            echo "Unsupported CI release build: $*" >&2
+            return 2
+        fi
+        "$ROOT/scripts/rch_build_preflight.sh" --build-interpose "$abi_result"
         return
     fi
     local target_dir="${FRANKENLIBC_CI_RCH_TARGET_DIR:-/data/tmp/rch_target_frankenlibc_ci}"
     rch exec -- env CARGO_TARGET_DIR="${target_dir}" cargo "$@"
+}
+
+test_release_callers() {
+    local build="$1" reports="${2:-}" driver="$ROOT/scripts/rch_build_preflight.sh"
+    local library="$build/cargo-target/release/libfrankenlibc_abi.so"
+    local before after sha rc=0
+    if ! before="$("$driver" --verify-interpose "$build")"; then
+        echo "Cannot test interpose release: $before" >&2
+        return 2
+    fi
+    if [[ -z "$reports" ]]; then
+        mkdir -p "$ROOT/target"
+        reports="$(mktemp -d "$ROOT/target/abi-callers-XXXXXXXX")"
+    fi
+    sha="$(python3 -B -c 'import json, sys; print(json.load(sys.stdin)["elf_sha256"])' <<<"$before")"
+    printf '%s  %s\n' "$sha" "$library" > "$reports/library.sha256"
+    sha256sum --check --strict "$reports/library.sha256"
+    echo "--- release caller and promotion checks ($reports) ---"
+    # Keep the observer unpreloaded and run both suites in full.
+    env -u PYTEST_ADDOPTS -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY="$library" \
+        python3 -B -m pytest -q --tb=short --junitxml="$reports/callers.xml" \
+        tests/integration/test_preload_release.py scripts/test_provenance_dag.py || rc=$?
+    if [[ "$rc" == 0 && "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
+        echo "--- ABI symbol taxonomy drift check ---"
+        scripts/abi_audit.sh --library "$library" || rc=$?
+    fi
+    sha256sum --check --strict "$reports/library.sha256"
+    if ! after="$("$driver" --verify-interpose "$build")" || [[ "$before" != "$after" ]]; then
+        echo "Interpose release changed during verification: $after" >&2
+        return 1
+    fi
+    return "$rc"
 }
 
 emit_eik_gate_event() {
@@ -96,6 +118,17 @@ run_eik_gate() {
         return "$status"
     fi
 }
+
+if [[ "${1:-}" == --test-interpose ]]; then
+    if [[ $# != 2 || ! -d "$2" ]]; then
+        echo "usage: $0 --test-interpose MEASURED_RUN_DIR" >&2
+        exit 2
+    fi
+    abi_result="$(cd "$2" && pwd -P)"
+    cd "$ROOT" || exit 2
+    test_release_callers "$abi_result"
+    exit 0
+fi
 
 echo "=== frankenlibc CI ==="
 echo ""
@@ -167,18 +200,10 @@ echo "PASS"
 echo ""
 
 echo "--- cargo build -p frankenlibc-abi --release ---"
-abi_result="target/abi-release-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+abi_result="$(mktemp -d "$ROOT/target/abi-release-XXXXXXXX")"
+echo "Measured ABI build: $abi_result"
 run_remote_cargo build -p frankenlibc-abi --release --locked
-(cd "$abi_result" && sha256sum --check --strict library.sha256)
-echo "--- release caller and promotion checks ---"
-FRANKENLIBC_TEST_LIBRARY="$PWD/$abi_result/libfrankenlibc_abi.so" \
-    python3 -B -m pytest -q --tb=short --junitxml="$abi_result/callers.xml" \
-    tests/integration/test_preload_release.py scripts/test_provenance_dag.py
-(cd "$abi_result" && sha256sum --check --strict library.sha256)
-if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
-    echo "--- ABI symbol taxonomy drift check ---"
-    scripts/abi_audit.sh --library "$abi_result/libfrankenlibc_abi.so"
-fi
+test_release_callers "$abi_result" "$abi_result"
 echo "PASS"
 echo ""
 

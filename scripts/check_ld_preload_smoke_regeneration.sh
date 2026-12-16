@@ -71,7 +71,6 @@ if [[ "${MODE}" == "run" ]]; then
     exit 2
   fi
 
-  BUILD_LOG="${RUN_DIR}/rch_build.log"
   SMOKE_LOG="${RUN_DIR}/ld_preload_smoke.stdout.stderr.log"
   export CARGO_TARGET_DIR="${RUN_DIR}/cargo-target"
   case ",${RCH_ENV_ALLOWLIST:-}," in
@@ -92,17 +91,16 @@ if [[ "${MODE}" == "run" ]]; then
   # A build-only experiment can still use the pinned tree during peer edits.
   if ! build="$(RCH_WORKER="${FRANKENLIBC_RCH_WORKER:-${RCH_WORKER:-}}" \
       "${ROOT}/scripts/rch_build_preflight.sh" --build-interpose "${RUN_DIR}")"; then
-    echo "check_ld_preload_smoke_regeneration: release build blocked: ${build}; see ${BUILD_LOG}" >&2
+    echo "check_ld_preload_smoke_regeneration: release build blocked: ${build} (run directory ${RUN_DIR})" >&2
     exit 2
   fi
   echo "check_ld_preload_smoke_regeneration: ${build}"
   fresh_lib="${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-  build_commit="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["source_commit"])' <<<"$build")"
-  build_hash="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["elf_sha256"])' <<<"$build")"
   verify_build() {
-    if [[ "$(git -C "$ROOT" rev-parse HEAD)" != "$build_commit" || ! -f "$fresh_lib" ||
-          "$(sha256sum "$fresh_lib" | cut -d' ' -f1)" != "$build_hash" ]]; then
-      echo "check_ld_preload_smoke_regeneration: source revision or ELF changed" >&2
+    local verified
+    if ! verified="$("${ROOT}/scripts/rch_build_preflight.sh" --verify-interpose "${RUN_DIR}")" ||
+        [[ "$verified" != "$build" ]]; then
+      echo "check_ld_preload_smoke_regeneration: release verification failed: $verified" >&2
       exit 1
     fi
   }

@@ -2481,7 +2481,16 @@ The default gate is `bash scripts/ci.sh`, which runs:
 2. `cargo check --workspace --all-targets --keep-going`
 3. `cargo clippy --workspace --all-targets --keep-going -- -D warnings`
 4. `cargo test --workspace`
-5. Repo-standard drift checks (`scripts/check_*.sh` for support-matrix, runtime env, claim fields)
+5. A measured RCH release build of the x86-64 interposer, followed by preload caller tests and provenance checks
+6. Repo-standard drift checks (`scripts/check_*.sh` for support-matrix, runtime env, claim fields)
+
+CI prints the build directory under `target/abi-release-*`. To repeat just the release caller tests without recompiling, use that directory or a trusted one-unit `--build-interpose` run from the current commit. For example, after the one-unit comparison above, run
+
+```bash
+scripts/ci.sh --test-interpose target/conformance/interpose-1
+```
+
+The command writes a new checksum and JUnit report under `target/abi-callers-*`. Before and after testing, it checks the current Git revision and build inputs, the RCH log, the compiler measurement and the exact library returned by the worker. A missing measurement, a peak above 6 GiB or a changed library blocks the run. Use `scripts/rch_build_preflight.sh --verify-interpose RUN_DIR` to check the build alone. The smoke regeneration gate still requests its own fresh build.
 
 Additional gates routinely run:
 

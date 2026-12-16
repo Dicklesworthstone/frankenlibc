@@ -472,6 +472,67 @@ def build_interpose(directory, units=1):
     return row
 
 
+def verify_interpose_build(directory, *, root=ROOT):
+    """Recheck a measured interposer before or after executing release callers."""
+    directory = directory.resolve(strict=True)
+    target = directory / "cargo-target"
+    library = target / "release" / INTERPOSE_LIB
+    manifest = directory / "binary_build_manifest.json"
+    telemetry = directory / "library_build.jsonl"
+    log_path = directory / "rch_build.log"
+    for path in (manifest, telemetry, log_path, library):
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"missing or indirect interpose input: {path}")
+    if re.search(r"[:\s$]", str(library)):
+        raise ValueError("ambiguous LD_PRELOAD path")
+
+    row = worker_record(manifest.read_bytes(), "interpose_manifest")
+    # Compare canonical JSON, including the distinction between false and 0.
+    sample = worker_record(telemetry.read_bytes(), "interpose_telemetry")
+    if json.dumps(row, sort_keys=True) != json.dumps(sample, sort_keys=True):
+        raise ValueError("interpose_manifest_telemetry_mismatch")
+    commit, tree = subprocess.check_output(
+        ["git", "log", "-1", "--format=%H%n%T", "HEAD"], cwd=root, text=True, timeout=15
+    ).splitlines()
+    # --no-overlay builds HEAD. A clean remote tree cannot validate a local
+    # edit that never reached the compiler, including a new Rust module.
+    inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.rs", "crates",
+              "support_matrix.json", "tests/conformance/host_delegation_census.v1.json",
+              "tests/conformance/packaging_spec.json", "tests/conformance/replacement_profile.json",
+              "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER]
+    dirty = subprocess.check_output(
+        ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--", *inputs],
+        cwd=root, text=True, timeout=30
+    )
+    if dirty:
+        raise ValueError(f"uncommitted interpose inputs: {dirty.splitlines()[0]}")
+    expected = dict(event="interpose_build", status="pass", reason="measured_interpose_build",
+                    profile="release", cargo_profile="release", features=[], standalone=False,
+                    target="x86_64-unknown-linux-gnu", target_triple="x86_64-unknown-linux-gnu",
+                    source_commit=commit, git_head_sha=commit, git_tree_sha=tree, target_dir=str(target),
+                    codegen_units=1, exit_code=0, compiler_exit_code=0,
+                    cargo_lock_sha256=digest(root / "Cargo.lock"), wrapper_sha256=digest(root / RUSTC_WRAPPER),
+                    compiler_driver_sha256=digest(root / COMPILER_DRIVER))
+    for key, value in expected.items():
+        if type(row.get(key)) is not type(value) or row[key] != value:
+            raise ValueError(f"wrong interpose release field: {key}")
+    if row.get("command") != ["rch", *interpose_args(row, 1)]:
+        raise ValueError("wrong_interpose_release_command")
+    if not release_measurement_ok(row.get("peak_rss_kib"), row.get("wall_ms")):
+        raise ValueError("invalid_or_over_budget_release_measurement")
+    raw = log_path.read_bytes()
+    if not matches_digest(row.get("log_sha256"), hashlib.sha256(raw).hexdigest()):
+        raise ValueError("interpose_log_changed")
+    log = raw.decode(errors="replace")
+    observed = compiler_measurements(log, row["trace_id"])
+    observed.update(verify_interpose_output(log, row, library))
+    observed["elf_sha256"] = observed["artifact_sha256"]
+    for key, value in observed.items():
+        if type(row.get(key)) is not type(value) or row[key] != value:
+            raise ValueError(f"interpose worker evidence mismatch: {key}")
+    return row
+
+
 def source_paths(root):
     """Enumerate the same inputs in a checkout and in RCH's Git-free copy."""
     def raise_walk_error(error):

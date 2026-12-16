@@ -65,6 +65,7 @@ from ws8_build import (
     standalone_commands,
     valid_probe_elf,
     verify_installed_runtime,
+    verify_interpose_build,
     verify_interpose_output,
     verify_pair,
     workload_maps,
@@ -199,6 +200,104 @@ class MeasuredInterpose(unittest.TestCase):
             build_interpose(self.library.parent)
         self.assertEqual(list(self.library.parent.iterdir()), [self.library])
         self.assertEqual(digest(self.library), before)
+
+    def retained_interpose(self):
+        # A private Git fixture lets us change inputs without touching the
+        # checkout. The sample ELF is only read by the verifier, never loaded.
+        source = self.library.parent / "source"
+        source.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(source), *args], text=True, timeout=10).strip()
+
+        git("init", "--quiet", "-b", "main")
+        (source / "scripts").mkdir()
+        for path, key in (("Cargo.lock", "cargo_lock_sha256"), (RUSTC_WRAPPER, "wrapper_sha256"),
+                          (COMPILER_DRIVER, "compiler_driver_sha256")):
+            (source / path).write_text(f"fixture {path}\n")
+            self.row[key] = digest(source / path)
+        git("add", "--", "Cargo.lock", "scripts")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "isolated release inputs")
+        commit, tree = git("log", "-1", "--format=%H%n%T").splitlines()
+        self.overlay.update(base_commit=commit, tree_object=tree)
+        for entry in self.root["files"]:
+            entry["sha256"] = digest(source / entry["path"])
+        run = self.library.parent / "run"
+        target = run / "cargo-target"
+        (target / "release").mkdir(parents=True)
+        library = target / "release" / INTERPOSE_LIB
+        shutil.copy2(self.library, library)
+        log = run / "rch_build.log"
+        log.write_text(self.log() + f"FLC_RELEASE:{self.row['trace_id']}:123456:7.03:0\n")
+        self.row.update(event="interpose_build", reason="measured_interpose_build",
+                        source_commit=commit, git_head_sha=commit, git_tree_sha=tree,
+                        features=[], standalone=False, profile="release", cargo_profile="release",
+                        target_triple=self.row["target"], target_dir=str(target), log_sha256=digest(log),
+                        peak_rss_kib=123456, wall_ms=7030, rch_build_id=self.proof["build_id"],
+                        source_content_root=self.root["content_root"], artifact_bytes=library.stat().st_size,
+                        artifact_sha256=digest(library), elf_sha256=digest(library))
+        self.row["command"] = ["rch", *interpose_args(self.row, 1)]
+        return source, run, library
+
+    def test_interpose_replay_rechecks_worker_evidence_even_if_both_reports_change(self):
+        source, run, library = self.retained_interpose()
+        manifest = run / "binary_build_manifest.json"
+        telemetry = run / "library_build.jsonl"
+
+        def retain(**changes):
+            data = dict(self.row, **changes)
+            manifest.write_text(json.dumps(data, indent=2))
+            telemetry.write_text(json.dumps(data, sort_keys=True) + "\n")
+
+        retain()
+        self.assertEqual(verify_interpose_build(run, root=source), self.row)
+        for change in (dict(status="blocked"), dict(exit_code=False), dict(codegen_units=4),
+                       dict(target_dir=str(run)), dict(command=["cargo", "build"]), dict(wall_ms=7031),
+                       dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1), dict(peak_rss_kib=123),
+                       dict(compiler_driver_sha256="0" * 64), dict(source_commit="0" * 40),
+                       dict(rch_build_id=124), dict(elf_sha256="0" * 64), dict(log_sha256="0" * 64)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                retain(**change)
+                verify_interpose_build(run, root=source)
+        retain()
+        telemetry.write_text(json.dumps(dict(self.row, compiler_exit_code=False)))
+        with self.assertRaisesRegex(ValueError, "manifest_telemetry"):
+            verify_interpose_build(run, root=source)
+        retain()
+        with library.open("ab") as stream:
+            stream.write(b"changed")
+        retain(artifact_bytes=library.stat().st_size, artifact_sha256=digest(library), elf_sha256=digest(library))
+        with self.assertRaisesRegex(ValueError, "worker_elf_mismatch"):
+            verify_interpose_build(run, root=source)
+
+    def test_interpose_replay_rejects_uncommitted_inputs_and_replaced_logs(self):
+        source, run, _ = self.retained_interpose()
+        for name in ("binary_build_manifest.json", "library_build.jsonl"):
+            (run / name).write_text(json.dumps(self.row))
+        (source / "unrelated-notes").write_text("unrelated")
+        self.assertEqual(verify_interpose_build(run, root=source), self.row)
+        with (run / "rch_build.log").open("a") as stream:
+            stream.write("changed\n")
+        with self.assertRaisesRegex(ValueError, "log_changed"):
+            verify_interpose_build(run, root=source)
+        (source / "crates").mkdir()
+        (source / "crates/new.rs").write_text("untracked input")
+        with self.assertRaisesRegex(ValueError, "uncommitted interpose inputs: .*crates/"):
+            verify_interpose_build(run, root=source)
+        (source / "Cargo.lock").write_text("local change")
+        with self.assertRaisesRegex(ValueError, "uncommitted interpose inputs: .*Cargo.lock"):
+            verify_interpose_build(run, root=source)
+
+    def test_caller_cli_refuses_unmeasured_library_without_running_pytest(self):
+        run = self.library.parent
+        for script, option in ((RUSTC_WRAPPER, "--verify-interpose"), ("scripts/ci.sh", "--test-interpose")):
+            with self.subTest(script=script):
+                proc = subprocess.run(["bash", ROOT / script, option, run], text=True, capture_output=True,
+                                      cwd=run, timeout=15, check=False)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("missing or indirect interpose input", proc.stdout + proc.stderr)
+                self.assertNotIn("release caller and promotion checks", proc.stdout)
 
     def test_worker_command_keeps_cargo_visible_and_limits_experiments(self):
         for units in (1, 4, 8, 16):
