@@ -2388,7 +2388,17 @@ scripts/rch_build_preflight.sh --build-standalone x86_64 "target/conformance/sta
 scripts/rch_build_preflight.sh --build-standalone aarch64 "target/conformance/standalone-arm-$units" "$units"
 ```
 
-Each command checks capacity before dispatching to RCH. Read `library_build.jsonl` in the run directory for the result, compiler peak RSS in KiB, wall time in milliseconds and library size in bytes. An unavailable measurement stays empty. Standalone comparisons also verify the loader and audit the library’s versioned exports. WS8 verification and Debian packaging require the one-unit release configuration. A successful comparison alone does not qualify a release.
+Each command checks capacity before dispatching to RCH. Read `library_build.jsonl` in the run directory for the result, compiler peak RSS in KiB, wall time in milliseconds and library size in bytes. An unavailable measurement stays empty. All three builds audit the library’s versioned exports. Standalone builds also verify the loader. WS8 verification and Debian packaging require the one-unit release configuration. A successful comparison alone does not qualify a release.
+
+To check whether a compiler change altered what programs can link against, compare two builds of the same profile and architecture. For example, after building with one and four codegen units, run
+
+```bash
+scripts/abi_audit.sh \
+  --compare-to target/conformance/interpose-1/cargo-target/release/libfrankenlibc_abi.so \
+  --library target/conformance/interpose-4/cargo-target/release/libfrankenlibc_abi.so
+```
+
+For a standalone pair, add `--profile standalone-replace` and use the two `release/libfrankenlibc_replace.so` paths. The audit checks the candidate against the current inventory even if both files export exactly the same symbols. The report’s `comparison.changes` lists changes in public bindings, data and TLS sizes, version definitions, SONAME and ordered dependencies. Function addresses and code sizes can differ.
 
 The default target is **baseline x86-64** (`.cargo/config.toml` adds no target features). Its SSE4.2/AVX/AVX2/AVX-512 string and memory kernels and AVX2+FMA math variants require runtime dispatch. `scripts/check_baseline_isa.sh` qualifies an actual artifact using an objdump allow-list, C fixtures and selected programs under `qemu-x86_64 -cpu Nehalem` and `-cpu qemu64`. Source configuration alone is not that artifact qualification. The `release-x86-64-v3` profile (`cargo build -p frankenlibc-abi --profile release-x86-64-v3`, output in `target/release-x86-64-v3/`) enables `+avx2,+fma` for A/B benchmarking and requires those CPU extensions; it is not the default release artifact.
 
@@ -2491,6 +2501,8 @@ scripts/ci.sh --test-interpose target/conformance/interpose-1
 ```
 
 The command writes a new checksum and JUnit report under `target/abi-callers-*`. Before and after testing, it checks the current Git revision and build inputs, the RCH log, the compiler measurement and the exact library returned by the worker. A missing measurement, a peak above 6 GiB or a changed library blocks the run. Use `scripts/rch_build_preflight.sh --verify-interpose RUN_DIR` to check the build alone. The smoke regeneration gate still requests its own fresh build.
+
+On x86-64, the caller tests resolve both return types for the 32 versioned `fromfp` functions. Full CI with `FRANKENLIBC_EXTENDED_GATES=1` also runs `scripts/check_fromfp_versions.sh PATH_TO_LIBRARY`. This compiles the C caller through RCH and requires host libm with `GLIBC_2.43`. A separate process without preloading records the reference values. The test compares those bytes against strict and hardened output, including all 16 bytes of every binary128 result. The caller-only replay skips C compilation.
 
 Additional gates routinely run:
 
