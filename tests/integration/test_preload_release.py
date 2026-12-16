@@ -146,6 +146,15 @@ def test_math_domain(tmp_path):
         run_child(tmp_path, "domain", mode)
 
 
+def test_versioned_fromfp_calls(tmp_path):
+    if os.uname().machine != "x86_64":
+        import pytest
+
+        pytest.skip("the dual integer/C23 fromfp ABI is specific to x86-64")
+    for mode in MODES:
+        run_child(tmp_path, "fromfp", mode)
+
+
 # Resolve through the caller's global scope, never by opening the library
 # directly. Match kernel mapping identity even when a symbol also exists in
 # glibc. A host fallback must fail before any deliberate hardened fault.
@@ -331,8 +340,40 @@ def domain():
     assert result != result and c.get_errno() == errno.EDOM
 
 
+def fromfp():
+    """Exercise versioned global lookup even on hosts without a C23 libm oracle."""
+    scope = c.CDLL(None)
+    resolve = scope.dlvsym
+    resolve.argtypes, resolve.restype = (P, S, S), P
+    for suffix, version, scalar in (
+        ("", b"2.25", c.c_double), ("f", b"2.25", c.c_float), ("l", b"2.25", c.c_longdouble),
+        ("f128", b"2.26", None), ("f32", b"2.27", c.c_float), ("f64", b"2.27", c.c_double),
+        ("f32x", b"2.27", c.c_double), ("f64x", b"2.27", c.c_longdouble),
+    ):
+        for stem in ("fromfp", "fromfpx", "ufromfp", "ufromfpx"):
+            name = stem + suffix
+            old = resolve(None, name.encode(), b"GLIBC_" + version)
+            new = resolve(None, name.encode(), b"GLIBC_2.43")
+            assert old and new and old != new, (name, old, new)
+            assert c.cast(getattr(scope, name), P).value == new, name
+            for address in (old, new):
+                check_provider(name, address, os.environ["LD_PRELOAD"])
+            if scalar is None:
+                # ctypes has no binary128 calling convention. The full C
+                # fixture calls these entries with the native _Float128 type.
+                continue
+            unsigned = stem.startswith("u")
+            integer = c.c_uint64 if unsigned else c.c_int64
+            args = (scalar, I, c.c_uint)
+            legacy = c.CFUNCTYPE(integer, *args)(old)
+            current = c.CFUNCTYPE(scalar, *args)(new)
+            x, expected = (7.5, 8) if unsigned else (-7.5, -8)
+            assert legacy(x, 4, 16) == expected and current(x, 4, 16) == expected, name
+            assert current(2.0 ** 100, 2, 128) == 2.0 ** 100, name
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
-    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert, domain)}
+    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert, domain, fromfp)}
     operations[workload]()
     print(workload, os.environ["FRANKENLIBC_MODE"], "passed")

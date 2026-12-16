@@ -62,6 +62,12 @@ test_release_callers() {
     if [[ "$rc" == 0 && "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
         echo "--- ABI symbol taxonomy drift check ---"
         scripts/abi_audit.sh --library "$library" || rc=$?
+        if [[ "$rc" == 0 && "${3:-}" == --with-c-fixture ]]; then
+            # Only the full invocation compiles a C caller. Replaying a
+            # measured release must work without reserving another worker.
+            echo "--- versioned integer and C23 fromfp callers ---"
+            scripts/check_fromfp_versions.sh "$library" || rc=$?
+        fi
     fi
     sha256sum --check --strict "$reports/library.sha256"
     if ! after="$("$driver" --verify-interpose "$build")" || [[ "$before" != "$after" ]]; then
@@ -203,7 +209,7 @@ echo "--- cargo build -p frankenlibc-abi --release ---"
 abi_result="$(mktemp -d "$ROOT/target/abi-release-XXXXXXXX")"
 echo "Measured ABI build: $abi_result"
 run_remote_cargo build -p frankenlibc-abi --release --locked
-test_release_callers "$abi_result" "$abi_result"
+test_release_callers "$abi_result" "$abi_result" --with-c-fixture
 echo "PASS"
 echo ""
 
