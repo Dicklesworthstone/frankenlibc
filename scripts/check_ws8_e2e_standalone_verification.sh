@@ -55,7 +55,6 @@ import pathlib
 import re
 import resource
 import secrets
-import signal
 import shutil
 import subprocess
 import sys
@@ -66,7 +65,7 @@ from typing import Any
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
 import ws8_build
-from ws8_build import FEATURES, HOST_LIBRARY, REQUIRED_CHECKS, REQUIRED_PROVIDERS, digest, evaluate_probe
+from ws8_build import FEATURES, HOST_LIBRARY, REQUIRED_CHECKS, REQUIRED_PROVIDERS, digest, evaluate_probe, run_cmd
 MANIFEST_PATH = pathlib.Path(sys.argv[2]).resolve()
 OUT_DIR = pathlib.Path(sys.argv[3]).resolve()
 REPORT_PATH = pathlib.Path(sys.argv[4]).resolve()
@@ -88,33 +87,6 @@ def emit_log(event: str, scenario_id: str, status: str, details: dict[str, Any])
         "details": details,
     }
     log_entries.append(entry)
-
-def run_cmd(args: list[str], cwd: pathlib.Path | None = None, env: dict[str, str] | None = None, timeout: int = 30) -> dict[str, Any]:
-    cmd_env = os.environ.copy()
-    cmd_env.pop("LD_PRELOAD", None)
-    cmd_env.pop("LD_AUDIT", None)
-    cmd_env.pop("LD_LIBRARY_PATH", None)
-    cmd_env["LC_ALL"] = "C"
-    if env:
-        cmd_env.update(env)
-    started = time.monotonic()
-    result = {"command": args, "exit_code": None, "stdout": "", "stderr": "", "executed": False}
-    try:
-        proc = subprocess.Popen(args, cwd=cwd or ROOT, env=cmd_env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
-        result["executed"] = True
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            stdout, stderr = proc.communicate()
-            result["timed_out"] = True
-        result.update(exit_code=proc.returncode, stdout=stdout, stderr=stderr)
-    except OSError as exc:
-        result["stderr"] = str(exc)
-    result["elapsed_seconds"] = time.monotonic() - started
-    return result
-
 
 def aggregate(rows: list[dict[str, Any]]) -> str:
     if any(row.get("status") == "fail" for row in rows):
@@ -420,26 +392,12 @@ def build_standalone(arch) -> dict[str, Any]:
 
 
 def build_and_probe(arch):
+    pair = ws8_build.build_release_pair(OUT_DIR, identity, arch, trace_id)
+    if pair["status"] != "pass":
+        return pair
     # PT_INTERP and RUNPATH are absolute. A probe linked on the worker
     # would still name its filesystem after the caller retrieved it.
-    relative = f"target/conformance/ws8-transfer-{secrets.token_hex(16)}"
-    transfer = ROOT / relative
-    if transfer.exists() or transfer.is_symlink():
-        raise ValueError(f"transfer directory in use: {transfer}")
-    capacity = ws8_build.release_preflight(arch, trace_id, identity["source_commit"])
-    if capacity["status"] != "pass":
-        return capacity
-    worker_id = capacity["worker_id"]
-    worker = run_cmd([
-        "rch", "exec", "--require-remote", "--worker", worker_id, "--job", "--result-dir", relative, "--",
-        "env", f"WS8_E2E_OUT_DIR={relative}", "bash", "scripts/check_ws8_e2e_standalone_verification.sh",
-        "--worker", json.dumps(identity), arch, worker_id, trace_id,
-    ], env={"RCH_REQUIRE_REMOTE": "1", "RCH_BUILD_TIMEOUT_SEC": "1800"}, timeout=3900)
-    if worker["exit_code"] != 0 or worker.get("timed_out"):
-        return {"status": "fail" if worker["exit_code"] == 1 else "blocked",
-                "reason": "remote_build_unsuccessful", "execution": worker}
-    artifact, loader, probe = ws8_build.receive_build(
-        OUT_DIR, transfer, identity, arch, run_cmd, worker_id=worker_id, trace_id=trace_id)
+    artifact, loader, _, probe, *_ = ws8_build.build_outputs(OUT_DIR)
     compile_probe = compile_provider_probe(artifact, loader, probe, arch)
     if compile_probe["status"] != "pass":
         return compile_probe

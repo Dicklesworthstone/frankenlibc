@@ -63,6 +63,7 @@ INPUTS = [
     "scripts/check_ws8_real_workloads_e2e.sh", "scripts/ws8_build.py", "scripts/link_standalone.py",
     "scripts/link_replacement.py", "scripts/audit_abi_exports.py", "scripts/rch_build_preflight.sh",
     "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
+    "packaging/build-deb.sh", "packaging/test-deb-install.sh",
 ]
 
 
@@ -85,6 +86,8 @@ def release_workers(daemon, db, now, requested):
     rows = []
     for worker in daemon["workers"]:
         name = worker["id"]
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name):
+            raise ValueError("invalid_worker_id")
         if requested and name not in requested:
             continue
         disk = worker.get("pressure_build_disk_free_gb")
@@ -599,6 +602,18 @@ def installed_pair(prefix, library_sha, loader_sha, sonames=PACKAGED_SONAMES):
     return library, loader
 
 
+def stage_runtime(directory, library, loader):
+    """Populate an unused Debian payload directory with the two release files and all aliases."""
+    directory.mkdir(parents=True, exist_ok=False)
+    target = directory / "libfrankenlibc_replace.so"
+    shutil.copy2(library, target)
+    interpreter = directory / "ld-frankenlibc.so"
+    shutil.copy2(loader, interpreter)
+    interpreter.chmod(0o755)
+    for name in PACKAGED_SONAMES:
+        (directory / name).symlink_to(target.name)
+
+
 def validate_outputs(outputs, inputs):
     """Reject symlink and hardlink collisions before invalidating an old run."""
     seen = []
@@ -619,6 +634,22 @@ def build_outputs(directory):
             probe, pathlib.Path(str(probe) + ".ws8-build.json"), directory / "abi_audit.json")
 
 
+def package_inputs(directory, identity):
+    """Pin the exact WS8 release bytes and measurement used by the AMD64 package."""
+    library, loader, receipt, *_ = build_outputs(directory)
+    if any(path.is_symlink() for path in (library.parent, library, loader, receipt)):
+        raise ValueError("indirect package input")
+    if not receipt.is_file():
+        raise ValueError(f"receipt_missing: {receipt}")
+    build = worker_record(receipt.read_bytes(), "receipt")
+    valid, reason = verify_pair_data(library, loader, build, identity, "x86_64")
+    if not valid:
+        raise ValueError(reason)
+    if not os.access(loader, os.X_OK):
+        raise ValueError("release interpreter is not executable")
+    return library, loader, build
+
+
 def check_build_outputs(directory):
     outputs = build_outputs(directory)
     if (directory / "release").is_symlink():
@@ -627,6 +658,63 @@ def check_build_outputs(directory):
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
             raise ValueError(f"unsafe build output: {path}")
     return outputs
+
+
+def run_cmd(args, cwd=None, env=None, timeout=30):
+    """Run a complete command from a WS8 probe or ABI audit."""
+    return run_program(args[0], args[1:], cwd=cwd, env=env, timeout=timeout)
+
+
+def run_program(program, arguments, *, cwd=None, env=None, timeout=30):
+    cmd_env = os.environ.copy()
+    cmd_env.pop("LD_PRELOAD", None)
+    cmd_env.pop("LD_AUDIT", None)
+    cmd_env.pop("LD_LIBRARY_PATH", None)
+    cmd_env["LC_ALL"] = "C"
+    if env:
+        cmd_env.update(env)
+    started = time.monotonic()
+    result = {"command": [program, *arguments], "exit_code": None, "stdout": "", "stderr": "", "executed": False}
+    try:
+        proc = subprocess.Popen([program, *arguments], cwd=cwd or ROOT, env=cmd_env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        result["executed"] = True
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = proc.communicate()
+            result["timed_out"] = True
+        result.update(exit_code=proc.returncode, stdout=stdout, stderr=stderr)
+    except OSError as exc:
+        result["stderr"] = str(exc)
+    result["elapsed_seconds"] = time.monotonic() - started
+    return result
+
+
+def build_release_pair(directory, identity, arch, trace_id):
+    """Only return success after the measured RCH transfer passes the local ABI audit."""
+    relative = f"target/conformance/ws8-transfer-{secrets.token_hex(16)}"
+    transfer = ROOT / relative
+    if transfer.exists() or transfer.is_symlink():
+        raise ValueError(f"transfer directory in use: {transfer}")
+    capacity = release_preflight(arch, trace_id, identity["source_commit"])
+    if capacity["status"] != "pass":
+        return capacity
+    space = run_program("sbh", ["check", "--need", "20G"])
+    if space["exit_code"] != 0 or space.get("timed_out"):
+        return {"status": "blocked", "reason": "dispatcher_disk_check_failed", "execution": space}
+    worker_id = capacity["worker_id"]
+    worker = run_program("rch", [
+        "exec", "--require-remote", "--worker", worker_id, "--job", "--result-dir", relative, "--",
+        "env", f"WS8_E2E_OUT_DIR={relative}", "bash", "scripts/check_ws8_e2e_standalone_verification.sh",
+        "--worker", json.dumps(identity), arch, worker_id, trace_id,
+    ], env={"RCH_REQUIRE_REMOTE": "1", "RCH_BUILD_TIMEOUT_SEC": "1800"}, timeout=3900)
+    if worker["exit_code"] != 0 or worker.get("timed_out"):
+        return {"status": "fail" if worker["exit_code"] == 1 else "blocked",
+                "reason": "remote_build_unsuccessful", "execution": worker}
+    receive_build(directory, transfer, identity, arch, run_cmd, worker_id=worker_id, trace_id=trace_id)
+    return {"status": "pass", "worker_id": worker_id, "trace_id": trace_id}
 
 
 def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, trace_id):

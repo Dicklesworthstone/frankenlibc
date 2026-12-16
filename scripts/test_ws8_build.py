@@ -40,12 +40,16 @@ from ws8_build import (
     interpose_args,
     mapping_issues,
     median_sample,
+    package_inputs,
     receive_build,
     release_measurement_ok,
     release_workers,
     run_abi_compiler,
+    run_cmd,
+    run_program,
     select_release_worker,
     source_identity,
+    stage_runtime,
     standalone_build_metrics,
     valid_probe_elf,
     verify_interpose_output,
@@ -71,6 +75,26 @@ class ReleasePreflight(unittest.TestCase):
 
     def reason(self, now=200):
         return release_workers(self.daemon, self.db, now, set())[0]["reason"]
+
+    def test_worker_identifier_must_be_one_rch_name(self):
+        for value in (None, "", "--job", "two workers", "dir/name", "x\ny"):
+            with self.subTest(value=value):
+                self.worker["id"] = value
+                with self.assertRaisesRegex(ValueError, "invalid_worker_id"):
+                    self.reason()
+
+    def test_dispatch_preserves_arguments_and_exit_status(self):
+        arguments = ["-c", "import sys; print(sys.argv[1:]); sys.exit(17)", "a b", "--job"]
+        command = [sys.executable, *arguments]
+        for result in (run_program(sys.executable, arguments), run_cmd(command)):
+            self.assertTrue(result["executed"])
+            self.assertEqual(result["command"], command)
+            self.assertEqual(result["exit_code"], 17)
+            self.assertEqual(result["stdout"], "['a b', '--job']\n")
+        failed = run_program("/nonexistent/ws8-compiler", [])
+        self.assertFalse(failed["executed"])
+        self.assertIsNone(failed["exit_code"])
+        self.assertTrue(failed["stderr"])
 
     def test_exact_capacity_and_newer_memory_sample(self):
         self.assertEqual(self.reason(), "stale_or_missing_telemetry")
@@ -535,6 +559,62 @@ class StandalonePair(unittest.TestCase):
                 (directory / missing).symlink_to(self.library)
                 with self.assertRaisesRegex(ValueError, "incorrect packaged SONAME"):
                     installed_runtime(directory)
+
+    def test_debian_staging_uses_the_measured_pair_without_reusing_old_files(self):
+        library, loader, receipt, *_ = build_outputs(self.root)
+        library.parent.mkdir()
+        shutil.copy2(self.library, library)
+        shutil.copy2(self.loader, loader)
+        data = dict(self.data, artifact_state=dict(self.data["artifact_state"], path=str(library)))
+        with self.assertRaisesRegex(ValueError, "receipt_missing"):
+            package_inputs(self.root, self.identity)
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "stale_source_commit"):
+            package_inputs(self.root, dict(self.identity, source_commit="d" * 40))
+        with self.assertRaisesRegex(ValueError, "not executable"):
+            package_inputs(self.root, self.identity)
+        loader.chmod(0o755)
+        self.assertEqual(package_inputs(self.root, self.identity), (library, loader, data))
+        prefix = self.root / "installed"
+        directory = prefix / "usr/lib/frankenlibc"
+        stage_runtime(directory, library, loader)
+        installed = installed_pair(prefix, data["artifact_sha256"], data["ld_so_sha256"])
+        self.assertEqual(installed, (directory / library.name, directory / loader.name))
+        self.assertTrue(os.access(installed[1], os.X_OK))
+        for alias in PACKAGED_SONAMES:
+            self.assertEqual(os.readlink(directory / alias), library.name)
+        with self.assertRaises(FileExistsError):
+            stage_runtime(directory, self.loader, self.library)
+        self.assertEqual(installed_pair(prefix, data["artifact_sha256"], data["ld_so_sha256"]), installed)
+        with self.assertRaisesRegex(ValueError, "source_hash_mismatch"):
+            package_inputs(self.root, dict(self.identity, source_hash="c" * 64))
+        loader.write_bytes(b"another build")
+        with self.assertRaisesRegex(ValueError, "ld_so_sha256_mismatch"):
+            package_inputs(self.root, self.identity)
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "requires the AMD64 package entrypoint")
+    def test_public_debian_builder_refuses_stale_or_missing_proof_and_preserves_output(self):
+        script = ROOT / "packaging/build-deb.sh"
+        output = self.root / "package.deb"
+        command = [str(script), "--from-build", str(self.root), "--output", str(output)]
+        library, loader, receipt, *_ = build_outputs(self.root)
+        library.parent.mkdir()
+        shutil.copy2(self.library, library)
+        shutil.copy2(self.loader, loader)
+        for reason in ("receipt_missing", "stale_source_commit"):
+            if reason == "stale_source_commit":
+                receipt.write_text(json.dumps(self.data))
+            run = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(run.returncode, 0)
+            # RCH's Git-free transfer cannot assert a caller's revision.
+            expected = reason if (ROOT / ".git").exists() else "source_identity_unavailable"
+            self.assertIn(expected, run.stderr)
+            self.assertFalse(output.exists())
+        output.write_bytes(b"previous package")
+        run = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("already exists", run.stderr)
+        self.assertEqual(output.read_bytes(), b"previous package")
 
     @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
                          "requires a native Linux ELF compiler")

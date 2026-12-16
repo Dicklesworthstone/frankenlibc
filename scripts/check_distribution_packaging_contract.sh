@@ -26,8 +26,7 @@ from typing import Any
 
 root = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root / "scripts"))
-from link_standalone import PACKAGED_SONAMES
-from ws8_build import digest, installed_pair, mapping_issues
+from ws8_build import digest, installed_pair, mapping_issues, stage_runtime
 
 contract_path = Path(sys.argv[2]).resolve()
 packaging_path = Path(sys.argv[3]).resolve()
@@ -378,14 +377,12 @@ def main() -> int:
         doc_dir = package_root / "usr/share/doc/frankenlibc-replace"
         install_root = work_dir / "install-root"
         debian_dir.mkdir(parents=True, exist_ok=True)
-        payload_dir.mkdir(parents=True, exist_ok=True)
         doc_dir.mkdir(parents=True, exist_ok=True)
         (install_root / "var/lib/dpkg").mkdir(parents=True, exist_ok=True)
         (install_root / "var/lib/dpkg/status").write_text("", encoding="utf-8")
 
         payload_artifact = payload_dir / source_artifact.name
         source_digest = digest(source_artifact)
-        shutil.copy2(source_artifact, payload_artifact)
         loader_env = os.environ.get("FRANKENLIBC_DISTRIBUTION_LOADER", "").strip()
         source_loader: Path | None = None
         if loader_env:
@@ -397,10 +394,11 @@ def main() -> int:
             else:
                 source_loader = cand_loader
                 loader_digest = digest(source_loader)
-                shutil.copy2(source_loader, payload_dir / "ld-frankenlibc.so")
-                os.chmod(payload_dir / "ld-frankenlibc.so", 0o755)
-                for soname in PACKAGED_SONAMES:
-                    os.symlink(payload_artifact.name, payload_dir / soname)
+        if source_loader is not None:
+            stage_runtime(payload_dir, source_artifact, source_loader)
+        else:
+            payload_dir.mkdir(parents=True)
+            shutil.copy2(source_artifact, payload_artifact)
         installed_bytes = payload_artifact.stat().st_size + (
             (payload_dir / "ld-frankenlibc.so").stat().st_size if source_loader is not None else 0
         )

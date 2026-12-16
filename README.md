@@ -3346,6 +3346,15 @@ scripts/abi_audit.sh --library "$so"
 
 On x86-64 Linux, `scripts/check_ws8_e2e_standalone_verification.sh --build` selects `scripts/link_replacement.py` for the standalone library and checks the ELF before issuing the build receipt. For a manual build with `standalone,owned-tls-cache,owned-unwind-stub`, use a fresh target directory and add `--config 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"'` to the Cargo build from the repository root. Set `replacement_so` to the resulting library path.
 
+On x86-64 Linux, `packaging/build-deb.sh` requests a measured release from RCH and publishes `target/libfrankenlibc_0.1.0-1_amd64.deb` after testing it. Use `--output` to choose an unused path. To reuse an existing WS8 release, pass the directory that contains its `release/` subdirectory. The builder checks the source revision, input hashes, measurements and both binaries, then reruns the ABI audit.
+
+```sh
+packaging/build-deb.sh --from-build target/conformance/ws8_e2e --output target/standalone.deb
+packaging/test-deb-install.sh --from-build target/conformance/ws8_e2e target/standalone.deb
+```
+
+The installation test extracts the package into a private directory under `target/` and runs `/bin/dash` with the extracted loader in strict and hardened modes. It checks which files the shell actually mapped. Only run it on a trusted package. Omitting `--from-build` from the installation test checks runtime behavior without asserting that the package matches the current source.
+
 To link a program against an extracted standalone Debian package, point `--runtime-dir` at its installed loader and library directory. For example, with the package extracted under `/opt/fl`, a SQLite application can link through the project CRT using
 
 ```sh
