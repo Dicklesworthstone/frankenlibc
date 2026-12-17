@@ -1993,7 +1993,10 @@ mod tests {
         );
         assert_eq!(strtod_impl_c(b"0x1p-1074"), (least, 9, true));
         assert_eq!(strtod_impl_c(b"5e-324"), (least, 6, false));
-        assert_eq!(strtod_impl_c(b"0x1.0000000000000001p-1075"), (least, 26, false));
+        assert_eq!(
+            strtod_impl_c(b"0x1.0000000000000001p-1075"),
+            (least, 26, false)
+        );
         assert_eq!(atof(b"-0x1.7fffffffffffffffp-1074\0"), -least);
     }
 
