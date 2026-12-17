@@ -3417,9 +3417,12 @@ pub struct IconvDescriptor {
     /// (NULL inbuf) emits SI if still shifted, like ISO-2022-KR.
     ibm930_out_shifted: bool,
     ibm930_in_shifted: bool,
-    /// IBM-1390/1399 can expand one cell to two scalars. Once the first
-    /// scalar is written, the input cell is consumed and the second is owed.
-    ebcdic_pending: Option<char>,
+    /// Once the first scalar of a two-scalar cell is written, the input
+    /// cell is consumed and its second scalar is owed.
+    dbcs_pending_mark: Option<char>,
+    /// SHIFT_JISX0213 and BIG5-HKSCS defer a potential combining base
+    /// until the next scalar or flush. Keep its standalone cell for both.
+    dbcs_pending_base: Option<(char, u16)>,
     /// `tocode` carried `//TRANSLIT`: an unrepresentable character is
     /// replaced from the C-locale transliteration table (default `?`).
     translit: bool,
@@ -3534,7 +3537,8 @@ impl IconvDescriptor {
         self.iso2022cnext_out_ann_ss3 = 0;
         self.ibm930_in_shifted = false;
         self.ibm930_out_shifted = false;
-        self.ebcdic_pending = None;
+        self.dbcs_pending_mark = None;
+        self.dbcs_pending_base = None;
     }
 
     /// Whether `tocode` asked for `//IGNORE` (skipped input is reported by
@@ -42864,7 +42868,8 @@ pub fn iconv_open_detailed(
             iso2022cnext_out_ann_ss3: 0,
             ibm930_out_shifted: false,
             ibm930_in_shifted: false,
-            ebcdic_pending: None,
+            dbcs_pending_mark: None,
+            dbcs_pending_base: None,
             translit: to_flags.translit,
             translit_utf8_locale: false,
             ignore: to_flags.ignore,
@@ -46173,24 +46178,24 @@ struct EbcdicTables {
     sbcs: &'static [i32; 256],
     dbcs_direct: std::sync::LazyLock<Vec<u32>>,
     dbcs_multi: &'static [(u16, &'static [u32])],
-    encoder: std::sync::LazyLock<EbcdicEncoder>,
+    encoder: std::sync::LazyLock<DbcsEncoder>,
 }
 
-struct EbcdicEncoder {
+struct DbcsEncoder {
     direct: Vec<u32>,
     supplementary: &'static [(u32, u16)],
     multi: &'static [(&'static [u32], u16)],
     multi_first: Vec<u32>,
 }
 
-impl EbcdicEncoder {
+impl DbcsEncoder {
     fn new(
         single: &[(u32, u8)],
         double: &'static [(u32, u16)],
         multi: &'static [(&'static [u32], u16)],
     ) -> Self {
-        // All single-byte keys are BMP. Only IBM-1390/1399 have supplementary
-        // keys, in a sorted suffix. IBM-930's BMP keys need not be sorted.
+        // All single-byte keys are BMP. Supplementary keys form a sorted
+        // suffix of the double-byte table. IBM-930's BMP keys are unsorted.
         let split = double.partition_point(|&(cp, _)| cp < 0x10000);
         Self {
             direct: build_dbcs_x_enc_direct(single, &double[..split]),
@@ -46211,6 +46216,12 @@ impl EbcdicEncoder {
             .ok()?;
         Some((true, self.supplementary[i].1))
     }
+
+    fn combined(&self, base: u32, mark: char) -> Option<u16> {
+        self.multi
+            .iter()
+            .find_map(|&(seq, key)| (seq == [base, mark as u32]).then_some(key))
+    }
 }
 
 /// Each page builds only the index for the direction actually used.
@@ -46225,7 +46236,7 @@ macro_rules! ebcdic_page {
                 dbcs_direct: std::sync::LazyLock::new(|| build_dbcs_direct(&$m::$dbcs)),
                 dbcs_multi: $mult,
                 encoder: std::sync::LazyLock::new(|| {
-                    EbcdicEncoder::new(&$m::$senc, &$m::$denc, $multenc)
+                    DbcsEncoder::new(&$m::$senc, &$m::$denc, $multenc)
                 }),
             };
             &TABLES
@@ -46335,21 +46346,36 @@ fn ebcdic_tables_for(enc: Encoding) -> Option<&'static EbcdicTables> {
     })
 }
 
-/// Drain the second scalar of an IBM-1390/1399 cell before taking new input
-/// or resetting the descriptor. A short output must leave it pending.
-fn ebcdic_drain_pending(cd: &mut IconvDescriptor, outbuf: &mut [u8]) -> Result<usize, IconvError> {
-    let Some(ch) = cd.ebcdic_pending else {
-        return Ok(0);
-    };
-    let n = encode_char(cd.to, ch, outbuf).map_err(|e| IconvError {
+fn dbcs_write_scalar(
+    to: Encoding,
+    ch: char,
+    outbuf: &mut [u8],
+    in_consumed: usize,
+    out_written: usize,
+) -> Result<usize, IconvError> {
+    encode_char(to, ch, &mut outbuf[out_written..]).map_err(|e| IconvError {
         code: match e {
             EncodeError::NoSpace => ICONV_E2BIG,
             EncodeError::Unrepresentable => ICONV_EILSEQ,
         },
-        in_consumed: 0,
-        out_written: 0,
-    })?;
-    cd.ebcdic_pending = None;
+        in_consumed,
+        out_written,
+    })
+}
+
+/// Drain the second scalar before taking new input or flushing. A short
+/// output must leave it pending, even when the input cell was already consumed.
+fn dbcs_drain_mark(
+    cd: &mut IconvDescriptor,
+    outbuf: &mut [u8],
+    in_consumed: usize,
+    out_written: usize,
+) -> Result<usize, IconvError> {
+    let Some(ch) = cd.dbcs_pending_mark else {
+        return Ok(0);
+    };
+    let n = dbcs_write_scalar(cd.to, ch, outbuf, in_consumed, out_written)?;
+    cd.dbcs_pending_mark = None;
     Ok(n)
 }
 
@@ -46367,7 +46393,7 @@ fn ibm_ebcdic_decode(
     // At most four UTF-8 bytes per input byte (each two-scalar cell
     // consumes two bytes). An earlier call may still owe a combining mark.
     if cd.to == Encoding::Utf8
-        && cd.ebcdic_pending.is_none()
+        && cd.dbcs_pending_mark.is_none()
         && outbuf.len() >= input.len().saturating_mul(4)
     {
         let mut shifted = cd.ibm930_in_shifted;
@@ -46440,7 +46466,7 @@ fn ibm_ebcdic_decode(
     let mut written = if input.is_empty() {
         0
     } else {
-        ebcdic_drain_pending(cd, outbuf)?
+        dbcs_drain_mark(cd, outbuf, 0, 0)?
     };
     let mut shifted = cd.ibm930_in_shifted;
     let mut i = 0usize;
@@ -46478,25 +46504,13 @@ fn ibm_ebcdic_decode(
             (t.sbcs[b as usize] as u32, None)
         };
         let ch = char::from_u32(cp).ok_or_else(|| source_error(ICONV_EILSEQ))?;
-        written += encode_char(cd.to, ch, &mut outbuf[written..]).map_err(|e| IconvError {
-            code: match e {
-                EncodeError::NoSpace => ICONV_E2BIG,
-                EncodeError::Unrepresentable => ICONV_EILSEQ,
-            },
-            in_consumed: committed,
-            out_written: written,
-        })?;
+        written += dbcs_write_scalar(cd.to, ch, outbuf, committed, written)?;
         i += if shifted { 2 } else { 1 };
         committed = i;
         cd.ibm930_in_shifted = shifted;
         if let Some(mark) = mark {
-            cd.ebcdic_pending = Some(mark);
-            written +=
-                ebcdic_drain_pending(cd, &mut outbuf[written..]).map_err(|e| IconvError {
-                    code: e.code,
-                    in_consumed: committed,
-                    out_written: written,
-                })?;
+            cd.dbcs_pending_mark = Some(mark);
+            written += dbcs_drain_mark(cd, outbuf, committed, written)?;
         }
     }
     // A trailing SO or SI needs no output and takes effect on the next call.
@@ -46540,7 +46554,7 @@ fn ibm_ebcdic_convert(
         let mut cell = None;
         if enc.multi_first.binary_search(&cp).is_ok()
             && let Ok((mark, n)) = decode_char(cd.from, &input[end..])
-            && let Some(&(_, key)) = enc.multi.iter().find(|&&(seq, _)| seq == [cp, mark as u32])
+            && let Some(key) = enc.combined(cp, mark)
         {
             cell = Some((true, key));
             end += n;
@@ -46592,14 +46606,6 @@ fn sjisx0213_dbcs_direct() -> &'static Vec<u32> {
         direct
     })
 }
-fn sjisx0213_enc1() -> &'static std::collections::HashMap<u32, u8> {
-    static M: std::sync::OnceLock<std::collections::HashMap<u32, u8>> = std::sync::OnceLock::new();
-    M.get_or_init(|| sjisx0213_tables::SJISX_ENC1.iter().copied().collect())
-}
-fn sjisx0213_enc2() -> &'static std::collections::HashMap<u32, u16> {
-    static M: std::sync::OnceLock<std::collections::HashMap<u32, u16>> = std::sync::OnceLock::new();
-    M.get_or_init(|| sjisx0213_tables::SJISX_ENC2.iter().copied().collect())
-}
 
 /// Generic decode for a direct 2-byte DBCS codec (SHIFT_JISX0213, BIG5-HKSCS):
 /// single bytes via `one_byte`, lead bytes via `is_lead` + the `direct` cell map
@@ -46618,14 +46624,14 @@ fn dbcs_x_decode(
 ) -> Result<IconvResult, IconvError> {
     // Fast path (to == UTF-8): emit ASCII single bytes and BMP-single-cp 2-byte cells
     // straight into outbuf (the Cp932/EUC-TW scalar-run trick), deferring multi cells,
-    // non-BMP cells, remapped high single-bytes, and every error edge to the generic
-    // two-pass body below. Gated on the buffer holding the whole worst-case output
-    // (<=4 UTF-8 bytes per source byte) so E2BIG — whose all-or-nothing (0,0) return
-    // differs from a streaming split — can never fire here, making the fast/generic
-    // split byte-identical to the pure generic path.
+    // non-BMP cells, remapped high single-bytes, and every error edge to the
+    // streaming loop below. A pending mark must precede any fresh input.
     let mut base_in = 0usize;
     let mut base_out = 0usize;
-    if cd.to == Encoding::Utf8 && outbuf.len() >= input.len().saturating_mul(4) {
+    if cd.to == Encoding::Utf8
+        && cd.dbcs_pending_mark.is_none()
+        && outbuf.len() >= input.len().saturating_mul(4)
+    {
         let mut i = 0usize;
         let mut o = 0usize;
         while i < input.len() {
@@ -46666,9 +46672,9 @@ fn dbcs_x_decode(
     // left ->UTF-16 ~4-6x slower than glibc). Byte-identical to the generic body's
     // decode + encode_char(Utf16*): same is_lead/multi/direct/one_byte decode, same FFFD
     // substitution, same mid-stream error result (encode never fails for a Unicode target),
-    // and the *4 gate (a 2-byte cell -> <=2 scalars, <=4 B each) makes E2BIG unreachable so
-    // the tight-buffer all-or-nothing path (generic body) stays exact.
+    // and the *4 gate (a 2-byte cell -> <=2 scalars, <=4 B each) makes E2BIG unreachable.
     if matches!(cd.to, Encoding::Utf16Le | Encoding::Utf16Be)
+        && cd.dbcs_pending_mark.is_none()
         && outbuf.len() >= input.len().saturating_mul(4)
     {
         let to = cd.to;
@@ -46721,88 +46727,50 @@ fn dbcs_x_decode(
             }),
         };
     }
-    let input = &input[base_in..];
-    let outbuf = &mut outbuf[base_out..];
-
-    let mut chars: Vec<char> = Vec::new();
-    let mut i = 0usize;
-    let mut consumed_end = 0usize;
-    let mut err: Option<i32> = None;
+    let mut i = base_in;
+    let mut written = base_out;
+    if !input.is_empty() {
+        written += dbcs_drain_mark(cd, outbuf, i, written)?;
+    }
     while i < input.len() {
+        let error = |code| IconvError {
+            code,
+            in_consumed: i,
+            out_written: written,
+        };
         let b = input[i];
-        if is_lead[b as usize] {
-            if i + 1 >= input.len() {
-                err = Some(ICONV_EINVAL);
-                break;
-            }
-            let key = ((b as u16) << 8) | input[i + 1] as u16;
+        let (cp, width, mark) = if is_lead[b as usize] {
+            let &trail = input.get(i + 1).ok_or_else(|| error(ICONV_EINVAL))?;
+            let key = u16::from_be_bytes([b, trail]);
             let cp = direct[key as usize];
             if cp != 0 {
-                chars.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-            } else if let Some(&(_, cps)) = multi.iter().find(|&&(k, _)| k == key) {
-                for &cp in cps {
-                    chars.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                }
+                (cp, 2, None)
+            } else if let Some(&(_, [base, mark])) = multi.iter().find(|&&(k, _)| k == key) {
+                (*base, 2, char::from_u32(*mark))
             } else {
-                err = Some(ICONV_EILSEQ);
-                break;
+                return Err(error(ICONV_EILSEQ));
             }
-            i += 2;
-            consumed_end = i;
         } else {
-            let cp = one_byte[b as usize];
-            if cp < 0 {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-            chars.push(char::from_u32(cp as u32).unwrap_or('\u{FFFD}'));
-            i += 1;
-            consumed_end = i;
+            (one_byte[b as usize] as u32, 1, None)
+        };
+        let ch = char::from_u32(cp).ok_or_else(|| error(ICONV_EILSEQ))?;
+        written += dbcs_write_scalar(cd.to, ch, outbuf, i, written)?;
+        i += width;
+        if let Some(mark) = mark {
+            cd.dbcs_pending_mark = Some(mark);
+            written += dbcs_drain_mark(cd, outbuf, i, written)?;
         }
-    }
-    let mut out: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 8];
-    for &ch in &chars {
-        match encode_char(cd.to, ch, &mut tmp) {
-            Ok(n) => out.extend_from_slice(&tmp[..n]),
-            Err(_) => {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-        }
-    }
-    if out.len() > outbuf.len() {
-        return Err(IconvError {
-            code: ICONV_E2BIG,
-            in_consumed: base_in,
-            out_written: base_out,
-        });
-    }
-    outbuf[..out.len()].copy_from_slice(&out);
-    if let Some(code) = err {
-        return Err(IconvError {
-            code,
-            in_consumed: base_in + consumed_end,
-            out_written: base_out + out.len(),
-        });
     }
     Ok(IconvResult {
         non_reversible: 0,
-        in_consumed: base_in + consumed_end,
-        out_written: base_out + out.len(),
+        in_consumed: i,
+        out_written: written,
     })
 }
 
-/// Generic encode for a direct 2-byte DBCS codec: maximal-munch the combining
-/// sequences first, otherwise emit the single-byte (`e1`) or 2-byte (`e2`,
-/// including astral source scalars) cell.
-/// Combined BMP `cp -> encoded cell` reverse index for a dbcs_x codec (Big5-HKSCS /
-/// Shift-JISX0213): merges the single-byte `e1` and double-byte `e2` encode tables
-/// into one O(1) array, replacing two per-char SipHash `HashMap::get`s. Slot layout:
-/// bit24 = present, bit25 = double; the low 16 bits hold the u16 key (double) or the
-/// u8 byte (single). `e1` is inserted AFTER `e2` so it wins on any shared cp — matching
-/// the `e1.get else e2.get` priority. Exhaustive for cp<0x10000; astral code points
-/// keep the HashMap fallback. Last-write-wins on a dup cp, exactly like the maps.
+/// Combined BMP reverse index. Bit 24 marks presence (including NUL), bit 25
+/// marks a double-byte cell, and the low 16 bits store the encoded bytes.
+/// Insert single bytes last so they win when both widths are available.
 fn build_dbcs_x_enc_direct(e1: &[(u32, u8)], e2: &[(u32, u16)]) -> Vec<u32> {
     let mut t = vec![0u32; 0x10000];
     for &(cp, k) in e2 {
@@ -46826,202 +46794,64 @@ fn build_dbcs_x_multi_first_cps(multi: &[(&'static [u32], u16)]) -> Vec<u32> {
     v
 }
 
-struct DbcsXEncTables<'a> {
-    e1: &'a std::collections::HashMap<u32, u8>,
-    e2: &'a std::collections::HashMap<u32, u16>,
-    multi_enc: &'a [(&'static [u32], u16)],
-    direct: &'a [u32],
-    multi_first: &'a [u32],
-}
-
+/// A combining base consumes its scalar immediately but commits no bytes
+/// until the next scalar or flush. The two bytes of a cell always fit together.
 fn dbcs_x_convert(
     cd: &mut IconvDescriptor,
     input: &[u8],
     outbuf: &mut [u8],
-    tables: DbcsXEncTables<'_>,
+    enc: &DbcsEncoder,
 ) -> Result<IconvResult, IconvError> {
-    let DbcsXEncTables {
-        e1,
-        e2,
-        multi_enc,
-        direct,
-        multi_first,
-    } = tables;
-    // Single-pass fast path: write directly into outbuf, skipping the `Vec<u8>`
-    // accumulator + final copy (2 heap allocs/call), the two per-char SipHash
-    // `HashMap::get`s (now one O(1) BMP index), and the O(table) combining scan for
-    // non-base chars (prefiltered). Worst char = a 2-byte DBCS cell, so gating on
-    // `outbuf.len() >= input.len()*2` makes E2BIG unreachable here and leaves the
-    // tight-buffer all-or-nothing E2BIG path (below) exactly as it was. Byte-identical:
-    // the SAME combining match, the SAME e1-then-e2 precedence, the SAME emitted bytes.
-    if outbuf.len() >= input.len().saturating_mul(2) {
-        let mut in_pos = 0usize;
-        let mut out_pos = 0usize;
-        let mut err: Option<(i32, usize)> = None;
-        while in_pos < input.len() {
-            let (ch, consumed) = match decode_char(cd.from, &input[in_pos..]) {
-                Ok(v) => v,
-                Err(DecodeError::Incomplete) => {
-                    err = Some((ICONV_EINVAL, in_pos));
-                    break;
-                }
-                Err(DecodeError::Invalid) => {
-                    err = Some((ICONV_EILSEQ, in_pos));
-                    break;
-                }
-            };
-            let cp = ch as u32;
-            let mut matched: Option<(u16, usize)> = None;
-            if multi_first.binary_search(&cp).is_ok() {
-                for &(seq, k) in multi_enc.iter() {
-                    if seq.first() != Some(&cp) {
-                        continue;
-                    }
-                    let mut p = in_pos + consumed;
-                    let mut ok = true;
-                    for &want in &seq[1..] {
-                        match decode_char(cd.from, &input[p..]) {
-                            Ok((c2, n2)) if c2 as u32 == want => p += n2,
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        matched = Some((k, p));
-                        break;
-                    }
-                }
-            }
-            if let Some((k, end)) = matched {
-                outbuf[out_pos] = (k >> 8) as u8;
-                outbuf[out_pos + 1] = (k & 0xFF) as u8;
-                out_pos += 2;
-                in_pos = end;
-                continue;
-            }
-            let done = if cp < 0x10000 {
-                let slot = direct[cp as usize];
-                if slot == 0 {
-                    false
-                } else if slot & (1 << 25) != 0 {
-                    let k = (slot & 0xFFFF) as u16;
-                    outbuf[out_pos] = (k >> 8) as u8;
-                    outbuf[out_pos + 1] = (k & 0xFF) as u8;
-                    out_pos += 2;
-                    true
-                } else {
-                    outbuf[out_pos] = (slot & 0xFF) as u8;
-                    out_pos += 1;
-                    true
-                }
-            } else if let Some(&b) = e1.get(&cp) {
-                outbuf[out_pos] = b;
-                out_pos += 1;
-                true
-            } else if let Some(&k) = e2.get(&cp) {
-                outbuf[out_pos] = (k >> 8) as u8;
-                outbuf[out_pos + 1] = (k & 0xFF) as u8;
-                out_pos += 2;
-                true
-            } else {
-                false
-            };
-            if !done {
-                err = Some((ICONV_EILSEQ, in_pos));
-                break;
-            }
-            in_pos += consumed;
-        }
-        if let Some((code, pos)) = err {
-            return Err(IconvError {
-                code,
-                in_consumed: pos,
-                out_written: out_pos,
-            });
-        }
-        return Ok(IconvResult {
-            non_reversible: 0,
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while in_pos < input.len() {
+        let error = |code| IconvError {
+            code,
             in_consumed: in_pos,
             out_written: out_pos,
-        });
-    }
-
-    let mut out: Vec<u8> = Vec::new();
-    let mut in_pos = 0usize;
-    let mut err: Option<(i32, usize)> = None;
-    while in_pos < input.len() {
-        let (ch, consumed) = match decode_char(cd.from, &input[in_pos..]) {
-            Ok(v) => v,
-            Err(DecodeError::Incomplete) => {
-                err = Some((ICONV_EINVAL, in_pos));
-                break;
-            }
-            Err(DecodeError::Invalid) => {
-                err = Some((ICONV_EILSEQ, in_pos));
-                break;
-            }
         };
-        let cp = ch as u32;
-        // Combining sequences (base scalar + combining mark) -> one cell.
-        let mut matched: Option<(u16, usize)> = None;
-        for &(seq, k) in multi_enc.iter() {
-            if seq.first() != Some(&cp) {
-                continue;
+        let (ch, consumed) = decode_char(cd.from, &input[in_pos..]).map_err(|e| match e {
+            DecodeError::Incomplete => error(ICONV_EINVAL),
+            DecodeError::Invalid => error(ICONV_EILSEQ),
+        })?;
+        if let Some((base, standalone)) = cd.dbcs_pending_base {
+            let dst = outbuf[out_pos..]
+                .get_mut(..2)
+                .ok_or_else(|| error(ICONV_E2BIG))?;
+            let pair = enc.combined(base as u32, ch);
+            dst.copy_from_slice(&pair.unwrap_or(standalone).to_be_bytes());
+            cd.dbcs_pending_base = None;
+            out_pos += 2;
+            // A non-matching successor still needs its own mapping and can
+            // itself be a combining base. Retry it at the same input offset.
+            if pair.is_some() {
+                in_pos += consumed;
             }
-            let mut p = in_pos + consumed;
-            let mut ok = true;
-            for &want in &seq[1..] {
-                match decode_char(cd.from, &input[p..]) {
-                    Ok((c2, n2)) if c2 as u32 == want => p += n2,
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                matched = Some((k, p));
-                break;
-            }
-        }
-        if let Some((k, end)) = matched {
-            out.push((k >> 8) as u8);
-            out.push((k & 0xFF) as u8);
-            in_pos = end;
             continue;
         }
-        if let Some(&b) = e1.get(&cp) {
-            out.push(b);
-        } else if let Some(&k) = e2.get(&cp) {
-            out.push((k >> 8) as u8);
-            out.push((k & 0xFF) as u8);
+        if out_pos == outbuf.len() {
+            return Err(error(ICONV_E2BIG));
+        }
+        let cp = ch as u32;
+        let (double, key) = enc.cell(cp).ok_or_else(|| error(ICONV_EILSEQ))?;
+        if !double {
+            outbuf[out_pos] = key as u8;
+            out_pos += 1;
+        } else if enc.multi_first.binary_search(&cp).is_ok() {
+            cd.dbcs_pending_base = Some((ch, key));
         } else {
-            err = Some((ICONV_EILSEQ, in_pos));
-            break;
+            let dst = outbuf[out_pos..]
+                .get_mut(..2)
+                .ok_or_else(|| error(ICONV_E2BIG))?;
+            dst.copy_from_slice(&key.to_be_bytes());
+            out_pos += 2;
         }
         in_pos += consumed;
-    }
-    if out.len() > outbuf.len() {
-        return Err(IconvError {
-            code: ICONV_E2BIG,
-            in_consumed: 0,
-            out_written: 0,
-        });
-    }
-    outbuf[..out.len()].copy_from_slice(&out);
-    if let Some((code, pos)) = err {
-        return Err(IconvError {
-            code,
-            in_consumed: pos,
-            out_written: out.len(),
-        });
     }
     Ok(IconvResult {
         non_reversible: 0,
         in_consumed: in_pos,
-        out_written: out.len(),
+        out_written: out_pos,
     })
 }
 
@@ -47054,33 +46884,19 @@ fn sjisx0213_decode(
         sjisx0213_bmp3_utf8_direct(),
     )
 }
-fn sjisx0213_enc_direct() -> &'static [u32] {
-    static D: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    D.get_or_init(|| {
-        build_dbcs_x_enc_direct(&sjisx0213_tables::SJISX_ENC1, &sjisx0213_tables::SJISX_ENC2)
-    })
-}
-fn sjisx0213_multi_first_cps() -> &'static [u32] {
-    static S: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    S.get_or_init(|| build_dbcs_x_multi_first_cps(&sjisx0213_tables::SJISX_MULTI_ENC))
-}
+static SJISX_ENCODER: std::sync::LazyLock<DbcsEncoder> = std::sync::LazyLock::new(|| {
+    DbcsEncoder::new(
+        &sjisx0213_tables::SJISX_ENC1,
+        &sjisx0213_tables::SJISX_ENC2,
+        &sjisx0213_tables::SJISX_MULTI_ENC,
+    )
+});
 fn sjisx0213_convert(
     cd: &mut IconvDescriptor,
     input: &[u8],
     outbuf: &mut [u8],
 ) -> Result<IconvResult, IconvError> {
-    dbcs_x_convert(
-        cd,
-        input,
-        outbuf,
-        DbcsXEncTables {
-            e1: sjisx0213_enc1(),
-            e2: sjisx0213_enc2(),
-            multi_enc: &sjisx0213_tables::SJISX_MULTI_ENC,
-            direct: sjisx0213_enc_direct(),
-            multi_first: sjisx0213_multi_first_cps(),
-        },
-    )
+    dbcs_x_convert(cd, input, outbuf, &SJISX_ENCODER)
 }
 
 fn big5hkscs_dbcs_direct() -> &'static Vec<u32> {
@@ -47109,14 +46925,6 @@ fn big5hkscs_bmp3_utf8_direct() -> &'static Vec<u32> {
         t
     })
 }
-fn big5hkscs_enc1() -> &'static std::collections::HashMap<u32, u8> {
-    static M: std::sync::OnceLock<std::collections::HashMap<u32, u8>> = std::sync::OnceLock::new();
-    M.get_or_init(|| big5hkscs_tables::BIG5HKSCS_ENC1.iter().copied().collect())
-}
-fn big5hkscs_enc2() -> &'static std::collections::HashMap<u32, u16> {
-    static M: std::sync::OnceLock<std::collections::HashMap<u32, u16>> = std::sync::OnceLock::new();
-    M.get_or_init(|| big5hkscs_tables::BIG5HKSCS_ENC2.iter().copied().collect())
-}
 fn big5hkscs_decode(
     cd: &mut IconvDescriptor,
     input: &[u8],
@@ -47133,36 +46941,19 @@ fn big5hkscs_decode(
         big5hkscs_bmp3_utf8_direct(),
     )
 }
-fn big5hkscs_enc_direct() -> &'static [u32] {
-    static D: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    D.get_or_init(|| {
-        build_dbcs_x_enc_direct(
-            &big5hkscs_tables::BIG5HKSCS_ENC1,
-            &big5hkscs_tables::BIG5HKSCS_ENC2,
-        )
-    })
-}
-fn big5hkscs_multi_first_cps() -> &'static [u32] {
-    static S: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    S.get_or_init(|| build_dbcs_x_multi_first_cps(&big5hkscs_tables::BIG5HKSCS_MULTI_ENC))
-}
+static BIG5HKSCS_ENCODER: std::sync::LazyLock<DbcsEncoder> = std::sync::LazyLock::new(|| {
+    DbcsEncoder::new(
+        &big5hkscs_tables::BIG5HKSCS_ENC1,
+        &big5hkscs_tables::BIG5HKSCS_ENC2,
+        &big5hkscs_tables::BIG5HKSCS_MULTI_ENC,
+    )
+});
 fn big5hkscs_convert(
     cd: &mut IconvDescriptor,
     input: &[u8],
     outbuf: &mut [u8],
 ) -> Result<IconvResult, IconvError> {
-    dbcs_x_convert(
-        cd,
-        input,
-        outbuf,
-        DbcsXEncTables {
-            e1: big5hkscs_enc1(),
-            e2: big5hkscs_enc2(),
-            multi_enc: &big5hkscs_tables::BIG5HKSCS_MULTI_ENC,
-            direct: big5hkscs_enc_direct(),
-            multi_first: big5hkscs_multi_first_cps(),
-        },
-    )
+    dbcs_x_convert(cd, input, outbuf, &BIG5HKSCS_ENCODER)
 }
 
 /// Pack a code-point sequence (`len` 1..=4, each cp < 2^21) into a u128 key so the
@@ -49165,8 +48956,8 @@ fn iconv_core(
 
     let Some(input) = inbuf else {
         // Preserve the state on E2BIG so a caller can retry the flush.
-        if cd.ebcdic_pending.is_some() {
-            let out_written = ebcdic_drain_pending(cd, outbuf)?;
+        if cd.dbcs_pending_mark.is_some() {
+            let out_written = dbcs_drain_mark(cd, outbuf, 0, 0)?;
             cd.reset_without_output();
             return Ok(IconvResult {
                 non_reversible: 0,
@@ -49179,7 +48970,9 @@ fn iconv_core(
             cd.reset_without_output();
             return Ok(result);
         }
+        let base = cd.dbcs_pending_base.map(|(_, key)| key.to_be_bytes());
         let sequence: &[u8] = match cd.to {
+            Encoding::ShiftJisx0213 | Encoding::Big5Hkscs => base.as_slice().as_flattened(),
             Encoding::Iso2022Jp if cd.iso2022jp_out_set != 0 => b"\x1b(B",
             Encoding::Iso2022Jp3 if cd.iso2022jp3_out_set != 0 => b"\x1b(B",
             Encoding::Iso2022Jp2 if cd.iso2022jp2_out_g0 != 0 => b"\x1b(B",
@@ -49248,7 +49041,7 @@ fn iconv_core(
         return ibm_ebcdic_convert(cd, input, outbuf, t);
     }
     // SHIFT_JISX0213 (either side): direct 2-byte DBCS with astral cells and ~25
-    // combining cells that produce two code points — whole-buffer.
+    // combining cells that produce two code points.
     if cd.from == Encoding::ShiftJisx0213 {
         return sjisx0213_decode(cd, input, outbuf);
     }
@@ -52320,9 +52113,124 @@ mod tests {
     }
 
     #[test]
-    fn ebcdic_indices_preserve_every_generated_mapping() {
-        fn check(page: &EbcdicTables, single: &[(u32, u8)], double: &[(u32, u16)]) {
-            let enc = &*page.encoder;
+    fn dbcs_combining_base_is_consumed_once_across_input_and_output_splits() {
+        for (page, base, mark, single, combined) in [
+            (
+                b"SHIFT_JISX0213".as_slice(),
+                "か",
+                "\u{309a}",
+                b"\x82\xa9",
+                b"\x82\xf5",
+            ),
+            (b"BIG5-HKSCS", "Ê", "\u{304}", b"\x88\x66", b"\x88\x62"),
+        ] {
+            let mut cd = iconv_open(page, b"UTF-8").unwrap();
+            let mut out = [0xa5; 4];
+            let r = iconv(&mut cd, Some(base.as_bytes()), &mut out[..1]).unwrap();
+            assert_eq!((r.in_consumed, r.out_written), (base.len(), 0));
+            let mut flush = cd;
+            let mut discard = cd;
+            let mut plain = cd;
+            let e = iconv(&mut cd, Some(mark.as_bytes()), &mut out[..1]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 0));
+            assert_eq!(out, [0xa5; 4]);
+            let r = iconv(&mut cd, Some(mark.as_bytes()), &mut out[..2]).unwrap();
+            assert_eq!((r.in_consumed, r.out_written), (mark.len(), 2));
+            assert_eq!(&out[..2], combined);
+            assert_eq!(iconv(&mut cd, None, &mut []).unwrap().out_written, 0);
+
+            assert_eq!(
+                iconv(&mut flush, None, &mut []).unwrap_err().code,
+                ICONV_E2BIG
+            );
+            assert_eq!(iconv(&mut flush, None, &mut out).unwrap().out_written, 2);
+            assert_eq!(&out[..2], single);
+            discard.reset_without_output();
+            assert_eq!(iconv(&mut discard, None, &mut []).unwrap().out_written, 0);
+
+            let e = iconv(&mut plain, Some(b"A"), &mut out[..2]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 2));
+            assert_eq!(&out[..2], single);
+            let r = iconv(&mut plain, Some(b"A"), &mut out).unwrap();
+            assert_eq!((r.in_consumed, r.out_written, out[0]), (1, 1, b'A'));
+        }
+    }
+
+    #[test]
+    fn dbcs_decode_retries_combining_mark_before_next_input_or_flush() {
+        for (page, cell, base, mark) in [
+            (b"SHIFT_JISX0213".as_slice(), b"\x82\xf5", "か", "\u{309a}"),
+            (b"BIG5-HKSCS", b"\x88\x62", "Ê", "\u{304}"),
+        ] {
+            let mut cd = iconv_open(b"UTF-8", page).unwrap();
+            let mut out = [0xa5; 8];
+            let e = iconv(&mut cd, Some(cell), &mut out[..base.len()]).unwrap_err();
+            assert_eq!(
+                (e.code, e.in_consumed, e.out_written),
+                (ICONV_E2BIG, 2, base.len())
+            );
+            assert_eq!(&out[..base.len()], base.as_bytes());
+            let mut flush = cd;
+            let e = iconv(&mut cd, Some(b"A"), &mut out[..1]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 0));
+            let r = iconv(&mut cd, Some(b"A"), &mut out).unwrap();
+            assert_eq!((r.in_consumed, r.out_written), (1, mark.len() + 1));
+            assert_eq!(&out[..mark.len()], mark.as_bytes());
+            assert_eq!(out[mark.len()], b'A');
+            assert_eq!(
+                iconv(&mut flush, None, &mut out).unwrap().out_written,
+                mark.len()
+            );
+            assert_eq!(&out[..mark.len()], mark.as_bytes());
+            assert_eq!(iconv(&mut flush, None, &mut []).unwrap().out_written, 0);
+        }
+    }
+
+    #[test]
+    fn big5hkscs_incomplete_lead_precedes_unassigned_cell() {
+        for lead in 0x81..=0x86 {
+            let mut cd = iconv_open(b"UTF-8", b"BIG5-HKSCS").unwrap();
+            let mut out = [0xa5; 8];
+            let e = iconv(&mut cd, Some(&[b'A', lead]), &mut out).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EINVAL, 1, 1));
+            assert_eq!(out[0], b'A');
+            let e = iconv(&mut cd, Some(&[lead, 0x40]), &mut out).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EILSEQ, 0, 0));
+        }
+    }
+
+    #[test]
+    fn dbcs_short_output_commits_only_complete_cells() {
+        for (page, cell) in [
+            (b"SHIFT_JISX0213".as_slice(), b"\x92\x86"),
+            (b"BIG5-HKSCS", b"\xa4\xa4"),
+        ] {
+            let text = "A中".as_bytes();
+            let encoded = [b'A', cell[0], cell[1]];
+            for (to, from, input, expected) in [
+                (page, b"UTF-8".as_slice(), text, encoded.as_slice()),
+                (b"UTF-8", page, encoded.as_slice(), text),
+            ] {
+                let mut cd = iconv_open(to, from).unwrap();
+                let mut out = [0xa5; 4];
+                let e = iconv(&mut cd, Some(input), &mut out[..2]).unwrap_err();
+                assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 1, 1));
+                assert_eq!(out, [b'A', 0xa5, 0xa5, 0xa5]);
+                let r = iconv(&mut cd, Some(&input[1..]), &mut out[1..]).unwrap();
+                assert_eq!(r.in_consumed, input.len() - 1);
+                assert_eq!(&out[..r.out_written + 1], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dbcs_indices_preserve_every_generated_mapping() {
+        fn check(
+            enc: &DbcsEncoder,
+            single: &[(u32, u8)],
+            double: &[(u32, u16)],
+            multi: &[(u16, &[u32])],
+        ) {
             assert!(single.iter().all(|&(cp, _)| cp < 0x10000));
             let split = double.len() - enc.supplementary.len();
             assert!(double[..split].iter().all(|&(cp, _)| cp < 0x10000));
@@ -52339,16 +52247,29 @@ mod tests {
             for (cp, cell) in expected {
                 assert_eq!(enc.cell(cp), Some(cell), "U+{cp:04X}");
             }
-            for &(key, pair) in page.dbcs_multi {
+            for &(key, pair) in multi {
                 assert_eq!(pair.len(), 2);
                 assert!(pair.iter().all(|&cp| char::from_u32(cp).is_some()));
                 assert!(enc.multi.contains(&(pair, key)));
+                assert!(matches!(enc.cell(pair[0]), Some((true, _))));
             }
-            assert_eq!(page.dbcs_multi.len(), enc.multi.len());
+            assert_eq!(multi.len(), enc.multi.len());
         }
+        check(
+            &SJISX_ENCODER,
+            &sjisx0213_tables::SJISX_ENC1,
+            &sjisx0213_tables::SJISX_ENC2,
+            &sjisx0213_tables::SJISX_DBCS_MULTI,
+        );
+        check(
+            &BIG5HKSCS_ENCODER,
+            &big5hkscs_tables::BIG5HKSCS_ENC1,
+            &big5hkscs_tables::BIG5HKSCS_ENC2,
+            &big5hkscs_tables::BIG5HKSCS_DBCS_MULTI,
+        );
         macro_rules! check_pages {
             ($($get:ident, $m:ident, $single:ident, $double:ident;)*) => {
-                $(check($get(), &$m::$single, &$m::$double);)*
+                $(check(&$get().encoder, &$m::$single, &$m::$double, $get().dbcs_multi);)*
             };
         }
         check_pages! {

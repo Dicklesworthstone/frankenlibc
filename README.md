@@ -657,9 +657,11 @@ The shadow files providers (`_nss_files_getspnam_r`, `_nss_files_getspent_r`, `_
 
 ## iconv
 
-`crates/frankenlibc-core/src/iconv/` implements about 300 encodings, including UTF-8/16/32, UCS-2, UTF-7, ASCII, ISO-8859, Windows and DOS code pages, KOI8 variants, and East Asian multibyte sets (EUC-*, Shift_JIS/CP932, BIG5, GBK/GB18030, ISO-2022-*). It also supports `//TRANSLIT` and `//IGNORE`. The [codec ledger](tests/conformance/iconv_codec_scope_ledger.v1.json) tracks per-codec status.
+`crates/frankenlibc-core/src/iconv/` implements about 300 encodings, including UTF-8/16/32, UCS-2, UTF-7, ASCII, ISO-8859, Windows and DOS code pages, KOI8 variants, and East Asian multibyte sets (EUC-*, Shift_JIS/CP932, BIG5, GBK/GB18030, ISO-2022-*). It also supports `//TRANSLIT` and `//IGNORE`. The [phase-1 ledger](tests/conformance/iconv_codec_scope_ledger.v1.json) is stale. It still lists Big5-HKSCS as excluded. See `PHASE1_CODEC_TABLE` in the [core module](crates/frankenlibc-core/src/iconv/mod.rs) for current codec names and aliases.
 
 For the ten mixed single-byte and double-byte IBM EBCDIC pages, resume after `E2BIG` with the same descriptor and the updated input pointer. A shift byte may already have been written for the next character. IBM-1390 and IBM-1399 can also have a combining mark waiting for output space after the last input cell. Flush with a null input and an output buffer to emit any pending mark or final shift.
+
+Shift_JISX0213 and Big5-HKSCS can consume a base character at the end of an input chunk without writing it yet. The next chunk may start with a combining mark that changes the encoded bytes. Keep the descriptor across chunks and flush at the end of the stream, including when the last input chunk was fully consumed.
 
 `iconv_open` / `iconv` / `iconv_close` are native (`Implemented`) in the ABI support matrix. Hardened mode adds bounds-clamp repair on output-buffer overflow.
 
@@ -1640,7 +1642,7 @@ Qualitative summary; numeric truth lives in `support_matrix.json` and the mainte
 - `resolver`: `IMPLEMENTED_PARTIAL` — numeric, files, and native DNS lookups plus native addrinfo-list disposal are implemented; `getaddrinfo`, `getnameinfo`, and `freeaddrinfo` remain host-backed in the support taxonomy while installed NSS modules are loaded through the host bridge. Deferred scope: NSS breadth, policy/concurrency closure, and full retry/cache/poisoning hardening campaign.
 - `nss`: `IMPLEMENTED_PARTIAL` — passwd/group reentrant APIs and `_nss_files_*` have native rows while primary lookup APIs remain host-backed in `pwd_abi`/`grp_abi`, and configured hosts modules share source-order/status actions across `getaddrinfo`, `getnameinfo`, and legacy hostent APIs via `gethostbyname4_r`, `gethostbyname3_r`, `gethostbyname2_r`, `gethostbyname_r`, and `gethostbyaddr2_r`/`gethostbyaddr_r`. Deferred scope: standalone module support plus NSS concurrency/cache-coherence closure under `bd-rc0923-epic-eeuy4f.19`.
 - `locale`: `IMPLEMENTED_PARTIAL` — implemented scope: bootstrap `setlocale`/`localeconv` C/POSIX path. Deferred scope: catalog, collation, and transliteration parity expansion.
-- `iconv` (`IMPLEMENTED_PARTIAL`) has native `iconv_open`, `iconv`, and `iconv_close` with about 300 `Encoding` variants. See `tests/conformance/iconv_codec_scope_ledger.v1.json` for coverage and exclusions. Remaining work includes per-codec conformance and deterministic table generation.
+- `iconv` (`IMPLEMENTED_PARTIAL`) has native `iconv_open`, `iconv`, and `iconv_close` with about 300 `Encoding` variants. Remaining work includes per-codec conformance, reconciling `tests/conformance/iconv_codec_scope_ledger.v1.json` with the runtime, and deterministic table generation.
 
 ---
 
@@ -4243,7 +4245,7 @@ Selected project health snapshot:
 | Tracked Rust files in `crates/` | 2,957 |
 | `crates/frankenlibc-abi/src/` | 142 Rust files, 307,959 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,510 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,437 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,360 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
