@@ -29,7 +29,9 @@ REQUIRED = ("malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset"
             "strlen", "strcmp", "printf", "snprintf", "__memcpy_chk", "__errno_location",
             "pthread_create", "pthread_join",
             "getpid", "pipe", "read", "write", "close", "setjmp", "_setjmp",
-            "__sigsetjmp", "longjmp", "siglongjmp", "__longjmp_chk")
+            "__sigsetjmp", "longjmp", "siglongjmp", "__longjmp_chk",
+            "strtold", "strtold_l", "__strtold_l", "__strtold_internal",
+            "wcstold", "wcstold_l", "__wcstold_l", "__wcstold_internal")
 
 def emit(status, **fields):
     print(json.dumps(dict(status=status, gate="bd-gq1kz7.12", **fields), indent=2))
@@ -124,16 +126,23 @@ SOURCE = r'''
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
+#include <locale.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wchar.h>
 
 extern void *__memcpy_chk(void *, const void *, size_t, size_t);
 extern void __longjmp_chk(jmp_buf, int) __attribute__((noreturn));
+extern long double __strtold_internal(const char *, char **, int);
+extern long double __wcstold_internal(const wchar_t *, wchar_t **, int);
+extern long double __strtold_l(const char *, char **, locale_t);
+extern long double __wcstold_l(const wchar_t *, wchar_t **, locale_t);
 
 static int constructed;
 static __thread int tls_value = 7;
@@ -162,6 +171,39 @@ static int check(int condition, const char *name) {
     }
     checks++;
     return 1;
+}
+
+static int check_long_double(void) {
+    _Static_assert(LDBL_MANT_DIG == 113, "AArch64 binary128 long double required");
+    locale_t locale = newlocale(LC_ALL_MASK, "C", NULL);
+    if (!locale) return 0;
+    /* A decimal beyond binary64 precision and the low bit of binary128.
+     * The trailing delimiter must remain unconsumed in both encodings. */
+    const char *input = "9007199254740993!";
+    const wchar_t *wide = L"0x1.0000000000000000000000000001p0!";
+    int ok = 1;
+#define NARROW(call) do { \
+    char *end = NULL; \
+    long double value = (call); \
+    ok &= check(value == 9007199254740993.0L && end == input + 16, #call); \
+} while (0)
+#define WIDE(call) do { \
+    wchar_t *end = NULL; \
+    long double value = (call); \
+    ok &= check(value == 0x1.0000000000000000000000000001p0L && end == wide + 34, #call); \
+} while (0)
+    NARROW(strtold(input, &end));
+    NARROW(strtold_l(input, &end, locale));
+    NARROW(__strtold_l(input, &end, locale));
+    NARROW(__strtold_internal(input, &end, 0));
+    WIDE(wcstold(wide, &end));
+    WIDE(wcstold_l(wide, &end, locale));
+    WIDE(__wcstold_l(wide, &end, locale));
+    WIDE(__wcstold_internal(wide, &end, 0));
+#undef NARROW
+#undef WIDE
+    freelocale(locale);
+    return ok;
 }
 
 static int provider(const char *name, void *binding, const char *expected) {
@@ -210,12 +252,15 @@ int main(void) {
         BOUND(__memcpy_chk), BOUND(__errno_location),
         BOUND(pthread_create), BOUND(pthread_join), BOUND(getpid), BOUND(pipe),
         BOUND(read), BOUND(write), BOUND(close), BOUND(setjmp), BOUND(_setjmp),
-        BOUND(__sigsetjmp), BOUND(longjmp), BOUND(siglongjmp), BOUND(__longjmp_chk)
+        BOUND(__sigsetjmp), BOUND(longjmp), BOUND(siglongjmp), BOUND(__longjmp_chk),
+        BOUND(strtold), BOUND(strtold_l), BOUND(__strtold_l), BOUND(__strtold_internal),
+        BOUND(wcstold), BOUND(wcstold_l), BOUND(__wcstold_l), BOUND(__wcstold_internal)
     };
 #undef BOUND
     for (size_t i = 0; i < sizeof functions / sizeof functions[0]; i++)
         if (!provider(functions[i].name, functions[i].binding, canonical)) return 3;
     if (!check(constructed, "constructor allocation/string")) return 4;
+    if (!check_long_double()) return 4;
     char *p = malloc(64);
     if (!check(p != NULL, "malloc")) return 4;
     call_memset(p, 'A', 63); p[63] = 0;
@@ -350,7 +395,7 @@ if not failures:
             valid = (not row["timed_out"] and row["exit_code"] == 0 and
                      observed["status"] == "pass" and
                      observed["mode"] == mode and observed["architecture"] == "aarch64" and
-                     observed["providers"] == len(REQUIRED) and observed["checks"] == 48 and
+                     observed["providers"] == len(REQUIRED) and observed["checks"] == 56 and
                      isinstance(observed["fortify_level"], int) and observed["fortify_level"] >= 0)
         except (ValueError, KeyError, TypeError):
             valid = False

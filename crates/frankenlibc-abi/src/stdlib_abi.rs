@@ -4779,17 +4779,20 @@ pub unsafe extern "C" fn strtold(_nptr: *const c_char, _endptr: *mut *mut c_char
     )
 }
 
+// On AArch64 both long double and _Float64x are binary128 in q0. Use the
+// same parsers and return type for all narrow, wide and internal aliases.
+// Keep the existing binary64 fallback on other non-x87 targets.
+#[cfg(target_arch = "aarch64")]
+pub type LongDouble = f128;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub type LongDouble = f64;
+
 /// `strtold` on targets where `long double` is not x87.
-///
-/// Only x86-64 keeps `long double` in an 80-bit x87 register. On aarch64 it is
-/// IEEE binary128 in a vector register — a different representation with a
-/// different calling convention, and a separate piece of work. The historical
-/// f64 behaviour stays there rather than pretending to be fixed.
 #[cfg(not(target_arch = "x86_64"))]
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-pub unsafe extern "C" fn strtold(nptr: *const c_char, endptr: *mut *mut c_char) -> f64 {
-    // SAFETY: ABI contract mirrors strtod.
-    unsafe { strtod(nptr, endptr) }
+pub unsafe extern "C" fn strtold(nptr: *const c_char, endptr: *mut *mut c_char) -> LongDouble {
+    // SAFETY: Both conversions accept the same string and optional end pointer.
+    unsafe { crate::glibc_internal_abi::strtof64x(nptr, endptr) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -7141,15 +7144,16 @@ pub unsafe extern "C" fn strtold_l(
     )
 }
 
-/// See the note on [`strtold`] for why non-x86-64 keeps the historical shape.
+/// Locale-specific counterpart to [`strtold`].
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "C" fn strtold_l(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     locale: *mut c_void,
-) -> f64 {
-    unsafe { strtod_l(nptr, endptr, locale) }
+) -> LongDouble {
+    // SAFETY: The caller supplies the same string, end pointer and locale handle.
+    unsafe { crate::glibc_internal_abi::strtof64x_l(nptr, endptr, locale) }
 }
 
 /// `strtol_l` — locale-aware string to long.

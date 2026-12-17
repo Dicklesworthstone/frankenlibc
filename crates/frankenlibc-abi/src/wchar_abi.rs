@@ -9438,9 +9438,9 @@ pub unsafe extern "C" fn wcstold(_nptr: *const libc::wchar_t, _endptr: *mut *mut
 pub unsafe extern "C" fn wcstold(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
-) -> f64 {
-    // SAFETY: ABI contract mirrors wcstod.
-    unsafe { wcstod(nptr, endptr) }
+) -> crate::stdlib_abi::LongDouble {
+    // SAFETY: Both conversions accept the same wide string and optional end pointer.
+    unsafe { crate::glibc_internal_abi::wcstof64x(nptr, endptr) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -10580,8 +10580,9 @@ pub unsafe extern "C" fn wcstold_l(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     locale: *mut c_void,
-) -> f64 {
-    unsafe { wcstod_l(nptr, endptr, locale) }
+) -> crate::stdlib_abi::LongDouble {
+    // SAFETY: The wide string, end pointer and locale handle have identical contracts.
+    unsafe { crate::glibc_internal_abi::wcstof64x_l(nptr, endptr, locale) }
 }
 
 // ===========================================================================
@@ -11913,15 +11914,15 @@ pub unsafe extern "C" fn __wcstold_l(
     )
 }
 
-/// See [`crate::stdlib_abi::strtold`] for why non-x86-64 keeps the old shape.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "C" fn __wcstold_l(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     locale: *mut c_void,
-) -> f64 {
-    unsafe { wcstod_l(nptr, endptr, locale) }
+) -> crate::stdlib_abi::LongDouble {
+    // SAFETY: Arguments follow the public wcstold_l contract.
+    unsafe { wcstold_l(nptr, endptr, locale) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
@@ -12004,15 +12005,15 @@ pub unsafe extern "C" fn __wcstold_internal(
     )
 }
 
-/// See [`crate::stdlib_abi::strtold`] for why non-x86-64 keeps the old shape.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "C" fn __wcstold_internal(
     nptr: *const libc::wchar_t,
     endptr: *mut *mut libc::wchar_t,
     _group: c_int,
-) -> f64 {
-    unsafe { wcstod(nptr, endptr) }
+) -> crate::stdlib_abi::LongDouble {
+    // SAFETY: Wide string and end pointer follow the public wcstold contract.
+    unsafe { wcstold(nptr, endptr) }
 }
 
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]

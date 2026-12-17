@@ -17826,16 +17826,15 @@ pub unsafe extern "C" fn __strtold_internal(
     )
 }
 
-/// See [`crate::stdlib_abi::strtold`] for why non-x86-64 keeps the old shape.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "C" fn __strtold_internal(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     _group: c_int,
-) -> f64 {
-    // long double -> f64 on Rust (no f80 support)
-    unsafe { crate::stdlib_abi::strtod(nptr, endptr) }
+) -> crate::stdlib_abi::LongDouble {
+    // SAFETY: String and end pointer follow the public strtold contract.
+    unsafe { crate::stdlib_abi::strtold(nptr, endptr) }
 }
 
 // ── __strto*_l — locale variants forwarding to existing _l functions ────────
@@ -17914,14 +17913,14 @@ pub unsafe extern "C" fn __strtold_l(
     )
 }
 
-/// See [`crate::stdlib_abi::strtold`] for why non-x86-64 keeps the old shape.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "C" fn __strtold_l(
     nptr: *const c_char,
     endptr: *mut *mut c_char,
     l: *mut c_void,
-) -> f64 {
+) -> crate::stdlib_abi::LongDouble {
+    // SAFETY: Arguments follow the public strtold_l contract.
     unsafe { crate::stdlib_abi::strtold_l(nptr, endptr, l) }
 }
 
