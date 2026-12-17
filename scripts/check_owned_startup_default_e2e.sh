@@ -21,41 +21,14 @@ if [[ $# -eq 1 ]]; then LEGACY_CRT_ONLY=1; fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/tmp/cargo-target}"
-export CARGO_TARGET_DIR
+if (( LEGACY_CRT_ONLY )); then
+  LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library --existing-only)" || exit 2
+else
+  LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
+fi
 
 OUT_DIR="${REPO_ROOT}/target/owned_startup_default_e2e"
 mkdir -p "${OUT_DIR}"
-
-LIB_CANDIDATES=(
-  "${FRANKENLIBC_SMOKE_LIB_PATH:-}"
-  "${REPO_ROOT}/target/release/libfrankenlibc_abi.so"
-  "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-)
-
-LIB_PATH=""
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -n "${candidate}" && -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
-
-if [[ -z "${LIB_PATH}" && "${LEGACY_CRT_ONLY}" -eq 0 ]]; then
-  echo "Building libfrankenlibc_abi.so..."
-  cargo build -p frankenlibc-abi --release 2>&1 | tail -3
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -n "${candidate}" && -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "FAIL: could not locate or build libfrankenlibc_abi.so" >&2
-  exit 1
-fi
 
 echo "=== Owned Startup Default E2E Test (bd-73h55.1) ==="
 echo "Library: ${LIB_PATH}"

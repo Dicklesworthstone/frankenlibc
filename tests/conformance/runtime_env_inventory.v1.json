@@ -5225,14 +5225,14 @@
           "snippet": "f\"FRANKENLIBC_MODE={row.get('mode')}\", probe, \"--healing-case\","
         },
         {
-          "line": 105,
+          "line": 74,
           "operation": "write",
           "path": "scripts/check_heavyweight_runtime_perf.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1 || true"
         },
         {
-          "line": 116,
+          "line": 85,
           "operation": "write",
           "path": "scripts/check_heavyweight_runtime_perf.sh",
           "scope": "scripts",
@@ -5449,7 +5449,7 @@
           "snippet": "require(matrix.get(\"env_variable\") == expectations.get(\"env_variable\") == \"FRANKENLIBC_MODE\", \"matrix env_variable drifted\")"
         },
         {
-          "line": 102,
+          "line": 86,
           "operation": "write",
           "path": "scripts/check_native_threading_default_e2e.sh",
           "scope": "scripts",
@@ -5505,49 +5505,49 @@
           "snippet": "case_env = dict(env, FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 155,
+          "line": 124,
           "operation": "write",
           "path": "scripts/check_observe_feedback_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 167,
+          "line": 136,
           "operation": "write",
           "path": "scripts/check_observe_feedback_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${FIXTURE_BIN}\" --require-decisions 2>&1)"
         },
         {
-          "line": 102,
+          "line": 75,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_THREAD_NATIVE=\"${backend}\")"
         },
         {
-          "line": 140,
+          "line": 113,
           "operation": "reference",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "env = {} if mode == \"host\" else {\"LD_PRELOAD\": lib, \"FRANKENLIBC_MODE\": mode}"
         },
         {
-          "line": 154,
+          "line": 127,
           "operation": "reference",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "settings = {\"FRANKENLIBC_MODE\": mode, \"FRANKENLIBC_RUNTIME_MATH\": math}"
         },
         {
-          "line": 248,
+          "line": 221,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 263,
+          "line": 236,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
@@ -5561,14 +5561,14 @@
           "snippet": "if hardened_deploy.startswith('FRANKENLIBC_MODE=hardened'):"
         },
         {
-          "line": 127,
+          "line": 96,
           "operation": "write",
           "path": "scripts/check_pcc_double_free_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 158,
+          "line": 127,
           "operation": "write",
           "path": "scripts/check_pcc_double_free_e2e.sh",
           "scope": "scripts",
@@ -5610,28 +5610,28 @@
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 94,
+          "line": 63,
           "operation": "write",
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
           "snippet": "timeout \"${TIMEOUT_SEC}\" env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1 || true"
         },
         {
-          "line": 99,
+          "line": 68,
           "operation": "write",
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
           "snippet": "if timeout \"${TIMEOUT_SEC}\" env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1; then"
         },
         {
-          "line": 218,
+          "line": 187,
           "operation": "write",
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
           "snippet": "timeout 5 env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" /nonexistent_binary 2>/dev/null || true"
         },
         {
-          "line": 220,
+          "line": 189,
           "operation": "write",
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
@@ -6072,126 +6072,126 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
-          "line": 191,
+          "line": 163,
           "operation": "reference",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "const char *mode = getenv(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 582,
+          "line": 554,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env -u FRANKENLIBC_STARTUP_DELEGATE FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${probe_bin}\" --startup-auxv || exit 1"
         },
         {
-          "line": 601,
+          "line": 573,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 30 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" --socket-mxcsr || exit 1"
         },
         {
-          "line": 611,
+          "line": 583,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 120 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" \"$1\""
         },
         {
-          "line": 634,
+          "line": 606,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env FRANKENLIBC_PROBE_CONSTRUCTOR=1 FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${probe_bin}\" \"$1\""
         },
         {
-          "line": 649,
+          "line": 621,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" \"$1\""
         },
         {
-          "line": 665,
+          "line": 637,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" \"--${history}-history\" \"${calls}\""
         },
         {
-          "line": 681,
+          "line": 653,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=off FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 690,
+          "line": 662,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=on FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 700,
+          "line": 672,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=off FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 714,
+          "line": 686,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=on FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 727,
+          "line": 699,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env -u FRANKENLIBC_RUNTIME_MATH FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 740,
+          "line": 712,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=invalid FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 753,
+          "line": 725,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=off FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" sh -c 'ls /tmp > /dev/null' 2>&1)"
         },
         {
-          "line": 113,
+          "line": 110,
           "operation": "write",
           "path": "scripts/check_runtime_math_live_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 10 /bin/echo \"trace test\" 2>&1)"
         },
         {
-          "line": 163,
+          "line": 160,
           "operation": "write",
           "path": "scripts/check_runtime_math_live_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${CXX_FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 191,
+          "line": 160,
           "operation": "write",
           "path": "scripts/check_runtime_math_liveness_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 15 \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 209,
+          "line": 178,
           "operation": "write",
           "path": "scripts/check_runtime_math_liveness_e2e.sh",
           "scope": "scripts",
@@ -6695,35 +6695,35 @@
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 56,
+          "line": 25,
           "operation": "write",
           "path": "scripts/check_strict_observation_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${REPO_ROOT}/target/observe_feedback_e2e/fixture_observe_feedback\" 2>&1)"
         },
         {
-          "line": 79,
+          "line": 48,
           "operation": "write",
           "path": "scripts/check_strict_observation_e2e.sh",
           "scope": "scripts",
           "snippet": "read_output=$(FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" cat \"${test_file}\" 2>&1)"
         },
         {
-          "line": 87,
+          "line": 56,
           "operation": "write",
           "path": "scripts/check_strict_observation_e2e.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" sh -c \"echo 'written content' > '${test_file}'\""
         },
         {
-          "line": 96,
+          "line": 65,
           "operation": "write",
           "path": "scripts/check_strict_observation_e2e.sh",
           "scope": "scripts",
           "snippet": "ls_output=$(FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" ls -la /etc/hosts 2>&1)"
         },
         {
-          "line": 106,
+          "line": 75,
           "operation": "write",
           "path": "scripts/check_strict_observation_e2e.sh",
           "scope": "scripts",
@@ -7339,14 +7339,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1794,
+          "line": 1838,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 1998,
+          "line": 2042,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -9905,7 +9905,7 @@
           "snippet": "case_env = dict(env, LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=math)"
         },
         {
-          "line": 154,
+          "line": 127,
           "operation": "reference",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
@@ -9975,154 +9975,154 @@
           "snippet": "FRANKENLIBC_THREAD_NATIVE=\"$native\" FRANKENLIBC_RUNTIME_MATH=off \\"
         },
         {
-          "line": 73,
+          "line": 45,
           "operation": "reference",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "/* fixture_killswitch.c \u2014 verify FRANKENLIBC_RUNTIME_MATH kill-switch */"
         },
         {
-          "line": 601,
+          "line": 573,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 30 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" --socket-mxcsr || exit 1"
         },
         {
-          "line": 611,
+          "line": 583,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 120 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" \"$1\""
         },
         {
-          "line": 634,
+          "line": 606,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env FRANKENLIBC_PROBE_CONSTRUCTOR=1 FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=\"${probe_mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${probe_bin}\" \"$1\""
         },
         {
-          "line": 649,
+          "line": 621,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" \"$1\""
         },
         {
-          "line": 665,
+          "line": 637,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "timeout 15 env FRANKENLIBC_RUNTIME_MATH=\"${math}\" FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" \"--${history}-history\" \"${calls}\""
         },
         {
-          "line": 681,
+          "line": 653,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=off FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 690,
+          "line": 662,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=on FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 699,
+          "line": 671,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"--- Test 1: FRANKENLIBC_RUNTIME_MATH=off ---\""
         },
         {
-          "line": 700,
+          "line": 672,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=off FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 705,
+          "line": 677,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"PASS: runtime-math disabled when FRANKENLIBC_RUNTIME_MATH=off\""
         },
         {
-          "line": 707,
+          "line": 679,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"FAIL: runtime-math should be disabled when FRANKENLIBC_RUNTIME_MATH=off (got rc=${rc})\""
         },
         {
-          "line": 713,
+          "line": 685,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"--- Test 2: FRANKENLIBC_RUNTIME_MATH=on ---\""
         },
         {
-          "line": 714,
+          "line": 686,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=on FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 718,
+          "line": 690,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"PASS: runtime-math enabled when FRANKENLIBC_RUNTIME_MATH=on\""
         },
         {
-          "line": 720,
+          "line": 692,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"FAIL: runtime-math should be enabled when FRANKENLIBC_RUNTIME_MATH=on\""
         },
         {
-          "line": 726,
+          "line": 698,
           "operation": "reference",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"--- Test 3: FRANKENLIBC_RUNTIME_MATH absent (default) ---\""
         },
         {
-          "line": 727,
+          "line": 699,
           "operation": "reference",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env -u FRANKENLIBC_RUNTIME_MATH FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 739,
+          "line": 711,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"--- Test 4: FRANKENLIBC_RUNTIME_MATH=invalid ---\""
         },
         {
-          "line": 740,
+          "line": 712,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=invalid FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 753,
+          "line": 725,
           "operation": "write",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(timeout 10 env FRANKENLIBC_RUNTIME_MATH=off FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" sh -c 'ls /tmp > /dev/null' 2>&1)"
         },
         {
-          "line": 783,
+          "line": 755,
           "operation": "reference",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
@@ -10471,7 +10471,7 @@
       "write_count": 0
     },
     {
-      "access_count": 23,
+      "access_count": 24,
       "accesses": [
         {
           "line": 3699,
@@ -10509,46 +10509,11 @@
           "snippet": "LIB=\"${1:-${FRANKENLIBC_SMOKE_LIB_PATH:-$ROOT/target/release/libfrankenlibc_abi.so}}\""
         },
         {
-          "line": 20,
-          "operation": "read",
-          "path": "scripts/check_heavyweight_runtime_perf.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
-        },
-        {
           "line": 113,
           "operation": "write",
           "path": "scripts/check_ld_preload_smoke_regeneration.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_SMOKE_LIB_PATH=\"${fresh_lib}\" \\"
-        },
-        {
-          "line": 19,
-          "operation": "read",
-          "path": "scripts/check_observe_feedback_e2e.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
-        },
-        {
-          "line": 31,
-          "operation": "read",
-          "path": "scripts/check_owned_startup_default_e2e.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
-        },
-        {
-          "line": 20,
-          "operation": "read",
-          "path": "scripts/check_pcc_double_free_e2e.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
-        },
-        {
-          "line": 27,
-          "operation": "read",
-          "path": "scripts/check_preload_e2e_battery.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
         },
         {
           "line": 332,
@@ -10558,18 +10523,11 @@
           "snippet": "artifact_policy.get(\"interpose_library_env\", \"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 33,
-          "operation": "read",
-          "path": "scripts/check_runtime_math_killswitch_e2e.sh",
+          "line": 17,
+          "operation": "write",
+          "path": "scripts/check_runtime_math_live_e2e.sh",
           "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
-        },
-        {
-          "line": 21,
-          "operation": "read",
-          "path": "scripts/check_runtime_math_liveness_e2e.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
+          "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$LIB_PATH\" FRANKENLIBC_SMOKE_LIB_PATH=\"$LIB_PATH\""
         },
         {
           "line": 30,
@@ -10600,13 +10558,6 @@
           "snippet": "\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\","
         },
         {
-          "line": 20,
-          "operation": "read",
-          "path": "scripts/check_strict_observation_e2e.sh",
-          "scope": "scripts",
-          "snippet": "\"${FRANKENLIBC_SMOKE_LIB_PATH:-}\""
-        },
-        {
           "line": 79,
           "operation": "read",
           "path": "scripts/ld_preload_smoke.sh",
@@ -10633,6 +10584,62 @@
           "path": "scripts/run_user_workload_replay_traces.sh",
           "scope": "scripts",
           "snippet": "path_text = os.environ.get(\"FRANKENLIBC_ABI_LIB\") or os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\")"
+        },
+        {
+          "line": 239,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"LD_PRELOAD\", \"LD_AUDIT\"):"
+        },
+        {
+          "line": 258,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))"
+        },
+        {
+          "line": 271,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "([], {\"FRANKENLIBC_SMOKE_LIB_PATH\": str(ambiguous)}, \"invalid smoke library path\"),"
+        },
+        {
+          "line": 272,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
+        },
+        {
+          "line": 1823,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "env=dict(os.environ, FRANKENLIBC_SMOKE_LIB_PATH=alias.name, FRANKENLIBC_TEST_LIBRARY=str(path)),"
+        },
+        {
+          "line": 663,
+          "operation": "read",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\") if os.environ.get(key)]"
+        },
+        {
+          "line": 667,
+          "operation": "reference",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "raise ValueError(\"conflicting FRANKENLIBC_SMOKE_LIB_PATH and FRANKENLIBC_TEST_LIBRARY\")"
+        },
+        {
+          "line": 677,
+          "operation": "reference",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "raise ValueError(\"no existing interposer; set FRANKENLIBC_SMOKE_LIB_PATH\")"
         }
       ],
       "env_key": "FRANKENLIBC_SMOKE_LIB_PATH",
@@ -10647,9 +10654,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 16,
-      "reference_count": 4,
-      "write_count": 3
+      "read_count": 9,
+      "reference_count": 9,
+      "write_count": 6
     },
     {
       "access_count": 15,
@@ -10704,49 +10711,49 @@
           "snippet": "\"FRANKENLIBC_STARTUP_DELEGATE\": delegate,"
         },
         {
-          "line": 99,
+          "line": 72,
           "operation": "reference",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "-u FRANKENLIBC_STARTUP_RETURN_FOR_TESTS -u FRANKENLIBC_STARTUP_DELEGATE \\"
         },
         {
-          "line": 104,
+          "line": 77,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "candidate_env+=(FRANKENLIBC_STARTUP_DELEGATE=1)"
         },
         {
-          "line": 262,
+          "line": 235,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"--- Test 2: FRANKENLIBC_STARTUP_DELEGATE=1 delegates to host ---\""
         },
         {
-          "line": 263,
+          "line": 236,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "output=$(FRANKENLIBC_STARTUP_DELEGATE=1 FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 10 \"${FIXTURE_BIN}\" 2>&1)"
         },
         {
-          "line": 292,
+          "line": 265,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"FAIL: atexit handler output missing under FRANKENLIBC_STARTUP_DELEGATE=1\""
         },
         {
-          "line": 325,
+          "line": 298,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "\"opt_out_env_var\": \"FRANKENLIBC_STARTUP_DELEGATE=1\","
         },
         {
-          "line": 582,
+          "line": 554,
           "operation": "reference",
           "path": "scripts/check_runtime_math_killswitch_e2e.sh",
           "scope": "scripts",
@@ -10818,14 +10825,14 @@
           "snippet": "let exact_key = CString::new(\"FRANKENLIBC_STARTUP_PHASE0=\").expect(\"exact key row\");"
         },
         {
-          "line": 98,
+          "line": 71,
           "operation": "reference",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
           "snippet": "candidate_env=(env -u FRANKENLIBC_STARTUP_PHASE0 \\"
         },
         {
-          "line": 326,
+          "line": 299,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",
@@ -10850,7 +10857,7 @@
       "write_count": 2
     },
     {
-      "access_count": 86,
+      "access_count": 93,
       "accesses": [
         {
           "line": 93,
@@ -11273,6 +11280,13 @@
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(library))"
         },
         {
+          "line": 17,
+          "operation": "write",
+          "path": "scripts/check_runtime_math_live_e2e.sh",
+          "scope": "scripts",
+          "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$LIB_PATH\" FRANKENLIBC_SMOKE_LIB_PATH=\"$LIB_PATH\""
+        },
+        {
           "line": 22,
           "operation": "read",
           "path": "scripts/check_runtime_ready_arm_e2e.sh",
@@ -11441,6 +11455,48 @@
           "snippet": "env -u PYTEST_ADDOPTS -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
+          "line": 239,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"LD_PRELOAD\", \"LD_AUDIT\"):"
+        },
+        {
+          "line": 270,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
+        },
+        {
+          "line": 272,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
+        },
+        {
+          "line": 1823,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "env=dict(os.environ, FRANKENLIBC_SMOKE_LIB_PATH=alias.name, FRANKENLIBC_TEST_LIBRARY=str(path)),"
+        },
+        {
+          "line": 663,
+          "operation": "read",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\") if os.environ.get(key)]"
+        },
+        {
+          "line": 667,
+          "operation": "reference",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "raise ValueError(\"conflicting FRANKENLIBC_SMOKE_LIB_PATH and FRANKENLIBC_TEST_LIBRARY\")"
+        },
+        {
           "line": 1,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
@@ -11467,9 +11523,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 9,
-      "reference_count": 29,
-      "write_count": 48
+      "read_count": 10,
+      "reference_count": 33,
+      "write_count": 50
     },
     {
       "access_count": 7,
@@ -11558,35 +11614,35 @@
           "snippet": ".env_remove(\"FRANKENLIBC_THREAD_DELEGATE\");"
         },
         {
-          "line": 51,
+          "line": 35,
           "operation": "reference",
           "path": "scripts/check_native_threading_default_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"--- Test 2: FRANKENLIBC_THREAD_DELEGATE env var present ---\""
         },
         {
-          "line": 52,
+          "line": 36,
           "operation": "reference",
           "path": "scripts/check_native_threading_default_e2e.sh",
           "scope": "scripts",
           "snippet": "if grep -q \"FRANKENLIBC_THREAD_DELEGATE\" \"${PTHREAD_ABI}\"; then"
         },
         {
-          "line": 53,
+          "line": 37,
           "operation": "reference",
           "path": "scripts/check_native_threading_default_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"PASS: FRANKENLIBC_THREAD_DELEGATE env var check present\""
         },
         {
-          "line": 55,
+          "line": 39,
           "operation": "reference",
           "path": "scripts/check_native_threading_default_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"FAIL: FRANKENLIBC_THREAD_DELEGATE env var check missing\""
         },
         {
-          "line": 129,
+          "line": 113,
           "operation": "write",
           "path": "scripts/check_native_threading_default_e2e.sh",
           "scope": "scripts",
@@ -11812,7 +11868,7 @@
           "snippet": "\"FRANKENLIBC_THREAD_NATIVE\": \"0\","
         },
         {
-          "line": 102,
+          "line": 75,
           "operation": "write",
           "path": "scripts/check_owned_startup_default_e2e.sh",
           "scope": "scripts",

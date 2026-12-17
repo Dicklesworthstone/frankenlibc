@@ -11,26 +11,10 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/tmp/cargo-target}"
-export CARGO_TARGET_DIR
+LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
 
 OUT_DIR="${REPO_ROOT}/target/native_threading_default_e2e"
 mkdir -p "${OUT_DIR}"
-
-LIB_PATH="${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-if [[ ! -f "${LIB_PATH}" ]]; then
-  LIB_PATH="${REPO_ROOT}/target/release/libfrankenlibc_abi.so"
-fi
-
-if [[ ! -f "${LIB_PATH}" ]]; then
-  echo "Building libfrankenlibc_abi.so..."
-  cargo build -p frankenlibc-abi --release 2>&1 | tail -3
-fi
-
-if [[ ! -f "${LIB_PATH}" ]]; then
-  echo "FAIL: could not locate or build libfrankenlibc_abi.so" >&2
-  exit 1
-fi
 
 echo "=== Native Threading Default E2E Test (bd-73h55.4) ==="
 echo "Library: ${LIB_PATH}"

@@ -657,6 +657,50 @@ def build_interpose(directory, units=1):
     return row
 
 
+def smoke_library(*, existing_only=False):
+    """Resolve an explicit test input or build a single measured interposer for the suite."""
+    supplied = [pathlib.Path(os.environ[key]).resolve(strict=True)
+                for key in ("FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY") if os.environ.get(key)]
+    if supplied:
+        library = supplied[0]
+        if not all(library.samefile(path) for path in supplied[1:]):
+            raise ValueError("conflicting FRANKENLIBC_SMOKE_LIB_PATH and FRANKENLIBC_TEST_LIBRARY")
+    elif existing_only:
+        # The legacy CRT probe explicitly runs against an existing build.
+        targets = [ROOT / "target", pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "/data/tmp/cargo-target")]
+        for target in targets:
+            candidate = target / "release" / INTERPOSE_LIB
+            if candidate.is_file():
+                library = candidate.resolve(strict=True)
+                break
+        else:
+            raise ValueError("no existing interposer; set FRANKENLIBC_SMOKE_LIB_PATH")
+    else:
+        # Never let an ambient target/release file satisfy a fresh build.
+        (ROOT / "target").mkdir(exist_ok=True)
+        run = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="smoke-interpose-"))
+        row = build_interpose(run)
+        if row["status"] != "pass":
+            raise ValueError(f"{row['reason']} (see {run / 'library_build.jsonl'})")
+        if verify_interpose_build(run) != row:
+            raise ValueError(f"interpose evidence changed: {run}")
+        library = run / "cargo-target" / "release" / INTERPOSE_LIB
+
+    # ld.so can ignore an invalid preload and still run the workload on
+    # glibc. Check the actual DSO, including the two membrane entry points.
+    # Callers also interpolate the canonical path into their JSON reports.
+    if not library.is_file() or re.search(r'[:\s$"\\\x00-\x1f]', str(library)):
+        raise ValueError(f"invalid smoke library path: {library}")
+    arch, symbols, _ = parse_elf(inspect(["readelf"], "-hW", "--dyn-syms", library))
+    if arch != os.uname().machine:
+        raise ValueError(f"wrong smoke library architecture: {arch}")
+    names = {s.name for s in symbols if s.kind in ("FUNC", "IFUNC") and s.visibility == "DEFAULT"
+             and (not s.version or s.default)}
+    if missing := REQUIRED_PROVIDERS - names:
+        raise ValueError(f"{library}: missing runtime exports: {sorted(missing)}")
+    return library
+
+
 def interpose_revision(root):
     """Local source and inventory inputs must match the pinned remote checkout."""
     commit, tree = subprocess.check_output(

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check release capacity. Only explicit --build-* modes dispatch a measured build.
+# Check release capacity. --build-* and an unpinned --smoke-library dispatch measured builds.
 set -euo pipefail
 # Cargo on the worker invokes this script as its rustc wrapper. Keep cargo
 # visible to RCH's toolchain selector and time just the ABI compiler process.
@@ -30,6 +30,26 @@ sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sy
 ' "$(dirname "${BASH_SOURCE[0]}")" "$out_dir" "$FLC_RELEASE_TRACE" "$FLC_RELEASE_UNITS" "$@"
     fi
     exec "$@"
+fi
+if [[ "${1:-}" == --smoke-library ]]; then
+    if [[ $# != 1 && ( $# != 2 || "$2" != --existing-only ) ]]; then
+        echo "usage: $0 --smoke-library [--existing-only]" >&2
+        exit 2
+    fi
+    # stdout is captured as LD_PRELOAD by callers. Keep diagnostics on stderr.
+    exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "${2:-}" <<'PY'
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import smoke_library
+
+try:
+    print(smoke_library(existing_only=sys.argv[2] == "--existing-only"))
+except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+    print(f"Cannot select smoke library: {exc}", file=sys.stderr)
+    sys.exit(2)
+PY
 fi
 if [[ "${1:-}" == --build-interpose || "${1:-}" == --build-standalone || "${1:-}" == --verify-interpose ]]; then
     script_dir="$(dirname "${BASH_SOURCE[0]}")"

@@ -13,38 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/tmp/cargo-target}"
-export CARGO_TARGET_DIR
-
-LIB_CANDIDATES=(
-  "${FRANKENLIBC_SMOKE_LIB_PATH:-}"
-  "${REPO_ROOT}/target/release/libfrankenlibc_abi.so"
-  "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-)
-
-LIB_PATH=""
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -n "${candidate}" && -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "check_heavyweight_runtime_perf: building libfrankenlibc_abi.so..."
-  cargo build -p frankenlibc-abi --release 2>&1 | tail -3
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -n "${candidate}" && -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "FAIL: could not locate or build libfrankenlibc_abi.so" >&2
-  exit 1
-fi
+LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
 
 VERBOSE=false
 if [[ "${1:-}" == "--verbose" ]]; then

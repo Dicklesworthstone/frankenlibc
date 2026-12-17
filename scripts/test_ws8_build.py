@@ -224,6 +224,84 @@ class ReleasePreflight(unittest.TestCase):
         self.assertEqual(self.reason(), "missing_build_disk_ratio")
 
 
+class SmokeLibrary(unittest.TestCase):
+    def setUp(self):
+        # Exercise the actual shell entrypoints without touching the latest
+        # reports or any retained release in the checkout.
+        (ROOT / "target").mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="smoke-selector-"))
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        for name in ("rch_build_preflight.sh", "ws8_build.py", "link_standalone.py", "audit_abi_exports.py"):
+            shutil.copy2(ROOT / "scripts" / name, self.scripts / name)
+        self.env = dict(os.environ, RCH_WORKER="missing-" + secrets.token_hex(16),
+                        CARGO_TARGET_DIR=str(self.root / "cargo-target"))
+        for key in ("FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY", "LD_PRELOAD", "LD_AUDIT"):
+            self.env.pop(key, None)
+
+    def invoke(self, script, *args, **env):
+        return subprocess.run(["bash", self.scripts / script, *args], cwd=self.root, env={**self.env, **env},
+                              check=False, capture_output=True, text=True, timeout=30)
+
+    def test_bad_explicit_library_never_falls_through_to_cached_release_or_build(self):
+        cached = self.root / "target/release" / INTERPOSE_LIB
+        cached.parent.mkdir(parents=True)
+        cached.symlink_to(sys.executable)
+        missing = self.root / "missing-explicit.so"
+        for name in ("runtime_math_live_e2e", "observe_feedback_e2e", "strict_observation_e2e",
+                     "pcc_double_free_e2e", "runtime_math_liveness_e2e", "heavyweight_runtime_perf",
+                     "runtime_math_killswitch_e2e", "preload_e2e_battery", "owned_startup_default_e2e",
+                     "native_threading_default_e2e"):
+            script = f"check_{name}.sh"
+            shutil.copy2(ROOT / "scripts" / script, self.scripts / script)
+            with self.subTest(script=script):
+                result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(missing.name, result.stderr)
+                self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
+
+    def test_existing_only_and_invalid_inputs_never_dispatch(self):
+        host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        ambiguous = self.root / 'not"one.so'
+        ambiguous.write_bytes(b"not an ELF")
+        for args, env, reason in (
+            (["--existing-only"], {}, "no existing"),
+            ([], {"FRANKENLIBC_TEST_LIBRARY": host}, "missing runtime exports"),
+            ([], {"FRANKENLIBC_SMOKE_LIB_PATH": str(ambiguous)}, "invalid smoke library path"),
+            ([], {"FRANKENLIBC_TEST_LIBRARY": host, "FRANKENLIBC_SMOKE_LIB_PATH": sys.executable}, "conflicting"),
+            (["--unknown"], {}, "usage:"),
+        ):
+            with self.subTest(args=args, env=env):
+                result = self.invoke("rch_build_preflight.sh", "--smoke-library", *args, **env)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((self.root / "target").exists())
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_runtime_suite_stops_on_single_blocked_build_before_components(self):
+        script = "check_runtime_math_live_e2e.sh"
+        shutil.copy2(ROOT / "scripts" / script, self.scripts / script)
+        result = self.invoke(script)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertNotIn("Phase 1", result.stdout)
+        target = self.root / "target"
+        events = (target / "conformance/rch_build_preflight.log.jsonl").read_bytes().splitlines()
+        self.assertEqual(len(events), 1)
+        preflight = worker_record(events[0], "smoke_preflight")
+        self.assertEqual(preflight["status"], "blocked")
+        self.assertIsNone(preflight["worker_id"])
+        self.assertIn(preflight["reason"], result.stderr)
+        runs = list(target.glob("smoke-interpose-*/library_build.jsonl"))
+        self.assertEqual(len(runs), 1)
+        build = worker_record(runs[0].read_bytes(), "smoke_build")
+        for key in ("trace_id", "worker_id", "source_commit", "status", "reason"):
+            self.assertEqual(build[key], preflight[key])
+        self.assertIsNone(build["exit_code"])
+        self.assertFalse((runs[0].parent / "binary_build_manifest.json").exists())
+
+
 class MeasuredInterpose(unittest.TestCase):
     def setUp(self):
         self.row = dict(status="pass", trace_id="a" * 32, worker_id="builder", source_commit="b" * 40,
@@ -1735,6 +1813,17 @@ class StandalonePair(unittest.TestCase):
         subprocess.run(["cc", "-nostdlib", "-fPIC", "-fno-builtin", "-shared", "-x", "c", "-",
                         f"-Wl,--version-script={versions}", "-o", str(path)], input=source, text=True,
                        check=True, timeout=30)
+        # The selector must accept the same DSO via both caller conventions,
+        # resolve relative paths before a child changes directory and accept
+        # the default version even when a non-default definition comes first.
+        alias = self.root / "alias.so"
+        alias.symlink_to(path)
+        selection = subprocess.run(
+            ["bash", ROOT / RUSTC_WRAPPER, "--smoke-library"], cwd=self.root, timeout=30,
+            env=dict(os.environ, FRANKENLIBC_SMOKE_LIB_PATH=alias.name, FRANKENLIBC_TEST_LIBRARY=str(path)),
+            capture_output=True, check=True, text=True,
+        )
+        self.assertEqual(selection.stdout, f"{path}\n")
         handle = ctypes.CDLL(str(path))
 
         def address(symbol):

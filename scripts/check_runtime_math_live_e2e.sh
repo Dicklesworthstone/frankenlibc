@@ -11,10 +11,13 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/tmp/cargo-target}"
-export CARGO_TARGET_DIR
+# The arming probe reads TEST_LIBRARY first. The other probes, the trace
+# check and the constructor fixture must all exercise the same interposer.
+LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
+export FRANKENLIBC_TEST_LIBRARY="$LIB_PATH" FRANKENLIBC_SMOKE_LIB_PATH="$LIB_PATH"
 
 echo "=== Runtime-Math Live E2E Master Test (bd-06bxm.8) ==="
+echo "Library: $LIB_PATH"
 echo "Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo ""
 
@@ -101,12 +104,6 @@ fi
 echo ""
 echo "=== Phase 2: Decision-Trace Logging Test ==="
 echo ""
-
-# Build library if needed
-LIB_PATH="${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-if [[ ! -f "${LIB_PATH}" ]]; then
-    cargo build -p frankenlibc-abi --release 2>&1 | tail -3
-fi
 
 # Test decision trace logging - basic validation only
 TESTS_RUN=$((TESTS_RUN + 1))
@@ -195,6 +192,7 @@ cat > "${SUMMARY_FILE}" <<EOF
 {
   "schema_version": "runtime_math_live_e2e.v1",
   "bead_id": "bd-06bxm.8",
+  "lib_path": "${LIB_PATH}",
   "generated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "tests_run": ${TESTS_RUN},
   "tests_passed": ${TESTS_PASSED},
