@@ -9,7 +9,7 @@ set -euo pipefail
 # - tests/cve_arena/results/bd-1qy/report.json
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${ROOT}/tests/cve_arena/results/bd-1qy"
+OUT_DIR="${FLC_FIXTURE_RESULTS_ROOT:-${ROOT}/tests/cve_arena/results}/bd-1qy"
 LOG_FILE="${OUT_DIR}/trace.jsonl"
 INDEX_FILE="${OUT_DIR}/artifact_index.json"
 REPORT_FILE="${OUT_DIR}/report.json"
@@ -21,67 +21,14 @@ if ! command -v jq >/dev/null 2>&1; then
   echo "FAIL: jq is required" >&2
   exit 2
 fi
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "FAIL: cargo is required" >&2
-  exit 2
-fi
-if ! command -v cc >/dev/null 2>&1; then
-  echo "FAIL: cc is required" >&2
+if ! [[ "${TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "FAIL: TIMEOUT_SECONDS must be a positive integer" >&2
   exit 2
 fi
 
-use_rch="${FLC_USE_RCH:-0}"
-if [[ "${use_rch}" == "1" ]] && ! command -v rch >/dev/null 2>&1; then
-  echo "FAIL: FLC_USE_RCH=1 requires rch to be installed" >&2
-  exit 2
-fi
-
-run_cargo() {
-  if [[ "${use_rch}" == "1" ]]; then
-    rch exec -- cargo "$@"
-  else
-    cargo "$@"
-  fi
-}
-
-LIB_CANDIDATES=()
-if [[ -n "${FRANKENLIBC_LIB:-}" ]]; then
-  LIB_CANDIDATES+=("${FRANKENLIBC_LIB}")
-fi
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-  LIB_CANDIDATES+=(
-    "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-    "${CARGO_TARGET_DIR}/debug/libfrankenlibc_abi.so"
-  )
-fi
-LIB_CANDIDATES+=(
-  "${ROOT}/target/release/libfrankenlibc_abi.so"
-  "${ROOT}/target/debug/libfrankenlibc_abi.so"
-  "/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-)
-
-LIB_PATH=""
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
-
-if [[ -z "${LIB_PATH}" ]]; then
-  run_cargo build -p frankenlibc-abi --release >/dev/null
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "FAIL: could not locate libfrankenlibc_abi.so" >&2
-  exit 2
-fi
+DRIVER="${ROOT}/scripts/rch_build_preflight.sh"
+LIB_PATH="$("${DRIVER}" --smoke-library --fixtures)" || exit 2
+LIB_SHA256="$(sha256sum -- "${LIB_PATH}" | cut -d' ' -f1)"
 
 mkdir -p "${OUT_DIR}" "${BIN_DIR}"
 : > "${LOG_FILE}"
@@ -153,9 +100,13 @@ emit_log() {
 run_case() {
   local mode="$1"
   local label="$2"
-  local cmd="$3"
-  local expected_exit="$4"
-  local use_preload="$5"
+  local expected_exit=0
+  local -a command=("${DRIVER}" --fixture-test "${mode}" pthread_mutex_core_test "$3" 1)
+  if [[ "$3" == "${FIXTURE_BIN}" ]]; then
+    command=(env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_TEST_LIBRARY="${LIB_PATH}" LD_PRELOAD="${LIB_PATH}" "$3")
+  fi
+  local cmd
+  printf -v cmd '%q ' "${command[@]}"
 
   local case_dir="${OUT_DIR}/${mode}/${label}"
   local stdout_file="${case_dir}/stdout.txt"
@@ -171,20 +122,13 @@ run_case() {
   local start_ns
   start_ns="$(date +%s%N)"
 
-  set +e
-  if [[ "${use_preload}" == "1" ]]; then
-    (
-      cd "${ROOT}"
-      timeout "${TIMEOUT_SECONDS}" env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" bash -lc "${cmd}"
-    ) >"${stdout_file}" 2>"${stderr_file}"
-  else
-    (
-      cd "${ROOT}"
-      timeout "${TIMEOUT_SECONDS}" env FRANKENLIBC_MODE="${mode}" bash -lc "${cmd}"
-    ) >"${stdout_file}" 2>"${stderr_file}"
+  local rc=0
+  timeout "${TIMEOUT_SECONDS}" "${command[@]}" >"${stdout_file}" 2>"${stderr_file}" || rc=$?
+  if [[ "$3" == "${FIXTURE_BIN}" && "${rc}" == 0 ]] &&
+      ! grep -Fxq 'fixture_pthread_mutex_adversarial: PASS (4 tests)' "${stdout_file}"; then
+    echo "Missing mutex fixture success marker" >>"${stderr_file}"
+    rc=1
   fi
-  local rc=$?
-  set -e
 
   local end_ns
   end_ns="$(date +%s%N)"
@@ -232,27 +176,19 @@ run_case() {
   SCENARIO_ROWS="$(jq -nc --argjson arr "${SCENARIO_ROWS}" --argjson item "${row}" '$arr + [$item]')"
 }
 
-FIXTURE_SRC="${ROOT}/tests/integration/fixture_pthread_mutex_adversarial.c"
-FIXTURE_BIN="${BIN_DIR}/fixture_pthread_mutex_adversarial"
-cc -O2 -Wall -Wextra "${FIXTURE_SRC}" -o "${FIXTURE_BIN}" -pthread
+FIXTURE_BIN="$("${DRIVER}" --fixture-binary fixture_pthread_mutex_adversarial "${BIN_DIR}")" || exit 2
 
 for mode in strict hardened; do
-  run_case "${mode}" "rust_mutex_roundtrip_trylock_busy" \
-    "cargo test -p frankenlibc-abi --test pthread_mutex_core_test futex_mutex_roundtrip_and_trylock_busy -- --exact --nocapture --test-threads=1" \
-    0 0
-  run_case "${mode}" "rust_mutex_contention_counters" \
-    "cargo test -p frankenlibc-abi --test pthread_mutex_core_test futex_mutex_contention_increments_wait_and_wake_counters -- --exact --nocapture --test-threads=1" \
-    0 0
-  run_case "${mode}" "rust_mutex_destroy_while_locked_ebusy" \
-    "cargo test -p frankenlibc-abi --test pthread_mutex_core_test futex_mutex_destroy_while_locked_is_ebusy -- --exact --nocapture --test-threads=1" \
-    0 0
-  run_case "${mode}" "rust_mutex_unlock_without_lock_eperm" \
-    "cargo test -p frankenlibc-abi --test pthread_mutex_core_test futex_mutex_unlock_without_lock_is_eperm -- --exact --nocapture --test-threads=1" \
-    0 0
-  run_case "${mode}" "c_fixture_pthread_mutex_adversarial" "${FIXTURE_BIN}" 0 0
+  run_case "${mode}" rust_mutex_roundtrip_trylock_busy futex_mutex_roundtrip_and_trylock_busy
+  run_case "${mode}" rust_mutex_contention_counters futex_mutex_contention_increments_wait_and_wake_counters
+  run_case "${mode}" rust_mutex_destroy_while_locked_ebusy futex_mutex_destroy_while_locked_is_ebusy
+  run_case "${mode}" rust_mutex_unlock_without_lock_eperm futex_mutex_unlock_without_lock_is_eperm
+  run_case "${mode}" c_fixture_pthread_mutex_adversarial "${FIXTURE_BIN}"
 done
 
+printf '%s  %s\n' "${LIB_SHA256}" "${LIB_PATH}" | sha256sum --check --strict
 report_payload="$(jq -nc \
+  --arg lib_path "${LIB_PATH}" --arg lib_sha256 "${LIB_SHA256}" \
   --arg schema_version "v1" \
   --arg bead "bd-1qy" \
   --arg run_id "${RUN_ID}" \
@@ -269,6 +205,8 @@ report_payload="$(jq -nc \
   --argjson scenarios "${SCENARIO_ROWS}" \
   '{
     schema_version: $schema_version,
+    lib_path: $lib_path,
+    lib_sha256: $lib_sha256,
     bead: $bead,
     run_id: $run_id,
     generated_at: $generated_at,
@@ -288,6 +226,9 @@ report_payload="$(jq -nc \
     }
   }')"
 printf '%s\n' "${report_payload}" > "${REPORT_FILE}"
+
+summary_details="$(jq -nc --argjson pass "${PASS_COUNT}" --argjson fail "${FAIL_COUNT}" '{pass:$pass,fail:$fail}')"
+emit_log "info" "run_summary" "strict+hardened" "bd1qy_mutex_fixture_run" "$( [[ ${FAIL_COUNT} -eq 0 ]] && echo pass || echo fail )" "${FAIL_COUNT}" 0 "${summary_details}" "$(jq -nc --arg a "${INDEX_FILE#${ROOT}/}" --arg b "${LOG_FILE#${ROOT}/}" --arg c "${REPORT_FILE#${ROOT}/}" '[$a,$b,$c]')"
 
 artifacts='[]'
 artifact_paths_json="$(
@@ -333,9 +274,6 @@ jq -n \
     generated_utc: $generated_utc,
     artifacts: $artifacts
   }' > "${INDEX_FILE}"
-
-summary_details="$(jq -nc --argjson pass "${PASS_COUNT}" --argjson fail "${FAIL_COUNT}" '{pass:$pass,fail:$fail}')"
-emit_log "info" "run_summary" "strict" "bd1qy_mutex_fixture_run" "$( [[ ${FAIL_COUNT} -eq 0 ]] && echo pass || echo fail )" "${FAIL_COUNT}" 0 "${summary_details}" "$(jq -nc --arg a "${INDEX_FILE#${ROOT}/}" --arg b "${LOG_FILE#${ROOT}/}" --arg c "${REPORT_FILE#${ROOT}/}" '[$a,$b,$c]')"
 
 cat <<MSG
 bd-1qy mutex fixture run complete

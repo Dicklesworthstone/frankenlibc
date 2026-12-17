@@ -9,7 +9,7 @@ set -euo pipefail
 # - tests/cve_arena/results/bd-15n.2/report.json
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="${ROOT}/tests/cve_arena/results/bd-15n.2"
+OUT_DIR="${FLC_FIXTURE_RESULTS_ROOT:-${ROOT}/tests/cve_arena/results}/bd-15n.2"
 LOG_FILE="${OUT_DIR}/trace.jsonl"
 INDEX_FILE="${OUT_DIR}/artifact_index.json"
 REPORT_FILE="${OUT_DIR}/report.json"
@@ -22,18 +22,6 @@ if ! command -v jq >/dev/null 2>&1; then
   echo "FAIL: jq is required" >&2
   exit 2
 fi
-if ! command -v cargo >/dev/null 2>&1; then
-  echo "FAIL: cargo is required" >&2
-  exit 2
-fi
-if ! command -v rch >/dev/null 2>&1; then
-  echo "FAIL: rch is required for cargo offload" >&2
-  exit 2
-fi
-if ! command -v cc >/dev/null 2>&1; then
-  echo "FAIL: cc is required" >&2
-  exit 2
-fi
 if ! command -v timeout >/dev/null 2>&1; then
   echo "FAIL: timeout is required" >&2
   exit 2
@@ -42,48 +30,14 @@ if [[ ! -f "${SPEC_FILE}" ]]; then
   echo "FAIL: missing fixture spec ${SPEC_FILE}" >&2
   exit 2
 fi
-if ! [[ "${TIMEOUT_SECONDS}" =~ ^[0-9]+$ ]]; then
-  echo "FAIL: TIMEOUT_SECONDS must be an integer (got '${TIMEOUT_SECONDS}')" >&2
+if ! [[ "${TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "FAIL: TIMEOUT_SECONDS must be a positive integer (got '${TIMEOUT_SECONDS}')" >&2
   exit 2
 fi
 
-LIB_CANDIDATES=(
-  "${ROOT}/target/release/libfrankenlibc_abi.so"
-  "${ROOT}/target/debug/libfrankenlibc_abi.so"
-  "/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-)
-# Honour a caller-supplied CARGO_TARGET_DIR so the gate works under rch,
-# sccache, CI target-dir redirection, or any local override (bd-gilq3).
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-  LIB_CANDIDATES+=(
-    "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-    "${CARGO_TARGET_DIR}/debug/libfrankenlibc_abi.so"
-  )
-fi
-
-LIB_PATH=""
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
-
-if [[ -z "${LIB_PATH}" ]]; then
-  rch exec -- cargo build -p frankenlibc-abi --release >/dev/null
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "FAIL: could not locate libfrankenlibc_abi.so" >&2
-  echo "      searched: ${LIB_CANDIDATES[*]}" >&2
-  exit 2
-fi
+DRIVER="${ROOT}/scripts/rch_build_preflight.sh"
+LIB_PATH="$("${DRIVER}" --smoke-library --fixtures)" || exit 2
+LIB_SHA256="$(sha256sum -- "${LIB_PATH}" | cut -d' ' -f1)"
 
 mkdir -p "${OUT_DIR}" "${BIN_DIR}"
 : > "${LOG_FILE}"
@@ -201,26 +155,6 @@ emit_log() {
     }' >> "${LOG_FILE}"
 }
 
-compile_fixture() {
-  local fixture_id="$1"
-  local src="${ROOT}/tests/integration/${fixture_id}.c"
-  local bin="${BIN_DIR}/${fixture_id}"
-  local cflags="-O2 -Wall -Wextra"
-  local ldflags=""
-
-  if [[ "${fixture_id}" == "fixture_math" ]]; then
-    ldflags="-lm"
-  fi
-
-  if [[ ! -f "${src}" ]]; then
-    echo "FAIL: missing fixture source ${src}" >&2
-    exit 2
-  fi
-
-  cc ${cflags} "${src}" -o "${bin}" ${ldflags}
-  echo "${bin}"
-}
-
 run_fixture() {
   local mode="$1"
   local fixture_id="$2"
@@ -251,7 +185,8 @@ run_fixture() {
   set +e
   (
     cd "${ROOT}"
-    timeout "${TIMEOUT_SECONDS}" env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" "${bin}"
+    timeout "${TIMEOUT_SECONDS}" env FRANKENLIBC_MODE="${mode}" \
+      FRANKENLIBC_TEST_LIBRARY="${LIB_PATH}" LD_PRELOAD="${LIB_PATH}" "${bin}"
   ) >"${stdout_file}" 2>"${stderr_file}"
   local rc=$?
   set -e
@@ -318,7 +253,7 @@ run_fixture() {
 
 declare -A BIN_BY_FIXTURE
 for fixture_id in "${FIXTURES[@]}"; do
-  BIN_BY_FIXTURE["${fixture_id}"]="$(compile_fixture "${fixture_id}")"
+  BIN_BY_FIXTURE["${fixture_id}"]="$("${DRIVER}" --fixture-binary "${fixture_id}" "${BIN_DIR}")" || exit 2
 done
 
 for mode in strict hardened; do
@@ -329,7 +264,9 @@ done
 
 fixture_metadata="$(jq -c '[.fixtures[] | select(.id=="fixture_ctype" or .id=="fixture_math" or .id=="fixture_socket") | {id,source,covered_symbols,covered_modules,spec_traceability,mode_expectations}]' "${SPEC_FILE}")"
 
+printf '%s  %s\n' "${LIB_SHA256}" "${LIB_PATH}" | sha256sum --check --strict
 report_payload="$(jq -nc \
+  --arg lib_path "${LIB_PATH}" --arg lib_sha256 "${LIB_SHA256}" \
   --arg schema_version "v1" \
   --arg bead "bd-15n.2" \
   --arg run_id "${RUN_ID}" \
@@ -347,6 +284,8 @@ report_payload="$(jq -nc \
   --argjson scenarios "${SCENARIO_ROWS}" \
   '{
     schema_version: $schema_version,
+    lib_path: $lib_path,
+    lib_sha256: $lib_sha256,
     bead: $bead,
     run_id: $run_id,
     generated_at: $generated_at,

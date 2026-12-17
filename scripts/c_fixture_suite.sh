@@ -41,34 +41,9 @@ fi
 FIXTURE_RUNNER="${FIXTURE_RUNNER:-}"
 read -r -a RUNNER_ARGV <<< "${FIXTURE_RUNNER}"
 
-LIB_CANDIDATES=()
-# An explicit library wins (scripts/check_baseline_isa.sh runs a given artifact).
-if [[ -n "${FRANKENLIBC_LIB:-}" ]]; then
-  if [[ ! -f "${FRANKENLIBC_LIB}" ]]; then
-    echo "c_fixture_suite: FRANKENLIBC_LIB=${FRANKENLIBC_LIB} does not exist" >&2
-    exit 2
-  fi
-  LIB_CANDIDATES+=("${FRANKENLIBC_LIB}")
-fi
-# Honour caller-supplied CARGO_TARGET_DIR (bd-gilq3).
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-  LIB_CANDIDATES+=(
-    "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-    "${CARGO_TARGET_DIR}/debug/libfrankenlibc_abi.so"
-  )
-fi
-LIB_CANDIDATES+=(
-  "${ROOT}/target/release/libfrankenlibc_abi.so"
-  "/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-)
-
-LIB_PATH=""
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
+selection=--fixtures
+if (( REUSE_ONLY )); then selection=--reuse-fixtures; fi
+LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library "${selection}")" || exit 2
 
 mkdir -p "${OUT_ROOT}"
 mkdir "${RUN_DIR}" "${BIN_DIR}"
@@ -108,18 +83,6 @@ emit_trace() {
     "${latency_ns}" \
     "${artifact_refs_json}" >> "${TRACE_FILE}"
 }
-
-# Build library if needed
-if [[ -z "${LIB_PATH}" && "${REUSE_ONLY}" == 0 ]]; then
-  echo "c_fixture_suite: building frankenlibc-abi release artifact..."
-  "${ROOT}/scripts/rch_build_preflight.sh" --build-interpose "${RUN_DIR}/interpose"
-  LIB_PATH="${RUN_DIR}/interpose/cargo-target/release/libfrankenlibc_abi.so"
-fi
-
-if [[ ! -f "${LIB_PATH}" ]]; then
-  echo "c_fixture_suite: could not locate libfrankenlibc_abi.so" >&2
-  exit 2
-fi
 
 echo "=== C Fixture Suite (bd-3jh) ==="
 echo "run_dir=${RUN_DIR}"
@@ -529,7 +492,7 @@ run_fixture() {
   if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
     fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
                  "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
-  elif [[ "${name}" == fixture_stdio || "${name}" == fixture_stdio_printf || "${name}" == fixture_math ]]; then
+  elif [[ "${name}" =~ ^fixture_(stdio|stdio_printf|math|ctype|socket|pthread|pthread_mutex_adversarial)$ ]]; then
     fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then

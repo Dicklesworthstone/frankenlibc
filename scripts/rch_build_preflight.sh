@@ -31,9 +31,45 @@ sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sy
     fi
     exec "$@"
 fi
+if [[ "${1:-}" == --fixture-test ]]; then
+    # One exact libtest per iteration. The harness can itself be running
+    # under RCH, where a second dispatch would contend with its own build.
+    [[ $# == 5 && "$2" =~ ^(strict|hardened)$ && "$3" =~ ^pthread_(thread_lifecycle|mutex_core)_test$ &&
+       "$4" =~ ^[a-z0-9_]+$ && "$5" =~ ^[1-9][0-9]*$ ]] || exit 2
+    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    dispatch=(rch exec --require-remote --)
+    if [[ "${RCH_CARGO_WRAPPER_ORIGIN:-}" == rch && "${RCH_CARGO_WRAPPER_BYPASS:-}" == 1 ]]; then
+        dispatch=()
+    fi
+    export RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST:+$RCH_ENV_ALLOWLIST,}CARGO_TARGET_DIR,FRANKENLIBC_THREAD_STRESS_SEED"
+    for ((i=0; i<$5; i++)); do
+        "${dispatch[@]}" cargo test -p frankenlibc-abi --test "$3" \
+            --config "env.FRANKENLIBC_MODE.value=\"$2\"" --config env.FRANKENLIBC_MODE.force=true \
+            "$4" -- --exact --nocapture --test-threads=1 --color never |
+            awk '/^test result: ok\. 1 passed; 0 failed;/ {n++} {print}
+                 END {if (n != 1) {print "Missing exact libtest pass" > "/dev/stderr"; exit 1}}'
+    done
+    exit 0
+fi
+if [[ "${1:-}" == --fixture-binary ]]; then
+    [[ $# == 3 && -d "$3" ]] || exit 2
+    exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "$2" "$3" <<'PY'
+import pathlib
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import stage_fixture
+
+try:
+    print(stage_fixture(sys.argv[2], pathlib.Path(sys.argv[3]).resolve(strict=True)))
+except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+    sys.exit(f"Cannot prepare {sys.argv[2]}: {exc}")
+PY
+fi
 if [[ "${1:-}" == --smoke-library ]]; then
-    if [[ $# != 1 && ( $# != 2 || ( "$2" != --existing-only && "$2" != --e2e ) ) ]]; then
-        echo "usage: $0 --smoke-library [--existing-only|--e2e]" >&2
+    if [[ $# != 1 && ( $# != 2 || ! "$2" =~ ^--(existing-only|e2e|fixtures|reuse-fixtures)$ ) ]]; then
+        echo "usage: $0 --smoke-library [--existing-only|--e2e|--fixtures|--reuse-fixtures]" >&2
         exit 2
     fi
     # stdout is captured as LD_PRELOAD by callers. Keep diagnostics on stderr.
@@ -45,7 +81,9 @@ sys.path.insert(0, sys.argv[1])
 from ws8_build import smoke_library
 
 try:
-    print(smoke_library(existing_only=sys.argv[2] == "--existing-only", e2e=sys.argv[2] == "--e2e"))
+    mode = sys.argv[2]
+    print(smoke_library(existing_only=mode in ("--existing-only", "--reuse-fixtures"),
+                        e2e=mode == "--e2e", fixtures=mode in ("--fixtures", "--reuse-fixtures")))
 except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
     print(f"Cannot select smoke library: {exc}", file=sys.stderr)
     sys.exit(2)

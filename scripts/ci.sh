@@ -526,18 +526,19 @@ if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
     echo "PASS"
     echo ""
 
-    echo "--- bd-1qy mutex fixture strict+hardened artifact gate ---"
-    scripts/check_bd1qy_mutex_fixture.sh
-    echo "PASS"
-    echo ""
-
-    echo "--- bd-1f35 pthread stress strict+hardened artifact gate ---"
-    scripts/check_bd1f35_thread_stress.sh
-    echo "PASS"
-    echo ""
-
-    echo "--- bd-15n.2 fixture gap-fill strict+hardened artifact gate ---"
-    scripts/check_bd15n2_fixture_gap_fill.sh
+    sha256sum --check --strict "$abi_result/library.sha256"
+    (
+        export FRANKENLIBC_TEST_LIBRARY="$abi_library" E2E_EXPECTED_LIBRARY_SHA256="$abi_sha"
+        export FLC_FIXTURE_REUSE_DIR="$abi_result/fixtures"
+        export FLC_FIXTURE_RESULTS_ROOT="$abi_result/fixture-results"
+        echo "--- bd-1qy mutex fixture strict+hardened artifact gate ---"
+        scripts/check_bd1qy_mutex_fixture.sh
+        echo "--- bd-1f35 pthread stress strict+hardened artifact gate ---"
+        scripts/check_bd1f35_thread_stress.sh
+        echo "--- bd-15n.2 fixture gap-fill strict+hardened artifact gate ---"
+        scripts/check_bd15n2_fixture_gap_fill.sh
+    )
+    sha256sum --check --strict "$abi_result/library.sha256"
     echo "PASS"
     echo ""
 

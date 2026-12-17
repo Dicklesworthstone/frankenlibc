@@ -657,16 +657,21 @@ def build_interpose(directory, units=1):
     return row
 
 
-def smoke_library(*, existing_only=False, e2e=False):
+def smoke_library(*, existing_only=False, e2e=False, fixtures=False):
     """Resolve an explicit test input or build a single measured interposer for the suite."""
     keys = ["FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY"]
-    if e2e:
+    if e2e or fixtures:
         keys.append("FRANKENLIBC_E2E_LIB_PATH")
+    if fixtures:
+        keys.append("FRANKENLIBC_LIB")
+    expected = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") if fixtures else None
     supplied = {key: pathlib.Path(os.environ[key]).resolve(strict=True) for key in keys if os.environ.get(key)}
     if supplied:
         library = next(iter(supplied.values()))
         if not all(library.samefile(path) for path in supplied.values()):
             raise ValueError("conflicting library pins: " + ", ".join(supplied))
+    elif fixtures and (existing_only or expected):
+        raise ValueError("fixture replay requires an explicit library pin")
     elif existing_only:
         # The legacy CRT probe explicitly runs against an existing build.
         targets = [ROOT / "target", pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "/data/tmp/cargo-target")]
@@ -700,6 +705,8 @@ def smoke_library(*, existing_only=False, e2e=False):
              and (not s.version or s.default)}
     if missing := REQUIRED_PROVIDERS - names:
         raise ValueError(f"{library}: missing runtime exports: {sorted(missing)}")
+    if expected and not matches_digest(expected, digest(library)):
+        raise ValueError(f"fixture library SHA-256 mismatch: {library}")
     return library
 
 
@@ -1056,6 +1063,31 @@ def prepare_fixture(directory, source, name, command, *, reuse_only=False):
     if entry != destination:
         entry.rename(destination)
     return destination / "caller/probe", destination / "rch.log", record
+
+
+def stage_fixture(name, bin_dir):
+    """Use the CI suite's checked executable, or compile the spec command once on RCH."""
+    spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
+    (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
+    source = ROOT / fixture["source"]
+    ((output, command),) = fixture_commands(source, fixture)
+    binary = bin_dir / output
+    reuse = os.environ.get("FLC_FIXTURE_REUSE_DIR")
+    if not reuse and os.environ.get("RCH_CARGO_WRAPPER_ORIGIN") == "rch" and os.environ.get("RCH_CARGO_WRAPPER_BYPASS") == "1":
+        # A harness integration test already on a worker must not dispatch recursively.
+        command[command.index("-o") + 1] = str(binary)
+        subprocess.run(command, cwd=source.parent, check=True, stdout=sys.stderr)
+    else:
+        if reuse:
+            directory = pathlib.Path(reuse).resolve(strict=True)
+        else:
+            (ROOT / "target").mkdir(exist_ok=True)
+            directory = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="fixture-"))
+        probe, _, record = prepare_fixture(directory, source, output, command, reuse_only=bool(reuse))
+        shutil.copy2(probe, binary)
+        if not matches_digest(digest(binary), record["executable_sha256"]):
+            raise ValueError(f"fixture changed while staging: {name}")
+    return binary
 
 
 def check_abi_inventory(inventory, library_sha, arch, profile):
