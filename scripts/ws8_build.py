@@ -625,6 +625,7 @@ def interpose_revision(root):
               "tests/conformance/packaging_spec.json", "tests/conformance/replacement_profile.json",
               "tests/conformance/reality_report.v1.json", "tests/conformance/semantic_contract_inventory.v1.json",
               "tests/conformance/runtime_env_inventory.v1.json", "scripts/audit_abi_exports.py",
+              "tests/integration/test_preload_release.py", "scripts/check_membrane_access.py",
               "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
               "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER,
               *CODEGEN_INPUTS]

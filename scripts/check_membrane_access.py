@@ -53,6 +53,15 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def check_versioned_call(probe, operation, mode, env):
+    """Run the release caller outside the timing loop and require its completion marker."""
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", str(probe), operation],
+                            env=env, capture_output=True, timeout=20)
+    if result.returncode or result.stdout != f"{operation} {mode} passed\n".encode():
+        raise ValueError(f"{operation} {mode} failed for {env['LD_PRELOAD']}: "
+                         f"exit={result.returncode} stdout={result.stdout[-256:]!r} stderr={result.stderr[-1024:]!r}")
+
+
 def paired_latency(samples, cases, count):
     """Compare within each measured round. Independent arm medians can hide a regression."""
     rows = []
@@ -147,6 +156,18 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
         if path is not None:
             child_env["LD_PRELOAD"] = str(path)
         return child_env
+
+    versioned_calls = []
+    if builds:
+        # A matching dynamic symbol table cannot tell whether dlvsym returns
+        # an imported ThinLTO copy. Check both measured builds in both modes.
+        probe = source.with_name("test_preload_release.py")
+        programs[str(probe)] = sha256(probe)
+        for arm, path, mode in arms:
+            if path is not None:
+                for operation in ("speeds", "fromfp"):
+                    check_versioned_call(probe, operation, mode, arm_env(path, mode))
+                    versioned_calls.append(dict(arm=arm, mode=mode, operation=operation))
 
     with (output / "benchmark.raw.jsonl").open("w") as raw:
         for round_index in range(-2, args.samples):
@@ -287,7 +308,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                   allowed_cpus_before=allowed, platform=list(os.uname()),
                   cpuinfo=Path("/proc/cpuinfo").read_text(),
                   compiler=caller["compiler"], caller_build=caller, codegen_builds=builds,
-                  paired_latency=paired, raw_sha256=sha256(output / "benchmark.raw.jsonl"),
+                  versioned_calls=versioned_calls, paired_latency=paired, raw_sha256=sha256(output / "benchmark.raw.jsonl"),
                   load_before=load_before, load_after=Path("/proc/loadavg").read_text().strip(),
                   raw_records=raw_count, providers=providers, glibc_versions=versions, bindings=bindings,
                   arm_libraries={arm: dict(path=str(path), sha256=artifacts[path])

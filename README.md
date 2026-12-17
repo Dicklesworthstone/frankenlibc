@@ -2426,7 +2426,9 @@ python3 -B scripts/check_membrane_access.py target/conformance/interpose-4 \
   --output target/conformance/latency-4
 ```
 
-The runner verifies both builds and compares ELF bindings before timing. RCH compiles the C caller. Each round runs host glibc and both interposers in strict and hardened modes. The runner checks providers and output, then compares each candidate time with the baseline time from the same round. A median ratio above 1.02 fails that case. The 54 comparisons cover stack and heap `strlen` and `memcmp` at six lengths, two 100,000-line sorts and a Python JSON and regex workload. The original short-call and sort budgets still apply.
+The runner verifies both builds and compares ELF bindings before timing. It preloads each library in strict and hardened modes and checks the addresses returned by `dlvsym` against the loaded ELF for the terminal speed and `fromfp` families. The release callers also exercise both versions of each API where Python supports the calling convention. The eight completed runs appear in `benchmark.json` under `versioned_calls`.
+
+RCH compiles the C caller. Each round runs host glibc and both interposers in strict and hardened modes. The runner checks providers and output, then compares each candidate time with the baseline time from the same round. A median ratio above 1.02 fails that case. The 54 comparisons cover stack and heap `strlen` and `memcmp` at six lengths, two 100,000-line sorts and a Python JSON and regex workload. The original short-call and sort budgets still apply.
 
 `benchmark.raw.jsonl` contains the timings, including two excluded warmup rounds. `benchmark.json` records the paired ratios, live glibc comparisons, compiler measurements and post-run build checks. For exploratory comparisons, `--benchmark --incumbent` takes two library files in place of run directories and leaves `codegen_builds` empty. Only the one-unit build can enter release replay and promotion.
 

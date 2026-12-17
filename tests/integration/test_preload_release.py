@@ -340,7 +340,7 @@ def domain():
     assert result != result and c.get_errno() == errno.EDOM
 
 
-def versioned_function_offsets(library):
+def versioned_function_offsets(library, prefixes):
     """Translate ELF symbol values to file offsets, independent of the loader."""
     table = subprocess.check_output(["readelf", "-Wl", "--dyn-syms", library],
                                     text=True, env=BASE, timeout=10)
@@ -351,7 +351,7 @@ def versioned_function_offsets(library):
         if fields[:1] == ["LOAD"] and "E" in "".join(fields[6:-1]):
             segments.append(tuple(int(fields[i], 16) for i in (1, 2, 4)))
         if (len(fields) != 8 or fields[3] != "FUNC" or not fields[6].isdigit()
-                or not fields[7].startswith(("fromfp", "ufromfp"))):
+                or not fields[7].startswith(prefixes)):
             continue
         value = int(fields[1], 16)
         matches = [offset + value - base for offset, base, size in segments if base <= value < base + size]
@@ -360,13 +360,30 @@ def versioned_function_offsets(library):
     return offsets
 
 
-def fromfp():
-    """Exercise versioned global lookup even on hosts without a C23 libm oracle."""
-    library = os.environ["LD_PRELOAD"]
-    offsets = versioned_function_offsets(library)
+def versioned_pair(library, offsets, name, baseline, current):
+    """Match both global lookups to the exact versioned entry in the loaded ELF."""
     scope = c.CDLL(None)
     resolve = scope.dlvsym
     resolve.argtypes, resolve.restype = (P, S, S), P
+    old = resolve(None, name.encode(), baseline.encode())
+    new = resolve(None, name.encode(), current.encode())
+    assert old and new and old != new, (name, old, new)
+    assert c.cast(getattr(scope, name), P).value == new, name
+    for address, symbol in ((old, name + "@" + baseline), (new, name + "@@" + current)):
+        check_provider(name, address, library)
+        # ThinLTO can import a private copy of a function into the resolver.
+        # Both pointers can be in the right DSO but point at different code.
+        _, _, line = mapping(Path("/proc/self/maps").read_text().splitlines(), address)
+        bounds, _, offset, *_ = line.split()
+        actual = int(offset, 16) + address - int(bounds.split("-")[0], 16)
+        assert offsets.get(symbol) == actual, (symbol, actual, offsets.get(symbol))
+    return old, new
+
+
+def fromfp():
+    """Exercise versioned global lookup even on hosts without a C23 libm oracle."""
+    library = os.environ["LD_PRELOAD"]
+    offsets = versioned_function_offsets(library, ("fromfp", "ufromfp"))
     for suffix, version, scalar in (
         ("", b"2.25", c.c_double), ("f", b"2.25", c.c_float), ("l", b"2.25", c.c_longdouble),
         ("f128", b"2.26", None), ("f32", b"2.27", c.c_float), ("f64", b"2.27", c.c_double),
@@ -374,18 +391,7 @@ def fromfp():
     ):
         for stem in ("fromfp", "fromfpx", "ufromfp", "ufromfpx"):
             name = stem + suffix
-            old = resolve(None, name.encode(), b"GLIBC_" + version)
-            new = resolve(None, name.encode(), b"GLIBC_2.43")
-            assert old and new and old != new, (name, old, new)
-            assert c.cast(getattr(scope, name), P).value == new, name
-            for address, symbol in ((old, name + "@GLIBC_" + version.decode()), (new, name + "@@GLIBC_2.43")):
-                check_provider(name, address, library)
-                # The interposer owns both dlsym and dlvsym. Even two distinct
-                # pointers into the right DSO can point at the wrong functions.
-                _, _, line = mapping(Path("/proc/self/maps").read_text().splitlines(), address)
-                bounds, _, offset, *_ = line.split()
-                actual = int(offset, 16) + address - int(bounds.split("-")[0], 16)
-                assert actual == offsets[symbol], (symbol, actual, offsets[symbol])
+            old, new = versioned_pair(library, offsets, name, "GLIBC_" + version.decode(), "GLIBC_2.43")
             if scalar is None:
                 # ctypes has no binary128 calling convention. The full C
                 # fixture calls these entries with the native _Float128 type.
@@ -400,8 +406,47 @@ def fromfp():
             assert current(2.0 ** 100, 2, 128) == 2.0 ** 100, name
 
 
+def speeds():
+    """Use one opaque termios record across legacy B* codes and numeric baud rates."""
+    library = os.environ["LD_PRELOAD"]
+    baseline = {"x86_64": "GLIBC_2.2.5", "aarch64": "GLIBC_2.17"}[os.uname().machine]
+    names = ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed")
+    offsets = versioned_function_offsets(library, names)
+    legacy, numeric = {}, {}
+    for name in names:
+        old, new = versioned_pair(library, offsets, name, baseline, "GLIBC_2.42")
+        signature = (c.c_uint, P) if name.startswith("cfget") else (I, P, c.c_uint)
+        call = c.CFUNCTYPE(*signature, use_errno=True)
+        legacy[name], numeric[name] = call(old), call(new)
+
+    # Aligned, zeroed storage larger than struct termios on both supported targets.
+    record = (c.c_uint64 * 32)()
+
+    def rates(table):
+        return table["cfgetispeed"](record), table["cfgetospeed"](record)
+
+    assert legacy["cfsetispeed"](record, 13) == 0
+    assert legacy["cfsetospeed"](record, 0x1002) == 0
+    assert rates(legacy) == (13, 0x1002) and rates(numeric) == (9600, 115200)
+    c.set_errno(0)
+    assert legacy["cfsetspeed"](record, 9600) == -1 and c.get_errno() == errno.EINVAL
+    assert rates(legacy) == (13, 0x1002) and rates(numeric) == (9600, 115200)
+    assert numeric["cfsetispeed"](record, 115200) == 0
+    assert numeric["cfsetospeed"](record, 9600) == 0
+    assert rates(legacy) == (0x1002, 13) and rates(numeric) == (115200, 9600)
+    assert legacy["cfsetspeed"](record, 15) == 0 and rates(numeric) == (38400, 38400)
+    assert numeric["cfsetspeed"](record, 9600) == 0 and rates(legacy) == (13, 13)
+    assert legacy["cfsetspeed"](record, 0) == 0
+    assert rates(legacy) == rates(numeric) == (0, 0)
+
+
+def test_versioned_terminal_speeds(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "speeds", mode)
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
-    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert, domain, fromfp)}
+    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert, domain, fromfp, speeds)}
     operations[workload]()
     print(workload, os.environ["FRANKENLIBC_MODE"], "passed")
