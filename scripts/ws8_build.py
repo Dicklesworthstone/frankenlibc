@@ -1116,14 +1116,40 @@ def fixture_commands(source, spec):
         ]
 
 
+def stdio_fixtures():
+    """Keep the native stdio variants distinct from the ordinary suite builds."""
+    strict = ["-std=c11", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror"]
+    gnu = ["-D_GNU_SOURCE", "-D_POSIX_C_SOURCE=200809L"]
+    variants = {
+        "fixture_stdio_errors.bin": ("fixture_stdio.c", strict, ["-pthread", "-ldl"]),
+        "fixture_stdio_input_flush.bin": ("fixture_stdio_flush_points.c", strict, ["-ldl"]),
+        "fixture_exit_sequence.bin": ("fixture_exit_sequence.c", strict, ["-ldl"]),
+        "fixture_stdio_printf.bin": ("fixture_stdio_printf.c",
+                                     [*gnu, "-std=c11", "-O2", "-Wno-format-truncation"],
+                                     ["-ldl", "-lm", "-pthread"]),
+        "fixture_callback_unwind.bin": ("fixture_callback_unwind.cpp",
+                                        ["-D_GNU_SOURCE", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"],
+                                        ["-ldl", "-pthread"]),
+    }
+    for style, flags in (("copy", ["-fno-pic", "-no-pie"]), ("pie-copy", ["-fPIE", "-pie"]),
+                         ("got", ["-fPIC", "-pie"])):
+        variants[f"fixture_stdio_globals.{style}.bin"] = ("fixture_stdio_globals.c",
+                                                          [*gnu, *strict, *flags], ["-ldl"])
+    return {
+        name: (ROOT / "tests/integration" / source,
+               ["g++" if source.endswith(".cpp") else "gcc", *flags, source, "-o", "probe", *libs])
+        for name, (source, flags, libs) in variants.items()
+    }
+
+
 def prepare_fixture(directory, source, name, command, *, reuse_only=False):
     """Publish a complete fixture atomically. A failed link leaves other remote results reusable."""
-    # RCH hashes the shell-quoted command. It quotes the C standard flag
-    # because of the equals sign. Still require one exact command digest.
+    # RCH hashes the shell-quoted command. It quotes arguments containing
+    # equals signs. Still require one exact command digest.
     words = []
     for arg in command:
-        if arg == "-std=c11":
-            words.append("'-std=c11'")
+        if arg in ("-std=c11", "-std=c++17", "-D_POSIX_C_SOURCE=200809L"):
+            words.append(f"'{arg}'")
         elif isinstance(arg, str) and re.fullmatch(r"[a-zA-Z0-9_.,+/-]+", arg):
             words.append(arg)
         else:
@@ -1219,15 +1245,19 @@ def build_fixture_test(package, target):
 
 def stage_fixture(name, bin_dir):
     """Use the CI suite's checked executable, or compile the spec command once on RCH."""
-    spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
-    if name in ("fixture_pthread_robust", "fixture_setjmp_edges", "fixture_setjmp_nested"):
-        # These native checks have their own drivers outside the suite catalog.
-        fixture = None
-        source = ROOT / "tests/integration" / f"{name}.c"
+    if native := stdio_fixtures().get(name):
+        source, command = native
+        output = name
     else:
-        (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
-        source = ROOT / fixture["source"]
-    ((output, command),) = fixture_commands(source, fixture)
+        if name in ("fixture_pthread_robust", "fixture_setjmp_edges", "fixture_setjmp_nested"):
+            # These native checks have their own drivers outside the suite catalog.
+            fixture = None
+            source = ROOT / "tests/integration" / f"{name}.c"
+        else:
+            spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
+            (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
+            source = ROOT / fixture["source"]
+        ((output, command),) = fixture_commands(source, fixture)
     binary = bin_dir / output
     reuse = os.environ.get("FLC_FIXTURE_REUSE_DIR")
     if not reuse and on_rch_worker():
