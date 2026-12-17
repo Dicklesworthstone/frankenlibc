@@ -14,7 +14,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CHILD_CASE: &str = "FRANKENLIBC_INTEGRITY_BOUNDS_CHILD";
-const SIZE: usize = 64;
+const SMALL: usize = 64;
+const LARGE: usize = 32 * 1024;
 
 fn read_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
     // SAFETY: every caller owns the specified live allocation/metadata range.
@@ -23,11 +24,13 @@ fn read_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn run_child(case: &str) {
+fn run_child<const SIZE: usize>(case: &str) {
     signal_runtime_ready_for_tests();
     // SAFETY: allocation has no caller-side preconditions.
     let ptr = unsafe { malloc(SIZE) }.cast::<u8>();
     assert!(!ptr.is_null());
+    assert_eq!(malloc_segment_owned_for_tests(ptr.cast()), SIZE == SMALL);
+    assert!(!malloc_is_bump_ptr_for_tests(ptr.cast()));
     // Raw stores avoid warming the string validation cache while initializing.
     for i in 0..SIZE {
         // SAFETY: i is inside our allocation.
@@ -47,8 +50,6 @@ fn run_child(case: &str) {
     }
 
     assert_eq!(std::env::var("FRANKENLIBC_MODE").as_deref(), Ok("hardened"));
-    assert!(!malloc_segment_owned_for_tests(ptr.cast()));
-    assert!(!malloc_is_bump_ptr_for_tests(ptr.cast()));
 
     if case == "quarantine" {
         let addr = ptr as usize;
@@ -166,9 +167,9 @@ fn run_child(case: &str) {
         _ => panic!("unknown integrity probe {case}"),
     };
     let destination = case.ends_with("-dst");
-    // SAFETY: hardened non-bootstrap allocations carry a fingerprint header
-    // and trailing canary. This is intentional fault injection, not a claim
-    // that ordinary C callers may access bytes outside their user allocation.
+    // SAFETY: both guarded segment and arena headers cover the preceding
+    // FINGERPRINT_SIZE bytes, and both allocations include a trailing canary.
+    // This isolated metadata fault is restored before freeing the allocation.
     let metadata = unsafe {
         if header {
             ptr.sub(FINGERPRINT_SIZE)
@@ -228,7 +229,11 @@ fn run_child(case: &str) {
 #[test]
 fn integrity_bounds_matrix() {
     if let Ok(case) = std::env::var(CHILD_CASE) {
-        run_child(&case);
+        if let Some(case) = case.strip_prefix("arena-") {
+            run_child::<LARGE>(case);
+        } else {
+            run_child::<SMALL>(&case);
+        }
         return;
     }
 
@@ -251,8 +256,17 @@ fn integrity_bounds_matrix() {
         ("parallel-validation-one-past-end", "hardened", "off"),
         ("quarantine", "hardened", "on"),
     ];
-    let mut failures = Vec::new();
+    // Each backing gets its own fresh process, including the positive control.
+    let mut probes = Vec::new();
     for (case, mode, math) in cases {
+        probes.push((case.to_owned(), mode, math));
+        if mode == "hardened" {
+            probes.push((format!("arena-{case}"), mode, math));
+        }
+    }
+    assert_eq!(probes.len(), 31);
+    let mut failures = Vec::new();
+    for (case, mode, math) in probes {
         let mut child = Command::new(&executable)
             .args([
                 "--exact",
@@ -260,7 +274,7 @@ fn integrity_bounds_matrix() {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(CHILD_CASE, case)
+            .env(CHILD_CASE, &case)
             .env("FRANKENLIBC_MODE", mode)
             .env("FRANKENLIBC_RUNTIME_MATH", math)
             .stdout(Stdio::piped())

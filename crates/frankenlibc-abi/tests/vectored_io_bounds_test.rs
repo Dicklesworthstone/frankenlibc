@@ -56,8 +56,21 @@ fn run_case(api: &str, case: &str) {
         return;
     }
 
-    let allocation = unsafe { malloc_abi::malloc(SIZE) }.cast::<u8>();
-    assert!(!allocation.is_null());
+    // Keep the 64-byte vector and one-byte overrun identical on both heaps.
+    // The final 64 bytes of an arena allocation end at its actual canary.
+    let arena = case.starts_with("arena-");
+    let case = case.strip_prefix("arena-").unwrap_or(case);
+    let size = if arena { 32 * 1024 } else { SIZE };
+    // SAFETY: both requests fit in a single allocation.
+    let base = unsafe { malloc_abi::malloc(size) }.cast::<u8>();
+    assert!(!base.is_null());
+    assert_eq!(
+        malloc_abi::malloc_segment_owned_for_tests(base.cast()),
+        !arena
+    );
+    assert!(!malloc_abi::malloc_is_bump_ptr_for_tests(base.cast()));
+    // SAFETY: size >= SIZE and the whole tail lies in this live allocation.
+    let allocation = unsafe { base.add(size - SIZE) };
     assert_eq!(
         malloc_abi::malloc_known_remaining_for_tests(allocation.cast()),
         Some(SIZE)
@@ -79,7 +92,8 @@ fn run_case(api: &str, case: &str) {
     let mut live = true;
     if case == "quarantine" {
         assert!(hardened);
-        unsafe { malloc_abi::free(allocation.cast()) };
+        // SAFETY: only the original allocation base can be retired.
+        unsafe { malloc_abi::free(base.cast()) };
         live = false;
         assert_eq!(
             malloc_abi::malloc_known_remaining_for_tests(allocation.cast()),
@@ -89,10 +103,6 @@ fn run_case(api: &str, case: &str) {
     let mut saved_canary = None;
     if case == "oversize" {
         assert!(hardened);
-        assert!(!malloc_abi::malloc_segment_owned_for_tests(
-            allocation.cast()
-        ));
-        assert!(!malloc_abi::malloc_is_bump_ptr_for_tests(allocation.cast()));
         // Restore the owned trailing byte even if the old implementation writes
         // beyond the user range. This is isolated metadata fault injection.
         saved_canary = Some(unsafe { allocation.add(SIZE).read_volatile() });
@@ -132,7 +142,8 @@ fn run_case(api: &str, case: &str) {
         unsafe { allocation.add(SIZE).write_volatile(value) };
     }
     if live {
-        unsafe { malloc_abi::free(allocation.cast()) };
+        // SAFETY: the vector is no longer in use and base is still live.
+        unsafe { malloc_abi::free(base.cast()) };
     }
     unsafe { libc::close(fd) };
 
@@ -210,6 +221,8 @@ fn vectored_io_bounds_matrix() {
                     "zero-element",
                     "oversize",
                     "quarantine",
+                    "arena-oversize",
+                    "arena-quarantine",
                     "bad-descriptor",
                     "bad-count",
                     "unaligned",
@@ -262,7 +275,7 @@ fn vectored_io_bounds_matrix() {
             }
         }
     }
-    assert_eq!(executed, 84);
+    assert_eq!(executed, 96);
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    println!("84 isolated vectored-I/O cases passed");
+    println!("{executed} isolated vectored-I/O cases passed");
 }

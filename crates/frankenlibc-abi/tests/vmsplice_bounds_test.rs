@@ -34,8 +34,20 @@ fn run_case(direction: &str, case: &str) {
         );
     }
     let fd = fds[usize::from(!incoming)];
-    let allocation = unsafe { malloc_abi::malloc(SIZE) }.cast::<u8>();
-    assert!(!allocation.is_null());
+    // Probe the same 64-byte suffix and adjacent canary on both heaps.
+    let arena = case.starts_with("arena-");
+    let case = case.strip_prefix("arena-").unwrap_or(case);
+    let size = if arena { 32 * 1024 } else { SIZE };
+    // SAFETY: both requests fit in a single allocation.
+    let base = unsafe { malloc_abi::malloc(size) }.cast::<u8>();
+    assert!(!base.is_null());
+    assert_eq!(
+        malloc_abi::malloc_segment_owned_for_tests(base.cast()),
+        !arena
+    );
+    assert!(!malloc_abi::malloc_is_bump_ptr_for_tests(base.cast()));
+    // SAFETY: size >= SIZE and the whole tail lies in this live allocation.
+    let allocation = unsafe { base.add(size - SIZE) };
     assert_eq!(
         malloc_abi::malloc_known_remaining_for_tests(allocation.cast()),
         Some(SIZE)
@@ -80,7 +92,8 @@ fn run_case(direction: &str, case: &str) {
     let mut live = true;
     if case == "quarantine" {
         assert!(hardened);
-        unsafe { malloc_abi::free(allocation.cast()) };
+        // SAFETY: only the original allocation base can be retired.
+        unsafe { malloc_abi::free(base.cast()) };
         live = false;
         assert_eq!(
             malloc_abi::malloc_known_remaining_for_tests(allocation.cast()),
@@ -89,10 +102,6 @@ fn run_case(direction: &str, case: &str) {
     }
     let saved_canary = if case == "oversize" {
         assert!(hardened);
-        assert!(!malloc_abi::malloc_segment_owned_for_tests(
-            allocation.cast()
-        ));
-        assert!(!malloc_abi::malloc_is_bump_ptr_for_tests(allocation.cast()));
         // Isolated fault injection: preserve the physically allocated trailing
         // byte even when a deliberately regressed implementation overwrites it.
         Some(unsafe { allocation.add(SIZE).read_volatile() })
@@ -150,7 +159,8 @@ fn run_case(direction: &str, case: &str) {
         unsafe { allocation.add(SIZE).write_volatile(value) };
     }
     if live {
-        unsafe { malloc_abi::free(allocation.cast()) };
+        // SAFETY: both pipe descriptors are closed and base is still live.
+        unsafe { malloc_abi::free(base.cast()) };
     }
     if !short_descriptor.is_null() {
         unsafe { malloc_abi::free(short_descriptor.cast()) };
@@ -240,6 +250,8 @@ fn vmsplice_bounds_matrix() {
                     "multiple",
                     "oversize",
                     "quarantine",
+                    "arena-oversize",
+                    "arena-quarantine",
                     "short-descriptor",
                 ]
             } else {
@@ -293,7 +305,7 @@ fn vmsplice_bounds_matrix() {
             }
         }
     }
-    assert_eq!(executed, 42);
+    assert_eq!(executed, 46);
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    println!("42 isolated vmsplice cases passed");
+    println!("{executed} isolated vmsplice cases passed");
 }
