@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import re
+import resource
 import secrets
 import select
 import shutil
@@ -46,6 +47,10 @@ LOADER_COMMAND = [
     "tools/ld_frankenlibc/Cargo.toml",
 ]
 ARM_TARGET = "aarch64-unknown-linux-gnu"
+ARM_INTERPOSE_COMMAND = [
+    "cargo", "build", "-j", "1", "--locked", "-Z", "checksum-freshness", "--release",
+    "--target", ARM_TARGET, "-p", "frankenlibc-abi", "--lib",
+]
 ARM_LIBRARY_COMMAND = [
     "cargo", "build", "-j", "1", "--locked", "-Z", "checksum-freshness", "-Z", "build-std=std,panic_abort",
     "--target", ARM_TARGET, "--config", f'target.{ARM_TARGET}.linker="scripts/link_replacement.py"',
@@ -63,7 +68,8 @@ INPUTS = [
     "tests/integration/fixture_termios_versions.c",
     "tests/integration/fixture_cxx_runtime.cpp",
     "tests/integration/fixture_cancel_forced_unwind.cpp", "tests/integration/ws8_maps.hpp",
-    "scripts/generate_host_delegation_census.py", "scripts/check_distribution_packaging_contract.sh",
+    "scripts/check_aarch64_crosscompile.sh", "scripts/generate_host_delegation_census.py",
+    "scripts/check_distribution_packaging_contract.sh",
     "scripts/check_soak_artifact_freshness.sh", "scripts/check_ws8_e2e_standalone_verification.sh",
     "scripts/check_ws8_real_workloads_e2e.sh", "scripts/ws8_build.py", "scripts/link_standalone.py",
     "scripts/link_replacement.py", "scripts/audit_abi_exports.py", "scripts/rch_build_preflight.sh",
@@ -364,6 +370,96 @@ def standalone_build_metrics(build, compiled, trace, cargo_peak, *, units=1):
     except ValueError as exc:
         row["reason"] = str(exc)
     return row
+
+
+def arm_cross_request(remote):
+    """Pin one worker and one source identity for both links in the cross-compile gate."""
+    trace = secrets.token_hex(16)
+    worker = "local"
+    if remote:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=15).strip()
+        capacity = release_preflight("aarch64", trace, commit)
+        if capacity["status"] != "pass":
+            raise SystemExit(json.dumps(capacity, sort_keys=True))
+        worker = capacity["worker_id"]
+    identity = source_identity()
+    if remote and identity["source_commit"] != commit:
+        raise ValueError("source_changed_during_preflight")
+    return dict(identity=identity, worker_id=worker, trace_id=trace)
+
+
+def arm_cross_fields(request, variant):
+    if variant not in ("interpose", "standalone-replace"):
+        raise ValueError("unknown AArch64 link profile")
+    standalone = variant == "standalone-replace"
+    return dict(event="library_build", bead_id="bd-reality-202609-lx578q.88", **request["identity"],
+                worker_id=request["worker_id"], trace_id=request["trace_id"], profile="release",
+                target=ARM_TARGET, codegen_units=1, standalone=standalone, features=FEATURES if standalone else [],
+                command=ARM_LIBRARY_COMMAND if standalone else ARM_INTERPOSE_COMMAND)
+
+
+def run_arm_cross_link(request, variant, target, output):
+    """One fresh Cargo target per flavor. Both links otherwise produce the same filename."""
+    row = arm_cross_fields(request, variant)
+    target.mkdir()
+    compiled = target / ARM_TARGET / "release" / INTERPOSE_LIB
+    env = dict(CARGO_TARGET_DIR=str(target), RUSTC_WRAPPER=str(ROOT / RUSTC_WRAPPER),
+               FLC_RELEASE_TRACE=row["trace_id"], CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc",
+               AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar",
+               CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc")
+    if row["standalone"]:
+        env.update(CARGO_PROFILE_RELEASE_PANIC="immediate-abort",
+                   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=str(ROOT / "scripts/link_replacement.py"))
+    if not worker_capacity_ok(target, worker_available_kib()):
+        raise ValueError("worker_capacity_changed")
+    build = run_cmd(row["command"], timeout=1800, env=env)
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    row.update(target_dir=str(target), **standalone_build_metrics(build, compiled, row["trace_id"], peak))
+    with (output / f"{variant}.compiler.log").open("x") as stream:
+        stream.write(build["stderr"])
+    with (output / "library_build.jsonl").open("a") as stream:
+        stream.write(json.dumps(row, sort_keys=True) + "\n")
+    print(build["stdout"], end="")
+    print(build["stderr"], end="", file=sys.stderr)
+    if row["status"] != "built":
+        raise ValueError(row.get("reason", "AArch64 release link failed"))
+
+
+def verify_arm_cross_links(request, mode, evidence, products):
+    """Replay the compiler evidence against the staged files, including after RCH transfer."""
+    if mode not in ("link", "interpose-only"):
+        raise ValueError("unknown AArch64 link mode")
+    variants = [("interpose", "interpose_libfrankenlibc_abi.so")]
+    if mode == "link":
+        variants.append(("standalone-replace", "libfrankenlibc_replace.so"))
+
+    def checked(path):
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError(f"missing or indirect AArch64 evidence: {path}")
+        return path
+
+    samples = checked(evidence / "library_build.jsonl").read_bytes().splitlines()
+    if len(samples) != len(variants):
+        raise ValueError("missing or ambiguous AArch64 measurements")
+    targets = set()
+    for (variant, filename), raw in zip(variants, samples, strict=True):
+        row = worker_record(raw, "arm_measurement")
+        log = checked(evidence / f"{variant}.compiler.log").read_text()
+        library = checked(products / filename)
+        sha = digest(library)
+        trace = request["trace_id"]
+        check_compiler_elf(log, trace, sha)
+        check_compiler_codegen(log, trace, 1)
+        expected = dict(arm_cross_fields(request, variant), status="built", exit_code=0,
+                        artifact_sha256=sha, artifact_bytes=library.stat().st_size,
+                        **compiler_measurements(log, trace))
+        if (not standalone_measurement_ok(row)
+                or any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected.items())):
+            raise ValueError(f"wrong AArch64 {variant} measurement")
+        target = pathlib.Path(row["target_dir"])
+        if not target.is_absolute() or target.name != variant or target in targets or ".." in target.parts:
+            raise ValueError("wrong AArch64 target directory")
+        targets.add(target)
 
 
 def verify_interpose_output(log, row, library):
