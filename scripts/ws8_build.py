@@ -684,7 +684,7 @@ def valid_caller_job(row):
             and ((type(job) is int and job > 0) or (isinstance(job, str) and bool(job.strip()))))
 
 
-def caller_receipt(log, hashes):
+def caller_receipt(log, hashes, source_name="caller.c"):
     marker = "[RCH] source content receipt: "
     receipts = [worker_record(line[len(marker):], "caller_receipt")
                 for line in log.splitlines() if line.startswith(marker)]
@@ -702,7 +702,7 @@ def caller_receipt(log, hashes):
             or not isinstance(root.get("files"), list) or not all(isinstance(item, dict) for item in root["files"])):
         raise ValueError("invalid remote caller root")
     remaining = dict(hashes)
-    if "caller.c" not in remaining:
+    if source_name not in remaining:
         raise ValueError("missing caller source")
     for item in root["files"]:
         name = item.get("path")
@@ -716,7 +716,7 @@ def caller_receipt(log, hashes):
     return receipt
 
 
-def remote_caller(directory, inputs, command, log_name="rch.log"):
+def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c"):
     """Stage a closed set of link inputs. Only the probe is a build output."""
     directory = directory.resolve(strict=True)
     build = directory / "caller"
@@ -735,7 +735,7 @@ def remote_caller(directory, inputs, command, log_name="rch.log"):
                             cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
     if rc:
         raise ValueError(f"remote caller compilation failed (exit {rc}), see {log_path}")
-    receipt = caller_receipt(log_path.read_text(errors="replace"), hashes)
+    receipt = caller_receipt(log_path.read_text(errors="replace"), hashes, source_name)
     probe = build / "probe"
     if (not probe.is_file() or probe.resolve() != probe or probe.stat().st_nlink != 1
             or not os.access(probe, os.X_OK)):
@@ -747,13 +747,89 @@ def remote_caller(directory, inputs, command, log_name="rch.log"):
     compiler = next((line.split("]", 1)[1].strip() for line in comments.splitlines()
                      if "]  GCC:" in line or ("]" in line and "clang version" in line)), command[0])
     return dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
-                input_sha256=hashes, source_sha256=hashes["caller.c"], executable_sha256=digest(probe),
+                input_sha256=hashes, source_sha256=hashes[source_name], executable_sha256=digest(probe),
                 log_sha256=digest(log_path))
 
 
 def build_c_caller(source, directory, *flags, log_name="rch.log"):
     command = ["gcc", *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
     return remote_caller(directory, {"caller.c": source}, command, log_name)
+
+
+def fixture_inputs(source):
+    """Include the local headers and included C sources in the RCH transfer and replay checks."""
+    inputs = {}
+    pending = [source]
+    while pending:
+        path = pending.pop()
+        if path.name in inputs:
+            continue
+        if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", path.name):
+            raise ValueError(f"invalid fixture input: {path}")
+        inputs[path.name] = path
+        for header in re.findall(r'^\s*#\s*include\s*"([^"]+)"', path.read_text(), re.M):
+            if pathlib.Path(header).name != header:
+                raise ValueError(f"expected a sibling fixture include: {header}")
+            pending.append(source.parent / header)
+    return inputs
+
+
+def fixture_commands(source, spec):
+    """The suite and its compilation gate must use the same flags."""
+    name = source.stem
+    compiler = "g++" if source.suffix == ".cpp" else "gcc"
+    if spec is not None:
+        if spec["id"] != name or ROOT / spec["source"] != source:
+            raise ValueError(f"wrong fixture source: {source}")
+        flags, libs = spec["compile_flags"], spec["link_flags"]
+    else:
+        # Filtered development fixtures need not yet have a spec entry.
+        flags = ["-O2", "-Wall", "-Wextra"]
+        libs = ["-pthread"] if compiler == "g++" or name.startswith("fixture_pthread") else []
+        if name == "fixture_hardened_first_heal":
+            flags.append("-fno-builtin-strlen")
+            libs.append("-Wl,-z,now")
+    yield name, [compiler, *flags, source.name, "-o", "probe", *libs]
+    if name == "fixture_hardened_first_heal":
+        yield name + "_fork_signal_injector.so", [
+            "gcc", "-O2", "-Wall", "-Wextra", "-fPIC", "-shared", "-DFRANKENLIBC_FORK_SIGNAL_INJECTOR",
+            source.name, "-o", "probe", "-ldl", "-pthread",
+        ]
+
+
+def prepare_fixture(directory, source, name, command, *, reuse_only=False):
+    """Publish a complete fixture atomically. A failed link leaves other remote results reusable."""
+    # RCH hashes the shell-quoted command. The spec uses only plain argv
+    # words, so its exact bytes can be checked without parsing a shell log.
+    if not all(isinstance(arg, str) and re.fullmatch(r"[a-zA-Z0-9_.,+/-]+", arg) for arg in command):
+        raise ValueError(f"unsupported fixture command: {command}")
+    command_hash = hashlib.sha256(" ".join(command).encode()).hexdigest()
+    inputs = fixture_inputs(source)
+    destination = directory / name
+    entry = destination
+    if not reuse_only and not destination.exists() and not destination.is_symlink():
+        entry = pathlib.Path(tempfile.mkdtemp(prefix=name + "-", dir=directory))
+        record = remote_caller(entry, inputs, command, source_name=source.name)
+        with (entry / "build.json").open("x") as stream:
+            json.dump(record, stream, indent=2)
+            stream.write("\n")
+    probe, log, stamp = entry / "caller/probe", entry / "rch.log", entry / "build.json"
+    if any(not p.is_file() or p.resolve() != p or p.stat().st_nlink != 1 for p in (probe, log, stamp)):
+        raise ValueError(f"missing or indirect fixture build: {entry}")
+    record = worker_record(stamp.read_bytes(), "fixture_build")
+    hashes = {key: digest(path) for key, path in inputs.items()}
+    receipt = caller_receipt(log.read_text(errors="replace"), hashes, source.name)
+    if (not matches_digest(receipt.get("command_sha256"), command_hash)
+            or record.get("command") != command or record.get("input_sha256") != hashes
+            or not matches_digest(record.get("source_sha256"), hashes[source.name])
+            or not matches_digest(record.get("log_sha256"), digest(log))
+            or not matches_digest(record.get("executable_sha256"), digest(probe))
+            or not os.access(probe, os.X_OK)
+            or any(record.get(key) != receipt[key] for key in ("worker_id", "build_id"))):
+        raise ValueError(f"fixture build mismatch: {name}")
+    if entry != destination:
+        entry.rename(destination)
+    return destination / "caller/probe", destination / "rch.log", record
 
 
 def check_abi_inventory(inventory, library_sha, arch, profile):

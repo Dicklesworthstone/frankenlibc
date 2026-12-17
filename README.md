@@ -2423,6 +2423,19 @@ The runner verifies both builds and compares ELF bindings before timing. RCH com
 
 The default target is **baseline x86-64** (`.cargo/config.toml` adds no target features). Its SSE4.2/AVX/AVX2/AVX-512 string and memory kernels and AVX2+FMA math variants require runtime dispatch. `scripts/check_baseline_isa.sh` qualifies an actual artifact using an objdump allow-list, C fixtures and selected programs under `qemu-x86_64 -cpu Nehalem` and `-cpu qemu64`. Source configuration alone is not that artifact qualification. The `release-x86-64-v3` profile (`cargo build -p frankenlibc-abi --profile release-x86-64-v3`, output in `target/release-x86-64-v3/`) enables `+avx2,+fma` for A/B benchmarking and requires those CPU extensions; it is not the default release artifact.
 
+To compare CPU compatibility across measured builds, compile the C and C++ fixtures once on RCH and reuse the same executables for each build.
+
+```bash
+fixtures=target/c_fixture_suite/baseline-1
+scripts/check_c_fixture_suite.sh --build-dir "$fixtures"
+scripts/check_baseline_isa.sh --measured target/conformance/interpose-1 1 --reuse-dir "$fixtures"
+scripts/check_baseline_isa.sh --measured target/conformance/interpose-4 4 --reuse-dir "$fixtures"
+```
+
+Each measured run verifies the build and library before and after testing. It compares strict and hardened exit codes, stdout and stderr with the native run on both CPU models. Full extended CI runs this check on its one-unit release. For a standalone diagnostic, set `LIB` to an interposer path and omit `--measured`.
+
+If RCH stops partway through compilation, repeat `--build-dir` to finish the missing fixtures. Both options check the worker receipt, command, sources, local headers and executable. Use a fresh directory after changing inputs. `--reuse-dir` never requests a build.
+
 `Cargo.toml` declares the workspace edition as **Rust 2024** (nightly required, pinned via `rust-toolchain.toml` to `nightly-2026-08-31`). The membrane and core crates set `#![deny(unsafe_code)]` at the crate root and selectively `#[allow]` it per-module with mandatory `// SAFETY:` comments.
 
 The ABI crate declares its `[lib]` block as `crate-type = ["cdylib", "staticlib", "rlib"]`. The `cdylib` output is `libfrankenlibc_abi.so` (the `LD_PRELOAD` artifact); the `staticlib` is `libfrankenlibc_abi.a` (used by native packaging checks like `scripts/check_setjmp_native.sh` that link against the version script directly via `cc`); the `rlib` is the Rust library form used by other workspace crates.
@@ -2530,7 +2543,7 @@ Additional gates routinely run:
 | Gate | What it checks |
 |---|---|
 | `check_support_matrix_maintenance.sh` | Symbol classification drift between source and the maintenance report |
-| `check_c_fixture_suite.sh` | C integration-fixture compilation/execution gate (166 `.c` files exist at this snapshot) |
+| `check_c_fixture_suite.sh` | Spec coverage, RCH compilation and required ELF imports for the C and C++ fixtures (166 `.c` files exist at this snapshot) |
 | `check_conformance_fixture_pipeline.sh` | Fixture capture, replay, and verification round-trip |
 | `ld_preload_smoke.sh` | Real-program interposition in both modes |
 | `check_allocator_e2e.sh` | Concurrent alloc/free with glibc parity diff |

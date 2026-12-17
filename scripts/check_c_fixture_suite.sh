@@ -101,28 +101,40 @@ else
     echo "PASS: All ${count} fixture source files exist"
 fi
 
-# Try to compile if cc is available
-if command -v cc >/dev/null 2>&1; then
-    tmpdir=$(mktemp -d)
-    if python3 - "${ROOT}" "${SPEC}" "${tmpdir}" <<'PY'
-import json
+# Compile once and retain the same executables used by the CPU gate.
+if (( $# == 0 )); then
+    mkdir -p "$ROOT/target/c_fixture_suite"
+    set -- --build-dir "$(mktemp -d "$ROOT/target/c_fixture_suite/builds-XXXXXXXX")"
+elif [[ $# != 2 || ( "$1" != --build-dir && "$1" != --reuse-dir ) || -z "$2" ]]; then
+    echo "usage: $0 [--build-dir DIR | --reuse-dir DIR]" >&2
+    exit 2
+fi
+echo "fixture_builds=$2"
+if python3 -B - "${ROOT}" "${SPEC}" "$1" "$2" <<'PY'
 from pathlib import Path
 import subprocess
 import sys
 
 root = Path(sys.argv[1])
-spec = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import fixture_commands, prepare_fixture, worker_record
+
+spec = worker_record(Path(sys.argv[2]).read_bytes(), "fixture_spec")
+directory = Path(sys.argv[4]).resolve()
+reuse = sys.argv[3] == "--reuse-dir"
+if not reuse:
+    directory.mkdir(parents=True, exist_ok=True)
 failed = False
 for fixture in spec["fixtures"]:
     source = root / fixture["source"]
-    compiler = "c++" if source.suffix == ".cpp" else "cc"
-    output = Path(sys.argv[3]) / source.stem
-    result = subprocess.run([compiler, *fixture["compile_flags"], source,
-                             "-o", output, *fixture["link_flags"]])
-    if result.returncode:
-        print(f"FAIL: {source.stem} does not compile", file=sys.stderr)
-        failed = True
-        continue
+    for name, command in fixture_commands(source, fixture):
+        try:
+            binary, _, record = prepare_fixture(directory, source, name, command, reuse_only=reuse)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"check_c_fixture_suite: {exc}")
+        if name == source.stem:
+            output = binary
+        print(f"[OK] {name} worker={record['worker_id']} build={record['build_id']}", flush=True)
     if fixture.get("require_direct_imports"):
         symbols = subprocess.check_output(
             ["readelf", "--wide", "--dyn-syms", "--", output], text=True)
@@ -135,13 +147,10 @@ for fixture in spec["fixtures"]:
             failed = True
 sys.exit(int(failed))
 PY
-    then
-        echo "PASS: All fixtures compile successfully"
-    else
-        failures=$((failures + 1))
-    fi
+then
+    echo "PASS: All fixtures compile successfully"
 else
-    echo "SKIP: cc not found, cannot verify compilation"
+    failures=$((failures + 1))
 fi
 echo ""
 

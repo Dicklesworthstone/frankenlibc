@@ -1205,14 +1205,14 @@
           "snippet": "if [[ \"$rc\" == 0 && \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 216,
+          "line": 224,
           "operation": "read",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 720,
+          "line": 723,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -1813,28 +1813,28 @@
           "snippet": "LIB_CANDIDATES+=(\"${FRANKENLIBC_LIB}\")"
         },
         {
-          "line": 36,
+          "line": 46,
           "operation": "read",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "if [[ -n \"${FRANKENLIBC_LIB:-}\" ]]; then"
         },
         {
-          "line": 37,
+          "line": 47,
           "operation": "read",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "if [[ ! -f \"${FRANKENLIBC_LIB}\" ]]; then"
         },
         {
-          "line": 38,
+          "line": 48,
           "operation": "read_write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "echo \"c_fixture_suite: FRANKENLIBC_LIB=${FRANKENLIBC_LIB} does not exist\" >&2"
         },
         {
-          "line": 41,
+          "line": 51,
           "operation": "read",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
@@ -1890,11 +1890,11 @@
           "snippet": "env=dict(os.environ, FRANKENLIBC_LIB=str(library)),"
         },
         {
-          "line": 231,
+          "line": 287,
           "operation": "write",
           "path": "scripts/check_baseline_isa.sh",
           "scope": "scripts",
-          "snippet": "if ! FRANKENLIBC_LIB=\"${LIB}\" FIXTURE_RUNNER=\"${runner}\" TIMEOUT_SECONDS=\"${TIMEOUT_SECONDS}\" \\"
+          "snippet": "if ! FRANKENLIBC_LIB=\"${LIB}\" FIXTURE_FILTER='fixture_*.c' FIXTURE_RUNNER=\"${runner}\" TIMEOUT_SECONDS=\"${TIMEOUT_SECONDS}\" \\"
         },
         {
           "line": 133,
@@ -2267,7 +2267,7 @@
           "snippet": "\"FRANKENLIBC_LOG must contain structured quarantine_depth_transition JSONL record; got:\\n{log_text}\""
         },
         {
-          "line": 559,
+          "line": 548,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
@@ -4868,7 +4868,7 @@
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" bash -lc \"${cmd}\""
         },
         {
-          "line": 559,
+          "line": 548,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
@@ -4987,7 +4987,7 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
-          "line": 321,
+          "line": 397,
           "operation": "write",
           "path": "scripts/check_baseline_isa.sh",
           "scope": "scripts",
@@ -7339,14 +7339,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1440,
+          "line": 1516,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 1644,
+          "line": 1720,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -10860,7 +10860,7 @@
           "snippet": "let candidate = match std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\") {"
         },
         {
-          "line": 544,
+          "line": 533,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",

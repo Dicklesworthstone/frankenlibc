@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # c_fixture_suite.sh — Compile and run C fixture suite under LD_PRELOAD (bd-3jh)
 #
-# Compiles all fixture_*.c files, runs each under LD_PRELOAD with both
-# strict and hardened modes, and produces structured results.
+# Build the spec fixtures on RCH, run both modes under LD_PRELOAD, and
+# retain the verified executables for the baseline ISA gate.
 #
 # Exit codes:
 #   0 — all fixtures pass in both modes
@@ -24,6 +24,16 @@ ARTIFACT_INDEX="${RUN_DIR}/artifact_index.json"
 TRACE_SEQ=0
 FIXTURE_FILTER="${FIXTURE_FILTER:-fixture_*.c}"
 SPEC="${ROOT}/tests/conformance/c_fixture_spec.json"
+BUILD_DIR="${RUN_DIR}/builds"
+REUSE_ONLY=0
+if (( $# )); then
+  if [[ $# != 2 || ( "$1" != --build-dir && "$1" != --reuse-dir ) || -z "$2" ]]; then
+    echo "usage: $0 [--build-dir DIR | --reuse-dir DIR]" >&2
+    exit 2
+  fi
+  BUILD_DIR="$2"
+  if [[ "$1" == --reuse-dir ]]; then REUSE_ONLY=1; fi
+fi
 # Optional command prefix for each fixture run, e.g. "qemu-x86_64 -cpu Nehalem"
 # to run the suite on an emulated CPU without AVX (bd-rc0923-epic-eeuy4f.13).
 # The emulator must be statically linked: LD_PRELOAD is set for the whole
@@ -100,33 +110,20 @@ emit_trace() {
 }
 
 # Build library if needed
-if [[ -z "${LIB_PATH}" ]]; then
+if [[ -z "${LIB_PATH}" && "${REUSE_ONLY}" == 0 ]]; then
   echo "c_fixture_suite: building frankenlibc-abi release artifact..."
-  if ! command -v rch >/dev/null 2>&1; then
-    echo "c_fixture_suite: rch is required for cargo build offload but was not found in PATH" >&2
-    exit 2
-  fi
-  rch exec -- cargo build -p frankenlibc-abi --release
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
+  "${ROOT}/scripts/rch_build_preflight.sh" --build-interpose "${RUN_DIR}/interpose"
+  LIB_PATH="${RUN_DIR}/interpose/cargo-target/release/libfrankenlibc_abi.so"
 fi
 
-if [[ -z "${LIB_PATH}" ]]; then
+if [[ ! -f "${LIB_PATH}" ]]; then
   echo "c_fixture_suite: could not locate libfrankenlibc_abi.so" >&2
-  exit 2
-fi
-
-if ! command -v cc >/dev/null 2>&1; then
-  echo "c_fixture_suite: required compiler 'cc' not found" >&2
   exit 2
 fi
 
 echo "=== C Fixture Suite (bd-3jh) ==="
 echo "run_dir=${RUN_DIR}"
+echo "fixture_builds=${BUILD_DIR}"
 echo "lib=${LIB_PATH}"
 echo "timeout=${TIMEOUT_SECONDS}s"
 echo "bead_id=${BEAD_ID}"
@@ -135,35 +132,36 @@ echo "fixture_runner=${FIXTURE_RUNNER:-native}"
 echo ""
 
 # Compile all fixtures
-echo "--- Compiling fixtures ---"
-compile_fails=0
+echo "--- Preparing fixtures ---"
 fixture_bins=()
 
-if [[ "${FIXTURE_FILTER}" == "fixture_*.c" && -f "${SPEC}" ]]; then
-  mapfile -t matched_sources < <(python3 - "${ROOT}" "${SPEC}" <<'PY'
+source_list="$(python3 -B - "${ROOT}" "${SPEC}" "${FIXTURE_FILTER}" <<'PY'
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
-spec = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-for fixture in spec.get("fixtures", []):
-    source = fixture.get("source")
-    if isinstance(source, str) and source:
-        print(root / source)
+pattern = sys.argv[3]
+if pattern == "fixture_*.c":
+    spec = json.loads(Path(sys.argv[2]).read_bytes())
+    for fixture in spec["fixtures"]:
+        print(root / fixture["source"])
+else:
+    for path in sorted((root / "tests/integration").iterdir()):
+        if path.suffix in (".c", ".cpp") and fnmatchcase(path.name, pattern):
+            print(path)
 PY
-  )
-else
-  matched_sources=("${FIXTURE_DIR}"/${FIXTURE_FILTER})
-fi
-if [[ "${#matched_sources[@]}" -eq 0 ]]; then
+)"
+if [[ -z "$source_list" ]]; then
   echo "c_fixture_suite: no fixtures matched filter '${FIXTURE_FILTER}'" >&2
   exit 2
 fi
+mapfile -t matched_sources <<< "$source_list"
 
 # Fail if an input changes between compilation and the final observation.
 sha256sum "${SPEC}" "${LIB_PATH}" "${BASH_SOURCE[0]}" "${matched_sources[@]}" \
-  "${FIXTURE_DIR}/allocator_provider.h" >> "${RUN_DIR}/inputs.sha256"
+  "${ROOT}/scripts/ws8_build.py" "${FIXTURE_DIR}/allocator_provider.h" >> "${RUN_DIR}/inputs.sha256"
 
 for src in "${matched_sources[@]}"; do
   if [[ "$(basename "${src}")" != "fixture_hardened_first_heal.c" ]]; then
@@ -225,62 +223,53 @@ print("[OK] signal trampolines install allocator marker before TLS-resolving cal
 PY
 done
 
+python3 -B - "${ROOT}" "${SPEC}" "${BUILD_DIR}" "${REUSE_ONLY}" "${RUN_DIR}" "${matched_sources[@]}" <<'PY'
+import json
+from pathlib import Path
+import shutil
+import sys
+
+root, spec, directory, reuse, run = sys.argv[1:6]
+sys.path.insert(0, str(Path(root) / "scripts"))
+from ws8_build import digest, fixture_commands, matches_digest, prepare_fixture, worker_record
+
+directory, run = Path(directory).resolve(), Path(run)
+if reuse == "0":
+    directory.mkdir(parents=True, exist_ok=True)
+fixtures = {row["id"]: row for row in worker_record(Path(spec).read_bytes(), "fixture_spec")["fixtures"]}
+builds = {}
+for source in map(Path, sys.argv[6:]):
+    for name, command in fixture_commands(source, fixtures.get(source.stem)):
+        if name in builds:
+            raise SystemExit(f"duplicate fixture output: {name}")
+        try:
+            probe, log, record = prepare_fixture(directory, source, name, command, reuse_only=reuse == "1")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"c_fixture_suite: {exc}")
+        binary = run / "bin" / name
+        compile_log = run / (name.removesuffix(".so") + "_compile.log")
+        shutil.copy2(probe, binary)
+        shutil.copyfile(log, compile_log)
+        if (not matches_digest(digest(binary), record["executable_sha256"])
+                or not matches_digest(digest(compile_log), record["log_sha256"])):
+            raise SystemExit(f"fixture changed while staging: {name}")
+        with (run / "inputs.sha256").open("a") as checks:
+            for path, sha in record["input_sha256"].items():
+                print(f"{sha}  {source.parent / path}", file=checks)
+        builds[name] = record
+        print(f"[OK] {name} worker={record['worker_id']} build={record['build_id']}", flush=True)
+with (run / "builds.json").open("x") as stream:
+    json.dump(builds, stream, indent=2)
+    stream.write("\n")
+PY
 for src in "${matched_sources[@]}"; do
   name="$(basename "${src}" .c)"
-  name="${name%.cpp}"
-  bin="${BIN_DIR}/${name}"
-
-  cflags="-O2 -Wall -Wextra"
-  ldflags=""
-  compiler=cc
-  if [[ "${src}" == *.cpp ]]; then
-    compiler=c++
-    ldflags="-pthread"
-  elif [[ "${name}" == fixture_malloc_stress ]]; then
-    ldflags="-pthread -ldl"
-  elif [[ "${name}" == fixture_pthread* ]]; then
-    ldflags="-pthread"
-  elif [[ "${name}" == fixture_malloc || "${name}" == fixture_stdio ]]; then
-    ldflags="-ldl"
-  elif [[ "${name}" == "fixture_math" ]]; then
-    ldflags="-lm -ldl"
-  elif [[ "${name}" == "fixture_stdio_printf" ]]; then
-    ldflags="-lm -pthread -ldl"
-  fi
-  if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
-    cflags+=" -fno-builtin-strlen"
-    ldflags+=" -Wl,-z,now"
-  fi
-
-  if "${compiler}" ${cflags} "${src}" -o "${bin}" ${ldflags} 2>"${RUN_DIR}/${name}_compile.log"; then
-    echo "[OK] ${name}"
-    fixture_bins+=("${bin}")
-  else
-    echo "[FAIL] ${name} (compile error)"
-    compile_fails=$((compile_fails + 1))
-  fi
-  if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
-    injector="${BIN_DIR}/${name}_fork_signal_injector.so"
-    if cc -O2 -Wall -Wextra -fPIC -shared -DFRANKENLIBC_FORK_SIGNAL_INJECTOR \
-      "${src}" -o "${injector}" -ldl -pthread \
-      2>"${RUN_DIR}/${name}_fork_signal_injector_compile.log"; then
-      echo "[OK] ${name}_fork_signal_injector"
-    else
-      echo "[FAIL] ${name}_fork_signal_injector (compile error)"
-      compile_fails=$((compile_fails + 1))
-    fi
-  fi
+  fixture_bins+=("${BIN_DIR}/${name%.cpp}")
 done
 
-echo ""
-
-if [[ "${compile_fails}" -gt 0 ]]; then
-  echo "c_fixture_suite: ${compile_fails} compile failure(s)" >&2
-  exit 1
-fi
-
 # Run each fixture under LD_PRELOAD for both modes
-sha256sum "${fixture_bins[@]}" >> "${RUN_DIR}/inputs.sha256"
+sha256sum "${BIN_DIR}"/* "${RUN_DIR}/builds.json" "${RUN_DIR}"/*_compile.log >> "${RUN_DIR}/inputs.sha256"
+sha256sum --quiet -c "${RUN_DIR}/inputs.sha256"
 passes=0
 fails=0
 total=0
@@ -648,6 +637,7 @@ results = {
     'lib_sha256': digest(Path(lib)),
     'runner': runner,
     'runner_sha256': digest(root / 'scripts/c_fixture_suite.sh'),
+    'fixture_builds_sha256': digest(run / 'builds.json'),
     'spec_sha256': digest(root / 'tests/conformance/c_fixture_spec.json'),
     'allocator_header_sha256': digest(root / 'tests/integration/allocator_provider.h'),
     'total': int(sys.argv[6]),
@@ -685,7 +675,7 @@ with (run / 'results.json').open('x') as f:
     json.dump(results, f, indent=2)
 PY
 
-summary_refs="$(printf '["%s","%s"]' "${TRACE_FILE#${ROOT}/}" "${RUN_DIR#${ROOT}/}/results.json")"
+summary_refs="$(printf '["%s","%s"]' "${TRACE_FILE#"$ROOT"/}" "${RUN_DIR#"$ROOT"/}/results.json")"
 if [[ "${fails}" -eq 0 ]]; then
   emit_trace "info" "run_summary" "strict+hardened" "c_fixture_suite" "aggregate_exit" "pass" 0 0 "${summary_refs}"
 else
@@ -713,7 +703,7 @@ def sha256_hex(path: Path) -> str:
     return h.hexdigest()
 
 paths = []
-for rel in ("results.json", "trace.jsonl"):
+for rel in ("results.json", "trace.jsonl", "builds.json", "inputs.sha256"):
     p = run_dir / rel
     if p.exists():
         paths.append(p)

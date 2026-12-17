@@ -46,6 +46,8 @@ from ws8_build import (
     digest,
     evaluate_probe,
     failed_standalone_sample,
+    fixture_commands,
+    fixture_inputs,
     installed_pair,
     interpose_args,
     mapping_issues,
@@ -53,6 +55,7 @@ from ws8_build import (
     median_sample,
     package_inputs,
     pipeline_programs,
+    prepare_fixture,
     probe_build_matches,
     probe_link,
     receive_build,
@@ -330,6 +333,76 @@ class MeasuredInterpose(unittest.TestCase):
                 with self.subTest(item=item["path"], files=bad), self.assertRaises(ValueError):
                     verify(bad)
 
+    def test_fixture_commands_preserve_spec_flags_and_auxiliary_inputs(self):
+        spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
+        sources = {}
+        for row in spec["fixtures"]:
+            source = ROOT / row["source"]
+            sources[row["id"]] = fixture_inputs(source)
+            compiler = "g++" if source.suffix == ".cpp" else "gcc"
+            command = [compiler, *row["compile_flags"], source.name, "-o", "probe", *row["link_flags"]]
+            self.assertEqual(next(fixture_commands(source, row)), (row["id"], command))
+        self.assertIn("allocator_provider.h", sources["fixture_malloc_stress"])
+        self.assertIn("ws8_maps.hpp", sources["fixture_cxx_runtime"])
+        first = ROOT / "tests/integration/fixture_hardened_first_heal.c"
+        main, injector = fixture_commands(first, None)
+        self.assertIn("-fno-builtin-strlen", main[1])
+        self.assertIn("-Wl,-z,now", main[1])
+        self.assertEqual(injector[0], "fixture_hardened_first_heal_fork_signal_injector.so")
+        self.assertIn("-shared", injector[1])
+        self.assertIn("-DFRANKENLIBC_FORK_SIGNAL_INJECTOR", injector[1])
+
+    def test_fixture_replay_binds_transitive_inputs_command_job_and_executable(self):
+        directory = self.library.parent
+        source = directory / "fixture.c"
+        source.write_text('#include "first.h"\n')
+        (directory / "first.h").write_text('#include "second.h"\n')
+        header = directory / "second.h"
+        header.write_text('#include "first.h"\n')
+        name, command = next(fixture_commands(source, None))
+
+        def replay(argv=command):
+            return prepare_fixture(directory, source, name, argv, reuse_only=True)
+
+        entry = directory / name
+        with self.assertRaisesRegex(ValueError, "missing or indirect"):
+            replay()
+        self.assertFalse(entry.exists())
+        probe = entry / "caller/probe"
+        probe.parent.mkdir(parents=True)
+        probe.write_bytes(b"fixture test bytes")
+        probe.chmod(0o755)
+        inputs = {path.name: digest(path) for path in (source, directory / "first.h", header)}
+        self.root["files"] = [dict(path=key, sha256=value) for key, value in inputs.items()]
+        self.proof["command_sha256"] = hashlib.sha256(" ".join(command).encode()).hexdigest()
+        log = entry / "rch.log"
+        log.write_text("[RCH] source content receipt: " + json.dumps(self.proof))
+        stamp = entry / "build.json"
+        record = dict(command=command, input_sha256=inputs, source_sha256=digest(source),
+                      worker_id="builder", build_id=123, log_sha256=digest(log), executable_sha256=digest(probe))
+        stamp.write_text(json.dumps(record))
+        self.assertEqual(replay(), (probe, log, record))
+        changed = [*command, "-lm"]
+        for field in (dict(command=changed), dict(build_id=124), dict(worker_id="other"),
+                      dict(log_sha256="0" * 64), dict(source_sha256="0" * 64)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "build mismatch"):
+                stamp.write_text(json.dumps(dict(record, **field)))
+                replay(field.get("command", command))
+        stamp.write_text(json.dumps(record))
+        header.write_text("#define CHANGED 1\n")
+        with self.assertRaisesRegex(ValueError, "changed worker input"):
+            replay()
+        header.write_text('#include "first.h"\n')
+        probe.write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "build mismatch"):
+            replay()
+        (entry / "alias").hardlink_to(probe)
+        with self.assertRaisesRegex(ValueError, "missing or indirect"):
+            replay()
+        source.write_text('#include "../second.h"\n')
+        with self.assertRaisesRegex(ValueError, "sibling"):
+            replay()
+
     def test_latency_budget_is_paired_per_round_mode_and_workload(self):
         cases = [("memcmp-heap", 63), ("sort100k-numeric", 100000), ("python3-json-regex", 6000)]
         arms = ("strict", "hardened", "incumbent-strict", "incumbent-hardened", "glibc")
@@ -441,13 +514,16 @@ class MeasuredInterpose(unittest.TestCase):
 
     def test_caller_cli_refuses_unmeasured_library_without_running_pytest(self):
         run = self.library.parent
-        for script, option in ((RUSTC_WRAPPER, "--verify-interpose"), ("scripts/ci.sh", "--test-interpose")):
+        for script, args in ((RUSTC_WRAPPER, ["--verify-interpose", run]),
+                             ("scripts/ci.sh", ["--test-interpose", run]),
+                             ("scripts/check_baseline_isa.sh", ["--measured", run, "4"])):
             with self.subTest(script=script):
-                proc = subprocess.run(["bash", ROOT / script, option, run], text=True, capture_output=True,
+                proc = subprocess.run(["bash", ROOT / script, *args], text=True, capture_output=True,
                                       cwd=run, timeout=15, check=False)
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("missing or indirect interpose input", proc.stdout + proc.stderr)
                 self.assertNotIn("release caller and promotion checks", proc.stdout)
+                self.assertNotIn("Baseline x86-64 ISA gate", proc.stdout)
 
     def test_comparison_refuses_unmeasured_runs_and_self_comparisons_before_dispatch(self):
         run = self.library.parent

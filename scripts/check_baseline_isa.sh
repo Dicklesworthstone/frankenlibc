@@ -24,20 +24,67 @@
 # qemu-x86_64; must be statically linked), QEMU_CPUS (default "Nehalem qemu64",
 # x86-64-v2 without AVX, and plain x86-64), V3_LIB (optional), TIMEOUT_SECONDS.
 # Set KEEP_ISA_ARTIFACTS=1 to retain the disassembly and fixture logs.
+# --build-dir DIR builds missing fixtures once on RCH. --reuse-dir DIR
+# requires every build to exist already. All CPUs use the same binaries.
+# --measured RUN_DIR UNITS validates an interposer measurement before and
+# after execution, including experimental builds ineligible for promotion.
 #
 # Exit codes: 0 pass, 1 check failed, 2 setup error.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIB="${LIB:-${CARGO_TARGET_DIR:-${ROOT}/target}/release/libfrankenlibc_abi.so}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 QEMU="${QEMU:-qemu-x86_64}"
 QEMU_CPUS="${QEMU_CPUS-Nehalem qemu64}"
 V3_LIB="${V3_LIB:-}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-300}"
+usage() {
+  echo "usage: $0 [--measured RUN_DIR 1|4|8|16] [--build-dir DIR | --reuse-dir DIR]" >&2
+  exit 2
+}
+measured=""
+if [[ "${1:-}" == --measured ]]; then
+  [[ $# -ge 3 && -d "$2" && "$3" =~ ^(1|4|8|16)$ ]] || usage
+  measured="$(cd "$2" && pwd -P)"
+  units="$3"
+  LIB="$measured/cargo-target/release/libfrankenlibc_abi.so"
+  QEMU_CPUS="Nehalem qemu64"
+  shift 3
+else
+  LIB="${LIB:-${CARGO_TARGET_DIR:-${ROOT}/target}/release/libfrankenlibc_abi.so}"
+fi
+fixture_args=()
+if (( $# )); then
+  if [[ $# != 2 || ( "$1" != --build-dir && "$1" != --reuse-dir ) || -z "$2" ]]; then
+    usage
+  fi
+  fixture_args=("$1" "$2")
+fi
 read -r -a cpu_models <<< "${QEMU_CPUS}"
 if (( ! ${#cpu_models[@]} )); then
   echo "check_baseline_isa: no CPU models selected" >&2
   exit 2
+fi
+
+verify_measurement() {
+  python3 -B - "$ROOT/scripts" "$measured" "$units" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import verify_interpose_build
+
+try:
+    row = verify_interpose_build(Path(sys.argv[2]), units=int(sys.argv[3]))
+except (KeyError, OSError, TypeError, ValueError) as exc:
+    raise SystemExit(f"check_baseline_isa: {exc}")
+print(row["elf_sha256"], hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest())
+PY
+}
+if [[ -n "$measured" ]]; then
+  before="$(verify_measurement)" || exit 2
+  echo "measured_build=$measured codegen_units=$units"
 fi
 
 for tool in objdump readelf python3 "${QEMU}"; do
@@ -53,7 +100,11 @@ fi
 # LD_PRELOAD is set on the emulator's command line and must reach only the
 # guest: a dynamically linked emulator would preload the library into itself,
 # natively, and the check would prove nothing.
-if readelf -l "$(command -v "${QEMU}")" 2>/dev/null | grep -q 'INTERP'; then
+if ! qemu_headers="$(readelf -lW "$(command -v "${QEMU}")")" || [[ "$qemu_headers" != *LOAD* ]]; then
+  echo "check_baseline_isa: cannot inspect emulator ${QEMU}" >&2
+  exit 2
+fi
+if [[ "$qemu_headers" == *INTERP* ]]; then
   echo "check_baseline_isa: ${QEMU} is dynamically linked; use a static build (qemu-user-static)" >&2
   exit 2
 fi
@@ -61,7 +112,12 @@ fi
 failures=0
 echo "=== Baseline x86-64 ISA gate (bd-rc0923-epic-eeuy4f.13) ==="
 echo "lib=${LIB}"
-echo "sha256=$(sha256sum "${LIB}" | cut -d' ' -f1)"
+lib_sha="$(sha256sum "${LIB}" | cut -d' ' -f1)"
+if [[ -n "$measured" && "${before%% *}" != "$lib_sha" ]]; then
+  echo "check_baseline_isa: measured interposer changed before execution" >&2
+  exit 2
+fi
+echo "sha256=${lib_sha}"
 echo ""
 
 work="$(mktemp -d)"
@@ -228,8 +284,8 @@ printf 'pear\napple\nfig\n' > "${corpus_dir}/sort.in"
 # the path of its results.json.
 run_fixture_suite() {
   local label="$1" runner="$2" log="${corpus_dir}/fixtures-$1.log"
-  if ! FRANKENLIBC_LIB="${LIB}" FIXTURE_RUNNER="${runner}" TIMEOUT_SECONDS="${TIMEOUT_SECONDS}" \
-      bash "${ROOT}/scripts/c_fixture_suite.sh" > "${log}" 2>&1; then
+  if ! FRANKENLIBC_LIB="${LIB}" FIXTURE_FILTER='fixture_*.c' FIXTURE_RUNNER="${runner}" TIMEOUT_SECONDS="${TIMEOUT_SECONDS}" \
+      bash "${ROOT}/scripts/c_fixture_suite.sh" "${fixture_args[@]}" > "${log}" 2>&1; then
     echo "check_baseline_isa: c_fixture_suite.sh (${label}) failed" >&2
     tail -n 20 "${log}" >&2
     exit 1
@@ -248,10 +304,14 @@ run_fixture_suite() {
 # stdout, and stderr are compared with a successful native run of the same
 # suite against the same library. Both runs must cover the entire spec.
 native_results="$(run_fixture_suite native "")"
+fixture_args=(--reuse-dir "${fixture_args[1]:-$(dirname "${native_results}")/builds}")
+echo "fixture_builds=${fixture_args[1]}"
 for cpu in "${cpu_models[@]}"; do
   echo "[cpu=${cpu}] C fixture suite vs native"
   cpu_results="$(run_fixture_suite "${cpu}" "${QEMU} -cpu ${cpu}")"
-  if python3 - "${native_results}" "${cpu_results}" "${cpu}" "${ROOT}/tests/conformance/c_fixture_spec.json" "${LIB}" <<'PY'
+  if python3 - "${native_results}" "${cpu_results}" "${cpu}" "${ROOT}/tests/conformance/c_fixture_spec.json" \
+      "${LIB}" "${lib_sha}" "${QEMU} -cpu ${cpu}" "${ROOT}/scripts/c_fixture_suite.sh" <<'PY'
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -260,23 +320,35 @@ spec = json.loads(Path(sys.argv[4]).read_text())
 expected = {(f["id"], mode) for f in spec["fixtures"] for mode in ("strict", "hardened")}
 stress = "fixture_malloc_stress"
 
-def outcomes(path):
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def outcomes(path, runner):
     p = Path(path)
     run_dir = p.parent
     report = json.loads(p.read_text(encoding="utf-8"))
-    if report["lib_path"] != sys.argv[5] or report["fails"] or report["passes"] != len(expected):
+    if (report["lib_path"] != sys.argv[5] or report["lib_sha256"] != sys.argv[6] or report["runner"] != runner
+            or report["spec_sha256"] != digest(Path(sys.argv[4])) or report["runner_sha256"] != digest(Path(sys.argv[8]))
+            or report["fails"] or report["passes"] != len(expected)):
         raise SystemExit(f"{path}: wrong library or incomplete passing suite")
+    builds = run_dir / "builds.json"
+    if report["fixture_builds_sha256"] != digest(builds):
+        raise SystemExit(f"{path}: fixture build record changed")
+    records = json.loads(builds.read_bytes())
     out = {}
     for f in report["fixtures"]:
         name, mode = f["name"], f["mode"]
         if (name, mode) in out or f["exit_code"] != 0 or f["pass"] is not True:
             raise SystemExit(f"{path}: duplicate or failed fixture {name} {mode}")
+        if (f["binary_sha256"] != records[name]["executable_sha256"]
+                or f["binary_sha256"] != digest(run_dir / "bin" / name)
+                or f["source_sha256"] != records[name]["source_sha256"]):
+            raise SystemExit(f"{path}: wrong fixture build for {name} {mode}")
         case_dir = run_dir / mode / name
-        out[(name, mode)] = (
-            f["exit_code"],
-            (case_dir / "stdout.txt").read_bytes(),
-            (case_dir / "stderr.txt").read_bytes(),
-        )
+        streams = [(case_dir / (stream + ".txt")).read_bytes() for stream in ("stdout", "stderr")]
+        if [hashlib.sha256(data).hexdigest() for data in streams] != [f["stdout_sha256"], f["stderr_sha256"]]:
+            raise SystemExit(f"{path}: output changed for {name} {mode}")
+        out[(name, mode)] = (f["exit_code"], *streams)
     if out.keys() != expected or report["total"] != len(expected):
         raise SystemExit(f"{path}: fixture set differs from spec: {sorted(out.keys() ^ expected)}")
     # Equal native and emulated failures do not establish realloc integrity.
@@ -284,9 +356,13 @@ def outcomes(path):
         want = b"fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n"
         if out.get((stress, mode)) != (0, want, b""):
             raise SystemExit(f"{path}: missing or failed {stress} {mode}: {out.get((stress, mode))!r}")
-    return out
+    return out, report["fixture_builds_sha256"]
 
-native, emulated, cpu = outcomes(sys.argv[1]), outcomes(sys.argv[2]), sys.argv[3]
+native, native_build = outcomes(sys.argv[1], "")
+emulated, guest_build = outcomes(sys.argv[2], sys.argv[7])
+cpu = sys.argv[3]
+if native_build != guest_build:
+    raise SystemExit(f"cpu={cpu}: fixture builds differ from native")
 changed = 0
 for key in sorted(native.keys() | emulated.keys()):
     want, got = native.get(key), emulated.get(key)
@@ -355,6 +431,16 @@ if [[ -n "${V3_LIB}" ]]; then
   echo ""
 fi
 
+if [[ "$(sha256sum "${LIB}" | cut -d' ' -f1)" != "${lib_sha}" ]]; then
+  echo "FAIL: library changed during baseline ISA checks"
+  failures=$((failures + 1))
+fi
+if [[ -n "$measured" ]]; then
+  if ! after="$(verify_measurement)" || [[ "$before" != "$after" ]]; then
+    echo "FAIL: interposer measurement changed during baseline ISA checks"
+    failures=$((failures + 1))
+  fi
+fi
 if [[ "${failures}" -gt 0 ]]; then
   echo "check_baseline_isa: FAILED (${failures})"
   exit 1

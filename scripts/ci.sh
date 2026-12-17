@@ -67,6 +67,14 @@ test_release_callers() {
             # measured release must work without reserving another worker.
             echo "--- versioned integer and C23 fromfp callers ---"
             scripts/check_fromfp_versions.sh "$library" || rc=$?
+            if [[ "$rc" == 0 ]]; then
+                echo "--- C and C++ fixture imports and baseline x86-64 execution ---"
+                scripts/check_c_fixture_suite.sh --build-dir "$reports/fixtures" || rc=$?
+            fi
+            if [[ "$rc" == 0 ]]; then
+                env -u LD_PRELOAD -u LD_AUDIT KEEP_ISA_ARTIFACTS=1 TMPDIR="$reports" \
+                    scripts/check_baseline_isa.sh --measured "$build" 1 --reuse-dir "$reports/fixtures" || rc=$?
+            fi
         fi
     fi
     sha256sum --check --strict "$reports/library.sha256"
@@ -500,11 +508,6 @@ if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
 
     echo "--- workload matrix gate ---"
     scripts/check_workload_matrix.sh
-    echo "PASS"
-    echo ""
-
-    echo "--- C fixture suite gate ---"
-    scripts/check_c_fixture_suite.sh
     echo "PASS"
     echo ""
 
