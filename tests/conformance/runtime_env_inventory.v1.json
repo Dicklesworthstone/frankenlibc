@@ -7339,14 +7339,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1550,
+          "line": 1648,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 1754,
+          "line": 1852,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",

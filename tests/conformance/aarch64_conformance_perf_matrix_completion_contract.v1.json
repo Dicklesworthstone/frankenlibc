@@ -198,9 +198,9 @@
       "kind": "e2e",
       "next_audit_threshold": 900,
       "implementation_refs": [
-        "scripts/check_aarch64_crosscompile.sh:10",
-        "scripts/check_aarch64_crosscompile.sh:42",
-        "scripts/check_aarch64_crosscompile.sh:51",
+        "scripts/check_aarch64_crosscompile.sh:11",
+        "scripts/check_aarch64_crosscompile.sh:208",
+        "scripts/check_aarch64_crosscompile.sh:221",
         "tests/conformance/user_environment_coverage_matrix.v1.json:286"
       ],
       "test_refs": [

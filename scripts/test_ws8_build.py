@@ -1149,6 +1149,7 @@ class StandalonePair(unittest.TestCase):
     def test_arm_cross_dispatch_denied_before_transfer(self):
         # Restrict the real admission check to a nonexistent worker. Keep the
         # blocked run away from the latest cross-compile report and products.
+        (ROOT / "target").mkdir(exist_ok=True)
         root = Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="arm-denied-"))
         scripts = root / "scripts"
         scripts.mkdir()
@@ -1162,12 +1163,14 @@ class StandalonePair(unittest.TestCase):
                 result = subprocess.run(["bash", scripts / "check_aarch64_crosscompile.sh", "--" + mode],
                                         env=env, text=True, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                preflight = json.loads((out / "rch_build_preflight.log.jsonl").read_text().splitlines()[-1])
-                self.assertEqual(preflight, json.loads(result.stderr))
+                lines = (out / "rch_build_preflight.log.jsonl").read_bytes().splitlines()
+                self.assertTrue(lines, "no AArch64 preflight event recorded")
+                preflight = worker_record(lines[-1], "arm_preflight")
+                self.assertEqual(preflight, worker_record(result.stderr, "arm_dispatch_error"))
                 self.assertEqual(preflight["status"], "blocked")
                 self.assertIsNone(preflight["worker_id"])
                 self.assertEqual(preflight["target"], "aarch64-unknown-linux-gnu")
-                report = json.loads((out / "aarch64_crosscompile.report.json").read_text())
+                report = worker_record((out / "aarch64_crosscompile.report.json").read_bytes(), "arm_report")
                 self.assertEqual((report["status"], report["link_mode"]), ("blocked", mode))
                 self.assertFalse((out / report["run_id"]).exists())
                 self.assertFalse((root / "products").exists())

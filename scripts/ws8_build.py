@@ -441,12 +441,15 @@ def verify_arm_cross_links(request, mode, evidence, products):
     samples = checked(evidence / "library_build.jsonl").read_bytes().splitlines()
     if len(samples) != len(variants):
         raise ValueError("missing or ambiguous AArch64 measurements")
-    targets = set()
+    hashes = set()
     for (variant, filename), raw in zip(variants, samples, strict=True):
         row = worker_record(raw, "arm_measurement")
         log = checked(evidence / f"{variant}.compiler.log").read_text()
         library = checked(products / filename)
         sha = digest(library)
+        if sha in hashes:
+            raise ValueError("AArch64 interpose and standalone products are identical")
+        hashes.add(sha)
         trace = request["trace_id"]
         check_compiler_elf(log, trace, sha)
         check_compiler_codegen(log, trace, 1)
@@ -457,9 +460,8 @@ def verify_arm_cross_links(request, mode, evidence, products):
                 or any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected.items())):
             raise ValueError(f"wrong AArch64 {variant} measurement")
         target = pathlib.Path(row["target_dir"])
-        if not target.is_absolute() or target.name != variant or target in targets or ".." in target.parts:
+        if not target.is_absolute() or target.name != variant or ".." in target.parts:
             raise ValueError("wrong AArch64 target directory")
-        targets.add(target)
 
 
 def verify_interpose_output(log, row, library):
