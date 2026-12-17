@@ -323,14 +323,6 @@ impl BigUint {
         self.limbs.get(w).is_some_and(|&l| (l >> b) & 1 == 1)
     }
 
-    fn set_bit(&mut self, i: usize) {
-        let (w, b) = (i / 32, i % 32);
-        while self.limbs.len() <= w {
-            self.limbs.push(0);
-        }
-        self.limbs[w] |= 1 << b;
-    }
-
     fn set_bit0(&mut self) {
         if self.limbs.is_empty() {
             self.limbs.push(1);
@@ -346,19 +338,26 @@ impl BigUint {
         if self.cmp(d) == Ordering::Less {
             return (BigUint { limbs: Vec::new() }, self.clone());
         }
-        let n = self.bit_len();
+        // The top d.len() - 1 limbs form a prefix strictly smaller than d.
+        // Processing them bit by bit would only copy them into the remainder
+        // and emit zeros. Start there directly: even with a huge denominator
+        // floating conversion needs only a few quotient limbs.
+        let low_words = self.limbs.len() - d.limbs.len() + 1;
         let mut q = BigUint {
-            limbs: vec![0; n.div_ceil(32)],
+            limbs: vec![0; low_words],
         };
-        let mut r = BigUint { limbs: Vec::new() };
-        for i in (0..n).rev() {
+        let mut r = BigUint {
+            limbs: Vec::with_capacity(d.limbs.len() + 1),
+        };
+        r.limbs.extend_from_slice(&self.limbs[low_words..]);
+        for i in (0..self.bit_len().min(32 * low_words)).rev() {
             r.shl1_inplace();
             if self.get_bit(i) {
                 r.set_bit0();
             }
             if r.cmp(d) != Ordering::Less {
                 r.sub_assign(d);
-                q.set_bit(i);
+                q.limbs[i / 32] |= 1 << (i % 32);
             }
         }
         q.normalize();
@@ -2340,6 +2339,32 @@ pub fn format_x87(bytes: &[u8; 10], spec: &FmtSpec) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn division_preserves_quotient_and_remainder_across_limb_boundaries() {
+        for bit in [0, 1, 30, 31, 32, 33, 63, 64, 65, 95, 96, 97, 126, 127] {
+            let power = 1u128 << bit;
+            for d in [power, power + 1, power | (power - 1)] {
+                for n in [0, d - 1, d, d.saturating_add(1), u128::MAX] {
+                    let (q, r) = BigUint::from_u128(n).divrem(&BigUint::from_u128(d));
+                    assert_eq!((low128(&q), low128(&r)), (n / d, n % d), "{n} / {d}");
+                }
+            }
+        }
+        let d = BigUint::one().mul_pow10(4900);
+        for shift in [0, 31, 32, 63, 64, 112] {
+            let mut n = d.clone().shl_bits(shift);
+            n.add_small(17);
+            let (q, r) = n.divrem(&d);
+            assert_eq!(low128(&q), 1 << shift);
+            assert_eq!(r.limbs, [17]);
+            n.sub_assign(&BigUint::from_u128(18));
+            let (q, mut r) = n.divrem(&d);
+            assert_eq!(low128(&q), (1 << shift) - 1);
+            r.add_small(1);
+            assert_eq!(r.limbs, d.limbs);
+        }
+    }
 
     fn bits(sign: u128, ef: u128, m: u128) -> u128 {
         (sign << 127) | (ef << 112) | m
