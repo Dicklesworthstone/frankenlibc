@@ -1131,10 +1131,20 @@ def apply_cfg_profile(
         else:
             replacements.extend(group_replacements)
 
-    result = text
-    for start, end, replacement in sorted(replacements, reverse=True):
-        result = result[:start] + replacement + result[end:]
-    return result, diagnostics
+    # Each replacement preserves offsets. Emit the file once instead of
+    # copying it for every attribute. An outer inactive item takes priority
+    # over any cfg_attr expansions inside it.
+    chunks: list[str] = []
+    cursor = 0
+    for start, end, replacement in sorted(replacements):
+        if end <= cursor:
+            continue
+        if start > cursor:
+            chunks.append(text[cursor:start])
+        chunks.append(replacement[max(0, cursor - start):])
+        cursor = end
+    chunks.append(text[cursor:])
+    return "".join(chunks), diagnostics
 
 
 @dataclass(frozen=True)
@@ -1222,6 +1232,7 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+@lru_cache(maxsize=1024)
 def rel(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
@@ -2243,8 +2254,19 @@ def scoped_call_paths(function: FunctionInfo) -> dict[int, list[tuple[str, bool]
     if function._scoped_call_paths_cache is not None:
         return function._scoped_call_paths_cache
 
-    body_lines = function_body_lines(function)
-    body_text = "\n".join(line for _, _, line in body_lines)
+    masked_lines = tuple((n, line) for n, _, line in function_body_lines(function))
+    function._scoped_call_paths_cache = _scan_call_paths(function.signature, masked_lines)
+    return function._scoped_call_paths_cache
+
+
+@lru_cache(maxsize=16384)
+def _scan_call_paths(
+    signature: str, masked_lines: tuple[tuple[int, str], ...]
+) -> dict[int, list[tuple[str, bool]]]:
+    # Share only lexical work between profiles. A signature can shadow a
+    # call and cfg can change its line or body. Resolve imports, literals
+    # and targets afresh in each profile, treating these results as read-only.
+    body_text = "\n".join(line for _, line in masked_lines)
     macro_token_spans: list[tuple[int, int, str]] = []
     closing_delimiters = {"(": ")", "[": "]", "{": "}"}
     for invocation in MACRO_INVOCATION_RE.finditer(body_text):
@@ -2267,7 +2289,7 @@ def scoped_call_paths(function: FunctionInfo) -> dict[int, list[tuple[str, bool]
 
     line_offsets: list[int] = []
     running_offset = 0
-    for _, _, line in body_lines:
+    for _, line in masked_lines:
         line_offsets.append(running_offset)
         running_offset += len(line) + 1
 
@@ -2699,7 +2721,7 @@ def scoped_call_paths(function: FunctionInfo) -> dict[int, list[tuple[str, bool]
                 bindings.add(matched.group(1))
         return bindings
 
-    active_scopes = [extract_fn_param_bindings(function.signature)]
+    active_scopes = [extract_fn_param_bindings(signature)]
     scope_is_macro = [False]
     scope_base_depths: list[tuple[int, int]] = [(0, 0)]
     pending_bindings = [set()]
@@ -2708,7 +2730,7 @@ def scoped_call_paths(function: FunctionInfo) -> dict[int, list[tuple[str, bool]
     bracket_depth = 0
     calls_by_line: dict[int, list[tuple[str, bool]]] = {}
     line_offset = 0
-    for line_idx, (line_no, _, line) in enumerate(body_lines):
+    for line_idx, (line_no, line) in enumerate(masked_lines):
         events: list[tuple[int, int, str, Any]] = []
         for header_kw in HEADER_KEYWORD_RE.finditer(line):
             abs_pos = line_offset + header_kw.start()
@@ -2870,7 +2892,6 @@ def scoped_call_paths(function: FunctionInfo) -> dict[int, list[tuple[str, bool]
                     (target_expression, shadowed)
                 )
         line_offset += len(line) + 1
-    function._scoped_call_paths_cache = calls_by_line
     return calls_by_line
 
 
@@ -3294,11 +3315,16 @@ def parse_module_host_statics(
     return result
 
 
-def detect_host_calls(
-    function: FunctionInfo,
-    root: Path,
+@dataclass(frozen=True)
+class ModuleHostBindings:
+    externs: dict[str, set[str]]
+    extern_patterns: list[tuple[str, list[str], re.Pattern[str]]]
+    static_patterns: list[tuple[str, list[tuple[str, str]], re.Pattern[str]]]
+
+
+def module_host_bindings(
+    module: str,
     *,
-    include_libc_calls: bool = False,
     module_imports: dict[str, str] | None = None,
     all_module_imports: dict[str, dict[str, str]] | None = None,
     module_glob_imports: list[str] | None = None,
@@ -3308,10 +3334,7 @@ def detect_host_calls(
     all_extern_fns: dict[str, dict[str, set[str]]] | None = None,
     crate_defined_symbols: set[str] | None = None,
     module_host_statics: dict[str, list[tuple[str, str]]] | None = None,
-) -> list[HostCall]:
-    calls: list[HostCall] = []
-    path = rel(root, function.path)
-    call_paths = scoped_call_paths(function)
+) -> ModuleHostBindings:
     defined_syms = crate_defined_symbols or set()
     # Combine locally declared extern fns, explicitly imported extern fns, and
     # glob-imported extern fns into one exact lookup map {local_name: {link_syms}}.
@@ -3323,7 +3346,7 @@ def detect_host_calls(
     if all_extern_fns and known_modules is not None:
         for local_alias, import_target in (module_imports or {}).items():
             eff_mod, expanded_parts = expand_qualified_imports(
-                function.module,
+                module,
                 import_target.lstrip(":").split("::"),
                 known_modules,
                 module_aliases,
@@ -3340,7 +3363,7 @@ def detect_host_calls(
                         effective_local_externs.setdefault(local_alias, set()).update(unbacked)
         for glob_path in module_glob_imports or []:
             eff_mod, expanded_parts = expand_qualified_imports(
-                function.module,
+                module,
                 glob_path.lstrip(":").split("::") + ["_"],
                 known_modules,
                 module_aliases,
@@ -3362,6 +3385,25 @@ def detect_host_calls(
         (static_name, hits, re.compile(rf"(?<![\w.]){re.escape(static_name)}\b"))
         for static_name, hits in sorted((module_host_statics or {}).items())
     ]
+    return ModuleHostBindings(effective_local_externs, unbacked_local_externs, host_static_patterns)
+
+
+def detect_host_calls(
+    function: FunctionInfo,
+    root: Path,
+    bindings: ModuleHostBindings,
+    *,
+    include_libc_calls: bool,
+    module_imports: dict[str, str] | None,
+    all_module_imports: dict[str, dict[str, str]] | None,
+    known_modules: set[str],
+    module_aliases: dict[str, str | None] | None,
+    all_extern_fns: dict[str, dict[str, set[str]]] | None,
+    defined_syms: set[str],
+) -> list[HostCall]:
+    calls: list[HostCall] = []
+    path = rel(root, function.path)
+    call_paths = scoped_call_paths(function)
     body_lines = function_body_lines(function)
     in_use_stmt = False
     for line_idx, (line_no, raw_line, line) in enumerate(body_lines):
@@ -3482,8 +3524,8 @@ def detect_host_calls(
             for target_expression, shadowed in call_paths.get(line_no, []):
                 if shadowed or target_expression.lstrip(":").startswith("libc::"):
                     continue
-                if "::" not in target_expression and target_expression in effective_local_externs:
-                    for ext_link in sorted(effective_local_externs[target_expression]):
+                if "::" not in target_expression and target_expression in bindings.externs:
+                    for ext_link in sorted(bindings.externs[target_expression]):
                         calls.append(
                             HostCall(
                                 path=path,
@@ -3503,7 +3545,6 @@ def detect_host_calls(
                 if (
                     (imported_expression is None or not imported_expression.startswith("libc::"))
                     and all_module_imports is not None
-                    and known_modules is not None
                 ):
                     eff_mod, expanded_parts = expand_qualified_imports(
                         function.module,
@@ -3562,7 +3603,7 @@ def detect_host_calls(
                         evidence=f"{path}:{line_no}",
                     )
                 )
-            for ext_name, ext_links, ext_val_re in unbacked_local_externs:
+            for ext_name, ext_links, ext_val_re in bindings.extern_patterns:
                 if ext_name not in line:
                     continue
                 for hit in ext_val_re.finditer(line):
@@ -3588,7 +3629,7 @@ def detect_host_calls(
                             )
                         )
                     break
-            if "::" in line and known_modules is not None:
+            if "::" in line:
                 for qhit in QUALIFIED_VALUE_REF_RE.finditer(line):
                     if _is_use_statement_prefix(line, qhit.start()):
                         continue
@@ -3657,7 +3698,7 @@ def detect_host_calls(
                                         evidence=f"{path}:{line_no}",
                                     )
                                 )
-            for static_name, static_hits, static_re in host_static_patterns:
+            for static_name, static_hits, static_re in bindings.static_patterns:
                 if static_name not in line:
                     continue
                 if static_re.search(line):
@@ -4242,13 +4283,18 @@ def shortest_reachability_paths(
     start: str,
     call_graph: dict[str, set[str]],
 ) -> dict[str, tuple[str, ...]]:
-    """Return one deterministic shortest call path to every reachable item."""
+    """Return shortest paths in (length, path) order.
+
+    The FIFO visits each depth in parent order. Sorting siblings therefore
+    visits paths at that depth lexicographically, and first discovery keeps
+    the smallest witness even when helpers are shared or recursive.
+    """
 
     paths = {start: (start,)}
     pending = deque([start])
     while pending:
         caller = pending.popleft()
-        for target in sorted(call_graph.get(caller, set())):
+        for target in sorted(call_graph.get(caller, ())):
             if target in paths:
                 continue
             paths[target] = (*paths[caller], target)
@@ -4332,26 +4378,41 @@ def analyze_host_dependencies(
         function.exported_symbol for function in functions if function.is_exported_abi
     }
     effective_defined_symbols = exported_symbol_set | (crate_defined_symbols or set())
-    direct_host_calls = {
-        function.identity: detect_host_calls(
+    bindings = {
+        module: module_host_bindings(
+            module,
+            module_imports=(module_imports or {}).get(module),
+            all_module_imports=module_imports,
+            module_glob_imports=(module_glob_imports or {}).get(module),
+            known_modules=known_modules,
+            module_aliases=module_aliases,
+            module_extern_fns=(extern_fns_by_module or {}).get(module),
+            all_extern_fns=extern_fns_by_module,
+            crate_defined_symbols=effective_defined_symbols,
+            module_host_statics=(host_statics_by_module or {}).get(module),
+        )
+        for module in known_modules
+    }
+    direct_host_calls: dict[str, list[HostCall]] = {}
+    direct_unknown_calls: dict[str, list[UnknownCall]] = {}
+    call_graph: dict[str, set[str]] = {}
+    edge_counts: dict[str, int] = {}
+    # Both scans use the same masked lines and lexical bindings. Finish a
+    # function before moving on so those buffers never span the entire crate.
+    for function in functions:
+        identity = function.identity
+        direct_host_calls[identity] = detect_host_calls(
             function,
             root,
+            bindings[function.module],
             include_libc_calls=include_libc_calls,
             module_imports=(module_imports or {}).get(function.module),
             all_module_imports=module_imports,
-            module_glob_imports=(module_glob_imports or {}).get(function.module),
             known_modules=known_modules,
             module_aliases=module_aliases,
-            module_extern_fns=(extern_fns_by_module or {}).get(function.module),
             all_extern_fns=extern_fns_by_module,
-            crate_defined_symbols=effective_defined_symbols,
-            module_host_statics=(host_statics_by_module or {}).get(function.module),
+            defined_syms=effective_defined_symbols,
         )
-        for function in functions
-    }
-    call_edges: dict[str, list[FunctionCall]] = {}
-    direct_unknown_calls: dict[str, list[UnknownCall]] = {}
-    for function in functions:
         resolved, unknown = resolve_function_calls(
             function,
             functions_by_module_and_name,
@@ -4368,27 +4429,28 @@ def analyze_host_dependencies(
             conservative_nonlocal_unknown=conservative_nonlocal_unknown,
             extern_fns_by_module=extern_fns_by_module,
         )
-        call_edges[function.identity] = resolved
-        direct_unknown_calls[function.identity] = unknown
-    call_graph = {
-        function_id: {edge.target_id for edge in edges}
-        for function_id, edges in call_edges.items()
-    }
+        # Count call sites separately from distinct targets, preserving the
+        # last definition for duplicate identities in the unfiltered view.
+        edge_counts[identity] = len(resolved)
+        call_graph[identity] = {edge.target_id for edge in resolved}
+        direct_unknown_calls[identity] = unknown
+        function._body_lines_cache = None
+        function._scoped_call_paths_cache = None
 
     exported_functions = [function for function in functions if function.is_exported_abi]
-    reachability_paths = {
-        function.identity: shortest_reachability_paths(function.identity, call_graph)
-        for function in exported_functions
-    }
+    # Keep one export's traversal live at a time. Only host calls need paths
+    # in the report. Unknown calls need the inverse mapping to export names.
+    exports_by_unknown_caller: dict[str, set[str]] = {}
     expanded_calls: dict[str, list[tuple[HostCall, tuple[str, ...]]]] = {}
     for function in exported_functions:
         calls: list[tuple[HostCall, tuple[str, ...]]] = []
-        for target, witness_path in sorted(
-            reachability_paths[function.identity].items(),
-            key=lambda identity: (len(identity[1]), identity[1]),
-        ):
+        symbol = function.exported_symbol
+        paths = shortest_reachability_paths(function.identity, call_graph)
+        for target, witness_path in paths.items():
+            if direct_unknown_calls[target]:
+                exports_by_unknown_caller.setdefault(target, set()).add(symbol)
             for call in direct_host_calls[target]:
-                if same_symbol_only and call.host_symbol != function.exported_symbol:
+                if same_symbol_only and call.host_symbol != symbol:
                     continue
                 calls.append((call, witness_path))
         if calls:
@@ -4461,10 +4523,7 @@ def analyze_host_dependencies(
         caller = function_by_id[caller_id]
         for idx, call in enumerate(unknown_calls, 1):
             reachable_exports = []
-            for exported in exported_functions:
-                if caller_id not in reachability_paths[exported.identity]:
-                    continue
-                symbol = exported.exported_symbol
+            for symbol in exports_by_unknown_caller.get(caller_id, ()):
                 candidate_can_delegate = any(
                     candidate_reaches_host(candidate, symbol)
                     for candidate in call.candidate_function_ids
@@ -4490,7 +4549,7 @@ def analyze_host_dependencies(
                 )
                 if candidate_can_delegate or unresolved_looks_delegating:
                     reachable_exports.append(symbol)
-            reachable_exports = sorted(set(reachable_exports))
+            reachable_exports.sort()
             if not reachable_exports:
                 continue
             exported_with_unknown_edges.update(reachable_exports)
@@ -4534,7 +4593,7 @@ def analyze_host_dependencies(
         "exported_with_unknown_edges": exported_with_unknown_edges,
         "module_counts": module_counts,
         "function_count": len(functions),
-        "resolved_call_edge_count": sum(len(edges) for edges in call_edges.values()),
+        "resolved_call_edge_count": sum(edge_counts.values()),
     }
 
 
@@ -5270,8 +5329,10 @@ def build_semantic_export_surface(
     return result
 
 
-def build_payload(root: Path, abi_source_dir: Path) -> dict[str, Any]:
-    source_files = sorted(abi_source_dir.rglob("*.rs"))
+def legacy_census(
+    root: Path, abi_source_dir: Path, source_files: list[Path]
+) -> dict[str, Any]:
+    """Release unfiltered source and function bodies before scanning profiles."""
     functions: list[FunctionInfo] = []
     source_texts: dict[Path, str] = {}
     for path in source_files:
@@ -5310,10 +5371,16 @@ def build_payload(root: Path, abi_source_dir: Path) -> dict[str, Any]:
         enum_constructors=legacy_enum_constructors,
         generated_associated_leaves=legacy_generated_leaves,
     )
+    legacy["exported_symbol_count"] = len(legacy.pop("exported_functions"))
+    return legacy
+
+
+def build_payload(root: Path, abi_source_dir: Path) -> dict[str, Any]:
+    source_files = sorted(abi_source_dir.rglob("*.rs"))
+    legacy = legacy_census(root, abi_source_dir, source_files)
     symbol_rows = legacy["symbol_rows"]
     all_calls = legacy["calls"]
     unknown_call_rows = legacy["unknown_calls"]
-    exported_functions = legacy["exported_functions"]
     exported_with_unknown_edges = legacy["exported_with_unknown_edges"]
     module_counts = legacy["module_counts"]
     required_anchor_rows = [
@@ -5365,7 +5432,7 @@ def build_payload(root: Path, abi_source_dir: Path) -> dict[str, Any]:
             "profile_evidence": "Each release profile applies Rust cfg/cfg_attr predicates before finding every reachable terminal resolver or libc extern call. Admission fails closed on host dependencies, unknown call edges, cfg diagnostics, or incomplete support-matrix coverage.",
         },
         "summary": {
-            "exported_symbol_count": sum(1 for function in functions if function.is_exported_abi),
+            "exported_symbol_count": legacy["exported_symbol_count"],
             "host_delegating_symbol_count": len(symbol_rows),
             "host_delegation_callsite_count": len(all_calls),
             "unknown_call_edge_count": len(unknown_call_rows),
@@ -5504,6 +5571,48 @@ fn malformed_predicate_is_retained() {}
 
     require(len(interpose.splitlines()) == len(source.splitlines()), "interpose line count moved")
     require(len(standalone.splitlines()) == len(source.splitlines()), "standalone line count moved")
+    nested = '''#[cfg(test)]
+mod tests {
+    #[cfg_attr(unix, unsafe(no_mangle))]
+    pub extern "C" fn hidden() {}
+}
+#[cfg(unix)]
+fn kept() {}
+'''
+    filtered, diagnostics = apply_cfg_profile(nested, fake_path, root, profiles[PROFILE_INTERPOSE])
+    require(
+        not diagnostics and filtered == blank_preserving_newlines(
+            nested[:nested.index("fn kept")]
+        ) + "fn kept() {}\n",
+        "nested attributes restored an inactive export or displaced the following function",
+    )
+    # Identical masked bodies can bind to different externs, have parameters
+    # shadowing the call, or contain different resolver string literals.
+    for offset, param, external, literal in (
+        (0, "", "getuid", "read"),
+        (0, "", "getgid", "open"),
+        (0, "target: fn()", "getgid", "open"),
+        (3, "", "getgid", "open"),
+    ):
+        probe = "\n" * offset + f'''#[unsafe(no_mangle)]
+pub extern "C" fn probe({param}) {{
+    target();
+    resolve_host_symbol_raw("{literal}");
+}}
+'''
+        analysis = analyze_host_dependencies(
+            parse_functions(fake_path, probe), root,
+            same_symbol_only=False, include_libc_calls=True,
+            extern_fns_by_module={fake_path.stem: {"target": {external}}},
+        )
+        expected = [(literal, offset + 4)]
+        if not param:
+            expected.append((external, offset + 3))
+        require(
+            sorted((call["host_symbol"], call["line"]) for call in analysis["calls"])
+            == sorted(expected),
+            f"lexical reuse changed host binding or evidence line: {analysis['calls']}",
+        )
     require(
         'resolve_host_symbol_raw("selected_helper")' in interpose,
         "interpose profile removed its selected helper",
@@ -5944,6 +6053,51 @@ pub extern "C" fn reaches_reexported_libc() -> i32 { native::forwarded_helper() 
         ),
         "full dependency graph did not fail closed on an unresolved local path",
     )
+    # A cycle, two equal-length paths and a second export sharing the same
+    # helper exercise both witness selection and attribution of unknown calls.
+    shared = parse_functions(fake_path, r'''
+#[unsafe(no_mangle)]
+pub extern "C" fn entry() {
+    right();
+    left();
+    right();
+}
+#[unsafe(export_name = "alias")]
+pub extern "C" fn another() { right(); }
+#[unsafe(no_mangle)]
+pub extern "C" fn separate() {}
+fn left() { leaf(); }
+fn right() { leaf(); }
+fn leaf() {
+    right();
+    resolve_host_symbol_raw("entry");
+    crate::missing::delegate();
+}
+fn unreachable() { crate::missing::delegate(); }
+''')
+    shared_ids = {fn.name: fn.identity for fn in shared}
+    for same_symbol in (True, False):
+        result = analyze_host_dependencies(
+            shared, root, same_symbol_only=same_symbol,
+            include_libc_calls=not same_symbol, conservative_nonlocal_unknown=True,
+        )
+        require(
+            result["resolved_call_edge_count"] == 7,
+            "two calls from entry to right must count as separate sites",
+        )
+        expected_paths = {"entry": [shared_ids[n] for n in ("entry", "left", "leaf")]}
+        if not same_symbol:
+            expected_paths["alias"] = [shared_ids[n] for n in ("another", "right", "leaf")]
+        require(
+            [(row["exported_symbol"], row["reachability_path"]) for row in result["calls"]]
+            == sorted(expected_paths.items()),
+            f"shared helper lost the canonical shortest witness: {result['calls']}",
+        )
+        require(
+            [(row["caller_function"], row["reachable_from_exported_symbols"])
+             for row in result["unknown_calls"]] == [("leaf", ["alias", "entry"])],
+            f"unknown edge attributed to the wrong exports: {result['unknown_calls']}",
+        )
     # Follow an actual public NSS veneer through its private generated provider.
     # Changing either declaration must change the graph, including new host edges.
     abi_sources = root / "crates/frankenlibc-abi/src"
