@@ -124,6 +124,33 @@ class ReleasePreflight(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid_worker_id"):
                     self.reason()
 
+    def test_conflicting_reports_cannot_qualify_the_same_worker(self):
+        self.sample(200, 16384)
+        self.daemon["workers"].append(dict(self.worker, status="unreachable"))
+        with self.assertRaisesRegex(ValueError, "duplicate_worker_id"):
+            release_workers(self.daemon, self.db, 200, {"builder"})
+
+    def test_slot_telemetry_must_be_nonnegative_integers(self):
+        self.sample(200, 16384)
+        for used, total in ((-1, 2), (False, 1), (None, 1), ("10", "2"), (0.5, 1), (0, -1), (0, True)):
+            with self.subTest(used=used, total=total):
+                self.worker.update(used_slots=used, total_slots=total)
+                self.assertEqual(self.reason(), "invalid_slots")
+        # A worker under pressure can advertise zero slots.
+        self.worker.update(used_slots=0, total_slots=0)
+        self.assertEqual(self.reason(), "busy")
+        self.worker.update(used_slots=0, total_slots=1)
+        self.assertEqual(self.reason(), "eligible")
+
+    def test_preflight_rejects_trailing_or_empty_arguments(self):
+        for args in (["x86_64", "--build-interpose"], [""], ["--self-test", "x86_64"]):
+            with self.subTest(args=args):
+                result = subprocess.run(["bash", str(ROOT / RUSTC_WRAPPER), *args],
+                                        text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("usage:", result.stderr)
+                self.assertFalse(result.stdout)
+
     def test_dispatch_preserves_arguments_and_exit_status(self):
         arguments = ["-c", "import sys; print(sys.argv[1:]); sys.exit(17)", "a b", "--job"]
         command = [sys.executable, *arguments]

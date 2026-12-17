@@ -2384,6 +2384,8 @@ Each kind has a different cost / signal trade-off. Cheap kinds (unit, property) 
 
 The workspace inherits Cargo's release defaults (`opt-level = 3`, `lto = false`, `codegen-units = 16`, `strip = false`). The `frankenlibc-abi` package keeps **`codegen-units = 1`** as its release baseline. Each math and terminal speed implementation now emits its symbol version in the same module, so experiments can split modules across ELF objects.
 
+Run `scripts/rch_build_preflight.sh --self-test` to test worker selection offline. Run `scripts/rch_build_preflight.sh x86_64` or `scripts/rch_build_preflight.sh aarch64` to check live capacity without starting a build. Exit code 2 means the check blocked dispatch. The JSON result gives the reason.
+
 To compare ABI compiler memory use, run one build at a time from the repository root. Start with `units=1` and use a fresh output directory for each run. Counts of `4`, `8` or `16` enable ThinLTO for the library build. The standalone loader keeps its own profile.
 
 ```bash

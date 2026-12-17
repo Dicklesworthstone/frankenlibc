@@ -75,12 +75,17 @@ PY
     exit 0
 fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
-case "${1:-x86_64}" in
-    x86_64|aarch64) ;;
-    *) echo "usage: $0 [x86_64|aarch64]" >&2; exit 2 ;;
-esac
+if [[ $# == 1 && "$1" == --self-test ]]; then
+    cd scripts || exit 2
+    exec python3 -B -m unittest -v test_ws8_build.ReleasePreflight
+fi
+arch="${1-x86_64}"
+if [[ $# -gt 1 || ( "$arch" != x86_64 && "$arch" != aarch64 ) ]]; then
+    echo "usage: $0 [x86_64|aarch64|--self-test]" >&2
+    exit 2
+fi
 commit="$(git rev-parse HEAD)"
-python3 -B - "${1:-x86_64}" "$commit" <<'PY'
+python3 -B - "$arch" "$commit" <<'PY'
 import json
 import secrets
 import sys

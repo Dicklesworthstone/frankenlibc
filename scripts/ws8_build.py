@@ -101,12 +101,17 @@ def release_workers(daemon, db, now, requested):
     if daemon["admission"]["admission_closed"] is not False:
         raise ValueError("rch_admission_closed")
     rows = []
+    seen = set()
     for worker in daemon["workers"]:
         name = worker["id"]
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name):
             raise ValueError("invalid_worker_id")
         if requested and name not in requested:
             continue
+        if name in seen:
+            raise ValueError("duplicate_worker_id")
+        seen.add(name)
+        used, slots = worker.get("used_slots"), worker.get("total_slots")
         disk = worker.get("pressure_build_disk_free_gb")
         total = worker.get("pressure_build_disk_total_gb")
         if type(disk) not in (float, int) or not math.isfinite(disk):
@@ -124,7 +129,9 @@ def release_workers(daemon, db, now, requested):
         stamp, ram = sample or (None, None)
         if worker["status"] != "healthy" or worker.get("circuit_state") != "closed":
             reason = "unhealthy"
-        elif worker["used_slots"] >= worker["total_slots"]:
+        elif type(used) is not int or type(slots) is not int or used < 0 or slots < 0:
+            reason = "invalid_slots"
+        elif used >= slots:
             reason = "busy"
         elif worker.get("pressure_telemetry_fresh") is not True or type(stamp) is not int or not 0 <= now - stamp <= 120:
             reason = "stale_or_missing_telemetry"
