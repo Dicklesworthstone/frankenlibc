@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 142,
-    "source_tree_sha256": "160c27cda6d3172b2f752ff2cd22c8511c5c05c86677b4503aa03ca61618b236",
+    "source_tree_sha256": "12b260fbd5859c1a70567d8f52e168d9906fd0b84d10592b12b76d93c7a624c9",
     "version": 28
   },
   "module_census": [
@@ -2804,7 +2804,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4721,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a4d4e3198a3401d23b5b2d997f8cff72763f5ed215547885354144ec590356b6",
+        "support_matrix_sha256": "80f323ac48fc66602fdbdda946adc1497637ad3f2924275193e82dd6173dc933",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -18098,7 +18098,7 @@
         "ynf32x": 5,
         "ynf64": 5
       },
-      "resolved_call_edge_count": 24723,
+      "resolved_call_edge_count": 24722,
       "summary": {
         "exported_function_count": 4614,
         "exported_symbol_with_host_dependency_count": 1723,
@@ -19461,7 +19461,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4723,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a4d4e3198a3401d23b5b2d997f8cff72763f5ed215547885354144ec590356b6",
+        "support_matrix_sha256": "80f323ac48fc66602fdbdda946adc1497637ad3f2924275193e82dd6173dc933",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19499,7 +19499,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 24346,
+      "resolved_call_edge_count": 24345,
       "summary": {
         "exported_function_count": 4615,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19672,7 +19672,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4741,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a4d4e3198a3401d23b5b2d997f8cff72763f5ed215547885354144ec590356b6",
+        "support_matrix_sha256": "80f323ac48fc66602fdbdda946adc1497637ad3f2924275193e82dd6173dc933",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19711,7 +19711,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 23640,
+      "resolved_call_edge_count": 23639,
       "summary": {
         "exported_function_count": 4632,
         "exported_symbol_with_host_dependency_count": 0,
@@ -19885,7 +19885,7 @@
         "support_matrix_path": "support_matrix.json",
         "support_matrix_profile_symbol_count": 4743,
         "support_matrix_row_count": 4744,
-        "support_matrix_sha256": "a4d4e3198a3401d23b5b2d997f8cff72763f5ed215547885354144ec590356b6",
+        "support_matrix_sha256": "80f323ac48fc66602fdbdda946adc1497637ad3f2924275193e82dd6173dc933",
         "support_matrix_unique_symbol_count": 4744
       },
       "exported_symbols_with_unknown_call_edges": [],
@@ -19925,7 +19925,7 @@
         }
       },
       "reachable_terminal_counts_by_symbol": {},
-      "resolved_call_edge_count": 24291,
+      "resolved_call_edge_count": 24290,
       "summary": {
         "exported_function_count": 4635,
         "exported_symbol_with_host_dependency_count": 0,
@@ -20242,7 +20242,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/iconv_abi.rs",
-      "sha256": "c37e92264fd65e00832dfd63c61a7b1df7ae6c43f254a416410a23498049d12f"
+      "sha256": "df23f2fdee85c3364ee3ff104615e2275dfcba90989d2108a5ec9e89d5c162b7"
     },
     {
       "path": "crates/frankenlibc-abi/src/inet_abi.rs",

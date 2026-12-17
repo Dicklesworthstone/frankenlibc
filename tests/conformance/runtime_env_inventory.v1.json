@@ -3412,7 +3412,7 @@
           "snippet": "unsafe { std::env::remove_var(\"FRANKENLIBC_MODE\") };"
         },
         {
-          "line": 1190,
+          "line": 1215,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/iconv_abi_test.rs",
           "scope": "abi",
