@@ -85,6 +85,7 @@ MIN_DISK_GIB = 20
 # GiB remain. The root filesystem and Cargo build volume can differ.
 MIN_DISK_RATIO = 0.14
 MAX_RELEASE_RSS_KIB = 6 * 1024 * 1024
+RSS_LIMIT_ACTIONS = ("stop_requested", "over_limit_at_exit")
 INTERPOSE_LIB = "libfrankenlibc_abi.so"
 RUSTC_WRAPPER = "scripts/rch_build_preflight.sh"
 COMPILER_DRIVER = "scripts/ws8_build.py"
@@ -334,6 +335,49 @@ def check_compiler_codegen(log, trace, units):
         raise ValueError(f"worker_codegen_mismatch: expected {expected}, observed {samples}")
 
 
+def wait_abi_compiler(pid):
+    """Stop our rustc child once its Linux high-water mark disqualifies this build."""
+    # wait4 remains authoritative for short-lived peaks and child processes.
+    # Poll the pidfd so normal exits don't pay a sampling interval in wall_ms.
+    try:
+        fd = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        fd = None
+    requested = False
+    sampled = 0
+    try:
+        poll = select.poll()
+        if fd is not None:
+            poll.register(fd, select.POLLIN)
+        status_path = pathlib.Path(f"/proc/{pid}/status")
+        while not poll.poll(100):
+            if fd is None:
+                # Older kernels have no pidfd. Reap only with wait4 so the
+                # fallback retains the same peak measurement.
+                exited, status, usage = os.wait4(pid, os.WNOHANG)
+                if exited:
+                    return status, max(sampled, usage.ru_maxrss), False
+            try:
+                status = status_path.read_bytes()
+            except OSError:
+                # The child can exit between polling and opening procfs.
+                continue
+            match = re.search(rb"^VmHWM:\s+(\d+) kB$", status, re.M)
+            if match:
+                sampled = max(sampled, int(match[1]))
+            if sampled > MAX_RELEASE_RSS_KIB:
+                # This unreaped direct child's PID cannot have been reused.
+                # Never signal Cargo, its process group, or sibling builds.
+                os.kill(pid, signal.SIGKILL)
+                requested = True
+                break
+        _, status, usage = os.wait4(pid, 0)
+        return status, max(sampled, usage.ru_maxrss), requested
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def run_abi_compiler(command, trace, library, units):
     """Run the worker's compiler with Cargo's standard streams and jobserver FDs."""
     observed = compiler_codegen(command)
@@ -346,14 +390,20 @@ def run_abi_compiler(command, trace, library, units):
         return 2
     start = time.monotonic_ns()
     pid = os.posix_spawnp(command[0], command, os.environ, setsigdef=(signal.SIGPIPE,))
-    _, status, usage = os.wait4(pid, 0)
+    status, peak, requested = wait_abi_compiler(pid)
     # Retain the hundredths format. GNU time's %x can report zero for a
     # signal death, so use the same wait status for the sample and Cargo.
     seconds, hundredths = divmod((time.monotonic_ns() - start) // 10_000_000, 100)
     code = os.waitstatus_to_exitcode(status)
     if code < 0:
         code = 128 - code
-    print(f"FLC_RELEASE:{trace}:{usage.ru_maxrss}:{seconds}.{hundredths:02d}:{code}", file=sys.stderr)
+    print(f"FLC_RELEASE:{trace}:{peak}:{seconds}.{hundredths:02d}:{code}", file=sys.stderr)
+    if peak > MAX_RELEASE_RSS_KIB:
+        action = "stop_requested" if requested else "over_limit_at_exit"
+        print(f"FLC_RSS_LIMIT:{trace}:{MAX_RELEASE_RSS_KIB}:{action}", file=sys.stderr)
+        # A short burst might only be visible at wait4. Preserve the actual
+        # exit status above but don't let Cargo stage even a successful ELF.
+        return code or 2
     if code == 0:
         # Bind the actual compiler output before Cargo stages it in release/.
         print(f"FLC_ELF:{trace}:{digest(library)}", file=sys.stderr)
@@ -366,8 +416,16 @@ def compiler_measurements(log, trace):
     if len(samples) != 1 or not (sample := pattern.fullmatch(samples[0])):
         raise ValueError("missing_or_ambiguous_worker_measurement")
     rss, seconds, hundredths, code = map(int, sample.groups())
-    return {"peak_rss_kib": rss, "wall_ms": seconds * 1000 + hundredths * 10,
-            "compiler_exit_code": code}
+    result = {"peak_rss_kib": rss, "wall_ms": seconds * 1000 + hundredths * 10,
+              "compiler_exit_code": code}
+    limits = [line for line in log.splitlines() if line.startswith("FLC_RSS_LIMIT:")]
+    if limits:
+        prefix = f"FLC_RSS_LIMIT:{trace}:{MAX_RELEASE_RSS_KIB}:"
+        if (rss <= MAX_RELEASE_RSS_KIB or len(limits) != 1
+                or limits[0] not in (prefix + action for action in RSS_LIMIT_ACTIONS)):
+            raise ValueError("invalid_worker_rss_limit")
+        result.update(rss_limit_kib=MAX_RELEASE_RSS_KIB, rss_limit_action=limits[0][len(prefix):])
+    return result
 
 
 def check_compiler_elf(log, trace, sha):
@@ -400,6 +458,10 @@ def standalone_build_metrics(build, compiled, trace, cargo_peak, *, units=1):
                artifact_bytes=compiled.stat().st_size if success else None)
     try:
         row.update(compiler_measurements(build["stderr"], trace))
+        if "rss_limit_action" in row:
+            row.update(status="failed", reason="compiler_rss_limit_exceeded",
+                       artifact_sha256=None, artifact_bytes=None)
+            return row
         if success:
             check_compiler_elf(build["stderr"], trace, row["artifact_sha256"])
             check_compiler_codegen(build["stderr"], trace, units)
@@ -601,9 +663,10 @@ def build_interpose(directory, units=1):
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
                 raise ValueError("missing_or_indirect_lockfile")
-            subprocess.run(["git", "diff", "--quiet", commit, "--", "Cargo.lock", RUSTC_WRAPPER, COMPILER_DRIVER,
-                            *CODEGEN_INPUTS],
-                           cwd=ROOT, timeout=15, check=True)
+            # --no-overlay cannot include a local ABI edit. Check before
+            # reserving a worker as well as after build and audit.
+            if interpose_revision(ROOT) != (commit, tree):
+                raise ValueError("source_changed_during_interpose_preflight")
             row.update(cargo_lock_sha256=digest(lock), wrapper_sha256=digest(ROOT / RUSTC_WRAPPER),
                        compiler_driver_sha256=digest(ROOT / COMPILER_DRIVER))
             if units != 1:
@@ -627,6 +690,8 @@ def build_interpose(directory, units=1):
             except ValueError:
                 if row["exit_code"] == 0:
                     raise
+            if "rss_limit_action" in row:
+                raise ValueError("compiler_rss_limit_exceeded")
             if row["exit_code"] != 0:
                 codes = sorted(set(re.findall(r"RCH-[EI]\d{3}", log)))
                 raise ValueError(f"remote_build_failed: exit {row['exit_code']} {' '.join(codes)}".strip())
@@ -877,19 +942,24 @@ def source_identity(requested=None, *, root=ROOT):
             raise ValueError(f"not a regular source input: {name}")
         hasher.update(name.encode() + b"\0")
         # A fixed-length digest keeps file boundaries unambiguous for binary inputs.
-        content = hashlib.sha256()
-        with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                content.update(block)
-        hasher.update(content.digest())
+        hasher.update(file_sha256(path))
     result = {"source_commit": commit, "source_hash": hasher.hexdigest()}
     if requested is not None and requested != result:
         raise ValueError("worker_source_mismatch")
     return result
 
 
+def file_sha256(path):
+    """Hash release libraries and RCH logs without an artifact-sized allocation."""
+    content = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            content.update(block)
+    return content.digest()
+
+
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return file_sha256(path).hex()
 
 
 def matches_digest(value, expected):
@@ -1420,9 +1490,10 @@ def build_release_pair(directory, identity, arch, trace_id, *, units=1):
     if worker["exit_code"] != 0 or worker.get("timed_out"):
         request = dict(identity, worker_id=worker_id, trace_id=trace_id, command=command,
                        codegen_units=units, target=f"{arch}-unknown-linux-gnu")
+        metrics = failed_standalone_sample(transfer, request)
+        reason = "compiler_rss_limit_exceeded" if "rss_limit_action" in metrics else "remote_build_unsuccessful"
         return {"status": "fail" if worker["exit_code"] == 1 else "blocked",
-                "reason": "remote_build_unsuccessful", "worker_id": worker_id, "execution": worker,
-                "metrics": failed_standalone_sample(transfer, request)}
+                "reason": reason, "worker_id": worker_id, "execution": worker, "metrics": metrics}
     metrics = receive_build(directory, transfer, identity, arch, run_cmd,
                             worker_id=worker_id, trace_id=trace_id, units=units)
     return {"status": "pass", "worker_id": worker_id, "trace_id": trace_id, "metrics": metrics}
@@ -1439,7 +1510,14 @@ def failed_standalone_sample(transfer, request):
     for key, value in request.items():
         if type(sample.get(key)) is not type(value) or sample[key] != value:
             raise ValueError("worker_measurement_mismatch")
-    return {key: sample[key] for key in STANDALONE_MEASUREMENTS if type(sample.get(key)) is int}
+    metrics = {key: sample[key] for key in STANDALONE_MEASUREMENTS if type(sample.get(key)) is int}
+    if "rss_limit_action" in sample or "rss_limit_kib" in sample:
+        if (sample.get("rss_limit_action") not in RSS_LIMIT_ACTIONS
+                or type(sample.get("rss_limit_kib")) is not int or sample["rss_limit_kib"] != MAX_RELEASE_RSS_KIB
+                or metrics.get("peak_rss_kib", 0) <= MAX_RELEASE_RSS_KIB or sample.get("status") != "failed"):
+            raise ValueError("invalid_worker_rss_limit")
+        metrics.update(rss_limit_kib=MAX_RELEASE_RSS_KIB, rss_limit_action=sample["rss_limit_action"])
+    return metrics
 
 
 def measure_standalone(directory, arch, units=1):
@@ -1461,7 +1539,8 @@ def measure_standalone(directory, arch, units=1):
             result = build_release_pair(directory, identity, arch, trace, units=units)
             row["worker_id"] = result.get("worker_id")
             metrics = result.get("metrics", {})
-            row.update({key: metrics[key] for key in STANDALONE_MEASUREMENTS if key in metrics})
+            row.update({key: metrics[key] for key in (*STANDALONE_MEASUREMENTS, "rss_limit_kib", "rss_limit_action")
+                        if key in metrics})
             if result["status"] == "pass":
                 row.update({key: metrics[key] for key in ("artifact_sha256", "artifact_bytes", "exit_code", "target_dir")})
                 row.update(status="pass", reason="measured_standalone_build")

@@ -15,6 +15,7 @@ import unittest
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 
+import ws8_build
 from check_membrane_access import paired_latency
 from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
 from ws8_build import (
@@ -935,6 +936,63 @@ class MeasuredInterpose(unittest.TestCase):
                 else:
                     self.assertNotIn("FLC_ELF:", log)
 
+    @unittest.skipUnless(sys.platform == "linux", "the release workers use Linux procfs and wait4")
+    def test_worker_stops_over_budget_compiler_and_accounts_for_short_peaks(self):
+        # Exercise the actual child monitor with a small process-local budget.
+        # A separate worker process would still see the fixed production limit.
+        self.addCleanup(setattr, ws8_build, "MAX_RELEASE_RSS_KIB", MAX_RELEASE_RSS_KIB)
+        limit = ws8_build.MAX_RELEASE_RSS_KIB = 32 * 1024
+        trace = self.row["trace_id"]
+        child = self.library.parent / "consume_memory.py"
+        child.write_text("""import os, sys, time
+if sys.argv[1] == "sustained":
+    data = bytearray(40 * 1024 * 1024)
+    time.sleep(2)
+    sys.exit(17)
+# A linker child can peak without raising the compiler's own VmHWM.
+# Linux wait4 includes the largest reaped child in its final sample.
+pid = os.fork()
+if not pid:
+    data = bytearray(40 * 1024 * 1024)
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0)
+""")
+        for case, action, compiler_code, wrapper_code in (
+            ("sustained", "stop_requested", 137, 137),
+            ("linker", "over_limit_at_exit", 0, 2),
+        ):
+            command = [sys.executable, "-I", "-S", str(child), case,
+                       "--crate-type=cdylib,rlib,staticlib", "-Copt-level=3", "-Zthreads=4",
+                       "-Cllvm-args=-enable-tlsdesc", "-Ccodegen-units=1"]
+            with self.subTest(case=case), redirect_stderr(io.StringIO()) as output:
+                status = run_abi_compiler(command, trace, self.library, 1)
+                log = output.getvalue()
+                self.assertEqual(status, wrapper_code, log)
+                self.assertNotIn("FLC_ELF:", log)
+                sample = compiler_measurements(log, trace)
+                self.assertEqual(sample["compiler_exit_code"], compiler_code)
+                self.assertGreater(sample["peak_rss_kib"], limit)
+                self.assertEqual(sample["rss_limit_kib"], limit)
+                self.assertEqual(sample["rss_limit_action"], action)
+                build = dict(stderr=log, elapsed_seconds=3, exit_code=101)
+                metrics = standalone_build_metrics(build, self.library, trace, sample["peak_rss_kib"])
+                self.assertEqual(metrics["status"], "failed")
+                self.assertEqual(metrics["reason"], "compiler_rss_limit_exceeded")
+                self.assertIsNone(metrics["artifact_sha256"])
+
+    def test_external_signal_is_not_an_rss_stop(self):
+        trace = self.row["trace_id"]
+        peak = MAX_RELEASE_RSS_KIB + 1
+        timing = f"FLC_RELEASE:{trace}:{peak}:12.51:137\n"
+        marker = f"FLC_RSS_LIMIT:{trace}:{MAX_RELEASE_RSS_KIB}:stop_requested\n"
+        self.assertNotIn("rss_limit_action", compiler_measurements(timing, trace))
+        for log in (timing + marker * 2, timing + marker.replace(trace, "b" * 32),
+                    timing + marker.replace("stop_requested", "unknown"),
+                    timing + marker.replace(str(MAX_RELEASE_RSS_KIB), str(peak)),
+                    timing.replace(str(peak), str(MAX_RELEASE_RSS_KIB)) + marker):
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "invalid_worker_rss_limit"):
+                compiler_measurements(log, trace)
+
     def test_worker_observes_actual_codegen_arguments_including_overrides(self):
         trace = self.row["trace_id"]
         args = ["--crate-type", "cdylib", "-C", "opt-level=3", "-Cllvm-args=-enable-tlsdesc", "--codegen=codegen-units=4",
@@ -1236,6 +1294,15 @@ class StandalonePair(unittest.TestCase):
         for key in request:
             with self.subTest(field=key), self.assertRaisesRegex(ValueError, "worker_measurement_mismatch"):
                 failed_standalone_sample(self.root, dict(request, **{key: "wrong"}))
+        stopped = dict(timings, rss_limit_kib=MAX_RELEASE_RSS_KIB, rss_limit_action="stop_requested")
+        failure = dict(request, **stopped, status="failed")
+        path.write_text(json.dumps(failure))
+        self.assertEqual(failed_standalone_sample(self.root, request), stopped)
+        for bad in (dict(status="built"), dict(rss_limit_kib=0), dict(peak_rss_kib=MAX_RELEASE_RSS_KIB),
+                    dict(rss_limit_action="unknown")):
+            path.write_text(json.dumps({**failure, **bad}))
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid_worker_rss_limit"):
+                failed_standalone_sample(self.root, request)
         with path.open("a") as stream:
             stream.write("\n" + json.dumps(sample))
         with self.assertRaisesRegex(ValueError, "invalid_worker_measurement"):
