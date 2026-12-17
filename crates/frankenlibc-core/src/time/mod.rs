@@ -53,16 +53,12 @@ pub struct BrokenDownTime {
     pub tm_yday: i32,
     /// Daylight saving time flag.
     pub tm_isdst: i32,
-    /// Seconds east of UTC (glibc `tm_gmtoff`). Used by `strftime` `%z`; fl's
-    /// own gmtime/localtime always produce 0 (UTC), but a caller (or `strptime
-    /// %z`) may set it and `%z` must honour it, exactly like glibc.
+    /// Seconds east of UTC (glibc `tm_gmtoff`) for `strftime` `%z`.
+    /// The ABI supplies the offset from localtime, strptime or the caller.
     pub tm_gmtoff: i64,
     /// Timezone-name bytes (glibc `tm_zone`), NUL-padded; `zone[0] == 0` means
-    /// "unset". Used by `strftime` `%Z`, which echoes it when present and falls
-    /// back to "UTC" (fl's only timezone) otherwise — matching glibc, whose `%Z`
-    /// reads tm_zone or the process zone. Only the ABI `strftime` populates it
-    /// (from the caller's `tm_zone`); fl's own gmtime/localtime set it on the
-    /// `struct tm` instead. A name longer than 15 bytes is truncated.
+    /// "unset". The ABI fills this from `tm_zone` or the process zone.
+    /// A name longer than 15 bytes is truncated.
     pub zone: [u8; 16],
     /// The seconds since the epoch `%s` prints, when the caller knows them.
     /// glibc's `%s` is `mktime` of the fields in the LOCAL zone, which this
@@ -415,14 +411,12 @@ fn format_asctime_inner(bd: &BrokenDownTime, buf: &mut [u8], cap_26: bool) -> us
 
 /// POSIX `difftime` — difference in seconds between two `time_t` values.
 ///
-/// Convert to `f64` before subtracting so that full-range i64 inputs
-/// (e.g. `i64::MAX - i64::MIN`) do not overflow the integer type. f64
-/// has enough dynamic range to represent the difference (with some
-/// loss of precision for epochs outside ±2^53) — glibc's difftime
-/// behaves the same way (bd-5koo6).
+/// The magnitude always fits in u64, even across the full signed range.
+/// Round only the interval so adjacent epochs beyond ±2^53 stay distinct.
 #[inline]
 pub fn difftime(time1: i64, time0: i64) -> f64 {
-    (time1 as f64) - (time0 as f64)
+    let seconds = time1.abs_diff(time0) as f64;
+    if time1 < time0 { -seconds } else { seconds }
 }
 
 /// Full day-of-week names.
@@ -670,29 +664,12 @@ fn format_strftime_general(
         };
     }
 
-    macro_rules! push_str {
-        ($s:expr) => {
-            for &b in $s {
-                push!(b);
-            }
-        };
-    }
-
     // Padding style for numeric conversions
     #[derive(Clone, Copy)]
     enum Pad {
         Zero,
         Space,
         None,
-    }
-
-    // GNU case-transform flags: `^` upper-cases, `#` toggles to the opposite of
-    // the field's conventional case (names -> upper, AM/PM & zone -> lower).
-    #[derive(Clone, Copy, PartialEq)]
-    enum CaseFlag {
-        None,
-        Upper,
-        Swap,
     }
 
     // glibc accepts the `E`/`O` locale modifier only on a per-specifier subset
@@ -702,57 +679,41 @@ fn format_strftime_general(
     const E_MODIFIABLE: &[u8] = b"%cCnpPrRstTuxXyYzZ";
     const O_MODIFIABLE: &[u8] = b"%bBCdegGhHIjklmMnpPrRsStTuUVwWyzZ";
 
-    // Helper: write decimal with specified padding style and width
-    macro_rules! push_dec_pad {
-        ($val:expr, $width:expr, $pad:expr) => {{
-            let mut tmp = [0u8; 20];
-            let v = $val as i64;
-            let negative = v < 0;
-            let mut uv = if negative { (-v) as u64 } else { v as u64 };
-            let mut len = 0usize;
-            if uv == 0 {
-                tmp[0] = b'0';
-                len = 1;
-            } else {
-                while uv > 0 {
-                    tmp[len] = b'0' + (uv % 10) as u8;
-                    uv /= 10;
-                    len += 1;
-                }
+    fn decimal(buf: &mut [u8], value: i64, width: usize, pad: Pad, epoch: bool) -> Option<usize> {
+        let mut digits = [0u8; 20];
+        let mut start = digits.len();
+        let mut magnitude = value.unsigned_abs();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (magnitude % 10) as u8;
+            magnitude /= 10;
+            if magnitude == 0 {
+                break;
             }
-            let w: usize = $width;
-            let total_len = if negative { len + 1 } else { len };
-            match $pad {
-                Pad::Zero => {
-                    if negative {
-                        push!(b'-');
-                    }
-                    if len < w {
-                        for _ in 0..(w - len) {
-                            push!(b'0');
-                        }
-                    }
-                }
-                Pad::Space => {
-                    if total_len < w {
-                        for _ in 0..(w - total_len) {
-                            push!(b' ');
-                        }
-                    }
-                    if negative {
-                        push!(b'-');
-                    }
-                }
-                Pad::None => {
-                    if negative {
-                        push!(b'-');
-                    }
-                }
-            }
-            for j in (0..len).rev() {
-                push!(tmp[j]);
-            }
-        }};
+        }
+        let digits = &digits[start..];
+        // Like push!, retain the fitting prefix on short output, reserving
+        // the final byte for the caller's terminator.
+        let (_, dst) = buf.split_last_mut()?;
+        let mut out = dst.iter_mut();
+        let len = digits.len() + usize::from(value < 0);
+        let zeros = matches!(pad, Pad::Zero);
+        // Calendar fields pad after the sign. GNU %s pads the entire
+        // signed string, so even zero padding precedes its sign.
+        let leading_sign = zeros && !epoch;
+        if value < 0 && leading_sign {
+            *out.next()? = b'-';
+        }
+        for _ in len..width {
+            *out.next()? = if zeros { b'0' } else { b' ' };
+        }
+        if value < 0 && !leading_sign {
+            *out.next()? = b'-';
+        }
+        for &digit in digits {
+            *out.next()? = digit;
+        }
+        Some(len.max(width))
     }
 
     while i < fmt.len() {
@@ -762,18 +723,14 @@ fn format_strftime_general(
             continue;
         }
         i += 1; // skip '%'
-        if i >= fmt.len() {
-            // Trailing '%' with no conversion specifier - output literal '%'
-            // to match glibc behavior.
-            push!(b'%');
-            break;
-        }
-
         // Parse optional modifier flags: '-' (no padding), '_' (space), '0' (zero)
         // Track start position so we can output the literal if incomplete.
         let spec_start = i - 1; // points to the '%'
         let mut pad_override: Option<Pad> = None;
-        let mut case_flag = CaseFlag::None;
+        // GNU ^ and # are independent. # changes the case of names,
+        // AM/PM and zones, but leaves literals and composites alone.
+        let mut upper = false;
+        let mut swap = false;
         loop {
             if i >= fmt.len() {
                 break;
@@ -792,24 +749,16 @@ fn format_strftime_general(
                     i += 1;
                 }
                 b'^' => {
-                    case_flag = CaseFlag::Upper;
+                    upper = true;
                     i += 1;
                 }
                 b'#' => {
-                    case_flag = CaseFlag::Swap;
+                    swap = true;
                     i += 1;
                 }
                 _ => break,
             }
         }
-        if i >= fmt.len() {
-            // Incomplete specifier after flags - output literal (e.g. "%-" → "%-")
-            for &b in &fmt[spec_start..] {
-                push!(b);
-            }
-            break;
-        }
-
         // Parse optional explicit width (e.g., %6Y for 6-character zero-padded year)
         let mut width_override: Option<usize> = None;
         while i < fmt.len() && fmt[i].is_ascii_digit() {
@@ -825,40 +774,62 @@ fn format_strftime_general(
             );
             i += 1;
         }
-        if i >= fmt.len() {
-            // Incomplete specifier after width - output literal (e.g. "%-5" → "%-5")
-            for &b in &fmt[spec_start..] {
-                push!(b);
-            }
-            break;
+        // Apply the outer field to bytes already rendered in the caller's
+        // buffer. Composite formats can be longer than a fixed scratch area.
+        macro_rules! finish_field {
+            ($start:expr, $upper:expr, $lower:expr) => {{
+                let start = $start;
+                let padding = width_override.unwrap_or(0).saturating_sub(pos - start);
+                if padding != 0 {
+                    if padding >= buf.len() - pos {
+                        return 0;
+                    }
+                    let fill = if matches!(pad_override, Some(Pad::Zero)) {
+                        b'0'
+                    } else {
+                        b' '
+                    };
+                    buf.copy_within(start..pos, start + padding);
+                    buf[start..start + padding].fill(fill);
+                    pos += padding;
+                }
+                if $lower {
+                    buf[start..pos].make_ascii_lowercase();
+                } else if $upper {
+                    buf[start..pos].make_ascii_uppercase();
+                }
+            }};
+        }
+
+        macro_rules! push_field {
+            ($bytes:expr, $upper:expr, $lower:expr) => {{
+                let start = pos;
+                for &byte in $bytes {
+                    push!(byte);
+                }
+                finish_field!(start, $upper, $lower);
+            }};
         }
 
         // Optional `E`/`O` locale modifier. In the C locale it is a no-op on the
         // specifiers glibc accepts it on; for the rest glibc renders the entire
         // directive (flags/width/modifier/spec) literally, so mirror that.
         let alternate = fmt.get(i) == Some(&b'O');
-        if i < fmt.len() && (fmt[i] == b'E' || fmt[i] == b'O') {
-            let modifier = fmt[i];
+        let allowed = match fmt.get(i) {
+            Some(b'E') => Some(E_MODIFIABLE),
+            Some(b'O') => Some(O_MODIFIABLE),
+            _ => None,
+        };
+        i += usize::from(allowed.is_some());
+        if i == fmt.len() {
+            // Incomplete directive, including a bare trailing percent.
+            push_field!(&fmt[spec_start..], upper, false);
+            break;
+        }
+        if allowed.is_some_and(|table| !table.contains(&fmt[i])) {
+            push_field!(&fmt[spec_start..=i], upper, false);
             i += 1;
-            if i >= fmt.len() {
-                for &b in &fmt[spec_start..] {
-                    push!(b);
-                }
-                break;
-            }
-            let table = if modifier == b'E' {
-                E_MODIFIABLE
-            } else {
-                O_MODIFIABLE
-            };
-            if !table.contains(&fmt[i]) {
-                // Rejected combination: emit the literal `%…<mod><spec>`.
-                for &b in &fmt[spec_start..=i] {
-                    push!(b);
-                }
-                i += 1;
-                continue;
-            }
+            continue;
         }
 
         // Macro to apply the override or use default padding
@@ -890,111 +861,26 @@ fn format_strftime_general(
                         .and_then(|n| loc?.alt_digits.get(n))
                         .filter(|digits| !digits.is_empty())
                 {
-                    push_str_field!(*digits, false, false);
+                    push_field!(*digits, false, false);
                 } else {
-                    push_dec_pad!(value, w, p);
+                    let Some(n) = decimal(&mut buf[pos..], value, w, p, fmt[i] == b's') else {
+                        return 0;
+                    };
+                    pos += n;
                 }
             }};
         }
 
-        // Emit a string specifier with the GNU case transform + field width.
-        // `caret_upper` is whether `^` upper-cases (false for `%P`, whose
-        // lowercase form glibc leaves untouched); `hash_upper` selects `#`'s
-        // direction (names & %P -> upper, AM/PM & zone -> lower). Width
-        // right-justifies, padding with spaces (or zeros only when the explicit
-        // `0` flag is present); no padding once wide enough.
-        macro_rules! push_str_field {
-            ($bytes:expr, $caret_upper:expr, $hash_upper:expr) => {{
-                let src: &[u8] = $bytes;
-                let fits = width_override.map_or(true, |w| src.len() >= w);
-                if case_flag == CaseFlag::None && fits {
-                    push_str!(src);
-                } else {
-                    let mut tmp: Vec<u8> = src.to_vec();
-                    match case_flag {
-                        CaseFlag::Upper => {
-                            if $caret_upper {
-                                tmp.make_ascii_uppercase();
-                            }
-                        }
-                        CaseFlag::Swap => {
-                            if $hash_upper {
-                                tmp.make_ascii_uppercase();
-                            } else {
-                                tmp.make_ascii_lowercase();
-                            }
-                        }
-                        CaseFlag::None => {}
-                    }
-                    if let Some(w) = width_override {
-                        if tmp.len() < w {
-                            let padc = if matches!(pad_override, Some(Pad::Zero)) {
-                                b'0'
-                            } else {
-                                b' '
-                            };
-                            for _ in 0..(w - tmp.len()) {
-                                push!(padc);
-                            }
-                        }
-                    }
-                    push_str!(&tmp);
-                }
-            }};
-        }
-
-        // Emit a COMPOSITE specifier (%c %r %D %F %R %T %x %X) by recursively
-        // rendering its C-locale expansion, then applying the OUTER field width
-        // and case flags to the whole result (glibc: width right-justifies and
-        // pads with spaces, or zeros with the `0` flag; `^` upper-cases the whole
-        // expansion; `#` is a no-op on composites). The sub-format has no flags,
-        // so its bytes are identical to the previous inline rendering when no
-        // outer flag/width is present.
+        // Composite width and case apply once to the whole expansion.
         macro_rules! push_composite {
             ($sub:expr) => {{
-                let needs_case = case_flag == CaseFlag::Upper; // `#` no-ops here
-                if !needs_case && width_override.is_none() {
-                    // Common case (no `^`/width on the composite): expand the sub-format
-                    // DIRECTLY into the output buffer at `pos` — no 256-byte scratch to
-                    // zero + no scratch→buf copy. That recursion-into-scratch made the
-                    // compound specifiers ~20x slower than the equivalent explicit format
-                    // (%FT%T was 377ns vs 17ns for "%Y-%m-%d %H:%M:%S"; strftime_survey).
-                    // A composite sub-format is never empty, so n==0 means the output
-                    // buffer overflowed — propagate it exactly like `push!`.
-                    let n = format_strftime_sub($sub, bd, &mut buf[pos..], loc);
-                    if n == 0 {
-                        return 0;
-                    }
-                    pos += n;
-                } else {
-                    // Case-transform or width-override on a composite: needs the whole
-                    // expansion materialized first (rare — `%^c`, `%20D`, …).
-                    let mut scratch = [0u8; 256];
-                    let n = format_strftime_sub($sub, bd, &mut scratch, loc);
-                    let src: &[u8] = &scratch[..n];
-                    let fits = width_override.map_or(true, |w| src.len() >= w);
-                    if !needs_case && fits {
-                        push_str!(src);
-                    } else {
-                        let mut tmp: Vec<u8> = src.to_vec();
-                        if needs_case {
-                            tmp.make_ascii_uppercase();
-                        }
-                        if let Some(w) = width_override {
-                            if tmp.len() < w {
-                                let padc = if matches!(pad_override, Some(Pad::Zero)) {
-                                    b'0'
-                                } else {
-                                    b' '
-                                };
-                                for _ in 0..(w - tmp.len()) {
-                                    push!(padc);
-                                }
-                            }
-                        }
-                        push_str!(&tmp);
-                    }
+                let start = pos;
+                let n = format_strftime_sub($sub, bd, &mut buf[pos..], loc);
+                if n == 0 {
+                    return 0;
                 }
+                pos += n;
+                finish_field!(start, upper, false);
             }};
         }
 
@@ -1011,7 +897,7 @@ fn format_strftime_general(
                 } else {
                     b"?"
                 };
-                push_str_field!(name, true, true);
+                push_field!(name, upper || swap, false);
             }
             b'A' => {
                 let name: &[u8] = if (0..=6).contains(&bd.tm_wday) {
@@ -1021,7 +907,7 @@ fn format_strftime_general(
                 } else {
                     b"?"
                 };
-                push_str_field!(name, true, true);
+                push_field!(name, upper || swap, false);
             }
             b'b' | b'h' => {
                 let name: &[u8] = if (0..=11).contains(&bd.tm_mon) {
@@ -1031,7 +917,7 @@ fn format_strftime_general(
                 } else {
                     b"?"
                 };
-                push_str_field!(name, true, true);
+                push_field!(name, upper || swap, false);
             }
             b'B' => {
                 let name: &[u8] = if (0..=11).contains(&bd.tm_mon) {
@@ -1041,7 +927,7 @@ fn format_strftime_general(
                 } else {
                     b"?"
                 };
-                push_str_field!(name, true, true);
+                push_field!(name, upper || swap, false);
             }
             b'c' => {
                 // Preferred date/time: the locale's D_T_FMT (C: "%a %b %e %H:%M:%S %Y").
@@ -1101,27 +987,15 @@ fn format_strftime_general(
                 push_dec_mod!(bd.tm_min, 2, Pad::Zero);
             }
             b'n' => {
-                push_str_field!(b"\n", true, false);
+                push_field!(b"\n", false, false);
             }
-            b'p' => {
+            b'p' | b'P' => {
                 let s: &[u8] = match loc {
                     Some(l) => l.am_pm[usize::from(bd.tm_hour >= 12)],
                     None if bd.tm_hour < 12 => b"AM",
                     None => b"PM",
                 };
-                push_str_field!(s, true, false);
-            }
-            b'P' => {
-                let lower: Vec<u8>;
-                let s: &[u8] = match loc {
-                    Some(l) => {
-                        lower = l.am_pm[usize::from(bd.tm_hour >= 12)].to_ascii_lowercase();
-                        &lower
-                    }
-                    None if bd.tm_hour < 12 => b"am",
-                    None => b"pm",
-                };
-                push_str_field!(s, false, false);
+                push_field!(s, upper, swap || fmt[i] == b'P');
             }
             b'r' => {
                 // T_FMT_AMPM; glibc falls back to the POSIX form when empty.
@@ -1142,7 +1016,7 @@ fn format_strftime_general(
                 push_dec_mod!(bd.tm_sec, 2, Pad::Zero);
             }
             b't' => {
-                push_str_field!(b"\t", true, false);
+                push_field!(b"\t", false, false);
             }
             b'T' => {
                 push_composite!(b"%H:%M:%S");
@@ -1206,24 +1080,23 @@ fn format_strftime_general(
                 let abs = off.unsigned_abs();
                 let hh = abs / 3600;
                 let mm = (abs % 3600) / 60;
-                if alternate {
-                    push_str_field!(&[sign], false, false);
+                // glibc applies width separately to the sign and HHMM.
+                // Keep the sign even when a sub-minute offset rounds to zero.
+                push_field!(&[sign], false, false);
+                if !alternate
+                    && pad_override.is_none()
+                    && width_override.is_none()
+                    && hh < 100
+                    && buf.len() - pos > 4
+                {
+                    write_two_digits(&mut buf[pos..pos + 2], hh as u32);
+                    write_two_digits(&mut buf[pos + 2..pos + 4], mm as u32);
+                    pos += 4;
+                } else {
                     push_dec_mod!(hh * 100 + mm, 4, Pad::Zero);
-                    i += 1;
-                    continue;
                 }
-                push!(sign);
-                push!(b'0' + ((hh / 10) % 10) as u8);
-                push!(b'0' + (hh % 10) as u8);
-                push!(b'0' + ((mm / 10) % 10) as u8);
-                push!(b'0' + (mm % 10) as u8);
             }
             b'Z' => {
-                // Timezone name. glibc echoes tm_zone when present, else the
-                // process zone. fl populates bd.zone from the caller's tm_zone
-                // (gmtime sets "GMT", localtime "UTC"); when unset, fl's only
-                // timezone is UTC, so fall back to "UTC" (matching glibc under
-                // TZ=UTC and fl's own localtime).
                 let end = bd
                     .zone
                     .iter()
@@ -1238,15 +1111,13 @@ fn format_strftime_general(
                 } else {
                     b"UTC"
                 };
-                push_str_field!(zone, true, false);
+                push_field!(zone, upper, swap);
             }
             b'%' => {
-                push!(b'%');
+                push_field!(b"%", false, false);
             }
             _ => {
-                // Unknown specifier — output literal
-                push!(b'%');
-                push!(fmt[i]);
+                push_field!(&fmt[spec_start..=i], upper, false);
             }
         }
         i += 1;
@@ -2396,7 +2267,18 @@ mod tests {
         assert_eq!(difftime(0, 0), 0.0);
     }
 
-    // --- valid_clock_id_extended tests ---
+    #[test]
+    fn difftime_rounds_only_the_interval() {
+        for start in [i64::MIN, -(1 << 53) - 1, 1 << 53, i64::MAX - 1] {
+            assert_eq!(difftime(start + 1, start), 1.0);
+            assert_eq!(difftime(start, start + 1), -1.0);
+        }
+        // A 65-bit signed difference, plus ties on either side of an even f64.
+        assert_eq!(difftime(i64::MAX, i64::MIN), 2.0_f64.powi(64));
+        assert_eq!(difftime(i64::MIN, i64::MAX), -2.0_f64.powi(64));
+        assert_eq!(difftime(1 << 53, -1), 9_007_199_254_740_992.0);
+        assert_eq!(difftime(1 << 53, -3), 9_007_199_254_740_996.0);
+    }
 
     // --- format_strftime tests ---
 
@@ -2417,6 +2299,9 @@ mod tests {
             &b"%99999999999999999999999Y"[..],
             b"%_99999999999999999999999B",
             b"%-99999999999999999999999c",
+            b"%99999999999999999999999z",
+            b"%99999999999999999999999%",
+            b"%99999999999999999999999Q",
         ] {
             assert_eq!(format_strftime(fmt, &bd, &mut buf), 0);
         }
@@ -3153,6 +3038,94 @@ mod tests {
         assert_eq!(&buf[..n], b"1704067200");
     }
 
+    // C-locale glibc results. Each field must leave room for its trailing NUL.
+    fn check_field(bd: &BrokenDownTime, fmt: &str, expected: &str) {
+        let mut buf = [0xa5; 64];
+        let n = expected.len();
+        let written = format_strftime(fmt.as_bytes(), bd, &mut buf[..=n]);
+        assert_eq!(written, n, "{fmt}");
+        assert_eq!(&buf[..n], expected.as_bytes(), "{fmt}");
+        assert_eq!(buf[n], 0, "{fmt}");
+        assert_eq!(buf[n + 1], 0xa5, "{fmt}");
+        if n > 0 {
+            assert_eq!(
+                format_strftime(fmt.as_bytes(), bd, &mut buf[..n]),
+                0,
+                "{fmt}"
+            );
+        }
+    }
+
+    #[test]
+    fn strftime_signed_field_widths() {
+        let mut bd = epoch_to_broken_down(-1);
+        check_field(&bd, "%s|%06s|%6s|%06Os", "-1|0000-1|    -1|0000-1");
+        bd.tm_year = -1901;
+        check_field(&bd, "%04Y|%_4Y|%-4Y|%6C", "-001|  -1|  -1|-00001");
+        bd.epoch_s = Some(i64::MIN);
+        check_field(&bd, "%s", "-9223372036854775808");
+    }
+
+    #[test]
+    fn strftime_zone_offset_fields() {
+        let mut bd = epoch_to_broken_down(0);
+        bd.tm_gmtoff = 19_800;
+        check_field(&bd, "%z|%-z|%_z|%5z", "+0530|+530|+ 530|    +00530");
+        bd.tm_gmtoff = -12_600;
+        check_field(
+            &bd,
+            "%_5z|%-5z|%07Ez",
+            "    -  330|    -  330|000000-0000330",
+        );
+        bd.tm_gmtoff = -30;
+        check_field(&bd, "%z|%-Oz|%_z", "-0000|-0|-   0");
+        bd.tm_gmtoff = 360_000;
+        check_field(&bd, "%z", "+10000");
+        bd.tm_isdst = -1;
+        check_field(&bd, "[%6z][%Oz]", "[][]");
+    }
+
+    #[test]
+    fn strftime_literal_directive_fields() {
+        let bd = epoch_to_broken_down(0);
+        check_field(&bd, "%3%|%06%|%_6E%|%-3O%", "  %|00000%|     %|  %");
+        check_field(&bd, "%5Q|%#q|%^#6q|%06q", "  %5Q|%#q| %^#6Q|00%06q");
+        check_field(&bd, "%08Ea|%_7Oa|%^9Eq", "000%08Ea|  %_7Oa|    %^9EQ");
+        check_field(&bd, "x%09", "x000000%09");
+        check_field(&bd, "x%_9O", "x     %_9O");
+    }
+
+    #[test]
+    fn strftime_locale_fields_use_the_callers_capacity() {
+        let bd = epoch_to_broken_down(0);
+        let long_name = [b'a'; 300];
+        let mut loc = TimeLocale {
+            abday: [b""; 7],
+            day: [&long_name; 7],
+            abmon: [b""; 12],
+            mon: [b""; 12],
+            altmon: [b""; 12],
+            abaltmon: [b""; 12],
+            alt_digits: [b""; 100],
+            am_pm: [b"Am", b"Pm"],
+            d_t_fmt: b"%A %p",
+            d_fmt: b"%A",
+            t_fmt: b"%T",
+            t_fmt_ampm: b"",
+        };
+        let mut buf = [0xa5; 310];
+        let fmt = b"[%^#306c]";
+        let expected = format!("[   {} AM]\0", "A".repeat(300));
+        assert_eq!(format_strftime_locale(fmt, &bd, &mut buf, &loc), 308);
+        assert_eq!(&buf[..309], expected.as_bytes());
+        assert_eq!(buf[309], 0xa5);
+        assert_eq!(format_strftime_locale(fmt, &bd, &mut buf[..308], &loc), 0);
+
+        loc.alt_digits[1] = b"one";
+        let n = format_strftime_locale(b"%05Od|%#^p|%^P", &bd, &mut buf, &loc);
+        assert_eq!(&buf[..=n], b"00one|am|am\0");
+    }
+
     #[test]
     fn strftime_century_floors_for_negative_years() {
         // %C floors year/100 (glibc behavior): year -50 -> -1, -101 -> -2.
@@ -3174,8 +3147,7 @@ mod tests {
 
     #[test]
     fn strftime_zone_name() {
-        // %Z echoes bd.zone when set; falls back to "UTC" (fl's only timezone)
-        // when unset. The ABI layer fills bd.zone from the caller's tm_zone.
+        // The pure formatter falls back to UTC without ABI zone context.
         let mut bd = epoch_to_broken_down(1_704_067_200);
         let mut buf = [0u8; 64];
         let n = format_strftime(b"%Z", &bd, &mut buf);
@@ -3333,8 +3305,7 @@ mod tests {
 
     /// Regression for bd-7rxtm: difftime on full-range i64 inputs
     /// used to overflow the i64 subtraction (e.g. i64::MAX - i64::MIN).
-    /// Surfaced via fuzz_time. The fix converts to f64 before
-    /// subtracting — matches glibc's behavior.
+    /// Surfaced via fuzz_time.
     #[test]
     fn difftime_does_not_overflow_on_extreme_epochs() {
         let d = difftime(i64::MAX, i64::MIN);
