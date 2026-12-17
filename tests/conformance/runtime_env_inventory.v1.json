@@ -909,7 +909,7 @@
       "write_count": 11
     },
     {
-      "access_count": 11,
+      "access_count": 12,
       "accesses": [
         {
           "line": 823,
@@ -940,14 +940,21 @@
           "snippet": ".env_remove(\"FRANKENLIBC_E2E_LIB_PATH\")"
         },
         {
-          "line": 232,
+          "line": 35,
+          "operation": "read",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
+        },
+        {
+          "line": 238,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "--config \"env.FRANKENLIBC_E2E_LIB_PATH.value=\\\"$abi_pin\\\"\" \\"
         },
         {
-          "line": 233,
+          "line": 239,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -968,14 +975,14 @@
           "snippet": "(\"e2e_suite.sh\", [\"fault\"], \"FRANKENLIBC_E2E_LIB_PATH\")):"
         },
         {
-          "line": 290,
+          "line": 291,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 421,
+          "line": 426,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -1001,7 +1008,7 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 1,
+      "read_count": 2,
       "reference_count": 8,
       "write_count": 2
     },
@@ -1343,14 +1350,14 @@
           "snippet": "if [[ \"$rc\" == 0 && \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 239,
+          "line": 245,
           "operation": "read",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 744,
+          "line": 750,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -1885,7 +1892,7 @@
       "write_count": 5
     },
     {
-      "access_count": 44,
+      "access_count": 45,
       "accesses": [
         {
           "line": 606,
@@ -1970,6 +1977,13 @@
           "path": "scripts/check_owned_unwinder_e2e.sh",
           "scope": "scripts",
           "snippet": "echo \"FAIL: set FRANKENLIBC_LIB to a standalone+owned-unwind-stub library or an explicitly labeled exact-source component\""
+        },
+        {
+          "line": 35,
+          "operation": "read",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
           "line": 40,
@@ -2070,7 +2084,7 @@
           "snippet": "\"FRANKENLIBC_SMOKE_OUT_ROOT\", \"FRANKENLIBC_LIB\", \"E2E_EXPECTED_LIBRARY_SHA256\","
         },
         {
-          "line": 289,
+          "line": 290,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -2208,7 +2222,7 @@
         "parse_rule": "shell path lookup with existence check",
         "safety_impact": "medium"
       },
-      "read_count": 28,
+      "read_count": 29,
       "reference_count": 7,
       "write_count": 9
     },
@@ -2945,7 +2959,7 @@
       "write_count": 11
     },
     {
-      "access_count": 687,
+      "access_count": 688,
       "accesses": [
         {
           "line": 196,
@@ -4145,21 +4159,21 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 217,
+          "line": 202,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 957,
+          "line": 932,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
           "snippet": "const char *mode_env = getenv(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 1076,
+          "line": 1051,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
@@ -6455,147 +6469,154 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
-          "line": 114,
+          "line": 85,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 127,
+          "line": 98,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 139,
+          "line": 110,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 20s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 167,
+          "line": 138,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 182,
+          "line": 153,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 194,
+          "line": 165,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 20s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 259,
+          "line": 213,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
-          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
+          "snippet": "settings=(-u FRANKENLIBC_MODE)"
         },
         {
-          "line": 265,
+          "line": 216,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
-          "snippet": "timeout --kill-after=2s 30s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
+          "snippet": "settings=(LD_PRELOAD=\"$LIB\" FRANKENLIBC_MODE=\"$mode\")"
         },
         {
-          "line": 271,
+          "line": 231,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 286,
+          "line": 244,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 10s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 438,
+          "line": 390,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
-          "snippet": "FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
+          "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 477,
+          "line": 418,
+          "operation": "reference",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \\"
+        },
+        {
+          "line": 437,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_STDIO_EXPECT_PROVIDER=\"${host_provider}\" \\"
         },
         {
-          "line": 488,
+          "line": 448,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_STDIO_EXPECT_PROVIDER=\"${LIB}\" \\"
         },
         {
-          "line": 512,
+          "line": 473,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 591,
+          "line": 552,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 610,
+          "line": 571,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 628,
+          "line": 589,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 634,
+          "line": 595,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 651,
+          "line": 612,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 658,
+          "line": 619,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 671,
+          "line": 632,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -7358,14 +7379,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 2067,
+          "line": 2097,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2271,
+          "line": 2301,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -7776,7 +7797,7 @@
         "safety_impact": "high"
       },
       "read_count": 57,
-      "reference_count": 220,
+      "reference_count": 221,
       "write_count": 415
     },
     {
@@ -8332,14 +8353,14 @@
           "snippet": "set_value(\"FRANKENLIBC_OWNED_UNWIND_JSONL\", path.as_os_str());"
         },
         {
-          "line": 784,
+          "line": 759,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_OWNED_UNWIND_JSONL\", &jsonl_path)"
         },
         {
-          "line": 821,
+          "line": 796,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
@@ -10490,7 +10511,7 @@
       "write_count": 0
     },
     {
-      "access_count": 26,
+      "access_count": 27,
       "accesses": [
         {
           "line": 110,
@@ -10612,6 +10633,13 @@
           "snippet": "\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\","
         },
         {
+          "line": 35,
+          "operation": "read",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
+        },
+        {
           "line": 185,
           "operation": "read",
           "path": "scripts/run_user_workload_replay_traces.sh",
@@ -10633,28 +10661,28 @@
           "snippet": "for script, args, pin in ((\"ld_preload_smoke.sh\", [\"--performance-only\"], \"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 374,
+          "line": 379,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))"
         },
         {
-          "line": 387,
+          "line": 392,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_SMOKE_LIB_PATH\": str(ambiguous)}, \"invalid smoke library path\"),"
         },
         {
-          "line": 388,
+          "line": 393,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2083,
+          "line": 2117,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10687,7 +10715,7 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 7,
+      "read_count": 8,
       "reference_count": 11,
       "write_count": 8
     },
@@ -10890,7 +10918,7 @@
       "write_count": 2
     },
     {
-      "access_count": 119,
+      "access_count": 124,
       "accesses": [
         {
           "line": 93,
@@ -10905,6 +10933,20 @@
           "path": "crates/frankenlibc-abi/tests/conformance_diff_strcasecmp_l.rs",
           "scope": "abi",
           "snippet": "let candidate = match std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\") {"
+        },
+        {
+          "line": 40,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
+          "scope": "abi",
+          "snippet": "if let Some(other) = std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\")"
+        },
+        {
+          "line": 49,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
+          "scope": "abi",
+          "snippet": "select.env(\"FRANKENLIBC_TEST_LIBRARY\", path);"
         },
         {
           "line": 126,
@@ -11467,63 +11509,77 @@
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 76,
+          "line": 35,
           "operation": "read",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
-          "snippet": "LIB=\"${FRANKENLIBC_TEST_LIBRARY:-}\""
+          "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 512,
+          "line": 390,
+          "operation": "write",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
+        },
+        {
+          "line": 418,
+          "operation": "write",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \\"
+        },
+        {
+          "line": 473,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 591,
+          "line": 552,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 610,
+          "line": 571,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 628,
+          "line": 589,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 634,
+          "line": 595,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 651,
+          "line": 612,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 658,
+          "line": 619,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 671,
+          "line": 632,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -11614,14 +11670,21 @@
           "snippet": "env -u PYTEST_ADDOPTS -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 531,
+          "line": 80,
+          "operation": "write",
+          "path": "scripts/ci.sh",
+          "scope": "scripts",
+          "snippet": "env -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
+        },
+        {
+          "line": 537,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\""
         },
         {
-          "line": 688,
+          "line": 694,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -11663,35 +11726,35 @@
           "snippet": "({pin: host, \"FRANKENLIBC_TEST_LIBRARY\": str(cached)}, \"conflicting\"),"
         },
         {
-          "line": 290,
+          "line": 291,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 355,
+          "line": 360,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(self.root / \"missing-pin.so\"))"
         },
         {
-          "line": 386,
+          "line": 391,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
         },
         {
-          "line": 388,
+          "line": 393,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2083,
+          "line": 2117,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11738,9 +11801,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 11,
+      "read_count": 12,
       "reference_count": 44,
-      "write_count": 64
+      "write_count": 68
     },
     {
       "access_count": 7,
@@ -11922,7 +11985,7 @@
           "snippet": "crate::startup_abi::startup_env_var_equals_one(b\"FRANKENLIBC_THREAD_NATIVE=\"),"
         },
         {
-          "line": 1107,
+          "line": 1120,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/conformance_diff_getline.rs",
           "scope": "abi",
@@ -11950,21 +12013,21 @@
           "snippet": ".env(\"FRANKENLIBC_THREAD_NATIVE\", \"1\")"
         },
         {
-          "line": 783,
+          "line": 758,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_THREAD_NATIVE\", \"1\")"
         },
         {
-          "line": 1078,
+          "line": 1053,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
           "snippet": "cmd.env(\"FRANKENLIBC_THREAD_NATIVE\", \"1\");"
         },
         {
-          "line": 1080,
+          "line": 1055,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/wave4_stdio_unwind_e2e_test.rs",
           "scope": "abi",
