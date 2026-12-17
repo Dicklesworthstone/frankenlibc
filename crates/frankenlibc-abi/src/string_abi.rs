@@ -6346,7 +6346,8 @@ pub unsafe extern "C" fn memchr(s: *const c_void, c: c_int, n: usize) -> *mut c_
 unsafe extern "C" fn memchr_page_bounded_ptr(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
     #[cfg(target_arch = "x86_64")]
     {
-        return unsafe { memchr_page_bounded_x86_64_ptr(s, c, n) };
+        // SAFETY: the dispatch target honors the caller's page-bounded scan contract.
+        unsafe { memchr_page_bounded_x86_64_ptr(s, c, n) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     match unsafe { memchr_page_bounded(s.cast::<u8>(), c as u8, n) } {
@@ -6741,8 +6742,9 @@ unsafe fn memchr_page_bounded_x86_64_ptr(s: *const c_void, c: c_int, n: usize) -
 unsafe fn memchr_page_bounded(s: *const u8, needle: u8, n: usize) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
+        // SAFETY: the caller guarantees readable bytes through the first match or n.
         let found = unsafe { memchr_page_bounded_x86_64_ptr(s.cast(), needle as c_int, n) };
-        return (!found.is_null()).then(|| (found as usize).wrapping_sub(s as usize));
+        (!found.is_null()).then(|| (found as usize).wrapping_sub(s as usize))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
