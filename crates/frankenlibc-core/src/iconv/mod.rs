@@ -3417,6 +3417,9 @@ pub struct IconvDescriptor {
     /// (NULL inbuf) emits SI if still shifted, like ISO-2022-KR.
     ibm930_out_shifted: bool,
     ibm930_in_shifted: bool,
+    /// IBM-1390/1399 can expand one cell to two scalars. Once the first
+    /// scalar is written, the input cell is consumed and the second is owed.
+    ebcdic_pending: Option<char>,
     /// `tocode` carried `//TRANSLIT`: an unrepresentable character is
     /// replaced from the C-locale transliteration table (default `?`).
     translit: bool,
@@ -3531,6 +3534,7 @@ impl IconvDescriptor {
         self.iso2022cnext_out_ann_ss3 = 0;
         self.ibm930_in_shifted = false;
         self.ibm930_out_shifted = false;
+        self.ebcdic_pending = None;
     }
 
     /// Whether `tocode` asked for `//IGNORE` (skipped input is reported by
@@ -42860,6 +42864,7 @@ pub fn iconv_open_detailed(
             iso2022cnext_out_ann_ss3: 0,
             ibm930_out_shifted: false,
             ibm930_in_shifted: false,
+            ebcdic_pending: None,
             translit: to_flags.translit,
             translit_utf8_locale: false,
             ignore: to_flags.ignore,
@@ -46166,47 +46171,64 @@ fn iso2022cnext_convert(
 /// (JIS X 0213 kana + combining mark on IBM-1390/1399); empty for other pages.
 struct EbcdicTables {
     sbcs: &'static [i32; 256],
-    dbcs_direct: &'static Vec<u32>,
-    sbcs_enc: &'static std::collections::HashMap<u32, u8>,
-    dbcs_enc: &'static std::collections::HashMap<u32, u16>,
+    dbcs_direct: std::sync::LazyLock<Vec<u32>>,
     dbcs_multi: &'static [(u16, &'static [u32])],
-    dbcs_multi_enc: &'static [(&'static [u32], u16)],
-    /// Merged BMP `cp -> cell` reverse index (single-byte `sbcs_enc` + double-byte
-    /// `dbcs_enc`), replacing the two per-char SipHash `HashMap::get`s with one O(1)
-    /// index. Same slot layout as [`build_dbcs_x_enc_direct`] (bit24 present, bit25
-    /// double); `sbcs_enc` wins a shared cp. Astral keeps the HashMaps.
-    enc_direct: &'static Vec<u32>,
-    /// Sorted first-cps of `dbcs_multi_enc`, for the combining-scan prefilter.
-    enc_multi_first: &'static [u32],
+    encoder: std::sync::LazyLock<EbcdicEncoder>,
 }
 
-/// Generate a per-page accessor that builds (once) the DBCS direct-decode map
-/// and the two encode hash maps from the page's generated static tables. The
-/// six-arg form supplies the multi-code-point decode/encode tables; the
-/// four-table form defaults them to empty.
+struct EbcdicEncoder {
+    direct: Vec<u32>,
+    supplementary: &'static [(u32, u16)],
+    multi: &'static [(&'static [u32], u16)],
+    multi_first: Vec<u32>,
+}
+
+impl EbcdicEncoder {
+    fn new(
+        single: &[(u32, u8)],
+        double: &'static [(u32, u16)],
+        multi: &'static [(&'static [u32], u16)],
+    ) -> Self {
+        // All single-byte keys are BMP. Only IBM-1390/1399 have supplementary
+        // keys, in a sorted suffix. IBM-930's BMP keys need not be sorted.
+        let split = double.partition_point(|&(cp, _)| cp < 0x10000);
+        Self {
+            direct: build_dbcs_x_enc_direct(single, &double[..split]),
+            supplementary: &double[split..],
+            multi,
+            multi_first: build_dbcs_x_multi_first_cps(multi),
+        }
+    }
+
+    #[inline]
+    fn cell(&self, cp: u32) -> Option<(bool, u16)> {
+        if let Some(&slot) = self.direct.get(cp as usize) {
+            return (slot != 0).then_some((slot & (1 << 25) != 0, slot as u16));
+        }
+        let i = self
+            .supplementary
+            .binary_search_by_key(&cp, |&(c, _)| c)
+            .ok()?;
+        Some((true, self.supplementary[i].1))
+    }
+}
+
+/// Each page builds only the index for the direction actually used.
 macro_rules! ebcdic_page {
     ($fn:ident, $m:ident, $sbcs:ident, $dbcs:ident, $senc:ident, $denc:ident) => {
         ebcdic_page!($fn, $m, $sbcs, $dbcs, $senc, $denc, &[], &[]);
     };
     ($fn:ident, $m:ident, $sbcs:ident, $dbcs:ident, $senc:ident, $denc:ident, $mult:expr, $multenc:expr) => {
-        fn $fn() -> EbcdicTables {
-            static DIRECT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-            static SE: std::sync::OnceLock<std::collections::HashMap<u32, u8>> =
-                std::sync::OnceLock::new();
-            static DE: std::sync::OnceLock<std::collections::HashMap<u32, u16>> =
-                std::sync::OnceLock::new();
-            static ENCD: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-            static MF: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-            EbcdicTables {
+        fn $fn() -> &'static EbcdicTables {
+            static TABLES: EbcdicTables = EbcdicTables {
                 sbcs: &$m::$sbcs,
-                dbcs_direct: DIRECT.get_or_init(|| build_dbcs_direct(&$m::$dbcs)),
-                sbcs_enc: SE.get_or_init(|| $m::$senc.iter().copied().collect()),
-                dbcs_enc: DE.get_or_init(|| $m::$denc.iter().copied().collect()),
+                dbcs_direct: std::sync::LazyLock::new(|| build_dbcs_direct(&$m::$dbcs)),
                 dbcs_multi: $mult,
-                dbcs_multi_enc: $multenc,
-                enc_direct: ENCD.get_or_init(|| build_dbcs_x_enc_direct(&$m::$senc, &$m::$denc)),
-                enc_multi_first: MF.get_or_init(|| build_dbcs_x_multi_first_cps($multenc)),
-            }
+                encoder: std::sync::LazyLock::new(|| {
+                    EbcdicEncoder::new(&$m::$senc, &$m::$denc, $multenc)
+                }),
+            };
+            &TABLES
         }
     };
 }
@@ -46297,7 +46319,7 @@ ebcdic_page!(
 );
 
 /// Map an EBCDIC DBCS encoding to its lookup tables (None for non-EBCDIC).
-fn ebcdic_tables_for(enc: Encoding) -> Option<EbcdicTables> {
+fn ebcdic_tables_for(enc: Encoding) -> Option<&'static EbcdicTables> {
     Some(match enc {
         Encoding::Ibm930 => ebcdic_ibm930(),
         Encoding::Ibm933 => ebcdic_ibm933(),
@@ -46313,28 +46335,41 @@ fn ebcdic_tables_for(enc: Encoding) -> Option<EbcdicTables> {
     })
 }
 
+/// Drain the second scalar of an IBM-1390/1399 cell before taking new input
+/// or resetting the descriptor. A short output must leave it pending.
+fn ebcdic_drain_pending(cd: &mut IconvDescriptor, outbuf: &mut [u8]) -> Result<usize, IconvError> {
+    let Some(ch) = cd.ebcdic_pending else {
+        return Ok(0);
+    };
+    let n = encode_char(cd.to, ch, outbuf).map_err(|e| IconvError {
+        code: match e {
+            EncodeError::NoSpace => ICONV_E2BIG,
+            EncodeError::Unrepresentable => ICONV_EILSEQ,
+        },
+        in_consumed: 0,
+        out_written: 0,
+    })?;
+    cd.ebcdic_pending = None;
+    Ok(n)
+}
+
 /// IBM EBCDIC DBCS DECODE (`from` is one of the IBM-93x/13xx pages): single-byte
 /// EBCDIC host code (`t.sbcs`) with SO (0x0E) / SI (0x0F) shifting into the IBM
 /// host double-byte set (`t.dbcs_direct`). The SO/SI shift state persists across
-/// calls; the decoded scalars are then encoded to `cd.to`. Whole-buffer, like
-/// ISO-2022-KR; all pages share the structure and the shift-state field.
+/// calls. On E2BIG only shifts that led to a written scalar are consumed.
 fn ibm_ebcdic_decode(
     cd: &mut IconvDescriptor,
     input: &[u8],
     outbuf: &mut [u8],
     t: &EbcdicTables,
 ) -> Result<IconvResult, IconvError> {
-    let direct = t.dbcs_direct;
-    // Fast path (to == UTF-8): single-pass decode+emit straight into outbuf — no
-    // intermediate Vec<char>/Vec<u8> (the two heap allocs + double iteration that left
-    // IBM EBCDIC -> UTF-8 ~6.5x slower than glibc). Mirrors the two-pass machine
-    // byte-for-byte: the SO/SI `shifted` state, single-byte `t.sbcs` (invalid cp<0 =>
-    // EILSEQ, else char::from_u32(..).unwrap_or(FFFD)), the DBCS multi-cp cells, and the
-    // DBCS `direct[key]` cell (cp==0 OR char::from_u32==None => EILSEQ — note the DBCS
-    // path errors on an unmappable scalar where the single-byte path folds to U+FFFD).
-    // Gated on outbuf holding the whole worst-case output (<=4 UTF-8 bytes per source
-    // byte); cd.ibm930_in_shifted is saved on every return exactly as the two-pass does.
-    if cd.to == Encoding::Utf8 && outbuf.len() >= input.len().saturating_mul(4) {
+    let direct = &*t.dbcs_direct;
+    // At most four UTF-8 bytes per input byte (each two-scalar cell
+    // consumes two bytes). An earlier call may still owe a combining mark.
+    if cd.to == Encoding::Utf8
+        && cd.ebcdic_pending.is_none()
+        && outbuf.len() >= input.len().saturating_mul(4)
+    {
         let mut shifted = cd.ibm930_in_shifted;
         let mut i = 0usize;
         let mut o = 0usize;
@@ -46402,96 +46437,74 @@ fn ibm_ebcdic_decode(
         };
     }
 
-    let mut chars: Vec<char> = Vec::new();
+    let mut written = if input.is_empty() {
+        0
+    } else {
+        ebcdic_drain_pending(cd, outbuf)?
+    };
     let mut shifted = cd.ibm930_in_shifted;
     let mut i = 0usize;
-    let mut consumed_end = 0usize;
-    let mut err: Option<i32> = None;
+    let mut committed = 0usize;
     while i < input.len() {
         let b = input[i];
-        if b == 0x0E {
-            shifted = true;
+        if matches!(b, 0x0e | 0x0f) {
+            shifted = b == 0x0e;
             i += 1;
-            consumed_end = i;
             continue;
         }
-        if b == 0x0F {
-            shifted = false;
-            i += 1;
-            consumed_end = i;
-            continue;
-        }
-        if shifted {
-            if i + 1 >= input.len() {
-                err = Some(ICONV_EINVAL);
-                break;
+        // A malformed source cell is reported after its shift bytes. If
+        // the destination fills, leave those shifts for the retry instead.
+        let mut source_error = |code| {
+            cd.ibm930_in_shifted = shifted;
+            IconvError {
+                code,
+                in_consumed: i,
+                out_written: written,
             }
-            let key = ((b as u16) << 8) | input[i + 1] as u16;
-            // Rare multi-code-point cells (IBM-1390/1399 kana + combining mark).
-            if let Some(&(_, cps)) = t.dbcs_multi.iter().find(|&&(k, _)| k == key) {
-                for &cp in cps {
-                    chars.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        };
+        let (cp, mark) = if shifted {
+            let &trail = input.get(i + 1).ok_or_else(|| source_error(ICONV_EINVAL))?;
+            let key = u16::from_be_bytes([b, trail]);
+            if let Some(&(_, [base, mark])) = t.dbcs_multi.iter().find(|&&(k, _)| k == key) {
+                (*base, char::from_u32(*mark))
+            } else {
+                let cp = direct[key as usize];
+                if cp == 0 {
+                    return Err(source_error(ICONV_EILSEQ));
                 }
-                i += 2;
-                consumed_end = i;
-                continue;
+                (cp, None)
             }
-            let cp = direct[key as usize];
-            if cp == 0 {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-            match char::from_u32(cp) {
-                Some(ch) => chars.push(ch),
-                None => {
-                    err = Some(ICONV_EILSEQ);
-                    break;
-                }
-            }
-            i += 2;
-            consumed_end = i;
         } else {
-            let cp = t.sbcs[b as usize];
-            if cp < 0 {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-            chars.push(char::from_u32(cp as u32).unwrap_or('\u{FFFD}'));
-            i += 1;
-            consumed_end = i;
+            (t.sbcs[b as usize] as u32, None)
+        };
+        let ch = char::from_u32(cp).ok_or_else(|| source_error(ICONV_EILSEQ))?;
+        written += encode_char(cd.to, ch, &mut outbuf[written..]).map_err(|e| IconvError {
+            code: match e {
+                EncodeError::NoSpace => ICONV_E2BIG,
+                EncodeError::Unrepresentable => ICONV_EILSEQ,
+            },
+            in_consumed: committed,
+            out_written: written,
+        })?;
+        i += if shifted { 2 } else { 1 };
+        committed = i;
+        cd.ibm930_in_shifted = shifted;
+        if let Some(mark) = mark {
+            cd.ebcdic_pending = Some(mark);
+            written +=
+                ebcdic_drain_pending(cd, &mut outbuf[written..]).map_err(|e| IconvError {
+                    code: e.code,
+                    in_consumed: committed,
+                    out_written: written,
+                })?;
         }
     }
+    // A trailing SO or SI needs no output and takes effect on the next call.
     cd.ibm930_in_shifted = shifted;
-    let mut out: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 8];
-    for &ch in &chars {
-        match encode_char(cd.to, ch, &mut tmp) {
-            Ok(n) => out.extend_from_slice(&tmp[..n]),
-            Err(_) => {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-        }
-    }
-    if out.len() > outbuf.len() {
-        return Err(IconvError {
-            code: ICONV_E2BIG,
-            in_consumed: 0,
-            out_written: 0,
-        });
-    }
-    outbuf[..out.len()].copy_from_slice(&out);
-    if let Some(code) = err {
-        return Err(IconvError {
-            code,
-            in_consumed: consumed_end,
-            out_written: out.len(),
-        });
-    }
     Ok(IconvResult {
         non_reversible: 0,
-        in_consumed: consumed_end,
-        out_written: out.len(),
+        in_consumed: i,
+        out_written: written,
     })
 }
 
@@ -46505,224 +46518,64 @@ fn ibm_ebcdic_convert(
     outbuf: &mut [u8],
     t: &EbcdicTables,
 ) -> Result<IconvResult, IconvError> {
-    // Single-pass fast path: write directly into outbuf, skipping the `Vec<u8>`
-    // accumulator + final copy (2 heap allocs/call), the two per-char SipHash
-    // `HashMap::get`s (now one O(1) BMP index), and the combining scan for non-base
-    // chars (prefiltered). Worst char = SO shift + a 2-byte DBCS cell = 3, so gating on
-    // `outbuf.len() >= input.len()*4` makes E2BIG unreachable here and leaves the
-    // tight-buffer all-or-nothing E2BIG path (below) exactly as it was. Byte-identical:
-    // the SAME combining match, the SAME sbcs-then-dbcs precedence + SO/SI shift, the
-    // SAME `shifted` saved on every return, the SAME partial out_written on a mid error.
-    if outbuf.len() >= input.len().saturating_mul(4) {
-        let direct = t.enc_direct;
-        let mut shifted = cd.ibm930_out_shifted;
-        let mut in_pos = 0usize;
-        let mut out_pos = 0usize;
-        let mut err: Option<(i32, usize)> = None;
-        while in_pos < input.len() {
-            let (ch, consumed) = match decode_char(cd.from, &input[in_pos..]) {
-                Ok(v) => v,
-                Err(DecodeError::Incomplete) => {
-                    err = Some((ICONV_EINVAL, in_pos));
-                    break;
-                }
-                Err(DecodeError::Invalid) => {
-                    err = Some((ICONV_EILSEQ, in_pos));
-                    break;
-                }
-            };
-            let cp = ch as u32;
-            if t.enc_multi_first.binary_search(&cp).is_ok() {
-                let mut matched: Option<(u16, usize)> = None;
-                for &(seq, k) in t.dbcs_multi_enc.iter() {
-                    if seq.first() != Some(&cp) {
-                        continue;
-                    }
-                    let mut p = in_pos + consumed;
-                    let mut ok = true;
-                    for &want in &seq[1..] {
-                        match decode_char(cd.from, &input[p..]) {
-                            Ok((c2, n2)) if c2 as u32 == want => p += n2,
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        matched = Some((k, p));
-                        break;
-                    }
-                }
-                if let Some((k, end)) = matched {
-                    if !shifted {
-                        outbuf[out_pos] = 0x0E;
-                        out_pos += 1;
-                        shifted = true;
-                    }
-                    outbuf[out_pos] = (k >> 8) as u8;
-                    outbuf[out_pos + 1] = (k & 0xFF) as u8;
-                    out_pos += 2;
-                    in_pos = end;
-                    continue;
-                }
-            }
-            // sbcs (single, priority) then dbcs (double): BMP direct index, astral -> maps.
-            let slot = if cp < 0x10000 { direct[cp as usize] } else { 0 };
-            let cell: Option<(bool, u16)> = if slot != 0 {
-                if slot & (1 << 25) != 0 {
-                    Some((true, (slot & 0xFFFF) as u16))
-                } else {
-                    Some((false, (slot & 0xFF) as u16))
-                }
-            } else if cp >= 0x10000 {
-                if let Some(&b) = t.sbcs_enc.get(&cp) {
-                    Some((false, u16::from(b)))
-                } else if let Some(&k) = t.dbcs_enc.get(&cp) {
-                    Some((true, k))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            match cell {
-                Some((false, b)) => {
-                    if shifted {
-                        outbuf[out_pos] = 0x0F;
-                        out_pos += 1;
-                        shifted = false;
-                    }
-                    outbuf[out_pos] = b as u8;
-                    out_pos += 1;
-                }
-                Some((true, k)) => {
-                    if !shifted {
-                        outbuf[out_pos] = 0x0E;
-                        out_pos += 1;
-                        shifted = true;
-                    }
-                    outbuf[out_pos] = (k >> 8) as u8;
-                    outbuf[out_pos + 1] = (k & 0xFF) as u8;
-                    out_pos += 2;
-                }
-                None => {
-                    err = Some((ICONV_EILSEQ, in_pos));
-                    break;
-                }
-            }
-            in_pos += consumed;
+    let enc = &*t.encoder;
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while in_pos < input.len() {
+        let error = |code| IconvError {
+            code,
+            in_consumed: in_pos,
+            out_written: out_pos,
+        };
+        let (ch, consumed) = decode_char(cd.from, &input[in_pos..]).map_err(|e| match e {
+            DecodeError::Incomplete => error(ICONV_EINVAL),
+            DecodeError::Invalid => error(ICONV_EILSEQ),
+        })?;
+        if out_pos == outbuf.len() {
+            return Err(error(ICONV_E2BIG));
         }
-        cd.ibm930_out_shifted = shifted;
-        if let Some((code, pos)) = err {
+        let cp = ch as u32;
+        let mut end = in_pos + consumed;
+        // IBM-1390/1399 pairs take priority over a standalone base scalar.
+        let mut cell = None;
+        if enc.multi_first.binary_search(&cp).is_ok()
+            && let Ok((mark, n)) = decode_char(cd.from, &input[end..])
+            && let Some(&(_, key)) = enc.multi.iter().find(|&&(seq, _)| seq == [cp, mark as u32])
+        {
+            cell = Some((true, key));
+            end += n;
+        }
+        let (double, key) = cell
+            .or_else(|| enc.cell(cp))
+            .ok_or_else(|| error(ICONV_EILSEQ))?;
+
+        // SO/SI is committed independently. A retry of the same input must
+        // not emit the shift again, even if neither byte of the cell fit.
+        if cd.ibm930_out_shifted != double {
+            outbuf[out_pos] = if double { 0x0e } else { 0x0f };
+            out_pos += 1;
+            cd.ibm930_out_shifted = double;
+        }
+        let width = if double { 2 } else { 1 };
+        if outbuf.len() - out_pos < width {
             return Err(IconvError {
-                code,
-                in_consumed: pos,
+                code: ICONV_E2BIG,
+                in_consumed: in_pos,
                 out_written: out_pos,
             });
         }
-        return Ok(IconvResult {
-            non_reversible: 0,
-            in_consumed: in_pos,
-            out_written: out_pos,
-        });
-    }
-
-    let se = t.sbcs_enc;
-    let de = t.dbcs_enc;
-    let mut out: Vec<u8> = Vec::new();
-    let mut shifted = cd.ibm930_out_shifted;
-    let mut in_pos = 0usize;
-    let mut err: Option<(i32, usize)> = None;
-    while in_pos < input.len() {
-        let (ch, consumed) = match decode_char(cd.from, &input[in_pos..]) {
-            Ok(v) => v,
-            Err(DecodeError::Incomplete) => {
-                err = Some((ICONV_EINVAL, in_pos));
-                break;
-            }
-            Err(DecodeError::Invalid) => {
-                err = Some((ICONV_EILSEQ, in_pos));
-                break;
-            }
-        };
-        let cp = ch as u32;
-        // Multi-code-point cells (IBM-1390/1399): a base scalar followed by the
-        // combining mark maps to one host double-byte cell — try the longest
-        // such sequence first (no-op when the page has no multi-cell table).
-        if !t.dbcs_multi_enc.is_empty() {
-            let mut matched: Option<(u16, usize)> = None;
-            for &(seq, k) in t.dbcs_multi_enc.iter() {
-                if seq.first() != Some(&cp) {
-                    continue;
-                }
-                // Confirm the following scalars match seq[1..].
-                let mut p = in_pos + consumed;
-                let mut ok = true;
-                for &want in &seq[1..] {
-                    match decode_char(cd.from, &input[p..]) {
-                        Ok((c2, n2)) if c2 as u32 == want => p += n2,
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    matched = Some((k, p));
-                    break;
-                }
-            }
-            if let Some((k, end)) = matched {
-                if !shifted {
-                    out.push(0x0E);
-                    shifted = true;
-                }
-                out.push((k >> 8) as u8);
-                out.push((k & 0xFF) as u8);
-                in_pos = end;
-                continue;
-            }
-        }
-        if let Some(&b) = se.get(&cp) {
-            if shifted {
-                out.push(0x0F);
-                shifted = false;
-            }
-            out.push(b);
-        } else if let Some(&k) = de.get(&cp) {
-            if !shifted {
-                out.push(0x0E);
-                shifted = true;
-            }
-            out.push((k >> 8) as u8);
-            out.push((k & 0xFF) as u8);
+        if double {
+            outbuf[out_pos..out_pos + 2].copy_from_slice(&key.to_be_bytes());
         } else {
-            err = Some((ICONV_EILSEQ, in_pos));
-            break;
+            outbuf[out_pos] = key as u8;
         }
-        in_pos += consumed;
-    }
-    if out.len() > outbuf.len() {
-        return Err(IconvError {
-            code: ICONV_E2BIG,
-            in_consumed: 0,
-            out_written: 0,
-        });
-    }
-    outbuf[..out.len()].copy_from_slice(&out);
-    cd.ibm930_out_shifted = shifted;
-    if let Some((code, pos)) = err {
-        return Err(IconvError {
-            code,
-            in_consumed: pos,
-            out_written: out.len(),
-        });
+        out_pos += width;
+        in_pos = end;
     }
     Ok(IconvResult {
         non_reversible: 0,
         in_consumed: in_pos,
-        out_written: out.len(),
+        out_written: out_pos,
     })
 }
 
@@ -49312,6 +49165,15 @@ fn iconv_core(
 
     let Some(input) = inbuf else {
         // Preserve the state on E2BIG so a caller can retry the flush.
+        if cd.ebcdic_pending.is_some() {
+            let out_written = ebcdic_drain_pending(cd, outbuf)?;
+            cd.reset_without_output();
+            return Ok(IconvResult {
+                non_reversible: 0,
+                in_consumed: 0,
+                out_written,
+            });
+        }
         if matches!(cd.from, Encoding::Utf7 | Encoding::Utf7Imap) {
             let result = utf7_decode_flush(cd, outbuf)?;
             cd.reset_without_output();
@@ -49378,12 +49240,12 @@ fn iconv_core(
         return iso2022kr_convert(cd, input, outbuf);
     }
     // IBM EBCDIC DBCS pages (either side): single-byte + SO/SI double-byte,
-    // whole-buffer; all pages share the generic codec keyed by their tables.
+    // all pages share the generic codec keyed by their tables.
     if let Some(t) = ebcdic_tables_for(cd.from) {
-        return ibm_ebcdic_decode(cd, input, outbuf, &t);
+        return ibm_ebcdic_decode(cd, input, outbuf, t);
     }
     if let Some(t) = ebcdic_tables_for(cd.to) {
-        return ibm_ebcdic_convert(cd, input, outbuf, &t);
+        return ibm_ebcdic_convert(cd, input, outbuf, t);
     }
     // SHIFT_JISX0213 (either side): direct 2-byte DBCS with astral cells and ~25
     // combining cells that produce two code points — whole-buffer.
@@ -52455,6 +52317,185 @@ mod tests {
         assert_eq!(err.code, ICONV_E2BIG);
         assert_eq!(err.in_consumed, 1);
         assert_eq!(err.out_written, 2);
+    }
+
+    #[test]
+    fn ebcdic_indices_preserve_every_generated_mapping() {
+        fn check(page: &EbcdicTables, single: &[(u32, u8)], double: &[(u32, u16)]) {
+            let enc = &*page.encoder;
+            assert!(single.iter().all(|&(cp, _)| cp < 0x10000));
+            let split = double.len() - enc.supplementary.len();
+            assert!(double[..split].iter().all(|&(cp, _)| cp < 0x10000));
+            assert!(enc.supplementary.iter().all(|&(cp, _)| cp >= 0x10000));
+            assert!(enc.supplementary.windows(2).all(|w| w[0].0 < w[1].0));
+            // The one-byte encoding wins when both widths are available.
+            let mut expected = std::collections::HashMap::new();
+            for &(cp, k) in double {
+                expected.insert(cp, (true, k));
+            }
+            for &(cp, b) in single {
+                expected.insert(cp, (false, u16::from(b)));
+            }
+            for (cp, cell) in expected {
+                assert_eq!(enc.cell(cp), Some(cell), "U+{cp:04X}");
+            }
+            for &(key, pair) in page.dbcs_multi {
+                assert_eq!(pair.len(), 2);
+                assert!(pair.iter().all(|&cp| char::from_u32(cp).is_some()));
+                assert!(enc.multi.contains(&(pair, key)));
+            }
+            assert_eq!(page.dbcs_multi.len(), enc.multi.len());
+        }
+        macro_rules! check_pages {
+            ($($get:ident, $m:ident, $single:ident, $double:ident;)*) => {
+                $(check($get(), &$m::$single, &$m::$double);)*
+            };
+        }
+        check_pages! {
+            ebcdic_ibm930, ibm930_tables, IBM930_SBCS_ENC, IBM930_DBCS_ENC;
+            ebcdic_ibm933, ibm933_tables, IBM933_SBCS_ENC, IBM933_DBCS_ENC;
+            ebcdic_ibm935, ibm935_tables, IBM935_SBCS_ENC, IBM935_DBCS_ENC;
+            ebcdic_ibm937, ibm937_tables, IBM937_SBCS_ENC, IBM937_DBCS_ENC;
+            ebcdic_ibm939, ibm939_tables, IBM939_SBCS_ENC, IBM939_DBCS_ENC;
+            ebcdic_ibm1364, ibm1364_tables, IBM1364_SBCS_ENC, IBM1364_DBCS_ENC;
+            ebcdic_ibm1371, ibm1371_tables, IBM1371_SBCS_ENC, IBM1371_DBCS_ENC;
+            ebcdic_ibm1388, ibm1388_tables, IBM1388_SBCS_ENC, IBM1388_DBCS_ENC;
+            ebcdic_ibm1390, ibm1390_tables, IBM1390_SBCS_ENC, IBM1390_DBCS_ENC;
+            ebcdic_ibm1399, ibm1399_tables, IBM1399_SBCS_ENC, IBM1399_DBCS_ENC;
+        }
+    }
+
+    #[test]
+    fn ebcdic_shift_and_cell_boundaries_resume_in_both_directions() {
+        // Host iconv emits SO/SI independently on encode. On decode a shift
+        // preceding a valid cell stays in the input until its scalar fits.
+        let text = "A中B文".as_bytes();
+        let host = b"\xc1\x0e\x45\x5c\x0f\xc2\x0e\x45\xca";
+        for (to, from, input, expected, progress) in [
+            (
+                b"IBM930".as_slice(),
+                b"UTF-8".as_slice(),
+                text,
+                host.as_slice(),
+                &[
+                    (0, 0),
+                    (1, 1),
+                    (1, 2),
+                    (1, 2),
+                    (4, 4),
+                    (4, 5),
+                    (5, 6),
+                    (5, 7),
+                    (5, 7),
+                ][..],
+            ),
+            (
+                b"UTF-8",
+                b"IBM930",
+                host,
+                text,
+                &[
+                    (0, 0),
+                    (1, 1),
+                    (1, 1),
+                    (1, 1),
+                    (4, 4),
+                    (6, 5),
+                    (6, 5),
+                    (6, 5),
+                ],
+            ),
+        ] {
+            for (cap, &(read, written)) in progress.iter().enumerate() {
+                let mut cd = iconv_open(to, from).unwrap();
+                let mut out = [0xa5; 16];
+                let e = iconv(&mut cd, Some(input), &mut out[..cap]).unwrap_err();
+                assert_eq!(
+                    (e.code, e.in_consumed, e.out_written),
+                    (ICONV_E2BIG, read, written),
+                    "{to:?} cap={cap}"
+                );
+                assert_eq!(&out[..written], &expected[..written]);
+                assert!(out[written..].iter().all(|&b| b == 0xa5));
+                let r = iconv(
+                    &mut cd,
+                    Some(&input[read..]),
+                    &mut out[written..expected.len()],
+                )
+                .unwrap();
+                assert_eq!(read + r.in_consumed, input.len());
+                assert_eq!(written + r.out_written, expected.len());
+                assert_eq!(&out[..expected.len()], expected);
+                if to == b"IBM930" {
+                    assert_eq!(iconv(&mut cd, None, &mut []).unwrap_err().code, ICONV_E2BIG);
+                    assert_eq!(iconv(&mut cd, None, &mut out).unwrap().out_written, 1);
+                    assert_eq!(out[0], 0x0f);
+                }
+                assert_eq!(iconv(&mut cd, None, &mut []).unwrap().out_written, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ebcdic_combining_suffix_survives_retry_flush_and_discard() {
+        for page in [b"IBM1390", b"IBM1399"] {
+            let mut cd = iconv_open(b"UTF-8", page).unwrap();
+            let mut out = [0xa5; 8];
+            let e = iconv(&mut cd, Some(b"\x0e\xec\xb5"), &mut out[..3]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 3, 3));
+            assert_eq!(&out[..3], "か".as_bytes());
+            let mut retry = cd;
+            let r = iconv(&mut retry, Some(b"\x0f\xc1"), &mut out).unwrap();
+            assert_eq!((r.in_consumed, r.out_written), (2, 4));
+            assert_eq!(&out[..4], "\u{309a}A".as_bytes());
+            let mut discard = cd;
+            discard.reset_without_output();
+            assert_eq!(iconv(&mut discard, None, &mut []).unwrap().out_written, 0);
+            assert_eq!(iconv(&mut cd, Some(b""), &mut out).unwrap().out_written, 0);
+            assert_eq!(
+                iconv(&mut cd, None, &mut out[..2]).unwrap_err().code,
+                ICONV_E2BIG
+            );
+            assert_eq!(iconv(&mut cd, None, &mut out).unwrap().out_written, 3);
+            assert_eq!(&out[..3], "\u{309a}".as_bytes());
+            assert_eq!(iconv(&mut cd, None, &mut []).unwrap().out_written, 0);
+        }
+    }
+
+    #[test]
+    fn ebcdic_combining_and_supplementary_cells_are_atomic() {
+        for page in [b"IBM1390", b"IBM1399"] {
+            let mut cd = iconv_open(page, b"UTF-8").unwrap();
+            let mut out = [0xa5; 6];
+            let input = "か\u{309a}\u{2000b}".as_bytes();
+            let e = iconv(&mut cd, Some(input), &mut out[..2]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 1));
+            assert_eq!(&out[..2], b"\x0e\xa5");
+            let e = iconv(&mut cd, Some(input), &mut out[1..4]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 6, 2));
+            let r = iconv(&mut cd, Some(&input[6..]), &mut out[3..5]).unwrap();
+            assert_eq!((r.in_consumed, r.out_written), (4, 2));
+            assert_eq!(out, *b"\x0e\xec\xb5\xb3\x42\xa5");
+        }
+    }
+
+    #[test]
+    fn ebcdic_bad_or_incomplete_cell_preserves_the_valid_prefix() {
+        let mut cd = iconv_open(b"UTF-8", b"IBM930").unwrap();
+        let mut out = [0; 4];
+        let e = iconv(&mut cd, Some(b"\xc1\x0e\x45"), &mut out[..1]).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EINVAL, 2, 1));
+        assert_eq!(out[0], b'A');
+        let e = iconv(&mut cd, Some(b"\xff\xff"), &mut out).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EILSEQ, 0, 0));
+        let r = iconv(&mut cd, Some(b"\x45\x5c\x0f"), &mut out).unwrap();
+        assert_eq!((r.in_consumed, r.out_written), (3, 3));
+        assert_eq!(&out[..3], "中".as_bytes());
+        let mut cd = iconv_open(b"IBM930", b"UTF-8").unwrap();
+        let e = iconv(&mut cd, Some("A😀".as_bytes()), &mut out[..1]).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 1, 1));
+        let e = iconv(&mut cd, Some("😀".as_bytes()), &mut out).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EILSEQ, 0, 0));
     }
 
     #[test]
