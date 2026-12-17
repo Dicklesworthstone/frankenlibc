@@ -3,6 +3,7 @@ legacy_glibc_code/
 Cargo.lock
 # Keep the release workspace reproducible on clean RCH workers.
 !/Cargo.lock
+!/tools/abi_codegen/Cargo.lock
 *.swp
 *.swo
 *~

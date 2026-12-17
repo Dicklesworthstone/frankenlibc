@@ -20,6 +20,8 @@ from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_run
 from ws8_build import (
     ARM_LIBRARY_COMMAND,
     ARM_LOADER_COMMAND,
+    CODEGEN_INPUTS,
+    CODEGEN_MANIFEST,
     COMPILER_DRIVER,
     FEATURES,
     INTERPOSE_LIB,
@@ -39,6 +41,7 @@ from ws8_build import (
     check_dpkg_ownership,
     check_workload_maps,
     cli_pipeline_workload,
+    compiler_codegen,
     compiler_measurements,
     coreutils_program,
     corpus_summary,
@@ -201,10 +204,12 @@ class MeasuredInterpose(unittest.TestCase):
         self.library.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + bytes(44))
 
     def log(self, units=1):
-        options = [f"codegen-units={units}", "llvm-args=-enable-tlsdesc", "opt-level=3"]
-        if units != 1:
-            options.insert(2, "lto=thin")
-        settings = json.dumps(options)
+        options = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc", "opt-level=3"]
+        if units == 1:
+            options.extend(["crate-type=rlib", "crate-type=staticlib"])
+        else:
+            options.append("lto=thin")
+        settings = json.dumps(sorted(options))
         return (f"FLC_CODEGEN:{self.row['trace_id']}:{settings}\n"
                 + f"FLC_ELF:{self.row['trace_id']}:{digest(self.library)}\n" + json.dumps(self.output, sort_keys=True)
                 + "\n[RCH] source content receipt: " + json.dumps(self.proof) + "\n")
@@ -231,7 +236,11 @@ class MeasuredInterpose(unittest.TestCase):
                           (COMPILER_DRIVER, "compiler_driver_sha256")):
             (source / path).write_text(f"fixture {path}\n")
             self.row[key] = digest(source / path)
-        git("add", "--", "Cargo.lock", "scripts")
+        for path in CODEGEN_INPUTS:
+            (source / path).parent.mkdir(parents=True, exist_ok=True)
+            (source / path).write_text(f"fixture {path}\n")
+            self.root["files"].append(dict(path=path, sha256=digest(source / path)))
+        git("add", "--", "Cargo.lock", "scripts", "tools")
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "-c", "commit.gpgsign=false", "commit", "-qm", "isolated release inputs")
         commit, tree = git("log", "-1", "--format=%H%n%T").splitlines()
@@ -242,6 +251,8 @@ class MeasuredInterpose(unittest.TestCase):
 
     def write_run(self, source, name, units):
         commit, tree = self.overlay["base_commit"], self.overlay["tree_object"]
+        if units != 1:
+            self.row.update({field: digest(source / path) for path, field in CODEGEN_INPUTS.items()})
         run = self.library.parent / name
         target = run / "cargo-target"
         (target / "release").mkdir(parents=True)
@@ -551,6 +562,15 @@ class MeasuredInterpose(unittest.TestCase):
             self.assertIn("--source-content-receipt", cmd)
             self.assertIn("--no-overlay", cmd)
             self.assertNotIn("--overlay-path", cmd)
+            cargo = cmd[cmd.index("--") + 1:]
+            if units == 1:
+                self.assertEqual(cargo[:2], ["cargo", "build"])
+            else:
+                self.assertEqual(cargo[:7], ["cargo", "run", "--release", "--manifest-path",
+                                              CODEGEN_MANIFEST, "--frozen", "--"])
+                self.assertIn("--locked", cargo[7:])
+                self.assertIn("-p", cargo[7:])
+                self.assertNotIn("--job", cmd)
             self.assertIn(f"profile.release.package.frankenlibc-abi.codegen-units={units}", cmd)
             self.assertEqual('profile.release.lto="thin"' in cmd, units != 1)
         for units in (True, 0, 3, 32):
@@ -597,7 +617,7 @@ class MeasuredInterpose(unittest.TestCase):
 
     def test_worker_observes_actual_codegen_arguments_including_overrides(self):
         trace = self.row["trace_id"]
-        args = ["-C", "opt-level=3", "-Cllvm-args=-enable-tlsdesc", "--codegen=codegen-units=4",
+        args = ["--crate-type", "cdylib", "-C", "opt-level=3", "-Cllvm-args=-enable-tlsdesc", "--codegen=codegen-units=4",
                 "--codegen", "lto=thin", "-C", "metadata=unrelated"]
         # Exercise argv capture through the real wrapper with a lightweight child.
         with redirect_stderr(io.StringIO()) as output:
@@ -612,6 +632,35 @@ class MeasuredInterpose(unittest.TestCase):
                 check_compiler_codegen(invalid, trace, 4)
         with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
             check_compiler_codegen(log, trace, 8)
+
+    def test_mixed_outputs_cannot_masquerade_as_thin_lto(self):
+        trace = self.row["trace_id"]
+        args = ["rustc", "-Copt-level=3", "-Cllvm-args=-enable-tlsdesc"]
+
+        def verify(units, *flags):
+            observed = compiler_codegen([*args, f"-Ccodegen-units={units}", *flags])
+            check_compiler_codegen(f"FLC_CODEGEN:{trace}:{json.dumps(observed)}", trace, units)
+
+        verify(1, "--crate-type=cdylib", "--crate-type", "rlib", "--crate-type=staticlib")
+        verify(1, "--crate-type=cdylib,staticlib,rlib")
+        for units in (4, 8, 16):
+            verify(units, "--crate-type=cdylib", "-Clto=thin")
+            for flags in (["--crate-type=cdylib,staticlib,rlib"], ["--crate-type=cdylib"],
+                          ["--crate-type=cdylib,rlib", "-Clto=thin"], ["-Clto=thin"],
+                          ["--crate-type=cdylib", "--crate-type=staticlib", "-Clto=thin"]):
+                with self.subTest(units=units, flags=flags), self.assertRaisesRegex(ValueError, "worker_codegen"):
+                    verify(units, *flags)
+
+    def test_thin_lto_requires_the_worker_driver_sources_and_only_the_shared_library(self):
+        source, _, _ = self.retained_interpose()
+        self.write_run(source, "thin", 4)
+        self.assertEqual(verify_interpose_output(self.log(4), self.row, self.library)["artifact_bytes"], 64)
+        for path, field in CODEGEN_INPUTS.items():
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "wrong_build_inputs"):
+                verify_interpose_output(self.log(4), dict(self.row, **{field: "1" * 64}), self.library)
+        self.output["target"]["crate_types"].append("rlib")
+        with self.assertRaisesRegex(ValueError, "cached_or_wrong_abi_build"):
+            verify_interpose_output(self.log(4), self.row, self.library)
 
     def test_measured_elf_requires_matching_worker_and_inputs(self):
         log = self.log()
@@ -684,7 +733,7 @@ class StandalonePair(unittest.TestCase):
                 with self.subTest(arch=arch, units=units):
                     command, ld = standalone_commands(arch, units)
                     self.assertEqual(ld, loader)
-                    self.assertEqual(command, [*base, "--config",
+                    self.assertEqual(command, ["cargo", "rustc", "--crate-type", "cdylib", *base[2:], "--config",
                                                f"profile.release.package.frankenlibc-abi.codegen-units={units}",
                                                "--config", 'profile.release.lto="thin"'])
             self.assertNotIn('profile.release.lto="thin"', base)
@@ -787,7 +836,8 @@ class StandalonePair(unittest.TestCase):
 
     def test_standalone_separates_abi_compiler_from_cargo_and_checks_both(self):
         trace = "f" * 32
-        timing = (f'FLC_CODEGEN:{trace}:["codegen-units=1", "llvm-args=-enable-tlsdesc", "opt-level=3"]\n'
+        timing = (f'FLC_CODEGEN:{trace}:["codegen-units=1", "crate-type=cdylib", "crate-type=rlib", '
+                  '"crate-type=staticlib", "llvm-args=-enable-tlsdesc", "opt-level=3"]\n'
                   f"FLC_RELEASE:{trace}:123456:7.03:0\n")
         hashed = f"FLC_ELF:{trace}:{digest(self.library)}\n"
         build = dict(stderr=timing + hashed, elapsed_seconds=25.65, exit_code=0)
@@ -902,6 +952,16 @@ class StandalonePair(unittest.TestCase):
         pinned = hashlib.sha256(b"Cargo.lock\0" + hashlib.sha256(b"generated").digest()
                                 + b"Cargo.toml\0" + hashlib.sha256(b"[workspace]\n").digest()
                                 + b"crates/sample/src/lib.rs\0" + hashlib.sha256(b"pub mod api;").digest())
+        request = dict(self.identity, source_hash=pinned.hexdigest())
+        self.assertEqual(source_identity(request, root=source), request)
+        (source / "tools/ld_frankenlibc").mkdir(parents=True)
+        (source / "tools/ld_frankenlibc/Cargo.lock").write_bytes(b"local only")
+        self.assertEqual(source_identity(request, root=source), request)
+        (source / "tools/abi_codegen").mkdir()
+        (source / "tools/abi_codegen/Cargo.lock").write_bytes(b"tracked")
+        with self.assertRaisesRegex(ValueError, "worker_source_mismatch"):
+            source_identity(request, root=source)
+        pinned.update(b"tools/abi_codegen/Cargo.lock\0" + hashlib.sha256(b"tracked").digest())
         request = dict(self.identity, source_hash=pinned.hexdigest())
         self.assertEqual(source_identity(request, root=source), request)
         rust.write_bytes(b"pub mod abi;")

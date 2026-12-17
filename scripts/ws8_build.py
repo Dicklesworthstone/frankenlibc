@@ -81,6 +81,12 @@ MAX_RELEASE_RSS_KIB = 6 * 1024 * 1024
 INTERPOSE_LIB = "libfrankenlibc_abi.so"
 RUSTC_WRAPPER = "scripts/rch_build_preflight.sh"
 COMPILER_DRIVER = "scripts/ws8_build.py"
+CODEGEN_MANIFEST = "tools/abi_codegen/Cargo.toml"
+CODEGEN_INPUTS = {
+    CODEGEN_MANIFEST: "codegen_manifest_sha256",
+    "tools/abi_codegen/Cargo.lock": "codegen_lock_sha256",
+    "tools/abi_codegen/src/main.rs": "codegen_driver_sha256",
+}
 CODEGEN_UNITS = (1, 4, 8, 16)
 
 
@@ -225,7 +231,12 @@ def standalone_commands(arch, units):
     args = codegen_args(units)
     # Keep the canonical command (one CGU in Cargo.toml) and the independently
     # built dynamic loader unchanged. Only the ABI build is under comparison.
-    return (library + args if units != 1 else library), loader
+    if units != 1:
+        # Cargo skips cross-crate LTO if any requested output is an rlib.
+        # The worker already runs inside an RCH job and can select the
+        # cdylib directly without changing the workspace manifest.
+        library = ["cargo", "rustc", "--crate-type", "cdylib", *library[2:], *args]
+    return library, loader
 
 
 def interpose_args(capacity, units):
@@ -236,10 +247,14 @@ def interpose_args(capacity, units):
             or not re.fullmatch(r"[0-9a-f]{40}", capacity["source_commit"])
             or not re.fullmatch(r"[0-9a-f]{32}", capacity["trace_id"])):
         raise ValueError("invalid_dispatch_identity")
+    # RCH's Cargo lane provides the clean Git root, per-file receipts and
+    # artifact retrieval. It recognizes cargo run but not cargo rustc.
+    cargo = (["cargo", "build"] if units == 1 else
+             ["cargo", "run", "--release", "--manifest-path", CODEGEN_MANIFEST, "--frozen", "--"])
     return [
         "exec", "--require-remote", "--worker", capacity["worker_id"],
         "--base", capacity["source_commit"], "--clean-overlay", "--no-overlay", "--source-content-receipt", "--",
-        "cargo", "build", "-j", "1", "--release", "--lib", "--locked",
+        *cargo, "-j", "1", "--release", "--lib", "--locked",
         "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--message-format=json-render-diagnostics",
         "--config", f'build.rustc-wrapper="./{RUSTC_WRAPPER}"',
         "--config", f'env.FLC_RELEASE_TRACE="{capacity["trace_id"]}"',
@@ -252,6 +267,10 @@ def compiler_codegen(command):
     options = []
     args = iter(command[1:])
     for arg in args:
+        if arg == "--crate-type" or arg.startswith("--crate-type="):
+            kinds = next(args, "") if arg == "--crate-type" else arg.split("=", 1)[1]
+            options.extend("crate-type=" + kind for kind in kinds.split(","))
+            continue
         if arg in ("-C", "--codegen"):
             option = next(args, "")
         elif arg.startswith("-C"):
@@ -267,8 +286,10 @@ def compiler_codegen(command):
 
 def check_compiler_codegen(log, trace, units):
     # Cargo's requested profile alone cannot show what reached the ABI compiler.
-    expected = [f"codegen-units={units}", "llvm-args=-enable-tlsdesc", "opt-level=3"]
-    if units != 1:
+    expected = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc", "opt-level=3"]
+    if units == 1:
+        expected.extend(["crate-type=staticlib", "crate-type=rlib"])
+    else:
         expected.append("lto=thin")
     samples = [line for line in log.splitlines() if line.startswith("FLC_CODEGEN:")]
     if samples != [f"FLC_CODEGEN:{trace}:{json.dumps(sorted(expected))}"]:
@@ -371,15 +392,18 @@ def verify_interpose_output(log, row, library):
     overlay = root["filter_policy"]["clean_overlay"]
     inputs = {"Cargo.lock": row["cargo_lock_sha256"], RUSTC_WRAPPER: row["wrapper_sha256"],
               COMPILER_DRIVER: row["compiler_driver_sha256"]}
+    if row["codegen_units"] != 1:
+        inputs.update({path: row.get(field) for path, field in CODEGEN_INPUTS.items()})
     measured = [entry for entry in root["files"] if entry["path"] in inputs]
     if (root["is_primary"] is not True or overlay["base_commit"] != row["source_commit"]
             or overlay["tree_object"] != row["git_tree_sha"] or overlay["overlay_paths"] != []
-            or overlay.get("overlay_deletions") or len(measured) != len(inputs)
+            or overlay.get("overlay_deletions") or len(measured) != len(inputs) or None in inputs.values()
             or {entry["path"]: entry["sha256"] for entry in measured} != inputs):
         raise ValueError("wrong_build_inputs")
     if (output["fresh"] is not False or output["profile"]["opt_level"] != "3"
             or output["profile"]["test"] is not False or output["features"] not in ([], ["default"])
             or "cdylib" not in output["target"]["crate_types"]
+            or (row["codegen_units"] != 1 and output["target"]["crate_types"] != ["cdylib"])
             or not any(pathlib.Path(f).parts[-2:] == ("release", INTERPOSE_LIB)
                        for f in output["filenames"])):
         raise ValueError("cached_or_wrong_abi_build")
@@ -435,10 +459,13 @@ def build_interpose(directory, units=1):
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
                 raise ValueError("missing_or_indirect_lockfile")
-            subprocess.run(["git", "diff", "--quiet", commit, "--", "Cargo.lock", RUSTC_WRAPPER, COMPILER_DRIVER],
+            subprocess.run(["git", "diff", "--quiet", commit, "--", "Cargo.lock", RUSTC_WRAPPER, COMPILER_DRIVER,
+                            *CODEGEN_INPUTS],
                            cwd=ROOT, timeout=15, check=True)
             row.update(cargo_lock_sha256=digest(lock), wrapper_sha256=digest(ROOT / RUSTC_WRAPPER),
                        compiler_driver_sha256=digest(ROOT / COMPILER_DRIVER))
+            if units != 1:
+                row.update({field: digest(ROOT / path) for path, field in CODEGEN_INPUTS.items()})
             args = interpose_args(capacity, units)
             row["command"] = ["rch", *args]
             # A fresh local destination alone doesn't prevent a pooled remote
@@ -501,7 +528,8 @@ def interpose_revision(root):
               "tests/conformance/reality_report.v1.json", "tests/conformance/semantic_contract_inventory.v1.json",
               "tests/conformance/runtime_env_inventory.v1.json", "scripts/audit_abi_exports.py",
               "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
-              "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER]
+              "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER,
+              *CODEGEN_INPUTS]
     dirty = subprocess.check_output(
         ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--", *inputs],
         cwd=root, text=True, timeout=30
@@ -541,6 +569,8 @@ def verify_interpose_build(directory, *, root=ROOT, units=1):
                     codegen_units=units, exit_code=0, compiler_exit_code=0,
                     cargo_lock_sha256=digest(root / "Cargo.lock"), wrapper_sha256=digest(root / RUSTC_WRAPPER),
                     compiler_driver_sha256=digest(root / COMPILER_DRIVER))
+    if units != 1:
+        expected.update({field: digest(root / path) for path, field in CODEGEN_INPUTS.items()})
     for key, value in expected.items():
         if type(row.get(key)) is not type(value) or row[key] != value:
             raise ValueError(f"wrong interpose release field: {key}")
@@ -603,8 +633,9 @@ def source_paths(root):
                         continue
                     if parent == pathlib.Path("tests/conformance") and re.fullmatch(r".*-case-runner-.*\.bin", filename):
                         continue  # Local test executables excluded by .rchignore.
-                    if filename == "Cargo.lock" and name in ("tools", "crates"):
-                        continue  # Generated by the nested standalone Cargo projects.
+                    if (filename == "Cargo.lock" and name in ("tools", "crates")
+                            and str(parent / filename) not in CODEGEN_INPUTS):
+                        continue  # Untracked locks generated by other nested Cargo projects.
                     paths.add(str(parent / filename))
     return paths
 

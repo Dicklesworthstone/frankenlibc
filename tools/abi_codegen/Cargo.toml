@@ -1,0 +1,8 @@
+[workspace]
+
+[package]
+name = "abi-codegen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Build a single measured FrankenLibC shared library on an RCH worker"
