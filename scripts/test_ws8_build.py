@@ -89,6 +89,13 @@ from ws8_build import (
 )
 
 
+def release_elf():
+    return dict(tls_bytes=128, tls_relocation="R_X86_64_TLSDESC", descriptor_count=2,
+                relro_bytes=1024, nx_stack=True, bind_now=True, needed=[],
+                allocator_symbols=["malloc", "calloc", "free", "realloc", "malloc_abi", "frankenlibc_membrane"],
+                allocator_tls_get_addr=[])
+
+
 class ReleasePreflight(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
@@ -272,11 +279,30 @@ class MeasuredInterpose(unittest.TestCase):
         inventory.write_text(json.dumps({
             "schema_version": "abi_audit.v1", "profile": "interpose-release-linux-x86_64", "arch": "x86_64",
             "library_sha256": digest(library), "exports": [{"name": "fromfp", "matched": True}],
-            "errors": [], "missing": [], "inventory_errors": [],
+            "errors": [], "missing": [], "inventory_errors": [], "release_elf": release_elf(),
             "summary": {"entries": 1, "expected_entries": 1, "errors": 0},
         }))
         self.row["abi_audit_sha256"] = digest(inventory)
         return source, run, library
+
+    def test_measured_release_requires_emitted_tls_and_allocator_evidence(self):
+        source, run, _ = self.retained_interpose()
+        inventory = run / "abi_audit.json"
+        report = worker_record(inventory.read_bytes(), "abi_audit")
+        original = report.pop("release_elf")
+        for change in (None, dict(descriptor_count=True), dict(tls_relocation="R_AARCH64_TLSDESC"),
+                       dict(tls_bytes=0), dict(nx_stack=False), dict(relro_bytes=0), dict(bind_now=1),
+                       dict(allocator_symbols=["free"]), dict(allocator_tls_get_addr=["malloc"])):
+            with self.subTest(change=change):
+                if change is not None:
+                    report["release_elf"] = dict(original, **change)
+                inventory.write_text(json.dumps(report))
+                # Even a recomputed inventory digest cannot rescue invalid ELF evidence.
+                self.row["abi_audit_sha256"] = digest(inventory)
+                for name in ("library_build.jsonl", "binary_build_manifest.json"):
+                    (run / name).write_text(json.dumps(self.row))
+                with self.assertRaisesRegex(ValueError, "invalid_interpose_audit|interpose_elf_audit_failed"):
+                    verify_interpose_build(run, root=source)
 
     def test_codegen_pair_requires_distinct_measured_inputs_and_does_not_authorize_release(self):
         def retain(run):
@@ -758,12 +784,17 @@ class StandalonePair(unittest.TestCase):
                    bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/target")
         audit = dict(schema_version="abi_audit.v1", profile="standalone-replace-release-linux-x86_64",
                      arch="x86_64", library_sha256=digest(library), exports=[dict(name="malloc", matched=True)],
-                     errors=[], missing=[], inventory_errors=[], summary=dict(entries=1, expected_entries=1, errors=0))
+                     errors=[], missing=[], inventory_errors=[], release_elf=release_elf(),
+                     summary=dict(entries=1, expected_entries=1, errors=0))
         measurement.write_text(json.dumps(row))
         inventory.write_text(json.dumps(audit))
         verified = verify_standalone_build(self.root, self.identity, "x86_64", 4)
         self.assertEqual(verified["measurement"], row)
         self.assertEqual(verified["abi_audit_sha256"], digest(inventory))
+        inventory.write_text(json.dumps(dict(audit, release_elf=dict(release_elf(), needed=["libc.so.6"]))))
+        with self.assertRaisesRegex(ValueError, "standalone_elf_audit_failed"):
+            verify_standalone_build(self.root, self.identity, "x86_64", 4)
+        inventory.write_text(json.dumps(audit))
         for change in (dict(worker_id="other"), dict(peak_rss_kib=1), dict(codegen_units=1),
                        dict(target="aarch64-unknown-linux-gnu"), dict(status="blocked"), dict(exit_code=False),
                        dict(trace_id="other"), dict(artifact_sha256="0" * 64)):

@@ -11,7 +11,8 @@ from pathlib import Path
 
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
-    linkage_changes, non_exported_definitions, parse_elf,
+    allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
+    read_library, release_elf_errors, release_elf_evidence,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
@@ -509,6 +510,97 @@ Symbol table '.symtab' contains 3 entries:
         self.assertTrue(exports(lines, 5))
         self.assertFalse(exports(lines, 7))
         self.assertFalse(exports(['#[doc = "no_mangle"]', 'fn helper() {}'], 1))
+
+    def test_allocator_disassembly_separates_resolver_calls_from_other_tls(self):
+        labels, errors = allocator_tls_references("""
+0000 <malloc@plt>:
+   0: jmp   10 <__tls_get_addr@plt>
+0010 <std::thread::current::current>:
+  10: data16 data16 rex.W call 40 <__tls_get_addr@plt>
+0020 <frankenlibc_abi::malloc_abi::free_slow>:
+  20: bl    40 <__tls_get_addr>
+0030 <frankenlibc_membrane::arena::allocate>:
+  30: jmp   40 <__tls_get_addr@plt>
+0040 <free@@GLIBC_2.17>:
+  40: call *0x12(%rip) # 50 <__tls_get_addr@GLIBC_2.3>
+0050 <__libc_malloc.cold>:
+  50: call  40 <__tls_get_addr@plt>
+0060 <calloc>:
+  60: call  40 <__tls_get_addr_slow>
+""".splitlines())
+        self.assertEqual(labels, ["calloc", "frankenlibc_membrane", "free", "malloc", "malloc_abi"])
+        self.assertEqual(errors, ["__libc_malloc.cold", "frankenlibc_abi::malloc_abi::free_slow",
+                                  "frankenlibc_membrane::arena::allocate", "free@@GLIBC_2.17"])
+
+    def test_release_elf_needs_target_relocations_and_complete_headers(self):
+        table = """
+  TLS       0x00 0x00 0x00 0x00 0x80 R    0x8
+  GNU_RELRO 0x10 0x10 0x10 0x10 0x40 R    0x1
+  GNU_STACK 0x00 0x00 0x00 0x00 0x00 RW   0x10
+ 0x000000006ffffffb (FLAGS_1)           Flags: NOW
+00000000001ff8 000000000407 R_AARCH64_TLSDESC 0
+"""
+        facts = release_elf_evidence(table, "aarch64", [])
+        self.assertEqual(facts["descriptor_count"], 1)
+        self.assertEqual(facts["tls_bytes"], 128)
+        self.assertEqual(facts["relro_bytes"], 64)
+        self.assertEqual(release_elf_errors(facts, "aarch64", "standalone-replace"),
+                         ["incomplete allocator and membrane disassembly"])
+        for before, after, key in (
+            ("R_AARCH64_TLSDESC", "R_X86_64_TLSDESC", "descriptor_count"),
+            ("R_AARCH64_TLSDESC", "R_AARCH64_TLSDESC_CALL", "descriptor_count"),
+            ("TLS ", "LOAD ", "tls_bytes"), ("GNU_RELRO", "LOAD", "relro_bytes"),
+            ("RW ", "RWE", "nx_stack"), ("Flags: NOW", "Flags: NODELETE", "bind_now"),
+        ):
+            with self.subTest(field=key):
+                facts = release_elf_evidence(table.replace(before, after), "aarch64", [])
+                self.assertFalse(facts[key])
+                self.assertIn(key, " ".join(release_elf_errors(facts, "aarch64", "interpose")))
+
+    @unittest.skipUnless(os.uname().machine == "x86_64", "GNU x86-64 TLS dialects")
+    def test_real_link_distinguishes_allocator_tls_and_linker_flags_with_identical_exports(self):
+        work = Path(tempfile.mkdtemp(prefix="abi-tls-"))
+        source = """
+            static __thread unsigned long state;
+            extern void *__tls_get_addr(void *);
+            void *unrelated(void *p) { return __tls_get_addr(p); }
+            void *malloc(unsigned long n) { state = n; return &state; }
+            void free(void *p) { state = 0; }
+            void *calloc(unsigned long n, unsigned long m) { return malloc(n * m); }
+            void *realloc(void *p, unsigned long n) { return malloc(n); }
+            void *malloc_abi_lookup(void) { return &state; }
+            void *frankenlibc_membrane_lookup(void *p) {
+            #ifdef RESOLVER
+                return __tls_get_addr(p);
+            #else
+                return &state;
+            #endif
+            }
+        """
+
+        def link(name, *flags):
+            library = work / name
+            subprocess.run(["gcc", "-O2", "-fPIC", "-shared", "-nostdlib", "-fno-builtin",
+                            "-mtls-dialect=gnu2", "-Wl,-z,now,-z,relro,-z,noexecstack", *flags,
+                            "-x", "c", "-", "-o", library], input=source, text=True, check=True, timeout=30)
+            digest, table = read_library(library)
+            return table, inspect_release_elf(library, digest, table, "x86_64")
+
+        table, facts = link("good.so")
+        self.assertIn("__tls_get_addr", table)
+        self.assertEqual(release_elf_errors(facts, "x86_64", "interpose"), [])
+        for name, flags, expected in (
+            ("classic", ["-mtls-dialect=gnu"], ["descriptor_count", "malloc", "__tls_get_addr"]),
+            ("mixed", ["-DRESOLVER"], ["frankenlibc_membrane_lookup", "__tls_get_addr"]),
+            ("got", ["-DRESOLVER", "-fno-plt"], ["frankenlibc_membrane_lookup", "__tls_get_addr"]),
+            ("lazy", ["-Wl,-z,lazy,-z,norelro,-z,execstack"], ["bind_now", "relro_bytes", "nx_stack"]),
+        ):
+            with self.subTest(name=name):
+                other, facts = link(name + ".so", *flags)
+                self.assertEqual(set(parse_elf(table)[1]), set(parse_elf(other)[1]))
+                errors = " ".join(release_elf_errors(facts, "x86_64", "interpose"))
+                for needle in expected:
+                    self.assertIn(needle, errors)
 
 
 if __name__ == "__main__":

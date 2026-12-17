@@ -19,7 +19,7 @@ import time
 from contextlib import closing, contextmanager
 from typing import Any, NamedTuple
 
-from audit_abi_exports import parse_elf
+from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
     PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime, link_providers, pie_command,
 )
@@ -884,6 +884,9 @@ def check_abi_inventory(inventory, library_sha, arch, profile):
                 or report["missing"] != [] or report["inventory_errors"] != []
                 or not all(isinstance(item, dict) and item.get("matched") is True for item in report["exports"])):
             return {"status": "fail", "reason": f"{kind}_version_audit_failed", "summary": summary}
+        errors = release_elf_errors(report["release_elf"], arch, profile)
+        if errors:
+            return {"status": "fail", "reason": f"{kind}_elf_audit_failed", "errors": errors}
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {"status": "fail", "reason": f"invalid_{kind}_audit", "detail": str(exc)}
     return {"status": "pass", "summary": summary, "sha256": hashlib.sha256(raw).hexdigest()}

@@ -207,7 +207,12 @@ Total exports in the checked taxonomy snapshot: **4744**.
 These counts span multiple targets and feature sets. To check a specific release library, run
 `scripts/abi_audit.sh --library path/to/libfrankenlibc_abi.so`. Use `--profile standalone-replace`
 for a replacement build. The audit checks dynamic definitions, TLS and data symbols, default
-versions and compatibility aliases. It writes a separate report under `target/` and exits
+versions and compatibility aliases. Its `release_elf` section records the TLS segment and
+descriptor relocations, RELRO, immediate binding, stack permissions and shared dependencies.
+The standalone replacement must have no `DT_NEEDED` entries. Use an unstripped library and
+GNU `objdump` for the target architecture. The audit checks symbolized allocator and membrane
+code for direct references to `__tls_get_addr`, including GOT operands. It does not follow
+indirect calls through other functions. It writes a separate report under `target/` and exits
 with status 3 on drift, including when `--json-only` prints just the report path.
 
 Zero explicit `Stub` rows remain in the checked taxonomy snapshot: 11 of the former 14 SunRPC stubs (`clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcudp_enablecache`, `svcunix_create`, `svcunixfd_create`) and all 4 GNU printf-registration APIs (`register_printf_function`, `register_printf_modifier`, `register_printf_specifier`, `register_printf_type`) now carry `Implemented` classifications, while `_authenticate`, `callrpc`, and `clnt_create` carry `WrapsHostLibc` classifications due to interpose host-NSS `dlsym` reachability.

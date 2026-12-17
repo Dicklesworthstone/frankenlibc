@@ -671,10 +671,118 @@ def arm_binding_errors(table: str) -> list[str]:
     return errors
 
 
+TLS_RELOCATION = {"x86_64": "R_X86_64_TLSDESC", "aarch64": "R_AARCH64_TLSDESC"}
+ALLOCATOR_EXPORTS = {
+    "malloc", "calloc", "free", "realloc", "reallocarray", "memalign", "aligned_alloc",
+    "posix_memalign", "pvalloc", "valloc", "malloc_usable_size", "free_sized", "free_aligned_sized",
+}
+
+
+def allocator_tls_references(lines):
+    """Find symbolic references in the linked code, including tail calls and GOT operands.
+
+    The interposer also contains precompiled std code using __tls_get_addr.
+    Its import alone cannot tell us whether the allocator can reenter ld.so.
+    """
+    checked, violations = set(), set()
+    caller = None
+    header = re.compile(r"^[0-9a-fA-F]+ <(.+)>:$")
+    for line in lines:
+        if line.endswith((">:\n", ">:")):
+            caller = None
+            match = header.match(line)
+            if not match or "@plt" in match[1]:
+                continue
+            name = match[1]
+            base = name.split("@", 1)[0].split(".", 1)[0].removeprefix("__libc_")
+            if base in ALLOCATOR_EXPORTS:
+                checked.add(base)
+            elif "frankenlibc_membrane" in name:
+                checked.add("frankenlibc_membrane")
+            elif "malloc_abi" in name or "frankenlibc_core::malloc::" in name:
+                checked.add("malloc_abi")
+            else:
+                continue
+            caller = name
+        elif caller and "<__tls_get_addr" in line and re.search(r"<__tls_get_addr(?:@|\+|>)", line):
+            violations.add(caller)
+    return sorted(checked), sorted(violations)
+
+
+def release_elf_evidence(table, arch, assembly):
+    """Read GNU readelf -W program headers, dynamic tags and relocation rows."""
+    segments = defaultdict(list)
+    needed = []
+    bind_now = False
+    descriptors = 0
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[0] in {"TLS", "GNU_RELRO", "GNU_STACK"}:
+            segments[fields[0]].append(fields)
+        if len(fields) >= 2 and fields[0].startswith("0x"):
+            tag = fields[1]
+            if tag == "(NEEDED)":
+                needed.append(line.partition("(NEEDED)")[2].strip())
+            elif (tag == "(BIND_NOW)" or (tag == "(FLAGS)" and "BIND_NOW" in fields[2:])
+                  or (tag == "(FLAGS_1)" and "NOW" in fields[2:])):
+                bind_now = True
+        if (len(fields) >= 3 and fields[2] == TLS_RELOCATION[arch]
+                and re.fullmatch(r"[0-9a-fA-F]+", fields[0]) and re.fullmatch(r"[0-9a-fA-F]+", fields[1])):
+            descriptors += 1
+
+    def memsz(name):
+        return int(segments[name][0][5], 16) if len(segments[name]) == 1 else 0
+
+    stack = segments["GNU_STACK"]
+    checked, violations = allocator_tls_references(assembly)
+    return {
+        "tls_bytes": memsz("TLS"), "tls_relocation": TLS_RELOCATION[arch], "descriptor_count": descriptors,
+        "relro_bytes": memsz("GNU_RELRO"),
+        "nx_stack": len(stack) == 1 and "".join(stack[0][6:-1]) in {"R", "RW"},
+        "bind_now": bind_now, "needed": needed,
+        "allocator_symbols": checked, "allocator_tls_get_addr": violations,
+    }
+
+
+def release_elf_errors(facts, arch, profile):
+    """Require the same properties when accepting a retained build."""
+    errors = []
+    for field in ("tls_bytes", "descriptor_count", "relro_bytes"):
+        if type(facts[field]) is not int or facts[field] <= 0:
+            errors.append(f"missing or invalid release {field}")
+    if facts["tls_relocation"] != TLS_RELOCATION[arch]:
+        errors.append(f"expected {TLS_RELOCATION[arch]} relocations")
+    for field in ("nx_stack", "bind_now"):
+        if facts[field] is not True:
+            errors.append(f"release requires {field}")
+    if not isinstance(facts["needed"], list) or (profile == "standalone-replace" and facts["needed"]):
+        errors.append(f"unexpected DT_NEEDED: {facts['needed']}")
+    required = {"malloc", "free", "calloc", "realloc", "malloc_abi", "frankenlibc_membrane"}
+    if not isinstance(facts["allocator_symbols"], list) or not required.issubset(facts["allocator_symbols"]):
+        errors.append("incomplete allocator and membrane disassembly")
+    if facts["allocator_tls_get_addr"] != []:
+        errors.append(f"allocator references __tls_get_addr: {facts['allocator_tls_get_addr']}")
+    return errors
+
+
+def inspect_release_elf(library, digest, table, arch):
+    # Stream disassembly: a release library produces hundreds of MB of text.
+    tool = "objdump" if arch == os.uname().machine else f"{arch}-linux-gnu-objdump"
+    command = ["timeout", "60", tool, "-d", "-C", "--no-show-raw-insn", "--", str(library)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace",
+                          env={**os.environ, "LC_ALL": "C"}) as proc:
+        facts = release_elf_evidence(table, arch, proc.stdout)
+        if proc.wait():
+            raise ValueError(f"{tool} failed to disassemble {library}")
+    if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
+        raise ValueError("library changed during disassembly")
+    return facts
+
+
 def read_library(library: pathlib.Path) -> tuple[str, str]:
     digest = hashlib.sha256(library.read_bytes()).hexdigest()
     result = subprocess.run(
-        ["readelf", "--wide", "--file-header", "--dyn-syms", "--syms",
+        ["readelf", "--wide", "--file-header", "--program-headers", "--dyn-syms", "--syms",
          "--version-info", "--dynamic", "--relocs", "--", str(library)],
         check=True, timeout=60, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
     )
@@ -733,6 +841,9 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
     arch, actual, nodes = parse_elf(table, addresses=addresses)
     expected, context = expected_exports(arch, profile)
     errors = context["inventory_errors"] + compare(actual, nodes, expected, addresses=addresses)
+    facts = inspect_release_elf(library, digest, table, arch)
+    context["release_elf"] = facts
+    errors.extend(release_elf_errors(facts, arch, profile))
     if arch == "aarch64" and profile == "standalone-replace":
         errors.extend(arm_binding_errors(table))
     if baseline is not None:
