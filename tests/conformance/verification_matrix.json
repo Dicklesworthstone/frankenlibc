@@ -1,6 +1,6 @@
 {
   "matrix_version": 1,
-  "generated_utc": "2026-12-17T19:43:39Z",
+  "generated_utc": "2026-12-17T20:02:47Z",
   "description": "Verification obligations matrix for all open/in_progress critique beads. Maps each bead to required evidence types with current coverage status. Blocks bead closure when evidence is missing.",
   "schema": {
     "coverage_statuses": {
@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 292,
-    "total_entries": 292,
+    "total_critique_beads": 293,
+    "total_entries": 293,
     "by_coverage_status": {
-      "complete": 214,
+      "complete": 215,
       "partial": 17,
       "missing": 61
     },
@@ -243,8 +243,8 @@
         "missing": 16
       },
       "P1": {
-        "total": 161,
-        "complete": 138,
+        "total": 162,
+        "complete": 139,
         "partial": 6,
         "missing": 17
       },
@@ -263,8 +263,8 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 291,
-        "complete": 223,
+        "required": 292,
+        "complete": 224,
         "partial": 7,
         "missing": 61
       },
@@ -313,8 +313,8 @@
         "missing": 0
       },
       "core": {
-        "total": 2,
-        "complete": 2,
+        "total": 3,
+        "complete": 3,
         "partial": 0,
         "missing": 0
       },
@@ -41511,6 +41511,82 @@
             ]
           }
         }
+      }
+    },
+    {
+      "bead_id": "bd-time-signed-fields-f8kadc",
+      "title": "Preserve time differences and GNU strftime fields at precision and padding boundaries",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "SageFox",
+      "labels": [],
+      "dependencies": [],
+      "obligations": {
+        "unit_tests": {"required": true, "scope": "Exercise exact intervals, signed and literal fields, offsets, locale expansion and buffer boundaries."},
+        "e2e_scripts": {"required": false, "scope": ""},
+        "structured_logs": {"required": false, "scope": ""},
+        "perf_evidence": {"required": false, "scope": ""},
+        "conformance_fixtures": {"required": false, "scope": ""},
+        "golden_artifacts": {"required": false, "scope": ""}
+      },
+      "coverage": {
+        "unit_tests": {"status": "complete", "artifacts": "tests/conformance/closure_receipts/bd-time-signed-fields-f8kadc/receipt.json"},
+        "e2e_scripts": {"status": "not_required"},
+        "structured_logs": {"status": "not_required"},
+        "perf_evidence": {"status": "not_required"},
+        "conformance_fixtures": {"status": "not_required"},
+        "golden_artifacts": {"status": "not_required"}
+      },
+      "coverage_summary": {"overall": "complete", "required": 1, "complete": 1, "partial": 0, "missing": 0},
+      "row": {
+        "bead_id": "bd-time-signed-fields-f8kadc",
+        "stream": "core",
+        "status": "complete",
+        "unit_cmds": ["cargo test -p frankenlibc-core --lib time:: -- --test-threads=1"],
+        "e2e_cmds": [],
+        "expected_assertions": ["Adjacent epochs differ by one second at both i64 limits. GNU fields match C-locale glibc examples at exact capacity and reject short output. A 303-byte locale expansion survives padding and case conversion."],
+        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "artifact_paths": ["tests/conformance/closure_receipts/bd-time-signed-fields-f8kadc/receipt.json"],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "The receipt executes the complete time module directly with rustc --test. It covers the shared core, without claiming release DSO qualification.",
+        "closure_evidence": {
+          "behavior": "Round the exact signed interval once and format GNU time fields with the requested sign, width, case, and capacity.",
+          "acceptance_sha256": "5cf80385e8b8fa6a86446c22e3b248e457a20bc92d554485a6dbf76db1020807",
+          "evidence_class": "executed_unit",
+          "claim_class": "executed_unit",
+          "not_before": "2026-12-17T20:02:47Z",
+          "behavior_paths": ["crates/frankenlibc-core/src/time/mod.rs"],
+          "test_paths": ["crates/frankenlibc-core/src/time/mod.rs"],
+          "source": {
+            "commit": "1435d55cc22982b641d9fc58a891839b05ec59cf",
+            "files": {
+              "crates/frankenlibc-core/src/time/mod.rs": "347f069a63f28fff95ac0d5e5f0fc455c712e0d864a09f1f1d776e84f24b70d8",
+              "crates/frankenlibc-core/src/time/tz.rs": "6a75b7155c62f5b71f3cafe1fb28cb1444ce0efea40afd8cb08e1b9c18fbc647",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+            }
+          },
+          "configuration": {"architecture": "x86_64", "mode": "strict", "profile": "test", "features": []},
+          "gate": {
+            "command": ["./time_gate", "--test-threads=1"],
+            "environment": {"FRANKENLIBC_MODE": "strict"},
+            "build_command": ["rustc", "--edition=2024", "--test", "-C", "debuginfo=0", "-C", "strip=symbols", "crates/frankenlibc-core/src/time/mod.rs", "-o", "./time_gate"],
+            "artifacts": ["./time_gate"],
+            "result_format": "libtest",
+            "required_tests": [
+              "tests::difftime_rounds_only_the_interval",
+              "tests::strftime_signed_field_widths",
+              "tests::strftime_zone_offset_fields",
+              "tests::strftime_literal_directive_fields",
+              "tests::strftime_locale_fields_use_the_callers_capacity",
+              "tests::strftime_overflowing_width_fails_cleanly",
+              "tests::strftime_rfc3164_exact_boundary_product_and_capacity_boundaries",
+              "tests::strftime_http_date_exact_boundary_product_and_capacity_boundaries",
+              "tests::strftime_c_locale_datetime_exact_and_fallback_boundaries"
+            ]
+          }
+        },
+        "result_receipts": ["tests/conformance/closure_receipts/bd-time-signed-fields-f8kadc/receipt.json"]
       }
     },
     {

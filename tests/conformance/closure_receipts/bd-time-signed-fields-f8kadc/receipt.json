@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-time-signed-fields-f8kadc",
+  "contract": {
+    "behavior": "Round the exact signed interval once and format GNU time fields with the requested sign, width, case, and capacity.",
+    "acceptance_sha256": "5cf80385e8b8fa6a86446c22e3b248e457a20bc92d554485a6dbf76db1020807",
+    "evidence_class": "executed_unit",
+    "claim_class": "executed_unit",
+    "not_before": "2026-12-17T20:02:47Z",
+    "behavior_paths": [
+      "crates/frankenlibc-core/src/time/mod.rs"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-core/src/time/mod.rs"
+    ],
+    "source": {
+      "commit": "1435d55cc22982b641d9fc58a891839b05ec59cf",
+      "files": {
+        "crates/frankenlibc-core/src/time/mod.rs": "347f069a63f28fff95ac0d5e5f0fc455c712e0d864a09f1f1d776e84f24b70d8",
+        "crates/frankenlibc-core/src/time/tz.rs": "6a75b7155c62f5b71f3cafe1fb28cb1444ce0efea40afd8cb08e1b9c18fbc647",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "gate": {
+      "command": [
+        "./time_gate",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-core/src/time/mod.rs",
+        "-o",
+        "./time_gate"
+      ],
+      "artifacts": [
+        "./time_gate"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "tests::difftime_rounds_only_the_interval",
+        "tests::strftime_signed_field_widths",
+        "tests::strftime_zone_offset_fields",
+        "tests::strftime_literal_directive_fields",
+        "tests::strftime_locale_fields_use_the_callers_capacity",
+        "tests::strftime_overflowing_width_fails_cleanly",
+        "tests::strftime_rfc3164_exact_boundary_product_and_capacity_boundaries",
+        "tests::strftime_http_date_exact_boundary_product_and_capacity_boundaries",
+        "tests::strftime_c_locale_datetime_exact_and_fallback_boundaries"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc/target/conformance/runtime-followup-VgCgfKSS/capture1",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-core/src/time/mod.rs",
+      "-o",
+      "./time_gate"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-17T20:03:25.293273+00:00",
+    "finished_at": "2026-12-17T20:03:32.880020+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "98a17a8233ea68705ff7df5e576e2c15fa784f4b2bf6fa08f92b0fad01132170",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "./time_gate",
+      "--test-threads=1"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-17T20:03:32.884870+00:00",
+    "finished_at": "2026-12-17T20:03:32.949579+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "2999baf286d2a0110fe7caa7d8812867e76e31450c556a2bbf149f1b740b7fb1",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 87
+  },
+  "artifacts": {
+    "./time_gate": "d7164b0d3447d69d51963b544d078c26203f31122c5f494d3ce1c4a425389027"
+  },
+  "artifact_files": {
+    "./time_gate": "artifact-0"
+  },
+  "source_files": {
+    "crates/frankenlibc-core/src/time/mod.rs": "347f069a63f28fff95ac0d5e5f0fc455c712e0d864a09f1f1d776e84f24b70d8",
+    "crates/frankenlibc-core/src/time/tz.rs": "6a75b7155c62f5b71f3cafe1fb28cb1444ce0efea40afd8cb08e1b9c18fbc647",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+  },
+  "executable_sha256": "d7164b0d3447d69d51963b544d078c26203f31122c5f494d3ce1c4a425389027"
+}
