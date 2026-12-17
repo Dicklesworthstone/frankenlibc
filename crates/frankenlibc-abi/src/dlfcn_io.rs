@@ -712,60 +712,43 @@ fn extended_dual_version_address(name: &str, version: Option<&str>) -> Option<u6
     // numeric baud rates in `c_ispeed`/`c_ospeed`; route baseline-versioned
     // callers to the compat `B*` shims and default/`GLIBC_2.42` callers to the
     // 2.42 numeric ABI.
+    macro_rules! speed {
+        ($numeric:path, $legacy:ident) => {
+            return match version {
+                None | Some("GLIBC_2.42") => Some($numeric as *const () as usize as u64),
+                Some(v) if v == baseline => {
+                    // bind_speeds! defines the hidden alias alongside .symver.
+                    // Only take its address. Never load a byte of code as data.
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64"),
+                        not(any(test, debug_assertions))
+                    ))]
+                    let entry = {
+                        unsafe extern "C" {
+                            #[link_name = concat!("__franken_", stringify!($legacy))]
+                            static ENTRY: u8;
+                        }
+                        &raw const ENTRY
+                    };
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64"),
+                        not(any(test, debug_assertions))
+                    )))]
+                    let entry = termios::$legacy as *const ();
+                    Some(entry as usize as u64)
+                }
+                _ => None,
+            }
+        };
+    }
     match name {
-        "cfgetispeed" => {
-            return match version {
-                None | Some("GLIBC_2.42") => {
-                    Some(termios::cfgetispeed as *const () as usize as u64)
-                }
-                Some(v) if v == baseline => {
-                    Some(termios::old_cfgetispeed_compat as *const () as usize as u64)
-                }
-                _ => None,
-            };
-        }
-        "cfgetospeed" => {
-            return match version {
-                None | Some("GLIBC_2.42") => {
-                    Some(termios::cfgetospeed as *const () as usize as u64)
-                }
-                Some(v) if v == baseline => {
-                    Some(termios::old_cfgetospeed_compat as *const () as usize as u64)
-                }
-                _ => None,
-            };
-        }
-        "cfsetispeed" => {
-            return match version {
-                None | Some("GLIBC_2.42") => {
-                    Some(termios::cfsetispeed as *const () as usize as u64)
-                }
-                Some(v) if v == baseline => {
-                    Some(termios::old_cfsetispeed_compat as *const () as usize as u64)
-                }
-                _ => None,
-            };
-        }
-        "cfsetospeed" => {
-            return match version {
-                None | Some("GLIBC_2.42") => {
-                    Some(termios::cfsetospeed as *const () as usize as u64)
-                }
-                Some(v) if v == baseline => {
-                    Some(termios::old_cfsetospeed_compat as *const () as usize as u64)
-                }
-                _ => None,
-            };
-        }
-        "cfsetspeed" => {
-            return match version {
-                None | Some("GLIBC_2.42") => Some(stdlib::cfsetspeed as *const () as usize as u64),
-                Some(v) if v == baseline => {
-                    Some(termios::old_cfsetspeed_compat as *const () as usize as u64)
-                }
-                _ => None,
-            };
-        }
+        "cfgetispeed" => speed!(termios::cfgetispeed, old_cfgetispeed_compat),
+        "cfgetospeed" => speed!(termios::cfgetospeed, old_cfgetospeed_compat),
+        "cfsetispeed" => speed!(termios::cfsetispeed, old_cfsetispeed_compat),
+        "cfsetospeed" => speed!(termios::cfsetospeed, old_cfsetospeed_compat),
+        "cfsetspeed" => speed!(stdlib::cfsetspeed, old_cfsetspeed_compat),
         _ => {}
     }
     // libxcrypt extended symbols (no GLIBC_2.2.5 alias; XCRYPT_* only).

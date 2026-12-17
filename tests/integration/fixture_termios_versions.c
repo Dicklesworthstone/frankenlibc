@@ -1,6 +1,7 @@
 /* Exercise real versioned relocations. The meaning of speed_t changed in
  * glibc 2.42, so the two ABIs cannot share a function address. */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
 #include <termios.h>
@@ -23,7 +24,21 @@ BOTH(cfsetispeed);
 BOTH(cfsetospeed);
 BOTH(cfsetspeed);
 
+/* A versioned relocation and a runtime lookup must designate the same
+ * function, even when ThinLTO can import a private copy of its body. */
+#define CHECK_ADDRESS(name, failure) do { \
+    if (dlvsym(RTLD_DEFAULT, #name, BASE) != (void *)legacy_##name || \
+        dlvsym(RTLD_DEFAULT, #name, "GLIBC_2.42") != (void *)numeric_##name || \
+        dlsym(RTLD_DEFAULT, #name) != (void *)numeric_##name || \
+        legacy_##name == numeric_##name) return (failure); \
+} while (0)
+
 int main(void) {
+    CHECK_ADDRESS(cfgetispeed, 8);
+    CHECK_ADDRESS(cfgetospeed, 9);
+    CHECK_ADDRESS(cfsetispeed, 10);
+    CHECK_ADDRESS(cfsetospeed, 11);
+    CHECK_ADDRESS(cfsetspeed, 12);
     /* Literal codes keep the old ABI independent of the installed B* macros. */
     struct termios t = {.c_cflag = CS8 | CREAD};
     if (legacy_cfsetispeed(&t, 13) || legacy_cfsetospeed(&t, 0x1002)) return 1;

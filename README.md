@@ -2395,6 +2395,8 @@ scripts/rch_build_preflight.sh --build-standalone aarch64 "target/conformance/st
 
 The one-unit control builds all three library formats from the manifest. Cargo skips cross-crate LTO when the outputs include an `rlib`, so the multi-unit experiments select only the shared library with `cargo rustc --crate-type cdylib`. For interposition, RCH runs the dependency-free driver in `tools/abi_codegen` to preserve the clean Git checkout and source receipt. The worker records the actual crate types, optimization flags and codegen units. A missing ThinLTO flag or an extra library format disqualifies a candidate.
 
+The AArch64 replacement library links with LLD through `aarch64-linux-gnu-gcc`. The driver must locate GCC’s `crtbeginS.o` and `crtendS.o` for DSO finalization and unwind tables. The library link skips glibc’s `crti.o` and `crtn.o`. Cross-compiling C fixtures still requires target headers.
+
 Each command checks capacity before dispatching to RCH. Read `library_build.jsonl` in the run directory for the result, compiler peak RSS in KiB, wall time in milliseconds and library size in bytes. An unavailable measurement stays empty. All three builds audit the library’s versioned exports. Standalone builds also verify the loader. WS8 verification and Debian packaging require the one-unit release configuration. A successful comparison alone does not qualify a release.
 
 To exercise the retained standalone builds without rebuilding Rust, run the following from the same revision with the same `units` value.

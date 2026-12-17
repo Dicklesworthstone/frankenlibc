@@ -258,6 +258,25 @@ class AbiAudit(unittest.TestCase):
         self.assertEqual(arm_binding_errors(relocations), [])
         self.assertTrue(arm_binding_errors("0x1e (FLAGS) SYMBOLIC BIND_NOW"))
         self.assertIn("optind", relocations)
+        # rustc uses -nodefaultlibs and prefixes the object stem for an
+        # explicit -o. Keep GCC's DSO lifetime support even on a compiler-only
+        # sysroot, without pulling glibc's crti.o and crtn.o into the DSO.
+        renamed = work / "replacement.frankenlibc_abi.123-cgu.0.rcgu.o"
+        shutil.copyfile(obj, renamed)
+        release = work / "replacement.so"
+        release_flags = [renamed if arg == obj else arg for arg in flags[1:]]
+        subprocess.run([driver, "--frankenlibc-aarch64", "-nodefaultlibs", *release_flags,
+                        "-o", release], check=True, timeout=30)
+        self.assertEqual(original, archive.read_bytes())
+        self.assertEqual(symbols(release)[0], actual)
+        _, table = read_library(release)
+        self.assertEqual(arm_binding_errors(table), [])
+        self.assertRegex(table, r"(?m)\bOBJECT\s+LOCAL\s+\w+\s+\d+\s+__dso_handle$")
+        self.assertRegex(table, r"R_AARCH64_GLOB_DAT\s+\w+\s+optind@")
+        for marker in ("(INIT_ARRAY)", "(FINI_ARRAY)", "__FRAME_END__"):
+            self.assertIn(marker, table)
+        for marker in ("(NEEDED)", "(INIT)", "(FINI)", "__gmon_start__"):
+            self.assertNotIn(marker, table)
         sysroot = Path("/usr/aarch64-linux-gnu")
         if shutil.which("qemu-aarch64") and (sysroot / "lib/ld-linux-aarch64.so.1").is_file():
             consumer = work / "consumer"
@@ -277,7 +296,8 @@ class AbiAudit(unittest.TestCase):
                     return dlsym(lib, "sqrt") != (void *)root;
                 }
             """)
-            subprocess.run(["qemu-aarch64", "-L", sysroot, consumer, binary], check=True, timeout=30)
+            for candidate in (binary, release):
+                subprocess.run(["qemu-aarch64", "-L", sysroot, consumer, candidate], check=True, timeout=30)
 
     def test_dynamic_definitions_and_aliases(self):
         arch, actual, nodes = parse_elf(HEADER)

@@ -1117,7 +1117,13 @@ macro_rules! bind_speeds {
     ($version:literal) => {
         macro_rules! bind_compat {
             ($name:ident, $body:ident) => {
+                // ThinLTO can import a private copy of the Rust body into the
+                // dlvsym resolver. Give it a hidden name for the exact entry
+                // used by the public relocation, independent of such copies.
                 core::arch::global_asm!(
+                    concat!(".globl __franken_", stringify!($body)),
+                    concat!(".hidden __franken_", stringify!($body)),
+                    concat!(".set __franken_", stringify!($body), ", {implementation}"),
                     concat!(".globl ", stringify!($body)),
                     concat!(".set ", stringify!($body), ", {implementation}"),
                     concat!(".symver ", stringify!($body), ", ", stringify!($name), "@", $version, ", remove"),
