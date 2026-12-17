@@ -188,6 +188,7 @@ if (( ${#error_options[@]} )); then
     exit 1
   fi
 fi
+failed_suites=()
 for error_option in "${error_options[@]}"; do
   error_kind="${error_option#--}"
   error_mode="$error_kind"
@@ -202,24 +203,35 @@ for error_option in "${error_options[@]}"; do
     --flush-all) error_cases=9 ;;
     *) usage ;;
   esac
-  env -u LD_PRELOAD -u FRANKENLIBC_MODE \
-    timeout --kill-after=2s 30s "${error_bin}" "${error_mode}" "${host_provider}" \
-    >"${OUT_DIR}/${error_kind}-errors.host.stdout.log" 2>"${OUT_DIR}/${error_kind}-errors.host.stderr.log"
-  grep -qx "fixture_stdio ${error_mode}: PASS (${error_cases} cases, 0 failed)" \
-    "${OUT_DIR}/${error_kind}-errors.host.stdout.log"
-  for mode in strict hardened; do
-    timeout --kill-after=2s 30s env LD_PRELOAD="${LIB}" FRANKENLIBC_MODE="${mode}" \
-      "${error_bin}" "${error_mode}" "${LIB}" \
-      >"${OUT_DIR}/${error_kind}-errors.${mode}.stdout.log" 2>"${OUT_DIR}/${error_kind}-errors.${mode}.stderr.log"
-    cmp "${OUT_DIR}/${error_kind}-errors.host.stdout.log" "${OUT_DIR}/${error_kind}-errors.${mode}.stdout.log"
+  # Capture all three outcomes even when the live GNU reference fails.
+  # Every process must meet its count, and both comparisons must still pass.
+  failed=0
+  for mode in host strict hardened; do
+    prefix="$OUT_DIR/$error_kind-errors.$mode"
+    if [[ "$mode" == host ]]; then
+      provider="$host_provider"
+      settings=(-u FRANKENLIBC_MODE)
+    else
+      provider="$LIB"
+      settings=(LD_PRELOAD="$LIB" FRANKENLIBC_MODE="$mode")
+    fi
+    status=0
+    timeout --kill-after=2s 30s env "${settings[@]}" "$error_bin" "$error_mode" "$provider" \
+      >"$prefix.stdout.log" 2>"$prefix.stderr.log" || status=$?
+    printf '%s\n' "$status" >"$prefix.status"
+    if [[ "$status" != 0 ]] || ! grep -Fxq "fixture_stdio $error_mode: PASS ($error_cases cases, 0 failed)" "$prefix.stdout.log"; then
+      echo "FAIL: $error_option $mode (exit $status), see $prefix.{stdout,stderr}.log" >&2
+      failed=1
+    fi
+    if [[ "$mode" != host ]] && ! cmp "$OUT_DIR/$error_kind-errors.host.stdout.log" "$prefix.stdout.log"; then
+      failed=1
+    fi
   done
-  set +e
+  provider_status=0
   env -u LD_PRELOAD -u FRANKENLIBC_MODE \
     timeout --kill-after=2s 30s "${error_bin}" "${error_mode}" "${LIB}" \
     >"${OUT_DIR}/${error_kind}-errors.provider-negative.stdout.log" \
-    2>"${OUT_DIR}/${error_kind}-errors.provider-negative.stderr.log"
-  provider_status=$?
-  set -e
+    2>"${OUT_DIR}/${error_kind}-errors.provider-negative.stderr.log" || provider_status=$?
   if [[ "${provider_status}" -ne 2 ]]; then
     echo "FAIL: omitted-preload provider control returned ${provider_status}, expected 2" >&2
     exit 1
@@ -239,8 +251,12 @@ for error_option in "${error_options[@]}"; do
     echo "check_stdio_native --write-errors: PASS (2 malformed-callback bounded-failure cases)"
   fi
   verify_inputs
-  echo "check_stdio_native ${error_option}: PASS (${error_cases} live GNU cases, $((error_cases * 2)) native cases, 1 provider negative)"
-  if [[ "$option" != --all ]]; then exit 0; fi
+  if (( failed )); then
+    failed_suites+=("$error_option")
+  else
+    echo "check_stdio_native ${error_option}: PASS (${error_cases} live GNU cases, $((error_cases * 2)) native cases, 1 provider negative)"
+  fi
+  if [[ "$option" != --all ]]; then exit "$failed"; fi
 done
 
 check_pointer_cell() {
@@ -625,6 +641,10 @@ for mode in strict hardened; do
 done
 
 verify_inputs
+if (( ${#failed_suites[@]} )); then
+  echo "FAIL: stdio suites ${failed_suites[*]} (see $OUT_DIR)" >&2
+  exit 1
+fi
 if [[ "${GNU_ONLY}" -eq 1 ]]; then
   cat >"${REPORT}" <<JSON
 {"schema_version":"v1","scope":"gnu-printf","bead":"bd-rc0923-epic-eeuy4f.34","run_id":"${RUN_ID}","library":"${LIB}","library_sha256":"${LIB_SHA256}","build_kind":"${BUILD_KIND}","preserve_scratch_files":${PRESERVE_SCRATCH_FILES},"original_printf_cases_per_mode":11,"ordinary_wide_boundary_cases_per_mode":408,"wide_locale_cases_per_mode":400,"precision_input_span_cases_per_mode":256,"wide_registration_boundary_cases_per_mode":80,"registration_limit_cases_per_mode":12,"registration_concurrent_threads_per_mode":6,"callback_unwind_printf_cases_per_mode":142,"callback_unwind_printf_provider_negative":"pass","wide_registration_boundary_provider_negative":"pass","gnu_live_differential_strict":"pass","gnu_live_differential_hardened":"pass","combined_fallback_return_count":"diagnostic_only"}

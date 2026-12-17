@@ -75,6 +75,12 @@ test_release_callers() {
                 env -u LD_PRELOAD -u LD_AUDIT KEEP_ISA_ARTIFACTS=1 TMPDIR="$reports" \
                     scripts/check_baseline_isa.sh --measured "$build" 1 --reuse-dir "$reports/fixtures" || rc=$?
             fi
+            if [[ "$rc" == 0 ]]; then
+                echo "--- host FILE line-buffer handoff in strict and hardened modes ---"
+                env -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY="$library" \
+                    E2E_EXPECTED_LIBRARY_SHA256="$sha" FRANKENLIBC_STDIO_OUT_DIR="$reports/stdio" \
+                    scripts/check_stdio_native.sh --fmemopen || rc=$?
+            fi
         fi
     fi
     sha256sum --check --strict "$reports/library.sha256"

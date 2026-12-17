@@ -295,37 +295,36 @@ fn diff_getline_single_long_line() {
 #[test]
 fn host_getline_grows_a_frankenlibc_segment_buffer_safely() {
     for use_getline in [true, false] {
-        check_host_line_buffer_growth(use_getline);
+        check_host_line_buffer_growth(use_getline, 16, true);
+        if frankenlibc_membrane::config::safety_level().heals_enabled() {
+            // Also cover the membrane arena above the small-segment limit.
+            check_host_line_buffer_growth(use_getline, 32 * 1024, false);
+        }
     }
 }
 
-fn check_host_line_buffer_growth(use_getline: bool) {
+fn check_host_line_buffer_growth(use_getline: bool, initial_capacity: usize, segment: bool) {
     use frankenlibc_abi::malloc_abi as malloc;
 
     malloc::signal_runtime_ready_for_tests();
-    let mut content: Vec<u8> = std::iter::repeat_n(b'z', 256)
+    let mut content: Vec<u8> = std::iter::repeat_n(b'z', initial_capacity.max(256))
         .chain(std::iter::once(b'\n'))
         .collect();
+    // SAFETY: content stays live and writable until the host stream closes.
     let fp = unsafe { fmemopen(content.as_mut_ptr().cast(), content.len(), c"r".as_ptr()) };
     assert!(!fp.is_null());
 
-    let initial = unsafe { malloc::malloc(16) };
+    // SAFETY: both sizes fit in a single allocation.
+    let initial = unsafe { malloc::malloc(initial_capacity) };
     assert!(!initial.is_null());
-    if frankenlibc_membrane::config::safety_level().heals_enabled() {
-        // Hardened malloc uses the membrane arena, rather than strict mode's
-        // segment heap. Both ownership classes must migrate before host realloc.
-        assert!(!malloc::malloc_segment_owned_for_tests(
-            initial.cast_const()
-        ));
-        assert_eq!(
-            malloc::malloc_known_remaining_for_tests(initial.cast_const()),
-            Some(16)
-        );
-    } else {
-        assert!(malloc::malloc_segment_owned_for_tests(initial.cast_const()));
-    }
+    assert_eq!(malloc::malloc_segment_owned_for_tests(initial), segment);
+    assert_eq!(
+        malloc::malloc_known_remaining_for_tests(initial),
+        Some(initial_capacity)
+    );
     let mut line = initial.cast::<c_char>();
-    let mut capacity = 16usize;
+    let mut capacity = initial_capacity;
+    // SAFETY: each call supplies live output slots and a compatible allocation.
     let scan = |p, n| unsafe {
         if use_getline {
             frankenlibc_abi::stdio_abi::getline(p, n, fp.cast())
@@ -333,7 +332,7 @@ fn check_host_line_buffer_growth(use_getline: bool) {
             frankenlibc_abi::stdio_abi::getdelim(p, n, b'\n' as c_int, fp.cast())
         }
     };
-    // SAFETY: the caller owns 16 writable bytes; fp is a live read-only host
+    // SAFETY: the caller owns capacity writable bytes; fp is a live read-only host
     // stream. The failed write plants its sticky error before any input.
     unsafe {
         std::ptr::write_bytes(line, 0x5A, capacity);
@@ -343,30 +342,44 @@ fn check_host_line_buffer_growth(use_getline: bool) {
     assert_eq!(scan(&mut line, &mut capacity), -1);
     assert_eq!(unsafe { *libc::__errno_location() }, 0x5EED);
     assert_ne!(unsafe { libc::ferror(fp) }, 0);
-    assert_eq!(capacity, 16);
-    // SAFETY: the failed host call retained the supplied initialized 16-byte
-    // buffer. Its bytes and tracked bounds must survive the ownership move.
-    assert_eq!(
-        unsafe { std::slice::from_raw_parts(line.cast::<u8>(), capacity) },
-        [0x5A; 16]
+    assert_eq!(capacity, initial_capacity);
+    assert!(!line.is_null());
+    assert_ne!(
+        line.cast(),
+        initial,
+        "the native buffer must move to the host"
     );
+    if segment {
+        let remaining = malloc::malloc_known_remaining_for_tests(initial);
+        if frankenlibc_membrane::config::safety_level().heals_enabled() {
+            assert_eq!(remaining, Some(0), "the old slot must be quarantined");
+        } else {
+            assert_eq!(remaining, None, "the old slot must be retired");
+        }
+    }
+    // SAFETY: the failed host call retained the supplied initialized
+    // buffer. Its bytes and tracked bounds must survive the ownership move.
+    let bytes = unsafe { std::slice::from_raw_parts(line.cast::<u8>(), capacity) };
+    assert!(bytes.iter().all(|&byte| byte == 0x5A));
     assert_eq!(
         malloc::malloc_known_remaining_for_tests(line.cast_const().cast()),
-        Some(16)
+        Some(initial_capacity)
     );
+    // SAFETY: fp is still open and the error has been observed.
     unsafe { libc::clearerr(fp) };
     let read = scan(&mut line, &mut capacity);
     assert_eq!(read, content.len() as isize);
     assert!(capacity > content.len());
-    assert_eq!(
-        unsafe { std::slice::from_raw_parts(line.cast::<u8>(), read as usize) },
-        content
-    );
+    // SAFETY: the successful call wrote the full line plus its terminator.
+    let bytes = unsafe { std::slice::from_raw_parts(line.cast::<u8>(), content.len() + 1) };
+    assert_eq!(&bytes[..content.len()], content);
+    assert_eq!(bytes[content.len()], 0);
     assert!(
         !malloc::malloc_segment_owned_for_tests(line.cast_const().cast()),
         "host getline must receive and return host-owned storage"
     );
 
+    // SAFETY: the published replacement and host stream are each released once.
     unsafe {
         malloc::free(line.cast());
         fclose(fp);

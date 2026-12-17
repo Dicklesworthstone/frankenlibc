@@ -4,7 +4,7 @@
 //! 1. Release `.dynsym` exports `_IO_2_1_stdin_@@GLIBC_2.2.5`,
 //!    `_IO_2_1_stdout_@@GLIBC_2.2.5`, and `_IO_2_1_stderr_@@GLIBC_2.2.5` as
 //!    224-byte `OBJECT` symbols.
-//! 2. Both `-fno-pie -no-pie` (`R_X86_64_COPY`) and `-fPIE -pie`
+//! 2. Both `-fno-pie -no-pie` (`R_X86_64_COPY`) and `-fPIC -pie`
 //!    (`R_X86_64_GLOB_DAT`) C fixtures bind `_IO_2_1_std*_` to
 //!    `libfrankenlibc_abi.so` (`LD_DEBUG=bindings`) and execute `putc`,
 //!    `fwrite`, `fflush`, `fileno`, and `freopen` under `strict` and
@@ -17,7 +17,7 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -27,59 +27,44 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn find_warm_rch_target_dir(root: &Path) -> Option<PathBuf> {
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(".rch-target-") {
-            continue;
-        }
-        let candidate = entry.path().join("release/libfrankenlibc_abi.so");
-        if let Ok(meta) = std::fs::metadata(&candidate)
-            && meta.is_file()
-        {
-            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
-                best = Some((mtime, entry.path()));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
 fn find_release_abi_so(root: &Path) -> PathBuf {
     static BUILT_SO: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    if let Ok(explicit) = std::env::var("FRANKENLIBC_RELEASE_SO") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return p;
-        }
-    }
     BUILT_SO
         .get_or_init(|| {
-            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .or_else(|| find_warm_rch_target_dir(root))
-                .unwrap_or_else(|| root.join("target"));
-            let status = Command::new("cargo")
-                .current_dir(root)
-                .arg("build")
-                .arg("--target-dir")
-                .arg(&target_dir)
-                .args(["-p", "frankenlibc-abi", "--release"])
-                .status()
-                .expect("spawn cargo build --release -p frankenlibc-abi");
+            let mut select = Command::new(root.join("scripts/rch_build_preflight.sh"));
+            select.env_remove("LD_PRELOAD").env_remove("LD_AUDIT");
+            if let Some(explicit) = std::env::var_os("FRANKENLIBC_RELEASE_SO") {
+                let path = PathBuf::from(explicit)
+                    .canonicalize()
+                    .expect("missing FRANKENLIBC_RELEASE_SO");
+                if let Some(other) = std::env::var_os("FRANKENLIBC_TEST_LIBRARY")
+                    && !other.is_empty()
+                {
+                    assert_eq!(
+                        path,
+                        PathBuf::from(other).canonicalize().expect("test library"),
+                        "conflicting release and test library pins"
+                    );
+                }
+                select.env("FRANKENLIBC_TEST_LIBRARY", path);
+            }
+            let reuse = std::env::var_os("FLC_FIXTURE_REUSE_DIR").is_some_and(|p| !p.is_empty());
+            let selection = if reuse {
+                "--reuse-fixtures"
+            } else {
+                "--fixtures"
+            };
+            let output = select
+                .args(["--smoke-library", selection])
+                .output()
+                .expect("run release library preflight");
             assert!(
-                status.success(),
-                "cargo build --release -p frankenlibc-abi failed"
+                output.status.success(),
+                "release library preflight failed: {}",
+                String::from_utf8_lossy(&output.stderr)
             );
-            let so = target_dir.join("release/libfrankenlibc_abi.so");
-            assert!(
-                so.is_file(),
-                "missing release libfrankenlibc_abi.so at {}",
-                so.display()
-            );
-            so
+            let path = String::from_utf8(output.stdout).expect("library path");
+            PathBuf::from(path.trim())
         })
         .clone()
 }
@@ -136,7 +121,7 @@ fn release_dynsym_exports_224_byte_io_2_1_objects_at_glibc_2_2_5() {
 fn copy_reloc_and_got_stdio_c_fixtures_bind_and_work_in_strict_and_hardened() {
     let root = workspace_root();
     let so_path = find_release_abi_so(&root);
-    let out_dir = root.join("target/wave4_e2e_stdio");
+    let out_dir = root.join(format!("target/wave4_e2e_stdio/{}", std::process::id()));
     std::fs::create_dir_all(&out_dir).expect("create wave4_e2e_stdio dir");
 
     let c_src = out_dir.join("probe_io_2_1_copy_and_got.c");
@@ -211,14 +196,18 @@ int main(int argc, char **argv) {
         for mode in ["strict", "hardened"] {
             let reopen_file = out_dir.join(format!("reopened_{style}_{mode}.txt"));
             let ld_debug_prefix = out_dir.join(format!("ld_debug_{style}_{mode}.log"));
-            let output = Command::new(&bin)
+            let child = Command::new(&bin)
                 .arg(&reopen_file)
                 .env("LD_PRELOAD", &so_path)
                 .env("FRANKENLIBC_MODE", mode)
                 .env("LD_DEBUG", "bindings")
                 .env("LD_DEBUG_OUTPUT", &ld_debug_prefix)
-                .output()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .expect("run C probe under LD_PRELOAD");
+            let pid = child.id();
+            let output = child.wait_with_output().expect("wait for C probe");
             assert!(
                 output.status.success(),
                 "{style}/{mode} probe failed ({:?}): stderr={}",
@@ -232,27 +221,12 @@ int main(int argc, char **argv) {
             let reopened_bytes = std::fs::read_to_string(&reopen_file).expect("read reopened file");
             assert_eq!(reopened_bytes, "reopened-ok\n");
 
-            // LD_DEBUG_OUTPUT writes `<prefix>.<pid>`; locate the generated log.
-            let prefix_name = ld_debug_prefix
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .to_string();
-            let log_file = std::fs::read_dir(&out_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .find(|p| {
-                    p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .starts_with(&prefix_name)
-                })
-                .expect("LD_DEBUG bindings log must exist");
+            // Only this child's bindings count. Other runs can share the target directory.
+            let log_file = ld_debug_prefix.with_extension(format!("log.{pid}"));
             let bindings = std::fs::read_to_string(&log_file).expect("read LD_DEBUG log");
             for sym in ["_IO_2_1_stdin_", "_IO_2_1_stdout_", "_IO_2_1_stderr_"] {
-                // Verify normal lookup binds to libfrankenlibc_abi.so (in copy-reloc
-                // mode, ld.so binds the executable to libfrankenlibc_abi.so to copy
+                // Verify normal lookup binds to the pinned DSO (in copy-reloc
+                // mode, ld.so binds the executable to that object to copy
                 // initial bytes and binds DSOs to the main binary; it must NEVER bind
                 // _IO_2_1_std*_ to host libc.so.6!).
                 let sym_lines: Vec<&str> = bindings
@@ -269,9 +243,10 @@ int main(int argc, char **argv) {
                 assert!(
                     sym_lines.iter().any(|l| {
                         l.split_once(" to ")
-                            .is_some_and(|(_, target)| target.contains("libfrankenlibc_abi.so"))
+                            .and_then(|(_, target)| target.split_whitespace().next())
+                            .is_some_and(|target| Path::new(target) == so_path)
                     }),
-                    "{style}/{mode}: {sym} never bound to libfrankenlibc_abi.so:\n{}",
+                    "{style}/{mode}: {sym} never bound to {so_path:?}:\n{}",
                     sym_lines.join("\n")
                 );
                 assert!(
@@ -839,7 +814,7 @@ int main(int argc, char **argv) {
 fn wave7_tls_destructors_no_pie_environ_closed_fflush_and_memchr_usize_max_work() {
     let root = workspace_root();
     let so_path = find_release_abi_so(&root);
-    let out_dir = root.join("target/wave7_e2e_probes");
+    let out_dir = root.join(format!("target/wave7_e2e_probes/{}", std::process::id()));
     std::fs::create_dir_all(&out_dir).expect("create wave7_e2e_probes dir");
 
     let c_src = out_dir.join("wave7_probe.c");
