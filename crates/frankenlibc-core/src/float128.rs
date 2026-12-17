@@ -1459,18 +1459,23 @@ fn short_decimal(
     exponent -= i64::from(below);
     let precision = format.precision();
     let shift = i64::from(precision - 1) - exponent;
-    if shift >= 0 {
-        // Binary128 may need more than 128 bits before division.
-        if shift > i64::from(num.leading_zeros()) {
-            return None;
-        }
+    let mut high = 0;
+    if shift > i64::from(num.leading_zeros()) {
+        // Only a fractional binary128 conversion can overflow the alignment.
+        // num and den then fit 64 bits, so shift > 64. Divide the high
+        // part first and carry its exact remainder into the low 64 bits.
+        // The aligned numerator is < 2^113 * den, so both steps fit u128.
+        num <<= shift - 64;
+        high = (num / den) << 64;
+        num = (num % den) << 64;
+    } else if shift >= 0 {
         num <<= shift;
     } else {
         // den * 2^exponent <= num, so this smaller shift always fits.
         den <<= -shift;
     }
 
-    let mut significand = num / den;
+    let mut significand = high | (num / den);
     let remainder = num % den;
     let inexact = remainder != 0;
     let increment = match rounding.magnitude(negative) {
@@ -2912,11 +2917,16 @@ mod tests {
         let convert = |digits: &[u8], exponent, format| {
             short_decimal(false, digits, b"", exponent, format, RoundingMode::Nearest)
         };
-        for exponent in [-19, 0, 19] {
-            assert!(convert(b"9999999999999999999", exponent, BinaryFormat::X87).is_some());
+        for exponent in -19..=19 {
+            for digits in [b"1".as_slice(), b"9999999999999999999"] {
+                for format in [BinaryFormat::X87, BinaryFormat::Binary128] {
+                    let short = convert(digits, exponent, format).unwrap();
+                    let expected =
+                        decimal_to_binary(false, digits, exponent, format, RoundingMode::Nearest);
+                    assert_eq!(short, expected);
+                }
+            }
         }
-        assert!(convert(b"1", -19, BinaryFormat::X87).is_some());
-        assert!(convert(b"1", -19, BinaryFormat::Binary128).is_none());
         assert!(convert(b"10000000000000000000", 0, BinaryFormat::Binary32).is_none());
         for exponent in [i64::MIN, -20, 20, i64::MAX] {
             assert!(convert(b"1", exponent, BinaryFormat::Binary64).is_none());
