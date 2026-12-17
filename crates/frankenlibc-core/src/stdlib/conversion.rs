@@ -914,27 +914,9 @@ pub fn wcstoul_impl_with_binary_prefix(
 // Floating-point conversion
 // ---------------------------------------------------------------------------
 
-/// Convert a single ASCII hex digit to its numeric value (0-15).
-/// Caller must ensure `c.is_ascii_hexdigit()`.
-fn hex_digit_val(c: u8) -> u8 {
-    match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        b'A'..=b'F' => c - b'A' + 10,
-        _ => 0,
-    }
-}
-
-/// Parses a floating-point number from a NUL-terminated byte slice.
-///
-/// Returns `(value, bytes_consumed)`. On failure, returns `(0.0, 0)`.
-/// Parse a double, returning `(value, bytes_consumed, exact)`. The third field
-/// is `true` when the result is EXACTLY representable (no rounding occurred) —
-/// the ABI combines it with "is subnormal" to avoid raising the spurious
-/// `ERANGE` glibc does not raise for exact subnormals, and `strtof` uses it to
-/// decide f32 exactness. Currently only the hex path computes it precisely; the
-/// decimal path conservatively returns `false` (decimal subnormals are inexact
-/// in practice, and strtof's decimal branch parses f32 directly). (bd-2g7oyh.187)
+/// Parse a double, returning `(value, bytes_consumed, known_exact)`. Exactness
+/// is always determined for subnormals. The normal decimal fast path returns
+/// `false` because Rust's parser does not expose a rounding status.
 pub fn strtod_impl(s: &[u8]) -> (f64, usize, bool) {
     match c_radix_copy(s) {
         Some(c_form) => strtod_impl_c(&c_form),
@@ -943,240 +925,22 @@ pub fn strtod_impl(s: &[u8]) -> (f64, usize, bool) {
 }
 
 /// [`strtod_impl`] for input whose radix is ".", independent of the current
-/// locale. ABI callers use this after resolving an explicit locale object.
+/// locale. Round to nearest with ties to even.
 pub fn strtod_impl_c(s: &[u8]) -> (f64, usize, bool) {
-    let len = crate::string::strlen(s);
-    let slice = &s[..len];
-
-    let mut i = 0;
-    while i < slice.len() && is_c_space(slice[i]) {
-        i += 1;
-    }
-    if i >= slice.len() {
-        return (0.0, 0, false);
+    use crate::float128::{BinaryFormat, RoundingMode, parse_binary_c};
+    if let Some((token, end)) = decimal_prefix(s)
+        && let Ok(value) = token.parse::<f64>()
+        && value.is_normal()
+    {
+        return (value, end, false);
     }
 
-    // Try to parse using core::str::parse on the valid ASCII portion.
-    // Collect chars that could be part of a float.
-    let start = i;
-    if i < slice.len() && (slice[i] == b'+' || slice[i] == b'-') {
-        i += 1;
-    }
-
-    // Check for "inf", "infinity", "nan" (case-insensitive)
-    if i + 3 <= slice.len() {
-        let word = &slice[i..i + 3];
-        let special_sign: f64 = if start < slice.len() && slice[start] == b'-' {
-            -1.0
-        } else {
-            1.0
-        };
-        if word.eq_ignore_ascii_case(b"inf") {
-            i += 3;
-            if i + 5 <= slice.len() && slice[i..i + 5].eq_ignore_ascii_case(b"inity") {
-                i += 5;
-            }
-            return (special_sign * f64::INFINITY, i, false);
-        }
-        if word.eq_ignore_ascii_case(b"nan") {
-            i += 3;
-            // glibc accepts an optional `(n-char-sequence)` payload after NaN
-            // (alphanumerics + underscores, closing ')' required): it is parsed
-            // as strtoull(seq, base 0) and OR'd into the significand.
-            let mut payload = 0u64;
-            if i < slice.len() && slice[i] == b'(' {
-                let paren_start = i;
-                let seq_start = i + 1;
-                i += 1;
-                while i < slice.len() && (slice[i].is_ascii_alphanumeric() || slice[i] == b'_') {
-                    i += 1;
-                }
-                if i < slice.len() && slice[i] == b')' {
-                    payload = parse_nan_payload(&slice[seq_start..i]);
-                    i += 1; // consume closing paren
-                } else {
-                    // No closing paren — rewind to before the '('
-                    i = paren_start;
-                }
-            }
-            // -NaN and +NaN are distinct per IEEE 754; the payload sets the
-            // significand exactly as glibc does.
-            return (nan_f64(payload, special_sign < 0.0), i, false);
-        }
-    }
-
-    // Check for hex float (0x...)
-    let is_hex =
-        i + 1 < slice.len() && slice[i] == b'0' && (slice[i + 1] == b'x' || slice[i + 1] == b'X');
-
-    if is_hex {
-        // Parse hex floating-point: [sign] 0x hex_significand [p binary_exponent]
-        // sign was already consumed; `start` marks where sign (or first digit) began.
-        let negative = start < slice.len() && slice[start] == b'-';
-        i += 2; // skip "0x" / "0X"
-        // Index just past the leading '0'. Used to rewind if no hex digits
-        // follow the prefix — `i` may be advanced further (e.g. past a '.')
-        // before the `has_digits` check, so `i - 1` is not reliable there.
-        let zero_end = i - 1;
-
-        // Parse the hex significand (integer then optional fractional part) into
-        // an exact u128 mantissa rather than an f64 accumulator: the old
-        // `significand * 16.0 + digit` rounded at EVERY step, so a significand
-        // wider than 53 bits (> ~13 hex digits) lost precision and the final
-        // value was off by up to 1 ULP vs glibc. A u128 holds 32 hex digits
-        // (128 bits) exactly; further low digits only set the sticky bit (they
-        // sit below the mantissa LSB). The single rounding then happens in the
-        // correctly-rounded `u128 as f64` conversion below.
-        let mut mantissa: u128 = 0;
-        let mut sticky = false;
-        let mut int_overflow_shift: i32 = 0;
-        let mut frac_hex_digits: i32 = 0;
-        let mut has_digits = false;
-        let mut in_frac = false;
-
-        loop {
-            if i < slice.len() && slice[i].is_ascii_hexdigit() {
-                has_digits = true;
-                let d = hex_digit_val(slice[i]) as u128;
-                if mantissa < (1u128 << 124) {
-                    mantissa = (mantissa << 4) | d;
-                    if in_frac {
-                        frac_hex_digits = frac_hex_digits.saturating_add(1);
-                    }
-                } else {
-                    // Mantissa is full; this digit is below the representable
-                    // window. Track it as sticky; an integer-part digit still
-                    // scales the magnitude (×16), a fractional one does not.
-                    if d != 0 {
-                        sticky = true;
-                    }
-                    if !in_frac {
-                        int_overflow_shift = int_overflow_shift.saturating_add(4);
-                    }
-                }
-                i += 1;
-            } else if !in_frac && i < slice.len() && slice[i] == b'.' {
-                in_frac = true;
-                i += 1;
-            } else {
-                break;
-            }
-        }
-
-        if !has_digits {
-            // No hex digits after "0x" — the "0" before "x" is a valid
-            // decimal number. Rewind to just past the leading '0' so the
-            // consumed count covers only that '0' (and any sign/whitespace),
-            // not the 'x'/'X' or a following '.'. The parsed value is zero, but
-            // a leading '-' makes it NEGATIVE zero (glibc applies the sign to
-            // the zero result; +0.0 here diverged in the bit pattern).
-            return (if negative { -0.0 } else { 0.0 }, zero_end, false);
-        }
-
-        // Parse binary exponent (p/P followed by optional sign and decimal digits)
-        let mut bin_exp: i32 = 0;
-        if i < slice.len() && (slice[i] == b'p' || slice[i] == b'P') {
-            // A 'p'/'P' with no exponent digits is a malformed exponent: the
-            // 'p' (and any sign) is not part of the number, so rewind to it —
-            // mirroring the decimal 'e'/'E' exponent handling below.
-            let saved_i = i;
-            i += 1;
-            let mut exp_neg = false;
-            if i < slice.len() && slice[i] == b'+' {
-                i += 1;
-            } else if i < slice.len() && slice[i] == b'-' {
-                exp_neg = true;
-                i += 1;
-            }
-            let mut has_exp_digits = false;
-            while i < slice.len() && slice[i].is_ascii_digit() {
-                has_exp_digits = true;
-                bin_exp = bin_exp
-                    .saturating_mul(10)
-                    .saturating_add((slice[i] - b'0') as i32);
-                i += 1;
-            }
-            if !has_exp_digits {
-                i = saved_i;
-            } else if exp_neg {
-                bin_exp = -bin_exp;
-            }
-        }
-
-        // Each hex fractional digit shifts by 4 binary positions, so adjust.
-        // result = significand * 2^(bin_exp - 4 * frac_hex_digits)
-        let effective_exp = bin_exp
-            .saturating_sub(frac_hex_digits.saturating_mul(4))
-            .saturating_add(int_overflow_shift);
-        // Bit span of the true value (mantissa * 2^effective_exp), captured
-        // BEFORE the sticky fold below. Used to decide whether the result is
-        // EXACTLY representable in f64 — needed both for the ERANGE underflow
-        // decision (glibc raises ERANGE only for INEXACT underflow) and for
-        // strtof's f32 exactness. (bd-2g7oyh.187)
-        let (lowest_bit_pos, span) = if mantissa == 0 {
-            (i32::MAX, 0)
-        } else {
-            let lo = effective_exp.saturating_add(mantissa.trailing_zeros() as i32);
-            let hi = effective_exp.saturating_add(127 - mantissa.leading_zeros() as i32);
-            (lo, hi - lo)
-        };
-        // Fold the sticky bit into the mantissa LSB so the `u128 as f64`
-        // round-to-nearest-even sees that low bits were truncated.
-        if sticky {
-            mantissa |= 1;
-        }
-        // `u128 as f64` is correctly rounded; ldexp by a power of two is exact
-        // for normal results (one total rounding).
-        let val = libm::ldexp(mantissa as f64, effective_exp);
-
-        let val = if negative { -val } else { val };
-        // EXACTLY representable iff nothing was truncated (no sticky), it fits
-        // the 53-bit significand (span <= 52), no bit fell below the smallest
-        // subnormal (>= 2^-1074), and it did not overflow to infinity.
-        let exact =
-            mantissa == 0 || (!sticky && val.is_finite() && lowest_bit_pos >= -1074 && span <= 52);
-        return (val, i, exact);
-    }
-
-    // Decimal float path
-    // Consume digits, decimal point, exponent.
-    let mut has_digits = false;
-    while i < slice.len() && slice[i].is_ascii_digit() {
-        has_digits = true;
-        i += 1;
-    }
-    if i < slice.len() && slice[i] == b'.' {
-        i += 1;
-        while i < slice.len() && slice[i].is_ascii_digit() {
-            has_digits = true;
-            i += 1;
-        }
-    }
-    if !has_digits {
-        return (0.0, 0, false);
-    }
-    // Exponent
-    if i < slice.len() && (slice[i] == b'e' || slice[i] == b'E') {
-        let saved_i = i;
-        i += 1;
-        if i < slice.len() && (slice[i] == b'+' || slice[i] == b'-') {
-            i += 1;
-        }
-        let mut has_exp_digits = false;
-        while i < slice.len() && slice[i].is_ascii_digit() {
-            has_exp_digits = true;
-            i += 1;
-        }
-        if !has_exp_digits {
-            i = saved_i;
-        }
-    }
-
-    let num_str = core::str::from_utf8(&slice[start..i]).unwrap_or("");
-    match num_str.parse::<f64>() {
-        Ok(val) => (val, i, false),
-        Err(_) => (0.0, 0, false),
-    }
+    // Round directly on the destination grid. Scaling an already rounded
+    // significand can round a second time when the result is subnormal.
+    let parsed = parse_binary_c(s, BinaryFormat::Binary64, RoundingMode::Nearest);
+    let value = f64::from_bits(parsed.bits as u64);
+    let exact = parsed.consumed != 0 && value.is_finite() && !parsed.status.inexact;
+    (value, parsed.consumed, exact)
 }
 
 /// C `strtod` -- parse double from string, returns (value, bytes_consumed).
@@ -1185,44 +949,8 @@ pub fn strtod(s: &[u8]) -> (f64, usize) {
     (v, c)
 }
 
-fn parse_decimal_f32_prefix(slice: &[u8], consumed: usize) -> Option<f32> {
-    let consumed = consumed.min(slice.len());
-    let mut start = 0;
-    while start < consumed && is_c_space(slice[start]) {
-        start += 1;
-    }
-    if start >= consumed {
-        return None;
-    }
-
-    let mut token_start = start;
-    if matches!(slice[token_start], b'+' | b'-') {
-        token_start += 1;
-    }
-    if token_start >= consumed {
-        return None;
-    }
-
-    if matches!(slice[token_start], b'i' | b'I' | b'n' | b'N') {
-        return None;
-    }
-    if token_start + 1 < consumed
-        && slice[token_start] == b'0'
-        && matches!(slice[token_start + 1], b'x' | b'X')
-    {
-        return None;
-    }
-
-    let text = core::str::from_utf8(&slice[start..consumed]).ok()?;
-    text.parse::<f32>().ok()
-}
-
-/// Parses a C `float` from a NUL-terminated byte slice.
-///
-/// Decimal inputs must round directly to `f32`; parsing through `f64` first can
-/// double-round halfway cases and drift from libc.
-/// Parse a NaN `(n-char-sequence)` payload exactly as glibc's `__strtoX_nan`
-/// does: `strtoull(seq, base 0)` (a `0x` prefix selects hex, a leading `0`
+/// Parse the numeric prefix of a scanf NaN payload as an unsigned integer
+/// with base 0 (a `0x` prefix selects hex, a leading `0`
 /// selects octal, otherwise decimal), saturating to `u64::MAX` on overflow and
 /// stopping at the first character not valid for the base. The result is later
 /// masked into the significand (52 bits for `double`, 23 for `float`).
@@ -1279,24 +1007,42 @@ pub fn narrow_f64_to_f32(v: f64) -> f32 {
     }
 }
 
-/// Maximal length of the leading decimal-float character run: leading ASCII whitespace, an
-/// optional sign, then the maximal run of `0-9 . e E + -`. This OVER-approximates strtod's
-/// consumed length (only ever upward), which is safe for [`strtof_impl`]'s fast path:
-/// `parse_decimal_f32_prefix` feeds `s[start..len]` to Rust's `parse::<f32>`, which rejects
-/// any trailing junk (→ `None`, so the full parse runs); and when it succeeds the run was
-/// exactly a valid float, so `len` equals what strtod would consume.
-fn max_float_token_len(s: &[u8]) -> usize {
-    let mut i = 0usize;
+/// Bound the decimal token without looking for the end of the input buffer.
+/// The returned offset includes leading space, the Rust parser's input omits
+/// it. Leave special forms and incomplete exponents to the exact parser.
+fn decimal_prefix(s: &[u8]) -> Option<(&str, usize)> {
+    let mut i = 0;
     while i < s.len() && is_c_space(s[i]) {
         i += 1;
     }
-    if i < s.len() && matches!(s[i], b'+' | b'-') {
+    let start = i;
+    if matches!(s.get(i), Some(b'+' | b'-')) {
         i += 1;
     }
-    while i < s.len() && matches!(s[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+    if !matches!(s.get(i), Some(b'0'..=b'9' | b'.'))
+        || (s[i] == b'0' && matches!(s.get(i + 1), Some(b'x' | b'X')))
+    {
+        return None;
+    }
+    while i < s.len() && s[i].is_ascii_digit() {
         i += 1;
     }
-    i
+    if s.get(i) == Some(&b'.') {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(s.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    Some((core::str::from_utf8(&s[start..i]).ok()?, i))
 }
 
 /// A locale float token in the C grammar, with an offset map back to its
@@ -1375,12 +1121,12 @@ impl<'a> LocaleFloatToken<'a> {
 /// not for the rest of the buffer.
 pub(crate) fn c_radix_copy(s: &[u8]) -> Option<Vec<u8>> {
     let radix = crate::stdio::printf::numeric_radix_byte()?;
-    let len = crate::string::strlen(s);
     let mut i = 0;
-    while i < len && is_c_space(s[i]) {
+    while i < s.len() && is_c_space(s[i]) {
         i += 1;
     }
-    while i < len
+    while i < s.len()
+        && s[i] != 0
         && (s[i].is_ascii_alphanumeric()
             || matches!(s[i], b'+' | b'-' | b'.' | b'(' | b')' | b'_')
             || s[i] == radix)
@@ -1409,41 +1155,16 @@ pub fn strtof_impl(s: &[u8]) -> (f32, usize, bool) {
 }
 
 /// [`strtof_impl`] for input whose radix is ".", independent of the current
-/// locale. ABI callers use this after resolving an explicit locale object.
+/// locale. Parse directly to float precision to avoid double rounding.
 pub fn strtof_impl_c(s: &[u8]) -> (f32, usize, bool) {
-    // Fast decimal path: bound the token with a cheap maximal float-char scan and parse the
-    // f32 natively, SKIPPING the full strtod_impl f64 parse below (whose f64 value the
-    // decimal case discarded — it was called only for `consumed`). This is a double parse
-    // that made wcstof/strtof ~1.3-1.4x slower than glibc (wcstod_survey). Safe & byte-
-    // identical: `parse_decimal_f32_prefix` rejects hex/inf/nan and `parse::<f32>` rejects
-    // over-consumed junk, so any miss falls through to the exact parser; on success
-    // `tok` equals the C subject sequence's consumed length. Subnormals go through
-    // the exact engine so their exactness is known rather than guessed.
-    // A `0x`/`0X` hex-float prefix must NOT take the decimal fast path: `max_float_token_len`
-    // stops at the `x` (not a decimal-float char), which would hide the prefix from
-    // `parse_decimal_f32_prefix` and mis-parse "0x…" as a bare "0". Detect it at the token
-    // start and fall through to the Binary32 engine, which rounds hex directly
-    // to float precision instead of losing a sticky bit through an f64 intermediate.
-    let mut hp = 0usize;
-    while hp < s.len() && is_c_space(s[hp]) {
-        hp += 1;
-    }
-    if hp < s.len() && matches!(s[hp], b'+' | b'-') {
-        hp += 1;
-    }
-    let hex_prefix = hp + 1 < s.len() && s[hp] == b'0' && matches!(s[hp + 1], b'x' | b'X');
-
-    if !hex_prefix {
-        let tok = max_float_token_len(s);
-        if tok > 0
-            && let Some(value) = parse_decimal_f32_prefix(s, tok)
-            && value.is_normal()
-        {
-            return (value, tok, false);
-        }
-    }
-
     use crate::float128::{BinaryFormat, RoundingMode, parse_binary_c};
+    if let Some((token, end)) = decimal_prefix(s)
+        && let Ok(value) = token.parse::<f32>()
+        && value.is_normal()
+    {
+        return (value, end, false);
+    }
+
     let parsed = parse_binary_c(s, BinaryFormat::Binary32, RoundingMode::Nearest);
     let value = f32::from_bits(parsed.bits as u32);
     let exact_subnormal = !parsed.status.inexact && value.is_subnormal();
@@ -2241,6 +1962,39 @@ mod tests {
         let (val, consumed) = strtod(b"nan(a-b)\0");
         assert!(val.is_nan());
         assert_eq!(consumed, 3);
+    }
+
+    #[test]
+    fn float_prefix_stops_at_the_subject_sequence() {
+        for (input, expected, end) in [
+            (&b" \t+3.5e+1\xff"[..], 35.0, 9),
+            (b"-.5e+!", -0.5, 3),
+            (b"42\0.5", 42.0, 2),
+            (b"1.0.5", 1.0, 3),
+            (b"\x0b-0x.!", -0.0, 3),
+            (b" .e2", 0.0, 0),
+            (b"  +", 0.0, 0),
+            (b"", 0.0, 0),
+        ] {
+            let (wide, n, _) = strtod_impl_c(input);
+            let (narrow, m, _) = strtof_impl_c(input);
+            assert_eq!((wide.to_bits(), n), (f64::to_bits(expected), end));
+            assert_eq!((narrow.to_bits(), m), ((expected as f32).to_bits(), end));
+        }
+    }
+
+    #[test]
+    fn strtod_distinguishes_exact_and_rounded_subnormals() {
+        let least = f64::from_bits(1);
+        let decimal = format!("{least:.1074}");
+        assert_eq!(
+            strtod_impl_c(decimal.as_bytes()),
+            (least, decimal.len(), true)
+        );
+        assert_eq!(strtod_impl_c(b"0x1p-1074"), (least, 9, true));
+        assert_eq!(strtod_impl_c(b"5e-324"), (least, 6, false));
+        assert_eq!(strtod_impl_c(b"0x1.0000000000000001p-1075"), (least, 26, false));
+        assert_eq!(atof(b"-0x1.7fffffffffffffffp-1074\0"), -least);
     }
 
     #[test]
