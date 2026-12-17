@@ -18,6 +18,7 @@ from pathlib import Path
 from check_membrane_access import paired_latency
 from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
 from ws8_build import (
+    ARM_INTERPOSE_COMMAND,
     ARM_LIBRARY_COMMAND,
     ARM_LOADER_COMMAND,
     CODEGEN_INPUTS,
@@ -65,6 +66,7 @@ from ws8_build import (
     release_measurement_ok,
     release_workers,
     run_abi_compiler,
+    run_arm_cross_link,
     run_cmd,
     run_program,
     select_release_worker,
@@ -76,6 +78,7 @@ from ws8_build import (
     standalone_build_metrics,
     standalone_commands,
     valid_probe_elf,
+    verify_arm_cross_links,
     verify_codegen_pair,
     verify_installed_runtime,
     verify_interpose_build,
@@ -1141,6 +1144,93 @@ class StandalonePair(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("File exists", run.stderr)
                 self.assertEqual(list(directory.iterdir()), [])
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "cross-compile dispatcher requires a Git checkout")
+    def test_arm_cross_dispatch_denied_before_transfer(self):
+        # Restrict the real admission check to a nonexistent worker. Keep the
+        # blocked run away from the latest cross-compile report and products.
+        root = Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="arm-denied-"))
+        scripts = root / "scripts"
+        scripts.mkdir()
+        for name in ("check_aarch64_crosscompile.sh", "ws8_build.py", "link_standalone.py", "audit_abi_exports.py"):
+            shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+        out = root / "target/conformance"
+        for mode in ("interpose-only", "link"):
+            with self.subTest(mode=mode):
+                env = dict(os.environ, RCH_WORKER="missing-" + secrets.token_hex(16),
+                           AARCH64_CROSSCOMPILE_TARGET_DIR=str(root / "products"))
+                result = subprocess.run(["bash", scripts / "check_aarch64_crosscompile.sh", "--" + mode],
+                                        env=env, text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                preflight = json.loads((out / "rch_build_preflight.log.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(preflight, json.loads(result.stderr))
+                self.assertEqual(preflight["status"], "blocked")
+                self.assertIsNone(preflight["worker_id"])
+                self.assertEqual(preflight["target"], "aarch64-unknown-linux-gnu")
+                report = json.loads((out / "aarch64_crosscompile.report.json").read_text())
+                self.assertEqual((report["status"], report["link_mode"]), ("blocked", mode))
+                self.assertFalse((out / report["run_id"]).exists())
+                self.assertFalse((root / "products").exists())
+
+    def test_arm_cross_link_never_reuses_a_previous_target(self):
+        request = dict(identity=self.identity, worker_id="builder", trace_id="a" * 32)
+        with self.assertRaises(FileExistsError):
+            run_arm_cross_link(request, "interpose", self.root, self.root)
+        self.assertFalse((self.root / "library_build.jsonl").exists())
+
+    def test_arm_cross_transfer_replays_each_link_before_publish(self):
+        trace = "f" * 32
+        request = dict(identity=self.identity, worker_id="builder", trace_id=trace)
+        interpose = self.root / "interpose_libfrankenlibc_abi.so"
+        interpose.write_bytes(b"synthetic-interposer")
+        telemetry = self.root / "library_build.jsonl"
+        rows = []
+        for variant, artifact, command, features in (
+            ("interpose", interpose, ARM_INTERPOSE_COMMAND, []),
+            ("standalone-replace", self.library, ARM_LIBRARY_COMMAND, FEATURES),
+        ):
+            log = (f'FLC_CODEGEN:{trace}:["codegen-units=1", "crate-type=cdylib", "crate-type=rlib", '
+                   '"crate-type=staticlib", "llvm-args=-enable-tlsdesc", "opt-level=3"]\n'
+                   f"FLC_RELEASE:{trace}:123456:7.03:0\nFLC_ELF:{trace}:{digest(artifact)}\n")
+            path = self.root / f"{variant}.compiler.log"
+            path.write_text(log)
+            rows.append(dict(self.identity, event="library_build", bead_id="bd-reality-202609-lx578q.88",
+                             worker_id="builder", trace_id=trace, target="aarch64-unknown-linux-gnu",
+                             standalone=variant == "standalone-replace", features=features, command=command,
+                             codegen_units=1, profile="release", target_dir=f"/worker/run/{variant}",
+                             exit_code=0, status="built", compiler_exit_code=0, peak_rss_kib=123456,
+                             wall_ms=7030, cargo_peak_rss_kib=234567, cargo_wall_ms=8123,
+                             artifact_sha256=digest(artifact), artifact_bytes=artifact.stat().st_size))
+
+        def verify(samples, mode="link"):
+            telemetry.write_text("".join(json.dumps(row) + "\n" for row in samples))
+            verify_arm_cross_links(request, mode, self.root, self.root)
+
+        verify(rows)
+        verify(rows[:1], "interpose-only")
+        for samples in ([], rows[:1], rows[::-1], rows + rows[:1]):
+            with self.assertRaises(ValueError):
+                verify(samples)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            verify(rows, "interpose-only")
+        for change in (dict(worker_id="other"), dict(source_hash="0" * 64), dict(trace_id="a" * 32),
+                       dict(target_dir=rows[0]["target_dir"]), dict(standalone=1), dict(features=[]),
+                       dict(command=ARM_INTERPOSE_COMMAND), dict(codegen_units=True), dict(compiler_exit_code=137),
+                       dict(peak_rss_kib=123455), dict(cargo_peak_rss_kib=MAX_RELEASE_RSS_KIB + 1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify([rows[0], dict(rows[1], **change)])
+        for stale in ("", log + log, log.replace(trace, "b" * 32), log.replace("units=1", "units=4"),
+                      log.replace("7.03", "6.03"), log.replace(digest(self.library), digest(interpose))):
+            path.write_text(stale)
+            with self.subTest(stale=stale), self.assertRaises(ValueError):
+                verify(rows)
+        path.write_text(log)
+        self.library.write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "worker_elf_mismatch"):
+            verify(rows)
+        self.library.write_bytes(interpose.read_bytes())
+        with self.assertRaisesRegex(ValueError, "products are identical"):
+            verify(rows)
 
     @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
                          "requires a native Linux ELF compiler")

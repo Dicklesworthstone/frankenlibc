@@ -22,6 +22,8 @@ Usage: check_aarch64_crosscompile.sh [--rch|--local] [--link|--interpose-only|--
 Runs the aarch64 cross-compile gate (native NEON enabled) and, by default,
 links the interposer, standalone replacement and ld-frankenlibc-aarch64.so.
 --interpose-only skips the replacement and loader. --check-only skips linking.
+Release links use the ABI capacity preflight and retain compiler measurements
+in target/conformance/<run_id>/library_build.jsonl.
 EOF
 }
 
@@ -97,8 +99,13 @@ publish() {
   done
 }
 
-# Keep cargo's entire target cache on one worker. Per-command offload can
-# leave the caller inspecting a previous build under the same filename.
+cross_python() {
+  PYTHONPATH="$ROOT/scripts" python3 -B "$@"
+}
+
+# Keep checks and both release links on one admitted worker. A check-only
+# job does not link a library and needs no release trace.
+REQUEST=""
 if [[ "$RUN_MODE" == "rch" ]]; then
   result="target/conformance/$RUN_ID"
   if [[ -e "$result" || -L "$result" ]]; then
@@ -108,10 +115,18 @@ if [[ "$RUN_MODE" == "rch" ]]; then
   # A failed or interrupted transfer must not leave the previous run green.
   printf '{"run_id":"%s","link_mode":"%s","status":"blocked"}\n' "$RUN_ID" "$LINK_MODE" >"$REPORT"
   printf 'Awaiting AArch64 run %s\n' "$RUN_ID" >"$LOG"
+  selection=()
+  if [[ "$LINK_MODE" != "check-only" ]]; then
+    REQUEST="$(cross_python -c 'import json, ws8_build; print(json.dumps(ws8_build.arm_cross_request(True)))')" || exit 2
+    worker="$(cross_python -c 'import json, sys; print(json.loads(sys.argv[1])["worker_id"])' "$REQUEST")"
+    selection=(--worker "$worker")
+    sbh check --need 20G >>"$LOG" || { echo "FAIL: dispatcher disk preflight failed" >&2; exit 2; }
+  fi
   status=0
   RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
-    rch exec --require-remote --job --result-dir "$result" -- \
-      bash scripts/check_aarch64_crosscompile.sh --worker "$RUN_ID" "--$LINK_MODE" || status=$?
+    rch exec --require-remote "${selection[@]}" --job --result-dir "$result" -- \
+      env "FLC_ARM_CROSS_REQUEST=$REQUEST" bash scripts/check_aarch64_crosscompile.sh \
+      --worker "$RUN_ID" "--$LINK_MODE" || status=$?
   if (( status != 0 )); then
     echo "FAIL: AArch64 run $RUN_ID did not complete successfully (results: $result)" >&2
     exit "$status"
@@ -122,8 +137,9 @@ if [[ "$RUN_MODE" == "rch" ]]; then
       exit 1
     }
   done
-  python3 -B - "$result/${REPORT##*/}" "$RUN_ID" "$LINK_MODE" <<'PY'
-import json, sys
+  cross_python - "$result/${REPORT##*/}" "$RUN_ID" "$LINK_MODE" "$REQUEST" <<'PY'
+import json, pathlib, sys
+import ws8_build
 with open(sys.argv[1]) as handle:
     report = json.load(handle)
 mode = sys.argv[3]
@@ -135,6 +151,12 @@ if (report.get("schema_version") != "v1" or report.get("target") != "aarch64-unk
         or report.get("run_id") != sys.argv[2] or report.get("run_mode") != "worker"
         or report.get("link_mode") != mode or report.get("checks") != expected):
     sys.exit("FAIL: wrong or incomplete AArch64 build result")
+if mode != "check-only":
+    request = json.loads(sys.argv[4])
+    directory = pathlib.Path(sys.argv[1]).parent
+    ws8_build.verify_arm_cross_links(request, mode, directory, directory)
+    if ws8_build.source_identity() != request["identity"]:
+        sys.exit("FAIL: source changed during AArch64 cross-compile")
 PY
   publish "$result"
   install -m 644 -T "$result/${LOG##*/}" "$LOG"
@@ -142,15 +164,20 @@ PY
   exit 0
 fi
 
-BUILD_DIR="${TARGET_DIR}/cargo"
+EVIDENCE="$OUT_DIR"
 if [[ "$RUN_MODE" == "worker" ]]; then
-  BUILD_DIR="${RCH_TARGET_BASE:-/data/tmp}/rch_target_frankenlibc_aarch64_crosscompile"
-  # Cargo releases its lock between commands. Another worker must not
-  # replace the shared release/libfrankenlibc_abi.so before we stage it.
-  mkdir -p "$BUILD_DIR"
-  exec 9<"$BUILD_DIR"
-  flock -n 9 || { echo "FAIL: shared AArch64 build already in progress" >&2; exit 1; }
+  REQUEST="${FLC_ARM_CROSS_REQUEST:-}"
+  BASE="${RCH_TARGET_BASE:-/data/tmp}"
+else
+  EVIDENCE="$OUT_DIR/$RUN_ID"
+  mkdir "$EVIDENCE"
+  BASE="$TARGET_DIR/cargo"
+  if [[ "$LINK_MODE" != "check-only" ]]; then
+    REQUEST="$(cross_python -c 'import json, ws8_build; print(json.dumps(ws8_build.arm_cross_request(False)))')"
+  fi
 fi
+mkdir -p "$BASE"
+BUILD_DIR="$(mktemp -d "$BASE/rch_target_frankenlibc_aarch64_XXXXXXXX")"
 : >"${LOG}"
 now_iso_ms() { date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"; }
 
@@ -181,22 +208,17 @@ run_core_cargo_check() {
   run_cargo aarch64-linux-gnu-gcc cargo check --target "${TARGET}" -p frankenlibc-core --keep-going -Z build-std=std,panic_abort
 }
 
-run_interpose_link() {
-  # Build release interpose cdylib (links via aarch64-linux-gnu-gcc).
-  run_cargo aarch64-linux-gnu-gcc cargo build --release --target "${TARGET}" -p frankenlibc-abi --lib
+run_release_link() {
+  sbh check --need 20G || return 1
+  cross_python - "$REQUEST" "$1" "$BUILD_DIR/$1" "$EVIDENCE" <<'PY'
+import json, pathlib, sys
+from ws8_build import run_arm_cross_link
+run_arm_cross_link(json.loads(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
+PY
 }
 
 run_abi_cargo_check() {
   run_cargo aarch64-linux-gnu-gcc cargo check --target "${TARGET}" -p frankenlibc-abi --keep-going -Z build-std=std,panic_abort
-}
-
-run_standalone_link() {
-  # Use the same target, feature set and linker options as WS8 receipts.
-  local -a args
-  mapfile -t args < <(PYTHONPATH=scripts python3 -B -c 'from ws8_build import ARM_LIBRARY_COMMAND; print(*ARM_LIBRARY_COMMAND, sep="\n")')
-  [[ "${args[0]:-}" == cargo ]] || return 1
-  run_cargo "${ROOT}/scripts/link_replacement.py" env CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
-    "${args[@]}"
 }
 
 run_loader_link() {
@@ -208,6 +230,17 @@ run_loader_link() {
 
 if [[ "${RUN_MODE}" == "local" || "${RUN_MODE}" == "worker" ]]; then
   sbh check --need 20G >>"${LOG}" || { echo "FAIL: worker disk preflight failed" >&2; exit 1; }
+  if [[ "$LINK_MODE" != "check-only" ]]; then
+    cross_python - "$REQUEST" "$BUILD_DIR" <<'PY'
+import json, sys
+import ws8_build
+request = json.loads(sys.argv[1])
+if not ws8_build.worker_capacity_ok(sys.argv[2], ws8_build.worker_available_kib()):
+    sys.exit("FAIL: worker capacity changed before AArch64 checks")
+ws8_build.source_identity(request["identity"])
+PY
+    command -v aarch64-linux-gnu-gcc >/dev/null || { echo "FAIL: missing AArch64 GCC" >&2; exit 1; }
+  fi
   if ! rustup component list --installed | grep -Fx rust-src >/dev/null; then
     rustup component add rust-src >>"${LOG}" 2>&1 || { echo "FAIL: build-std requires rust-src" >&2; exit 1; }
   fi
@@ -254,8 +287,8 @@ READELF="$(command -v aarch64-linux-gnu-readelf || command -v readelf || true)"
 
 if [[ "${LINK_MODE}" != "check-only" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" ]]; then
   log_event "link_interpose" "in_progress" "building release interpose libfrankenlibc_abi.so"
-  if run_interpose_link >>"${LOG}" 2>&1 && [[ -f "${RELEASE}/libfrankenlibc_abi.so" ]]; then
-    cp "${RELEASE}/libfrankenlibc_abi.so" "${INTERPOSE_SO}"
+  if run_release_link interpose >>"${LOG}" 2>&1; then
+    cp "$BUILD_DIR/interpose/$TARGET/release/libfrankenlibc_abi.so" "${INTERPOSE_SO}"
     if [[ -n "${READELF}" ]] && "${READELF}" -h "${INTERPOSE_SO}" | grep "Machine:.*AArch64" >>"${LOG}" \
       && python3 -B scripts/audit_abi_exports.py --profile interpose --library "${INTERPOSE_SO}" >>"${LOG}" 2>&1; then
       log_event "link_interpose" "pass" "linked AArch64 interpose libfrankenlibc_abi.so"
@@ -283,8 +316,8 @@ if [[ "${LINK_MODE}" == "link" && "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" 
   fi
 
   log_event "link_standalone" "in_progress" "building release standalone libfrankenlibc_replace.so"
-  if run_standalone_link >>"${LOG}" 2>&1 && [[ -f "${RELEASE}/libfrankenlibc_abi.so" ]]; then
-    cp "${RELEASE}/libfrankenlibc_abi.so" "${STANDALONE_SO}"
+  if run_release_link standalone-replace >>"${LOG}" 2>&1; then
+    cp "$BUILD_DIR/standalone-replace/$TARGET/release/libfrankenlibc_abi.so" "${STANDALONE_SO}"
     if [[ -n "${READELF}" ]] && "${READELF}" -h "${STANDALONE_SO}" | grep "Machine:.*AArch64" >>"${LOG}" \
       && dynamic="$("${READELF}" -dW "${STANDALONE_SO}")" && [[ "${dynamic}" != *"(NEEDED)"* ]] \
       && python3 -B scripts/audit_abi_exports.py --profile standalone-replace --library "${STANDALONE_SO}" >>"${LOG}" 2>&1; then
@@ -332,6 +365,15 @@ JSON
 if [[ "${CORE_STATUS}" == "pass" && "${ABI_STATUS}" == "pass" \
    && ( "${LINK_MODE}" == "check-only" || "${INTERPOSE_STATUS}" == "pass" ) \
    && ( "${LINK_MODE}" != "link" || ( "${STANDALONE_STATUS}" == "pass" && "${LOADER_STATUS}" == "pass" ) ) ]]; then
+  if [[ "$LINK_MODE" != "check-only" ]]; then
+    cross_python - "$REQUEST" "$LINK_MODE" "$EVIDENCE" "$STAGE" <<'PY'
+import json, pathlib, sys
+import ws8_build
+request = json.loads(sys.argv[1])
+ws8_build.verify_arm_cross_links(request, sys.argv[2], pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
+ws8_build.source_identity(request["identity"])
+PY
+  fi
   publish "$STAGE"
   echo "check_aarch64_crosscompile: PASS"
   exit 0
