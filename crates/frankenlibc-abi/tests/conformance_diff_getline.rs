@@ -324,7 +324,8 @@ fn check_host_line_buffer_growth(use_getline: bool, initial_capacity: usize, seg
     );
     let mut line = initial.cast::<c_char>();
     let mut capacity = initial_capacity;
-    // SAFETY: each call supplies live output slots and a compatible allocation.
+    // SAFETY: each call supplies live output slots and a live host stream.
+    // Segment probes below exercise the ABI's rejection before host realloc.
     let scan = |p, n| unsafe {
         if use_getline {
             frankenlibc_abi::stdio_abi::getline(p, n, fp.cast())
@@ -332,10 +333,45 @@ fn check_host_line_buffer_growth(use_getline: bool, initial_capacity: usize, seg
             frankenlibc_abi::stdio_abi::getdelim(p, n, b'\n' as c_int, fp.cast())
         }
     };
-    // SAFETY: the caller owns capacity writable bytes; fp is a live read-only host
-    // stream. The failed write plants its sticky error before any input.
+    // SAFETY: the caller owns capacity writable bytes.
+    unsafe { std::ptr::write_bytes(line, 0x5A, capacity) };
+    if segment {
+        let reject = |candidate: *mut c_char, size: usize| {
+            let mut supplied = candidate;
+            let mut available = size;
+            // SAFETY: the ABI errno cell belongs to this thread.
+            let errno = unsafe { frankenlibc_abi::errno_abi::__errno_location() };
+            // SAFETY: no other thread can access this cell.
+            unsafe { *errno = 0 };
+            assert_eq!(scan(&mut supplied, &mut available), -1);
+            // SAFETY: the same thread still owns the cell and the open FILE.
+            unsafe {
+                assert_eq!(*errno, libc::ENOMEM);
+                assert_eq!(libc::ftell(fp), 0);
+                assert_eq!(libc::ferror(fp), 0);
+            }
+            assert_eq!((supplied, available), (candidate, size));
+        };
+        reject(line.wrapping_add(1), capacity - 1);
+        if frankenlibc_membrane::config::safety_level().heals_enabled() {
+            // SAFETY: this live hardened slot includes eight trailing canary
+            // bytes. Restore the first byte before the valid ownership move.
+            unsafe {
+                let tail = line.add(capacity);
+                let saved = tail.read_volatile();
+                tail.write_volatile(saved ^ 1);
+                reject(line, capacity);
+                tail.write_volatile(saved);
+            }
+        }
+        assert_eq!(
+            malloc::malloc_known_remaining_for_tests(initial),
+            Some(capacity)
+        );
+    }
+    // SAFETY: fp is a live read-only host stream. The failed write plants
+    // its sticky error before any input.
     unsafe {
-        std::ptr::write_bytes(line, 0x5A, capacity);
         assert_eq!(libc::fputc(b'X' as c_int, fp), libc::EOF);
         *libc::__errno_location() = 0x5EED;
     }

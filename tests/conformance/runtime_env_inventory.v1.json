@@ -11985,7 +11985,7 @@
           "snippet": "crate::startup_abi::startup_env_var_equals_one(b\"FRANKENLIBC_THREAD_NATIVE=\"),"
         },
         {
-          "line": 1120,
+          "line": 1156,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/conformance_diff_getline.rs",
           "scope": "abi",
