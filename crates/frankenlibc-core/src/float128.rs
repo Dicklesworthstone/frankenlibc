@@ -619,6 +619,121 @@ pub fn decimal_to_binary(
     decimal_parts_to_binary(negative, digits, &[], dexp, format, rounding)
 }
 
+/// Inclusive bounds [lo, hi] times 2^exp, with the top bit of lo set.
+/// Any interval that cannot stay normalized in u128 goes to exact division.
+#[derive(Clone, Copy)]
+struct DyadicInterval {
+    lo: u128,
+    hi: u128,
+    exp: i64,
+}
+
+impl DyadicInterval {
+    fn integer(n: u128, tail: bool) -> Option<Self> {
+        debug_assert!(n != 0 && n < 10u128.pow(38));
+        let shift = n.leading_zeros();
+        let hi = n + u128::from(tail);
+        if hi.leading_zeros() != shift {
+            return None;
+        }
+        Some(Self {
+            lo: n << shift,
+            hi: hi << shift,
+            exp: -i64::from(shift),
+        })
+    }
+
+    /// Scale by 10^k or its reciprocal for 1 <= k <= 27. The odd part
+    /// 5^k fits in 63 bits. Two division steps give the full normalized
+    /// reciprocal, with room to shift the first remainder inside u128.
+    fn power(k: u32, reciprocal: bool) -> Self {
+        debug_assert!((1..=27).contains(&k));
+        if !reciprocal {
+            let n = 10u128.pow(k);
+            let shift = n.leading_zeros();
+            return Self {
+                lo: n << shift,
+                hi: n << shift,
+                exp: -i64::from(shift),
+            };
+        }
+        let den = 5u128.pow(k);
+        let shift = 128 - den.leading_zeros();
+        let top = 1u128 << 127;
+        let lo = ((top / den) << shift) | (((top % den) << shift) / den);
+        Self {
+            lo,
+            hi: lo + 1,
+            exp: -i64::from(127 + shift + k),
+        }
+    }
+
+    /// A product has 255 or 256 bits. Drop the same number from both
+    /// endpoints, rounding the lower one down and the upper one up.
+    fn mul(self, other: Self) -> Option<Self> {
+        let (low_tail, mut lo) = self.lo.carrying_mul(other.lo, 0);
+        let (mut high_tail, mut hi) = self.hi.carrying_mul(other.hi, 0);
+        let mut exp = self.exp + other.exp + 128;
+        if lo < 1 << 127 {
+            lo = (lo << 1) | (low_tail >> 127);
+            hi = hi.checked_mul(2)? | (high_tail >> 127);
+            high_tail <<= 1;
+            exp -= 1;
+        }
+        hi = hi.checked_add(u128::from(high_tail != 0))?;
+        Some(Self { lo, hi, exp })
+    }
+}
+
+/// Scale the first 38 significant digits by powers of ten. A nonzero
+/// suffix puts the original value between the prefix and its successor.
+/// Return a representative only if no rounding boundary or exact result
+/// can occur inside the interval, including on the finer unbounded grid
+/// used to determine tininess.
+fn bounded_decimal(
+    digits: impl Iterator<Item = u8>,
+    significant: usize,
+    order: i64,
+    precision: u32,
+) -> Option<(u128, i64)> {
+    let count = significant.min(38);
+    let prefix = digits
+        .take(count)
+        .fold(0u128, |n, d| n * 10 + u128::from(d - b'0'));
+    let mut value = DyadicInterval::integer(prefix, significant > count)?;
+    let power = order - count as i64;
+    let k = power.unsigned_abs() as u32;
+    let remainder = k % 27;
+    if remainder != 0 {
+        value = value.mul(DyadicInterval::power(remainder, power < 0))?;
+    }
+    let mut chunks = k / 27;
+    if chunks != 0 {
+        let mut factor = DyadicInterval::power(27, power < 0);
+        loop {
+            if chunks & 1 != 0 {
+                value = value.mul(factor)?;
+            }
+            chunks >>= 1;
+            if chunks == 0 {
+                break;
+            }
+            factor = factor.mul(factor)?;
+        }
+    }
+    // At precision p the top p+1 bits identify the half-ulp cell. If
+    // the interval has width, require it strictly inside one such cell.
+    // Otherwise an exact midpoint or exact number could change the result
+    // or its inexact flag even if both endpoints round to the same bits.
+    let drop = 127 - precision;
+    if value.lo != value.hi
+        && (value.lo >> drop != value.hi >> drop || value.lo & ((1 << drop) - 1) == 0)
+    {
+        return None;
+    }
+    Some((value.lo, value.exp))
+}
+
 fn decimal_parts_to_binary(
     negative: bool,
     integer: &[u8],
@@ -647,6 +762,18 @@ fn decimal_parts_to_binary(
         return tiny_binary(negative, format, rounding);
     }
 
+    let trailing = digits.clone().rev().take_while(|&d| d == b'0').count();
+    let significant = length - trailing;
+    let digits = digits.skip(lead);
+    if let Some((m, e2)) = bounded_decimal(
+        digits.clone(),
+        significant,
+        decimal_exponent,
+        format.precision(),
+    ) {
+        return dyadic_to_binary(negative, m, e2, format, rounding);
+    }
+
     // Bound the exact arithmetic even when a long significand cancels a
     // large negative exponent. If x >= 10^(order-1), then x >= 2^lower
     // since 10 < 16. At precision p every possible rounding boundary
@@ -657,10 +784,8 @@ fn decimal_parts_to_binary(
     // preserving both directed rounding and exactness.
     let lower = 4 * (decimal_exponent - 1).min(0);
     let limit = (decimal_exponent + i64::from(format.precision()) - lower) as usize;
-    let trailing = digits.clone().rev().take_while(|&d| d == b'0').count();
-    let significant = length - trailing;
     let kept = significant.min(limit);
-    let mut s = BigUint::from_decimal(digits.skip(lead).take(kept));
+    let mut s = BigUint::from_decimal(digits.take(kept));
     let mut dexp = decimal_exponent - kept as i64;
     if significant > kept {
         s.mul_small(10);
@@ -922,16 +1047,27 @@ pub fn hex_to_binary(
     let m = prefix | u128::from(sticky);
     let shift = (omitted - frac_hex.len() as i64).saturating_mul(4);
     let e2 = binexp.saturating_add(shift);
+    dyadic_to_binary(negative, m, e2, format, rounding)
+}
+
+/// Round a nonzero m * 2^e2 directly, including the half-minimum grid.
+fn dyadic_to_binary(
+    negative: bool,
+    m: u128,
+    e2: i64,
+    format: BinaryFormat,
+    rounding: RoundingMode,
+) -> BinaryConversion {
     let order = e2.saturating_add(i64::from(127 - m.leading_zeros()));
     round_to_format(negative, order, format, rounding, |quantum, mode| {
         // m * 2^e2 is already binary. Range checks precede this callback:
         // left alignment fits the destination precision, and even at half
-        // the smallest subnormal we discard at most all 120 bits of m.
+        // the smallest subnormal we discard at most all 128 bits of m.
         let drop = quantum - e2;
         if drop <= 0 {
             return (m << -drop, false);
         }
-        let kept = m >> drop;
+        let kept = (m >> (drop - 1)) >> 1;
         let half = 1u128 << (drop - 1);
         let first = u8::from(m & half != 0);
         let rest = m & (half - 1) != 0;
@@ -2892,6 +3028,101 @@ mod tests {
         }
     }
 
+    // Independent of both fast paths and the truncation of very long
+    // significands. Test inputs have bounded lengths and exponents.
+    fn reference_decimal(
+        negative: bool,
+        digits: &[u8],
+        power: i64,
+        format: BinaryFormat,
+        rounding: RoundingMode,
+    ) -> BinaryConversion {
+        let num = BigUint::from_decimal(digits.iter().copied()).mul_pow10(power.max(0) as u32);
+        let den = BigUint::one().mul_pow10((-power).max(0) as u32);
+        rational_to_binary(negative, &num, &den, format, rounding)
+    }
+
+    #[test]
+    fn decimal_intervals_match_exact_scaling_across_the_exponent_range() {
+        let digits = b"731256987654321098765432101234567890123456789";
+        for format in [
+            BinaryFormat::Binary32,
+            BinaryFormat::Binary64,
+            BinaryFormat::X87,
+            BinaryFormat::Binary128,
+        ] {
+            let edge = match format {
+                BinaryFormat::Binary32 => 38,
+                BinaryFormat::Binary64 => 308,
+                _ => 4932,
+            };
+            for order in [-edge, -55, -28, 1, 26, 27, 38, 64, 65, 66, 92, edge] {
+                let power = order - digits.len() as i64;
+                let bounded = bounded_decimal(
+                    digits.iter().copied(),
+                    digits.len(),
+                    order,
+                    format.precision(),
+                );
+                let (m, e2) = bounded.expect("non-boundary prefix should resolve without division");
+                for negative in [false, true] {
+                    for mode in [
+                        RoundingMode::Nearest,
+                        RoundingMode::TowardZero,
+                        RoundingMode::Upward,
+                        RoundingMode::Downward,
+                    ] {
+                        let expected = reference_decimal(negative, digits, power, format, mode);
+                        assert_eq!(
+                            dyadic_to_binary(negative, m, e2, format, mode),
+                            expected,
+                            "{negative} {order} {format:?} {mode:?}"
+                        );
+                        assert_eq!(
+                            decimal_to_binary(negative, digits, power, format, mode),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_intervals_preserve_exact_results_and_midpoints() {
+        // The two bounds of 5^k * 10^-k can both round to 2^-k while
+        // individually being inexact. The midpoint cases differ by one
+        // decimal unit well beyond the retained prefix.
+        for format in [
+            BinaryFormat::Binary32,
+            BinaryFormat::Binary64,
+            BinaryFormat::X87,
+            BinaryFormat::Binary128,
+        ] {
+            let p = format.precision();
+            let exact = BigUint::one().mul_pow5(125).into_decimal_digits();
+            let parsed = decimal_to_binary(false, &exact, -125, format, RoundingMode::Nearest);
+            assert!(!parsed.status.inexact);
+            assert_eq!(
+                parsed,
+                reference_decimal(false, &exact, -125, format, RoundingMode::Nearest)
+            );
+            let mut midpoint = BigUint::from_u128((1 << p) + 1).mul_pow5(p).mul_pow10(50);
+            midpoint.sub_assign(&BigUint::one());
+            for _ in 0..3 {
+                let digits = midpoint.clone().into_decimal_digits();
+                let power = -i64::from(p) - 50;
+                for mode in [RoundingMode::Nearest, RoundingMode::Upward] {
+                    assert_eq!(
+                        decimal_to_binary(false, &digits, power, format, mode),
+                        reference_decimal(false, &digits, power, format, mode)
+                    );
+                }
+                midpoint.add_small(1);
+            }
+        }
+    }
+
     #[test]
     fn short_decimals_match_big_integer_rounding_and_token_boundaries() {
         // Include exact halfway cases with even and odd low bits, a carry
@@ -2929,7 +3160,7 @@ mod tests {
                             RoundingMode::Downward,
                             RoundingMode::Upward,
                         ] {
-                            let expected = decimal_to_binary(
+                            let expected = reference_decimal(
                                 negative,
                                 digits.as_bytes(),
                                 exponent,
@@ -2963,7 +3194,7 @@ mod tests {
                 for format in [BinaryFormat::X87, BinaryFormat::Binary128] {
                     let short = convert(digits, exponent, format).unwrap();
                     let expected =
-                        decimal_to_binary(false, digits, exponent, format, RoundingMode::Nearest);
+                        reference_decimal(false, digits, exponent, format, RoundingMode::Nearest);
                     assert_eq!(short, expected);
                 }
             }
