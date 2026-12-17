@@ -4747,13 +4747,6 @@
           "snippet": "Some(\"FRANKENLIBC_MODE\")"
         },
         {
-          "line": 150,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/setjmp_nested_edges_conformance_test.rs",
-          "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
-        },
-        {
           "line": 167,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/shadow_run_cli_contract_test.rs",
@@ -6371,18 +6364,25 @@
           "snippet": "run+=(\"LD_PRELOAD=$library\" \"FRANKENLIBC_MODE=$backend\" FL_REQUIRE_INTERPOSE=1)"
         },
         {
-          "line": 132,
+          "line": 35,
           "operation": "reference",
-          "path": "scripts/check_setjmp_fixture_pack.sh",
+          "path": "scripts/check_setjmp_native.sh",
           "scope": "scripts",
-          "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
+          "snippet": "output=\"$(timeout 10 env -u LD_AUDIT -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 78,
+          "line": 69,
           "operation": "write",
           "path": "scripts/check_setjmp_native.sh",
           "scope": "scripts",
-          "snippet": "output=\"$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB}\" \"${bin}\" 2>&1)\""
+          "snippet": "-u FRANKENLIBC_EXPECT_LIBRARY FRANKENLIBC_MODE=\"$mode\" \"$bin\")\""
+        },
+        {
+          "line": 77,
+          "operation": "write",
+          "path": "scripts/check_setjmp_native.sh",
+          "scope": "scripts",
+          "snippet": "if ! output=\"$(timeout 10 env -u LD_AUDIT LD_PRELOAD=\"$LIB\" FRANKENLIBC_MODE=\"$mode\" \\"
         },
         {
           "line": 126,
@@ -7358,14 +7358,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 2058,
+          "line": 2067,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2262,
+          "line": 2271,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -10654,7 +10654,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2068,
+          "line": 2083,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10890,7 +10890,7 @@
       "write_count": 2
     },
     {
-      "access_count": 116,
+      "access_count": 119,
       "accesses": [
         {
           "line": 93,
@@ -11432,6 +11432,27 @@
           "snippet": "\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\","
         },
         {
+          "line": 36,
+          "operation": "write",
+          "path": "scripts/check_setjmp_native.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \"$bin\" 2>&1)\" || rc=$?"
+        },
+        {
+          "line": 68,
+          "operation": "reference",
+          "path": "scripts/check_setjmp_native.sh",
+          "scope": "scripts",
+          "snippet": "host=\"$(timeout 10 env -u LD_AUDIT -u LD_PRELOAD -u FRANKENLIBC_TEST_LIBRARY \\"
+        },
+        {
+          "line": 78,
+          "operation": "write",
+          "path": "scripts/check_setjmp_native.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_EXPECT_LIBRARY=\"$LIB\" \"$bin\")\"; then"
+        },
+        {
           "line": 127,
           "operation": "write",
           "path": "scripts/check_startup_thread_exit.py",
@@ -11670,7 +11691,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2068,
+          "line": 2083,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11718,8 +11739,8 @@
         "safety_impact": "low"
       },
       "read_count": 11,
-      "reference_count": 43,
-      "write_count": 62
+      "reference_count": 44,
+      "write_count": 64
     },
     {
       "access_count": 7,

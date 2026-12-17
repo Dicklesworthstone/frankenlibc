@@ -283,7 +283,7 @@ class SmokeLibrary(unittest.TestCase):
         cached.parent.mkdir(parents=True)
         cached.symlink_to(sys.executable)
         for script in ("bd1qy_mutex_fixture_run.sh", "bd1f35_thread_stress_run.sh", "check_allocator_e2e.sh",
-                       "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh"):
+                       "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh", "check_setjmp_native.sh"):
             shutil.copy2(ROOT / "scripts" / script, self.scripts)
             for settings, reason in (
                 ({"FRANKENLIBC_LIB": str(self.root / "missing.so")}, "missing.so"),
@@ -711,6 +711,21 @@ class MeasuredInterpose(unittest.TestCase):
                       worker_id="builder", build_id=123, log_sha256=digest(log), executable_sha256=digest(probe))
         stamp.write_text(json.dumps(record))
         self.assertEqual(replay(), (probe, log, record))
+        c11 = [command[0], "-std=c11", *command[1:]]
+        stamp.write_text(json.dumps(dict(record, command=c11)))
+        with self.assertRaisesRegex(ValueError, "build mismatch"):
+            replay(c11)
+        # RCH quotes the flag containing '=' even though Python's shlex
+        # would emit a bare word. A stale receipt must still fail above.
+        quoted = "gcc '-std=c11' -O2 -Wall -Wextra fixture.c -o probe"
+        proof = dict(self.proof, command_sha256=hashlib.sha256(quoted.encode()).hexdigest())
+        original_log = log.read_bytes()
+        log.write_text("[RCH] source content receipt: " + json.dumps(proof))
+        stamp.write_text(json.dumps(dict(record, command=c11, log_sha256=digest(log))))
+        self.assertEqual(replay(c11)[0], probe)
+        with self.assertRaisesRegex(ValueError, "unsupported fixture command"):
+            replay([*command, "-std=c11;echo"])
+        log.write_bytes(original_log)
         changed = [*command, "-lm"]
         for field in (dict(command=changed), dict(build_id=124), dict(worker_id="other"),
                       dict(log_sha256="0" * 64), dict(source_sha256="0" * 64)):

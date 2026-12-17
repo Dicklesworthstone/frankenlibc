@@ -113,6 +113,7 @@ fn gate_script_passes_and_emits_artifacts() {
     }
 
     let output = Command::new(&script)
+        .arg("--test-output")
         .current_dir(&root)
         .output()
         .expect("failed to run setjmp fixture-pack gate");
@@ -123,10 +124,12 @@ fn gate_script_passes_and_emits_artifacts() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let report_path = root.join("target/conformance/setjmp_fixture_pack.report.json");
-    let log_path = root.join("target/conformance/setjmp_fixture_pack.log.jsonl");
-    let cve_trace_path = root.join("tests/cve_arena/results/bd-ahjd/trace.jsonl");
-    let cve_index_path = root.join("tests/cve_arena/results/bd-ahjd/artifact_index.json");
+    let result = PathBuf::from(std::str::from_utf8(&output.stdout).unwrap().trim());
+    assert_eq!(result.parent(), Some(root.join("target").as_path()));
+    let report_path = result.join("target/conformance/setjmp_fixture_pack.report.json");
+    let log_path = result.join("target/conformance/setjmp_fixture_pack.log.jsonl");
+    let cve_trace_path = result.join("tests/cve_arena/results/bd-ahjd/trace.jsonl");
+    let cve_index_path = result.join("tests/cve_arena/results/bd-ahjd/artifact_index.json");
 
     assert!(report_path.exists(), "missing {}", report_path.display());
     assert!(log_path.exists(), "missing {}", log_path.display());
@@ -161,6 +164,10 @@ fn gate_script_passes_and_emits_artifacts() {
     }
 
     let log_content = std::fs::read_to_string(&log_path).expect("log should be readable");
+    assert_eq!(
+        std::fs::read_to_string(&cve_trace_path).unwrap(),
+        log_content
+    );
     let rows: Vec<serde_json::Value> = log_content
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -169,7 +176,12 @@ fn gate_script_passes_and_emits_artifacts() {
 
     assert!(!rows.is_empty(), "log should contain rows");
 
-    let mut saw_pass = false;
+    let library = report["library_sha256"].as_str().expect("library digest");
+    assert_eq!(library.len(), 64);
+    if let Ok(pin) = std::env::var("E2E_EXPECTED_LIBRARY_SHA256") {
+        assert_eq!(pin, library);
+    }
+    let mut passed = std::collections::BTreeSet::new();
     let mut saw_unsupported = false;
 
     for row in rows {
@@ -204,13 +216,24 @@ fn gate_script_passes_and_emits_artifacts() {
         );
 
         match row["outcome"].as_str() {
-            Some("pass") => saw_pass = true,
+            Some("pass") => {
+                assert_eq!(row["library_sha256"], library);
+                assert_eq!(row["exit_code"], 0);
+                let source = row["source"].as_str().expect("executed source");
+                let mode = row["mode"].as_str().expect("executed mode");
+                assert!(passed.insert((source.to_owned(), mode.to_owned())));
+            }
             Some("unsupported_deferred") => saw_unsupported = true,
             other => panic!("unexpected outcome in log: {:?}", other),
         }
     }
 
-    assert!(saw_pass, "expected at least one pass outcome row");
+    for source in ["fixture_setjmp_edges", "fixture_setjmp_nested"] {
+        for mode in ["strict", "hardened"] {
+            assert!(passed.remove(&(format!("tests/integration/{source}.c"), mode.to_owned())));
+        }
+    }
+    assert!(passed.is_empty(), "unexpected program execution");
     assert!(
         saw_unsupported,
         "expected at least one unsupported_deferred outcome row"

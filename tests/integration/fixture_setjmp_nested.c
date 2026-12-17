@@ -1,6 +1,9 @@
 /* fixture_setjmp_nested.c — deterministic nested non-local jump fixture (bd-ahjd)
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
+#ifdef FLC_VERIFY_SETJMP_PROVIDER
+#include "fixture_provider.h"
+#endif
 #include <setjmp.h>
 #include <stdio.h>
 
@@ -25,6 +28,10 @@ static int run_nested_jump(void) {
 }
 
 int main(void) {
+#ifdef FLC_VERIFY_SETJMP_PROVIDER
+    REQUIRE_PROVIDER(_setjmp);
+    REQUIRE_PROVIDER(longjmp);
+#endif
     int result = run_nested_jump();
     if (result != 42) {
         fprintf(stderr, "FAIL: nested jump result=%d expected=42\n", result);

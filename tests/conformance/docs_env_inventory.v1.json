@@ -58,7 +58,7 @@
           "snippet": "| `FRANKENLIBC_BENCH_PIN` | `0` | Benchmark-only CPU pinning control |"
         },
         {
-          "line": 4011,
+          "line": 4007,
           "path": "README.md",
           "snippet": "- **Pinning**: `FRANKENLIBC_BENCH_PIN=1` sets the `taskset` mask to pin benches to specific CPUs, avoiding cross-CPU jitter."
         }
@@ -467,7 +467,7 @@
           "snippet": "Most of the `FRANKENLIBC_*` vars exist for *gates*, not runtime behavior. The runtime-relevant knobs are essentially just `FRANKENLIBC_MODE` and `FRANKENLIBC_LOG`. The rest configure Gentoo hooks, perf budget enforcement, closure gates, E2E test harnesses, and packaging flows. They are listed in [Configuration](#configuration) above for completeness."
         },
         {
-          "line": 4139,
+          "line": 4135,
           "path": "README.md",
           "snippet": "3. **`FRANKENLIBC_LOG` JSONL stream**: when set, every heal and every deny is appended to the configured file as one JSON record, plus an `exit_summary` record with the counters when the process exits. Allowed calls are not written. Suitable for `tail -f` or `jq`."
         }
@@ -812,7 +812,7 @@
           "snippet": "`scripts/check_perf_baseline.sh` and `scripts/check_perf_regression_gate.sh` enforce a budget against rolling baselines. `FRANKENLIBC_PERF_MAX_REGRESSION_PCT` (default 15%) sets the allowed regression headroom. Overloaded hosts are detected and skipped via `FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85) to keep perf evidence trustworthy."
         },
         {
-          "line": 4016,
+          "line": 4012,
           "path": "README.md",
           "snippet": "- **Skip on overloaded host**: `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` causes the gate to abstain if `loadavg/cpus > FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85). This keeps the evidence trustworthy \u2014 a perf run on a busy host generates noise, not signal."
         }
@@ -838,7 +838,7 @@
           "snippet": "**Perf budget enforcement.** `scripts/check_perf_regression_gate.sh` compares the current run against rolling baselines stored in `scripts/perf_baseline.json` (with the schema spec at `tests/conformance/perf_baseline_spec.json`). `FRANKENLIBC_PERF_MAX_REGRESSION_PCT=15` is the default budget. Overloaded hosts (load average > 0.85 \u00d7 CPU count) get skipped via `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` to keep the evidence trustworthy."
         },
         {
-          "line": 4015,
+          "line": 4011,
           "path": "README.md",
           "snippet": "- **Comparison vs baseline**: `scripts/check_perf_regression_gate.sh` compares the run against `scripts/perf_baseline.json`. A regression beyond `FRANKENLIBC_PERF_MAX_REGRESSION_PCT` (default 15%) fails the gate."
         }
@@ -859,7 +859,7 @@
           "snippet": "**Perf budget enforcement.** `scripts/check_perf_regression_gate.sh` compares the current run against rolling baselines stored in `scripts/perf_baseline.json` (with the schema spec at `tests/conformance/perf_baseline_spec.json`). `FRANKENLIBC_PERF_MAX_REGRESSION_PCT=15` is the default budget. Overloaded hosts (load average > 0.85 \u00d7 CPU count) get skipped via `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` to keep the evidence trustworthy."
         },
         {
-          "line": 4016,
+          "line": 4012,
           "path": "README.md",
           "snippet": "- **Skip on overloaded host**: `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` causes the gate to abstain if `loadavg/cpus > FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85). This keeps the evidence trustworthy \u2014 a perf run on a busy host generates noise, not signal."
         }
@@ -1177,7 +1177,7 @@
     },
     {
       "env_key": "FRANKENLIBC_TEST_LIBRARY",
-      "mention_count": 2,
+      "mention_count": 3,
       "mentions": [
         {
           "line": 230,
@@ -1188,6 +1188,11 @@
           "line": 276,
           "path": "README.md",
           "snippet": "Set `FRANKENLIBC_TEST_LIBRARY` or `FRANKENLIBC_SMOKE_LIB_PATH` to test an existing build."
+        },
+        {
+          "line": 3982,
+          "path": "README.md",
+          "snippet": "Run `scripts/check_setjmp_native.sh` to test the shared library. The script uses the library pinned by CI or requests a measured interpose build through RCH. Set `FRANKENLIBC_TEST_LIBRARY` to an absolute path to test an existing build. Each C caller must reject a run with the preload omitted before its strict and hardened results count."
         }
       ]
     },
@@ -1280,6 +1285,6 @@
   "schema_version": "v1",
   "summary": {
     "total_keys": 71,
-    "total_mentions": 168
+    "total_mentions": 169
   }
 }

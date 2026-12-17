@@ -1550,7 +1550,7 @@ If any source file has fewer matching atomic sites than expected, the build fail
 
 ### ABI Build Script
 
-The ABI manifest selects `crates/frankenlibc-abi/build_elf.rs`, which runs the existing `build.rs` policy checks. For Linux x86_64 interpose builds it also supplies `version_scripts/fromfp.map` version nodes for the C23 `fromfp` exports and the corresponding linker handling. This is distinct from applying the full `libc.map` to every default interpose export. Native packaging checks that need the versioned `libc.so` link the `staticlib` with `cc` using `libc.map` (see `scripts/check_setjmp_native.sh`).
+The ABI manifest selects `crates/frankenlibc-abi/build_elf.rs`, which runs the existing `build.rs` policy checks. For Linux x86_64 interpose builds it also supplies `version_scripts/fromfp.map` version nodes for the C23 `fromfp` exports and the corresponding linker handling. This is distinct from applying the full `libc.map` to every default interpose export.
 
 ---
 
@@ -2479,7 +2479,7 @@ If RCH stops partway through compilation, repeat `--build-dir` to finish the mis
 
 `Cargo.toml` declares the workspace edition as **Rust 2024** (nightly required, pinned via `rust-toolchain.toml` to `nightly-2026-08-31`). The membrane and core crates set `#![deny(unsafe_code)]` at the crate root and selectively `#[allow]` it per-module with mandatory `// SAFETY:` comments.
 
-The ABI crate declares its `[lib]` block as `crate-type = ["cdylib", "staticlib", "rlib"]`. The `cdylib` output is `libfrankenlibc_abi.so` (the `LD_PRELOAD` artifact); the `staticlib` is `libfrankenlibc_abi.a` (used by native packaging checks like `scripts/check_setjmp_native.sh` that link against the version script directly via `cc`); the `rlib` is the Rust library form used by other workspace crates.
+The ABI crate declares its `[lib]` block as `crate-type = ["cdylib", "staticlib", "rlib"]`. The `cdylib` output is `libfrankenlibc_abi.so` for `LD_PRELOAD`. The `staticlib` is `libfrankenlibc_abi.a` for static linking. Other workspace crates use the `rlib`.
 
 ---
 
@@ -2604,7 +2604,7 @@ Additional gates routinely run:
 | `check_closure_contract.sh` | Closure contract enforcement |
 | `check_packaging.sh` | Packaging artifact correctness |
 | `snapshot_gate.sh` | Runtime math golden snapshot integrity |
-| `check_setjmp_native.sh` | `setjmp`/`longjmp` link against the staticlib using `libc.map` |
+| `check_setjmp_native.sh` | Checks the actual providers of the jump functions and exercises nested jumps and signal masks under `LD_PRELOAD` in both modes |
 
 The architecture is that every claim has an owning gate, and gates fail closed.
 
@@ -3977,13 +3977,9 @@ In FrankenLibC's hardened mode, the double-free is caught *at the offending call
    - `opt-level = 3` (Cargo's release default) with `codegen-units = 1`
      for `frankenlibc-abi`; workspace-wide LTO and strip remain disabled
      by default.
-8. Native packaging and standalone checks that require the full
-   `version_scripts/libc.map` hierarchy link
-   `libfrankenlibc_abi.a` with `cc -Wl,--version-script=libc.map`
-   (see `scripts/check_setjmp_native.sh`).
 ```
 
-The static library (`libfrankenlibc_abi.a`) is also produced. It's used by `scripts/check_setjmp_native.sh` and similar native packaging checks that need to link the symbols into a versioned `libc.so` via `cc -Wl,--version-script=libc.map`.
+Run `scripts/check_setjmp_native.sh` to test the shared library. The script uses the library pinned by CI or requests a measured interpose build through RCH. Set `FRANKENLIBC_TEST_LIBRARY` to an absolute path to test an existing build. Each C caller must reject a run with the preload omitted before its strict and hardened results count.
 
 ---
 

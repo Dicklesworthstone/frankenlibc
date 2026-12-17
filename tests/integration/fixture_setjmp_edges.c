@@ -12,6 +12,9 @@
  * perturb any byte-for-byte parity comparison.
  */
 #define _POSIX_C_SOURCE 200809L
+#ifdef FLC_VERIFY_SETJMP_PROVIDER
+#include "fixture_provider.h"
+#endif
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -282,6 +285,15 @@ static int test_aarch64_overwritten_pc_not_jumped(void) {
 #endif /* __aarch64__ */
 
 int main(void) {
+#ifdef FLC_VERIFY_SETJMP_PROVIDER
+    /* glibc's headers map setjmp and sigsetjmp to these two entry points.
+     * The signal mask case also takes the address of setjmp itself. */
+    REQUIRE_PROVIDER(_setjmp);
+    REQUIRE_PROVIDER(longjmp);
+    REQUIRE_PROVIDER(setjmp);
+    REQUIRE_PROVIDER(__sigsetjmp);
+    REQUIRE_PROVIDER(siglongjmp);
+#endif
     if (test_longjmp_zero_becomes_one() != 0) {
         return 1;
     }

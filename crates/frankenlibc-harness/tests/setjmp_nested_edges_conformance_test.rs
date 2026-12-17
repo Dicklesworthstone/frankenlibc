@@ -4,9 +4,9 @@
 //! Run: cargo test -p frankenlibc-harness --test setjmp_nested_edges_conformance_test
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 type TestResult = Result<(), String>;
 
@@ -80,16 +80,13 @@ struct UnsupportedScenario {
     documented_semantics: String,
 }
 
-fn unique_program_bin_dir() -> Result<PathBuf, String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| format!("system clock is before unix epoch: {err}"))?
-        .as_nanos();
-    Ok(repo_root()?.join("target").join(format!(
-        "setjmp_nested_edges_bins_{}_{}",
-        std::process::id(),
-        nanos
-    )))
+#[derive(Deserialize)]
+struct Execution {
+    source: String,
+    mode: String,
+    exit_code: i32,
+    stdout: String,
+    library_sha256: String,
 }
 
 fn program_expectation<'a>(
@@ -103,78 +100,42 @@ fn program_expectation<'a>(
     }
 }
 
-fn compile_program_scenario(bin_dir: &Path, scenario: &ProgramScenario) -> Result<PathBuf, String> {
-    let source_path = repo_root()?.join(&scenario.source);
-    if !source_path.exists() {
-        return Err(format!(
-            "scenario {} source must exist at {}",
-            scenario.scenario_id,
-            source_path.display()
-        ));
+fn check_executions(scenarios: &[ProgramScenario], log: &str, pin: Option<String>) -> TestResult {
+    let mut runs = BTreeMap::new();
+    let mut library = pin;
+    for line in log.lines() {
+        let run: Execution = serde_json::from_str(line).map_err(|err| err.to_string())?;
+        if run.library_sha256.len() != 64
+            || !run.library_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || library
+                .as_ref()
+                .is_some_and(|sha| sha != &run.library_sha256)
+        {
+            return Err("invalid or inconsistent setjmp library digest".into());
+        }
+        library = Some(run.library_sha256);
+        let key = (run.source, run.mode);
+        if runs.insert(key, (run.exit_code, run.stdout)).is_some() {
+            return Err("duplicate setjmp execution".into());
+        }
     }
-    std::fs::create_dir_all(bin_dir).map_err(|err| {
-        format!(
-            "failed to create program bin dir {}: {err}",
-            bin_dir.display()
-        )
-    })?;
-    let binary_path = bin_dir.join(&scenario.scenario_id);
-    let output = Command::new("cc")
-        .arg("-std=c11")
-        .arg("-O2")
-        .arg(&source_path)
-        .arg("-o")
-        .arg(&binary_path)
-        .output()
-        .map_err(|err| {
-            format!(
-                "failed to spawn cc for {} at {}: {err}",
-                scenario.scenario_id,
-                source_path.display()
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "cc failed for scenario {}:\nstdout={}\nstderr={}",
-            scenario.scenario_id,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    for scenario in scenarios {
+        for mode in ["strict", "hardened"] {
+            let expected = program_expectation(scenario, mode)?;
+            let (code, stdout) = runs
+                .remove(&(scenario.source.clone(), mode.to_owned()))
+                .ok_or_else(|| format!("missing {} ({mode})", scenario.source))?;
+            if code != expected.exit_code || !stdout.contains(&expected.stdout_contains) {
+                return Err(format!(
+                    "{} ({mode}) expected {} and {:?}, got {code} and {stdout:?}",
+                    scenario.scenario_id, expected.exit_code, expected.stdout_contains
+                ));
+            }
+        }
     }
-    Ok(binary_path)
-}
-
-fn run_program_scenario(binary_path: &Path, scenario: &ProgramScenario, mode: &str) -> TestResult {
-    let expected = program_expectation(scenario, mode)?;
-    let output = Command::new(binary_path)
-        .env("FRANKENLIBC_MODE", mode)
-        .output()
-        .map_err(|err| {
-            format!(
-                "failed to execute scenario {} ({mode}) at {}: {err}",
-                scenario.scenario_id,
-                binary_path.display()
-            )
-        })?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let exit_code = output.status.code().ok_or_else(|| {
-        format!(
-            "scenario {} ({mode}) terminated by signal",
-            scenario.scenario_id
-        )
-    })?;
-    assert_eq!(
-        exit_code, expected.exit_code,
-        "scenario {} ({mode}) exit-code mismatch\nstdout={stdout}\nstderr={stderr}",
-        scenario.scenario_id
-    );
-    assert!(
-        stdout.contains(&expected.stdout_contains),
-        "scenario {} ({mode}) stdout missing expected token {:?}\nstdout={stdout}\nstderr={stderr}",
-        scenario.scenario_id,
-        expected.stdout_contains
-    );
+    if !runs.is_empty() || scenarios.is_empty() {
+        return Err("unexpected setjmp execution set".into());
+    }
     Ok(())
 }
 
@@ -314,14 +275,27 @@ fn setjmp_nested_edges_both_modes_expected() -> TestResult {
 #[test]
 fn setjmp_nested_edges_program_scenarios_execute_with_expected_profiles() -> TestResult {
     let fixture = load_fixture("setjmp_nested_edges")?;
-    let bin_dir = unique_program_bin_dir()?;
-
-    for scenario in &fixture.program_scenarios {
-        let binary_path = compile_program_scenario(&bin_dir, scenario)?;
-        for mode in ["strict", "hardened"] {
-            run_program_scenario(&binary_path, scenario, mode)?;
-        }
+    let root = repo_root()?;
+    let output = Command::new(root.join("scripts/check_setjmp_native.sh"))
+        .current_dir(root)
+        .arg("--jsonl")
+        .output()
+        .map_err(|err| format!("starting native setjmp gate: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "native setjmp gate failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
+    let log = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+    let scenarios = &fixture.program_scenarios;
+    let pin = std::env::var("E2E_EXPECTED_LIBRARY_SHA256").ok();
+    check_executions(scenarios, &log, pin)?;
+    let (_, partial) = log.split_once('\n').ok_or("missing setjmp observations")?;
+    assert!(check_executions(scenarios, partial, None).is_err());
+    assert!(check_executions(scenarios, &log.repeat(2), None).is_err());
+    assert!(check_executions(scenarios, &log, Some("0".repeat(64))).is_err());
     Ok(())
 }
 

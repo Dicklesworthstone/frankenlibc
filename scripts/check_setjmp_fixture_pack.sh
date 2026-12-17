@@ -5,25 +5,34 @@
 # programs under strict+hardened mode env profiles, and emits structured logs.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 ARTIFACT="${ROOT}/tests/conformance/fixtures/setjmp_nested_edges.json"
-OUT_DIR="${ROOT}/target/conformance"
-BIN_DIR="${OUT_DIR}/setjmp_bins"
+# Cargo tests must neither overwrite tracked archive entries nor read a
+# previous run's files. Keep the same layout under a fresh output root.
+OUTPUT_ROOT="$ROOT"
+if [[ $# == 1 && "$1" == --test-output ]]; then
+    mkdir -p "$ROOT/target"
+    OUTPUT_ROOT="$(mktemp -d "$ROOT/target/setjmp-pack-XXXXXXXX")"
+elif [[ $# != 0 ]]; then
+    echo "usage: $0 [--test-output]" >&2
+    exit 2
+fi
+OUT_DIR="${OUTPUT_ROOT}/target/conformance"
 REPORT="${OUT_DIR}/setjmp_fixture_pack.report.json"
 LOG="${OUT_DIR}/setjmp_fixture_pack.log.jsonl"
-CVE_DIR="${ROOT}/tests/cve_arena/results/bd-ahjd"
+CVE_DIR="${OUTPUT_ROOT}/tests/cve_arena/results/bd-ahjd"
 CVE_TRACE="${CVE_DIR}/trace.jsonl"
 CVE_INDEX="${CVE_DIR}/artifact_index.json"
 RUN_ID="setjmp-fixture-pack-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
-mkdir -p "${OUT_DIR}" "${BIN_DIR}" "${CVE_DIR}"
+mkdir -p "${OUT_DIR}" "${CVE_DIR}"
 
 if [[ ! -f "${ARTIFACT}" ]]; then
   echo "FAIL: missing fixture artifact ${ARTIFACT}" >&2
   exit 1
 fi
 
-python3 - "${ROOT}" "${ARTIFACT}" "${BIN_DIR}" "${REPORT}" "${LOG}" "${CVE_TRACE}" "${CVE_INDEX}" "${RUN_ID}" <<'PY'
+python3 - "${ROOT}" "${ARTIFACT}" "${REPORT}" "${LOG}" "${CVE_TRACE}" "${CVE_INDEX}" "${RUN_ID}" <<'PY'
 import hashlib
 import json
 import os
@@ -35,17 +44,15 @@ import sys
 (
     root_raw,
     artifact_raw,
-    bin_dir_raw,
     report_raw,
     log_raw,
     cve_trace_raw,
     cve_index_raw,
     run_id,
-) = sys.argv[1:9]
+) = sys.argv[1:]
 
 root = Path(root_raw)
 artifact_path = Path(artifact_raw)
-bin_dir = Path(bin_dir_raw)
 report_path = Path(report_raw)
 log_path = Path(log_raw)
 cve_trace_path = Path(cve_trace_raw)
@@ -93,6 +100,26 @@ if int(summary.get("unsupported_scenario_count", -1)) != len(unsupported_scenari
 required_modes = ["strict", "hardened"]
 records = []
 
+# Consume this invocation's observations. A mode variable alone does not
+# preload FrankenLibC, and an old report cannot establish the provider.
+native = subprocess.run([root / "scripts/check_setjmp_native.sh", "--jsonl"],
+                        stdout=subprocess.PIPE, text=True, cwd=root)
+if native.returncode:
+    fail(f"native setjmp gate exited {native.returncode}")
+observations = {}
+for line in native.stdout.splitlines():
+    row = json.loads(line)
+    key = (row["source"], row["mode"])
+    if key in observations or row["outcome"] != "pass":
+        fail(f"duplicate or failed setjmp observation for {key}")
+    observations[key] = row
+digests = {row["library_sha256"] for row in observations.values()}
+if len(digests) != 1:
+    fail("expected one tested setjmp library")
+library_sha256 = digests.pop()
+if os.environ.get("E2E_EXPECTED_LIBRARY_SHA256", library_sha256) != library_sha256:
+    fail("setjmp library differs from the CI pin")
+
 for scenario in program_scenarios:
     if not isinstance(scenario, dict):
         fail("program_scenarios entries must be objects")
@@ -111,14 +138,6 @@ for scenario in program_scenarios:
     if not isinstance(expected, dict):
         fail(f"scenario {scenario_id} expected must be object")
 
-    binary_path = bin_dir / f"{scenario_id}.bin"
-    compile_cmd = ["cc", "-std=c11", "-O2", str(source_path), "-o", str(binary_path)]
-    compile_proc = subprocess.run(compile_cmd, capture_output=True, text=True)
-    if compile_proc.returncode != 0:
-        fail(
-            f"cc failed for scenario {scenario_id}: stderr={compile_proc.stderr.strip()}"
-        )
-
     for mode in required_modes:
         mode_expected = expected.get(mode)
         if not isinstance(mode_expected, dict):
@@ -128,26 +147,23 @@ for scenario in program_scenarios:
         if not expected_stdout:
             fail(f"scenario {scenario_id} mode {mode} missing stdout_contains")
 
-        env = os.environ.copy()
-        env["FRANKENLIBC_MODE"] = mode
-
-        started = datetime.now(timezone.utc)
-        proc = subprocess.run([str(binary_path)], capture_output=True, text=True, env=env)
-        finished = datetime.now(timezone.utc)
-        latency_ns = int((finished - started).total_seconds() * 1_000_000_000)
-
-        if proc.returncode != expected_exit:
-            fail(
-                f"scenario {scenario_id} mode {mode} unexpected exit code {proc.returncode} expected {expected_exit}"
-            )
-        if expected_stdout not in proc.stdout:
+        observed = observations.pop((source_rel, mode), None)
+        if observed is None:
+            fail(f"scenario {scenario_id} missing execution for {source_rel} ({mode})")
+        if observed["exit_code"] != expected_exit:
+            fail(f"scenario {scenario_id} mode {mode} unexpected exit code {observed['exit_code']} expected {expected_exit}")
+        if expected_stdout not in observed["stdout"]:
             fail(
                 f"scenario {scenario_id} mode {mode} stdout does not contain expected token '{expected_stdout}'"
             )
 
         records.append(
             {
-                "timestamp": finished.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                "timestamp": observed["timestamp"],
+                "library_sha256": library_sha256,
+                "source": source_rel,
+                "stdout": observed["stdout"],
+                "exit_code": observed["exit_code"],
                 "trace_id": f"bd-ahjd::{run_id}::{scenario_id}::{mode}",
                 "level": "info",
                 "event": "fixture_result",
@@ -162,14 +178,17 @@ for scenario in program_scenarios:
                 "mask_state": str(scenario.get("mask_state", "unknown")),
                 "outcome": "pass",
                 "errno": 0,
-                "latency_ns": latency_ns,
+                "latency_ns": observed["latency_ns"],
                 "artifact_refs": [
                     "tests/conformance/fixtures/setjmp_nested_edges.json",
-                    "target/conformance/setjmp_fixture_pack.report.json",
-                    "target/conformance/setjmp_fixture_pack.log.jsonl",
+                    report_path.relative_to(root).as_posix(),
+                    log_path.relative_to(root).as_posix(),
                 ],
             }
         )
+
+if observations:
+    fail(f"unmatched native executions: {sorted(observations)}")
 
 for scenario in unsupported_scenarios:
     if not isinstance(scenario, dict):
@@ -214,7 +233,7 @@ for scenario in unsupported_scenarios:
                 "artifact_refs": [
                     "tests/conformance/fixtures/setjmp_nested_edges.json",
                     "docs/setjmp/non_local_jump_triage.md",
-                    "target/conformance/setjmp_fixture_pack.log.jsonl",
+                    log_path.relative_to(root).as_posix(),
                 ],
             }
         )
@@ -229,6 +248,7 @@ if int(summary.get("hardened_profiles", -1)) != hardened_profiles:
 report = {
     "schema_version": "v1",
     "bead": "bd-ahjd",
+    "library_sha256": library_sha256,
     "checks": {
         "artifact_schema": "pass",
         "program_fixture_execution": "pass",
@@ -280,7 +300,11 @@ cve_index = {
 }
 cve_index_path.write_text(json.dumps(cve_index, indent=2) + "\n", encoding="utf-8")
 
-print(json.dumps(report, indent=2))
 PY
 
-echo "PASS: setjmp fixture pack gate"
+if [[ "$OUTPUT_ROOT" != "$ROOT" ]]; then
+    printf '%s\n' "$OUTPUT_ROOT"
+else
+    cat "$REPORT"
+    echo "PASS: setjmp fixture pack gate"
+fi

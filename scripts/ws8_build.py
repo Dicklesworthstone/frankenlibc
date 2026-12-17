@@ -1102,6 +1102,9 @@ def fixture_commands(source, spec):
         # Filtered development fixtures need not yet have a spec entry.
         flags = ["-O2", "-Wall", "-Wextra"]
         libs = ["-pthread"] if compiler == "g++" or name.startswith("fixture_pthread") else []
+        if name in ("fixture_setjmp_edges", "fixture_setjmp_nested"):
+            flags.extend(["-std=c11", "-fPIE", "-pie", "-DFLC_VERIFY_SETJMP_PROVIDER"])
+            libs.append("-ldl")
         if name == "fixture_hardened_first_heal":
             flags.append("-fno-builtin-strlen")
             libs.append("-Wl,-z,now")
@@ -1115,11 +1118,17 @@ def fixture_commands(source, spec):
 
 def prepare_fixture(directory, source, name, command, *, reuse_only=False):
     """Publish a complete fixture atomically. A failed link leaves other remote results reusable."""
-    # RCH hashes the shell-quoted command. The spec uses only plain argv
-    # words, so its exact bytes can be checked without parsing a shell log.
-    if not all(isinstance(arg, str) and re.fullmatch(r"[a-zA-Z0-9_.,+/-]+", arg) for arg in command):
-        raise ValueError(f"unsupported fixture command: {command}")
-    command_hash = hashlib.sha256(" ".join(command).encode()).hexdigest()
+    # RCH hashes the shell-quoted command. It quotes the C standard flag
+    # because of the equals sign. Still require one exact command digest.
+    words = []
+    for arg in command:
+        if arg == "-std=c11":
+            words.append("'-std=c11'")
+        elif isinstance(arg, str) and re.fullmatch(r"[a-zA-Z0-9_.,+/-]+", arg):
+            words.append(arg)
+        else:
+            raise ValueError(f"unsupported fixture command: {command}")
+    command_hash = hashlib.sha256(" ".join(words).encode()).hexdigest()
     inputs = fixture_inputs(source)
     destination = directory / name
     entry = destination
@@ -1211,10 +1220,10 @@ def build_fixture_test(package, target):
 def stage_fixture(name, bin_dir):
     """Use the CI suite's checked executable, or compile the spec command once on RCH."""
     spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
-    if name == "fixture_pthread_robust":
-        # The host-comparison program is outside the PASS-marker catalog.
+    if name in ("fixture_pthread_robust", "fixture_setjmp_edges", "fixture_setjmp_nested"):
+        # These native checks have their own drivers outside the suite catalog.
         fixture = None
-        source = ROOT / "tests/integration/fixture_pthread_robust.c"
+        source = ROOT / "tests/integration" / f"{name}.c"
     else:
         (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
         source = ROOT / fixture["source"]
