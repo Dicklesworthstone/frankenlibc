@@ -1418,6 +1418,82 @@ pub fn strtold_scan_c(s: &[u8]) -> X87Scan {
     }
 }
 
+/// Round short decimal tokens without allocating digit or big-integer buffers.
+/// The scanner has already checked the digits and adjusted the exponent for
+/// the radix position. Nonzero magnitudes here lie in [10^-19, 10^38), so
+/// even binary32 is normal and finite, including a possible rounding carry.
+fn short_decimal(
+    negative: bool,
+    integer: &[u8],
+    fraction: &[u8],
+    dexp: i64,
+    format: BinaryFormat,
+    rounding: RoundingMode,
+) -> Option<BinaryConversion> {
+    if integer.len() + fraction.len() > 19 || !(-19..=19).contains(&dexp) {
+        return None;
+    }
+    // Both factors fit u64, and their product fits u128.
+    let digits = integer
+        .iter()
+        .chain(fraction)
+        .fold(0u64, |n, &d| n * 10 + u64::from(d - b'0'));
+    if digits == 0 {
+        return Some(exact_binary(format.sign(negative)));
+    }
+    let scale = u128::from(10u64.pow(dexp.unsigned_abs() as u32));
+    let (mut num, mut den) = if dexp < 0 {
+        (u128::from(digits), scale)
+    } else {
+        (u128::from(digits) * scale, 1)
+    };
+
+    // Align the leading bits to find floor(log2(num/den)). The initial
+    // difference of bit lengths can overestimate the exponent by one.
+    let mut exponent = i64::from(den.leading_zeros()) - i64::from(num.leading_zeros());
+    let below = if exponent >= 0 {
+        num < den << exponent
+    } else {
+        num << -exponent < den
+    };
+    exponent -= i64::from(below);
+    let precision = format.precision();
+    let shift = i64::from(precision - 1) - exponent;
+    if shift >= 0 {
+        // Binary128 may need more than 128 bits before division.
+        if shift > i64::from(num.leading_zeros()) {
+            return None;
+        }
+        num <<= shift;
+    } else {
+        // den * 2^exponent <= num, so this smaller shift always fits.
+        den <<= -shift;
+    }
+
+    let mut significand = num / den;
+    let remainder = num % den;
+    let inexact = remainder != 0;
+    let increment = match rounding.magnitude(negative) {
+        MagnitudeRounding::Even => {
+            remainder > den - remainder || (remainder == den - remainder && significand & 1 != 0)
+        }
+        MagnitudeRounding::Away => inexact,
+        MagnitudeRounding::Truncate => false,
+    };
+    significand += u128::from(increment);
+    if significand == 1u128 << precision {
+        significand >>= 1;
+        exponent += 1;
+    }
+    Some(BinaryConversion {
+        bits: format.encode(negative, significand, (exponent + format.bias()) as u16),
+        status: FloatStatus {
+            inexact,
+            ..FloatStatus::default()
+        },
+    })
+}
+
 /// Scan a bounded C-locale floating-point subject sequence and round its
 /// exact value directly to the requested destination format. Input may be
 /// NUL-terminated or end at the slice boundary. No floating-point operations
@@ -1599,11 +1675,16 @@ pub fn parse_binary_c(s: &[u8], format: BinaryFormat, rounding: RoundingMode) ->
         }
     }
 
-    let mut digits = Vec::with_capacity((int_end - int_start) + (frac_end - frac_start));
-    digits.extend_from_slice(&s[int_start..int_end]);
-    digits.extend_from_slice(&s[frac_start..frac_end]);
-    let dexp = dexp_e.saturating_sub((frac_end - frac_start) as i64);
-    let converted = decimal_to_binary(negative, &digits, dexp, format, rounding);
+    let integer = &s[int_start..int_end];
+    let fraction = &s[frac_start..frac_end];
+    let dexp = dexp_e.saturating_sub(fraction.len() as i64);
+    let converted = short_decimal(negative, integer, fraction, dexp, format, rounding)
+        .unwrap_or_else(|| {
+            let mut digits = Vec::with_capacity(integer.len() + fraction.len());
+            digits.extend_from_slice(integer);
+            digits.extend_from_slice(fraction);
+            decimal_to_binary(negative, &digits, dexp, format, rounding)
+        });
     BinaryParse {
         bits: converted.bits,
         consumed: after,
@@ -2762,6 +2843,83 @@ mod tests {
                 "{:?} must consume nothing",
                 core::str::from_utf8(input).unwrap_or("<non-utf8>")
             );
+        }
+    }
+
+    #[test]
+    fn short_decimals_match_big_integer_rounding_and_token_boundaries() {
+        // Include exact halfway cases with even and odd low bits, a carry
+        // into the next binade, and the largest product in the short path.
+        for digits in [
+            "0",
+            "1",
+            "5",
+            "000125",
+            "16777217",
+            "16777219",
+            "33554431",
+            "9007199254740993",
+            "9007199254740995",
+            "18014398509481983",
+            "1844674407370955161",
+            "9999999999999999999",
+        ] {
+            for exponent in -19..=19 {
+                let split = (exponent + 19) as usize % (digits.len() + 1);
+                let (whole, fraction) = digits.split_at(split);
+                let power = exponent + fraction.len() as i64;
+                for negative in [false, true] {
+                    let sign = if negative { '-' } else { '+' };
+                    let token = format!(" {sign}{whole}.{fraction}e{power:+};");
+                    for format in [
+                        BinaryFormat::Binary32,
+                        BinaryFormat::Binary64,
+                        BinaryFormat::X87,
+                        BinaryFormat::Binary128,
+                    ] {
+                        for rounding in [
+                            RoundingMode::Nearest,
+                            RoundingMode::TowardZero,
+                            RoundingMode::Downward,
+                            RoundingMode::Upward,
+                        ] {
+                            let expected = decimal_to_binary(
+                                negative,
+                                digits.as_bytes(),
+                                exponent,
+                                format,
+                                rounding,
+                            );
+                            let actual = parse_binary_c(token.as_bytes(), format, rounding);
+                            assert_eq!(
+                                actual,
+                                BinaryParse {
+                                    bits: expected.bits,
+                                    consumed: token.len() - 1,
+                                    status: expected.status,
+                                },
+                                "{token} {format:?} {rounding:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_decimal_checks_storage_before_scaling() {
+        let convert = |digits: &[u8], exponent, format| {
+            short_decimal(false, digits, b"", exponent, format, RoundingMode::Nearest)
+        };
+        for exponent in [-19, 0, 19] {
+            assert!(convert(b"9999999999999999999", exponent, BinaryFormat::X87).is_some());
+        }
+        assert!(convert(b"1", -19, BinaryFormat::X87).is_some());
+        assert!(convert(b"1", -19, BinaryFormat::Binary128).is_none());
+        assert!(convert(b"10000000000000000000", 0, BinaryFormat::Binary32).is_none());
+        for exponent in [i64::MIN, -20, 20, i64::MAX] {
+            assert!(convert(b"1", exponent, BinaryFormat::Binary64).is_none());
         }
     }
 
