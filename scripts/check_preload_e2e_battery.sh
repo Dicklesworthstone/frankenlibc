@@ -2,8 +2,8 @@
 # check_preload_e2e_battery.sh — E2E preload workload battery (bd-35hjg.7)
 #
 # Comprehensive end-to-end test battery running real binaries under LD_PRELOAD
-# in both strict and hardened modes. Reports per-binary p50/p99/p99.9 latencies
-# and generates structured JSON-line logs for every run and failure signature.
+# in strict and hardened modes. Records p99 per case, or the failed command's
+# status when the sample set is incomplete.
 #
 # Workloads: coreutils (ls, cat, echo), busybox, python3, perl
 # Modes: strict, hardened
@@ -11,7 +11,19 @@
 # Error cases: missing binary
 #
 # Usage: ./scripts/check_preload_e2e_battery.sh [--verbose]
-set -uo pipefail
+set -euo pipefail
+
+SAMPLE_COUNT="${SAMPLE_COUNT:-5}"
+WARMUP_RUNS="${WARMUP_RUNS:-1}"
+TIMEOUT_SEC="${TIMEOUT_SEC:-10}"
+if [[ ! "$SAMPLE_COUNT" =~ ^[1-9][0-9]*$ || ! "$WARMUP_RUNS" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "SAMPLE_COUNT must be a positive integer and WARMUP_RUNS a nonnegative integer" >&2
+  exit 2
+fi
+if [[ ! "$TIMEOUT_SEC" =~ ^(0|[1-9][0-9]*)([.][0-9]+)?$ || ! "$TIMEOUT_SEC" =~ [1-9] ]]; then
+  echo "TIMEOUT_SEC must be a positive number of seconds" >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -24,10 +36,6 @@ RESULTS_JSONL="${OUT_DIR}/results.jsonl"
 
 VERBOSE=false
 [[ "${1:-}" == "--verbose" ]] && VERBOSE=true
-
-SAMPLE_COUNT="${SAMPLE_COUNT:-5}"
-WARMUP_RUNS="${WARMUP_RUNS:-1}"
-TIMEOUT_SEC="${TIMEOUT_SEC:-10}"
 
 # Budgets per binary (ppm)
 declare -A BUDGETS=(
@@ -49,55 +57,38 @@ log_jsonl() {
   latency_ns="$5"
   ratio_ppm="$6"
   message="${7:-}"
-  printf '{"timestamp":"%s","mode":"%s","binary":"%s","case_type":"%s","status":"%s","latency_ns":%s,"ratio_ppm":%s,"message":"%s"}\n' \
-    "${timestamp}" "${mode}" "${binary}" "${case_type}" "${status}" "${latency_ns}" "${ratio_ppm}" "${message}" >> "${RESULTS_JSONL}"
+  printf '{"timestamp":"%s","mode":"%s","binary":"%s","case_type":"%s","status":"%s","latency_ns":%s,"ratio_ppm":%s,"message":"%s","exit_code":%s}\n' \
+    "${timestamp}" "${mode}" "${binary}" "${case_type}" "${status}" "${latency_ns}" "${ratio_ppm}" "${message}" "${8:-0}" >> "${RESULTS_JSONL}"
 }
 
 measure_cmd() {
   local cmd="$1"
   local mode="$2"
-  local -n latencies=$3
+  local -n latencies="$3"
   local i start_ns end_ns
-
-  for ((i=0; i<WARMUP_RUNS; i++)); do
-    timeout "${TIMEOUT_SEC}" env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" bash -c "${cmd}" >/dev/null 2>&1 || true
-  done
-
-  for ((i=0; i<SAMPLE_COUNT; i++)); do
-    start_ns=$(date +%s%N)
-    if timeout "${TIMEOUT_SEC}" env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" bash -c "${cmd}" >/dev/null 2>&1; then
-      end_ns=$(date +%s%N)
-      latencies+=($((end_ns - start_ns)))
-    else
-      latencies+=(0)
-    fi
-  done
-}
-
-measure_baseline() {
-  local cmd="$1"
-  local -n latencies=$2
-  local i start_ns end_ns
-
-  for ((i=0; i<WARMUP_RUNS; i++)); do
-    bash -c "${cmd}" >/dev/null 2>&1 || true
-  done
-
-  for ((i=0; i<SAMPLE_COUNT; i++)); do
-    start_ns=$(date +%s%N)
-    bash -c "${cmd}" >/dev/null 2>&1 || true
-    end_ns=$(date +%s%N)
+  local -a prefix=()
+  if [[ "$mode" != baseline ]]; then
+    prefix=(timeout "$TIMEOUT_SEC" env FRANKENLIBC_MODE="$mode" LD_PRELOAD="$LIB_PATH")
+  fi
+  # Never take percentiles over a partial run, even if a later sample succeeds.
+  for ((i=-WARMUP_RUNS; i<SAMPLE_COUNT; i++)); do
+    if (( i >= 0 )); then start_ns=$(date +%s%N) || return 1; fi
+    "${prefix[@]}" bash -o pipefail -c "$cmd" >/dev/null 2>&1 || return $?
+    if (( i < 0 )); then continue; fi
+    end_ns=$(date +%s%N) || return 1
+    (( end_ns > start_ns )) || return 1
     latencies+=($((end_ns - start_ns)))
   done
+  (( ${#latencies[@]} == SAMPLE_COUNT ))
 }
 
 percentile() {
-  local -n arr=$1
-  local pct=$2
-  local sorted n idx
-  IFS=$'\n' sorted=($(printf '%s\n' "${arr[@]}" | sort -n))
+  local pct=$1 n idx
+  shift
+  local -a sorted
+  mapfile -t sorted < <(printf '%s\n' "$@" | sort -n)
   n=${#sorted[@]}
-  [[ $n -eq 0 ]] && { echo 0; return; }
+  (( n == SAMPLE_COUNT )) || return 1
   idx=$(( (n * pct + 99) / 100 - 1 ))
   [[ $idx -lt 0 ]] && idx=0
   [[ $idx -ge $n ]] && idx=$((n-1))
@@ -117,32 +108,42 @@ run_test() {
   local case_type="$3"
   local mode="$4"
 
-  declare -a baseline_lats=()
-  declare -a preload_lats=()
+  local -a baseline_lats=() preload_lats=()
+  local phase=baseline rc=0 baseline_p99 preload_p99 ratio_ppm
+  measure_cmd "$cmd" baseline baseline_lats || rc=$?
+  if (( rc == 0 )); then
+    phase=preload
+    measure_cmd "$cmd" "$mode" preload_lats || rc=$?
+  fi
+  if (( rc != 0 )); then
+    ((++failures))
+    echo "  [$mode] $binary/$case_type: $phase failed (exit $rc)" >&2
+    log_jsonl "$mode" "$binary" "$case_type" FAIL null null "${phase}_failed" "$rc"
+    return
+  fi
 
-  measure_baseline "${cmd}" baseline_lats
-  measure_cmd "${cmd}" "${mode}" preload_lats
-
-  local baseline_p99=$(percentile baseline_lats 99)
-  local preload_p99=$(percentile preload_lats 99)
-  local ratio_ppm=0
-  [[ "${baseline_p99}" -gt 0 ]] && ratio_ppm=$((preload_p99 * 1000000 / baseline_p99))
+  baseline_p99=$(percentile 99 "${baseline_lats[@]}")
+  preload_p99=$(percentile 99 "${preload_lats[@]}")
+  ratio_ppm=$((preload_p99 * 1000000 / baseline_p99))
 
   local budget="${BUDGETS[${binary}]:-3000000}"
   local status="PASS"
   if [[ "${ratio_ppm}" -gt "${budget}" ]]; then
     status="FAIL"
-    ((failures++))
+    ((++failures))
   fi
 
-  local baseline_ms=$(echo "scale=1; ${baseline_p99}/1000000" | bc)
-  local preload_ms=$(echo "scale=1; ${preload_p99}/1000000" | bc)
-  local ratio_x=$(echo "scale=2; ${ratio_ppm}/1000000" | bc)
+  local baseline_ms preload_ms ratio_x
+  baseline_ms=$(echo "scale=1; ${baseline_p99}/1000000" | bc)
+  preload_ms=$(echo "scale=1; ${preload_p99}/1000000" | bc)
+  ratio_x=$(echo "scale=2; ${ratio_ppm}/1000000" | bc)
 
   echo "  [${mode}] ${binary}/${case_type}: baseline=${baseline_ms}ms preload=${preload_ms}ms ratio=${ratio_x}x ${status}"
   log_jsonl "${mode}" "${binary}" "${case_type}" "${status}" "${preload_p99}" "${ratio_ppm}" ""
 
-  unset baseline_lats preload_lats
+  if [[ "$VERBOSE" == true ]]; then
+    echo "    baseline_ns=${baseline_lats[*]} preload_ns=${preload_lats[*]}"
+  fi
 }
 
 # --- Coreutils ---
@@ -175,24 +176,23 @@ fi
 # --- Edge cases ---
 echo "--- Edge Cases ---"
 LARGE_ARG=$(printf 'x%.0s' {1..10000})
-for mode in strict; do
-  run_test "echo" "/bin/echo ${LARGE_ARG}" "large_arg" "${mode}"
-  run_test "cat" "/bin/cat /etc/hosts | head -1" "pipe" "${mode}"
-done
+run_test "echo" "/bin/echo ${LARGE_ARG}" "large_arg" strict
+run_test "cat" "/bin/cat /etc/hosts | head -1" "pipe" strict
 
 # --- Error cases ---
 echo "--- Error Cases ---"
-for mode in strict; do
-  declare -a err_lats=()
-  timeout 5 env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" /nonexistent_binary 2>/dev/null || true
-  start_ns=$(date +%s%N)
-  timeout 5 env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" /nonexistent_binary 2>/dev/null || true
-  end_ns=$(date +%s%N)
-  lat=$((end_ns - start_ns))
-  log_jsonl "${mode}" "nonexistent" "missing_binary" "EXPECTED_FAIL" "${lat}" "0" "correctly_failed"
-  echo "  [${mode}] nonexistent/missing_binary: latency=$(echo "scale=1; ${lat}/1000000" | bc)ms EXPECTED_FAIL"
-  unset err_lats
-done
+start_ns=$(date +%s%N)
+rc=0
+timeout 5 env FRANKENLIBC_MODE=strict LD_PRELOAD="${LIB_PATH}" /nonexistent_binary 2>/dev/null || rc=$?
+lat=$(($(date +%s%N) - start_ns))
+if (( rc == 127 )); then
+  log_jsonl strict nonexistent missing_binary EXPECTED_FAIL "$lat" 0 correctly_failed "$rc"
+  echo "  [strict] nonexistent/missing_binary: exit $rc EXPECTED_FAIL"
+else
+  ((++failures))
+  log_jsonl strict nonexistent missing_binary FAIL null null expected_exit_127 "$rc"
+  echo "  [strict] nonexistent/missing_binary: expected exit 127, got $rc" >&2
+fi
 
 # --- Summary ---
 echo ""
@@ -218,7 +218,7 @@ EOF
 echo "Summary: ${SUMMARY_FILE}"
 
 if [[ ${failures} -gt 0 ]]; then
-  echo "FAIL: ${failures} test(s) exceeded budget"
+  echo "FAIL: ${failures} workload or budget failure(s)"
   exit 1
 fi
 

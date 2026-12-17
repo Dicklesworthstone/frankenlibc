@@ -2107,7 +2107,7 @@
           "snippet": "env={**dict(__import__(\"os\").environ), \"FRANKENLIBC_LIB\": str(fake_debug_so)},"
         },
         {
-          "line": 40,
+          "line": 111,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -2609,7 +2609,7 @@
           "snippet": "printf '{\"call\":\"malloc\",\"action\":\"ClampSize\"}\\n' >> \"${FRANKENLIBC_LOG_DIR}/app-misc__hello/src_test.jsonl\""
         },
         {
-          "line": 41,
+          "line": 112,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -2863,7 +2863,7 @@
       "write_count": 11
     },
     {
-      "access_count": 696,
+      "access_count": 693,
       "accesses": [
         {
           "line": 196,
@@ -5225,18 +5225,11 @@
           "snippet": "f\"FRANKENLIBC_MODE={row.get('mode')}\", probe, \"--healing-case\","
         },
         {
-          "line": 74,
+          "line": 77,
           "operation": "write",
           "path": "scripts/check_heavyweight_runtime_perf.sh",
           "scope": "scripts",
-          "snippet": "FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1 || true"
-        },
-        {
-          "line": 85,
-          "operation": "write",
-          "path": "scripts/check_heavyweight_runtime_perf.sh",
-          "scope": "scripts",
-          "snippet": "FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1 || true"
+          "snippet": "FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1 || return $?"
         },
         {
           "line": 88,
@@ -5610,32 +5603,18 @@
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 63,
+          "line": 71,
           "operation": "write",
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
-          "snippet": "timeout \"${TIMEOUT_SEC}\" env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1 || true"
+          "snippet": "prefix=(timeout \"$TIMEOUT_SEC\" env FRANKENLIBC_MODE=\"$mode\" LD_PRELOAD=\"$LIB_PATH\")"
         },
         {
-          "line": 68,
+          "line": 186,
           "operation": "write",
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
-          "snippet": "if timeout \"${TIMEOUT_SEC}\" env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" bash -c \"${cmd}\" >/dev/null 2>&1; then"
-        },
-        {
-          "line": 187,
-          "operation": "write",
-          "path": "scripts/check_preload_e2e_battery.sh",
-          "scope": "scripts",
-          "snippet": "timeout 5 env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" /nonexistent_binary 2>/dev/null || true"
-        },
-        {
-          "line": 189,
-          "operation": "write",
-          "path": "scripts/check_preload_e2e_battery.sh",
-          "scope": "scripts",
-          "snippet": "timeout 5 env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" /nonexistent_binary 2>/dev/null || true"
+          "snippet": "timeout 5 env FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" /nonexistent_binary 2>/dev/null || rc=$?"
         },
         {
           "line": 434,
@@ -7675,35 +7654,35 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 40,
+          "line": 111,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 102,
+          "line": 173,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "cwd=work, env=dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode),"
         },
         {
-          "line": 241,
+          "line": 312,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "assert os.environ[\"FRANKENLIBC_MODE\"] == \"hardened\""
         },
         {
-          "line": 262,
+          "line": 333,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 452,
+          "line": 523,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -7758,7 +7737,7 @@
       },
       "read_count": 57,
       "reference_count": 218,
-      "write_count": 426
+      "write_count": 423
     },
     {
       "access_count": 3,
@@ -9283,7 +9262,7 @@
           "snippet": "printf '{\"event\":\"enable\",\"message\":\"enabled: fake emerge\"}\\n' >> \"${FRANKENLIBC_PORTAGE_LOG}\""
         },
         {
-          "line": 41,
+          "line": 112,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -10471,8 +10450,15 @@
       "write_count": 0
     },
     {
-      "access_count": 24,
+      "access_count": 25,
       "accesses": [
+        {
+          "line": 110,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_SMOKE_LIB_PATH\", root.join(\"missing-input.so\"))"
+        },
         {
           "line": 3699,
           "operation": "reference",
@@ -10656,7 +10642,7 @@
       },
       "read_count": 9,
       "reference_count": 9,
-      "write_count": 6
+      "write_count": 7
     },
     {
       "access_count": 15,
@@ -10857,7 +10843,7 @@
       "write_count": 2
     },
     {
-      "access_count": 93,
+      "access_count": 97,
       "accesses": [
         {
           "line": 93,
@@ -10872,6 +10858,27 @@
           "path": "crates/frankenlibc-abi/tests/conformance_diff_strcasecmp_l.rs",
           "scope": "abi",
           "snippet": "let candidate = match std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\") {"
+        },
+        {
+          "line": 123,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
+          "scope": "harness",
+          "snippet": "#[ignore = \"requires FRANKENLIBC_TEST_LIBRARY, Perl and a native interposer\"]"
+        },
+        {
+          "line": 125,
+          "operation": "read",
+          "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
+          "scope": "harness",
+          "snippet": "let library = fs::canonicalize(std::env::var(\"FRANKENLIBC_TEST_LIBRARY\")?)?;"
+        },
+        {
+          "line": 156,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_TEST_LIBRARY\", &library)"
         },
         {
           "line": 533,
@@ -11504,11 +11511,18 @@
           "snippet": "\"\"\"Linux release checks. Set FRANKENLIBC_TEST_LIBRARY to the exact interposer."
         },
         {
-          "line": 24,
+          "line": 25,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "path = Path(os.environ[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True)"
+        },
+        {
+          "line": 39,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "env = dict(BASE, FRANKENLIBC_TEST_LIBRARY=candidate(), SAMPLE_COUNT=\"1\", WARMUP_RUNS=\"0\")"
         }
       ],
       "env_key": "FRANKENLIBC_TEST_LIBRARY",
@@ -11523,9 +11537,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 10,
-      "reference_count": 33,
-      "write_count": 50
+      "read_count": 11,
+      "reference_count": 34,
+      "write_count": 52
     },
     {
       "access_count": 7,

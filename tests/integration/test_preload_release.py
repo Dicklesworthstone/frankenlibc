@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -24,6 +25,76 @@ def candidate():
     path = Path(os.environ["FRANKENLIBC_TEST_LIBRARY"]).resolve(strict=True)
     assert path.is_file() and not any(ch in str(path) for ch in " :$\t\n"), path
     return str(path)
+
+
+def run_latency_gate(root, gate, **settings):
+    # Keep even a failed run away from the latest published reports.
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    reports = root / "tests/conformance"
+    reports.mkdir(parents=True)
+    for name in (f"check_{gate}.sh", "rch_build_preflight.sh", "ws8_build.py",
+                 "link_standalone.py", "audit_abi_exports.py"):
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    env = dict(BASE, FRANKENLIBC_TEST_LIBRARY=candidate(), SAMPLE_COUNT="1", WARMUP_RUNS="0")
+    result = subprocess.run(["bash", scripts / f"check_{gate}.sh"], cwd=root, env={**env, **settings},
+                            capture_output=True, text=True, timeout=60)
+    return result, reports / f"{gate}.v1.json"
+
+
+def test_latency_gates_require_samples(tmp_path):
+    for gate in ("preload_e2e_battery", "heavyweight_runtime_perf"):
+        result, summary = run_latency_gate(tmp_path / gate, gate, SAMPLE_COUNT="0")
+        assert result.returncode == 2 and "SAMPLE_COUNT" in result.stderr, result
+        assert not summary.exists()
+
+
+def test_preload_timeout_cannot_be_a_zero_latency_pass(tmp_path):
+    result, summary = run_latency_gate(tmp_path, "preload_e2e_battery", TIMEOUT_SEC="0.000001")
+    assert result.returncode == 1, result
+    report = json.loads(summary.read_bytes())
+    assert report["overall_status"] == "fail" and report["lib_path"] == candidate()
+    rows = [json.loads(line) for line in Path(report["results_jsonl"]).read_bytes().splitlines()]
+    failed = [row for row in rows if row["status"] == "FAIL"]
+    assert report["failures"] == len(failed) > 0
+    timeouts = [row for row in failed if row.get("exit_code") == 124]
+    assert {row["mode"] for row in timeouts} == set(MODES)
+    assert all(row["latency_ns"] is None and row["ratio_ppm"] is None for row in timeouts)
+    assert all(row["latency_ns"] > 0 for row in rows if row["status"] == "PASS")
+    missing = [row for row in rows if row["case_type"] == "missing_binary"]
+    assert len(missing) == 1 and missing[0]["status"] == "EXPECTED_FAIL" and missing[0]["exit_code"] == 127
+
+
+def test_heavyweight_rejects_failed_runtime(tmp_path):
+    if not shutil.which("perl", path=BASE["PATH"]):
+        import pytest
+        pytest.skip("Perl startup failure requires Perl")
+    # A real load error in the interpreter, independent of the timing budget.
+    result, summary = run_latency_gate(tmp_path, "heavyweight_runtime_perf", PERL5OPT="-MFrankenLibcAbsentModule")
+    assert result.returncode == 1, result
+    report = json.loads(summary.read_bytes())
+    assert report["overall_status"] == "fail" and report["lib_path"] == candidate()
+    perl, = [row for row in report["results"] if row["runtime"] == "perl"]
+    assert perl["status"] == "FAIL" and perl["exit_code"] != 0
+    assert perl["ratio_p999_ppm"] is None
+
+
+def test_heavyweight_records_successful_runs_over_budget(tmp_path):
+    if not shutil.which("perl", path=BASE["PATH"]):
+        import pytest
+        pytest.skip("Heavyweight latency comparison requires Perl")
+    # A limit of one part per million forces a budget miss even on a quiet
+    # worker. The first miss must not abort the loop before writing the report.
+    result, summary = run_latency_gate(tmp_path, "heavyweight_runtime_perf", WARMUP_RUNS="1",
+                                       PYTHON3_BUDGET_PPM="1", PERL_BUDGET_PPM="1")
+    assert result.returncode == 1, result
+    report = json.loads(summary.read_bytes())
+    assert report["overall_status"] == "fail"
+    assert {row["runtime"] for row in report["results"]} == {"python3", "perl"}
+    for row in report["results"]:
+        assert row["exit_code"] == 0 and row["status"] == "FAIL"
+        assert row["baseline_p999_ns"] > 0 and row["preload_p999_ns"] > 0
+        assert row["ratio_p999_ppm"] > row["budget_ppm"] == 1
 
 
 def test_preload_phase_lifecycle(tmp_path):
