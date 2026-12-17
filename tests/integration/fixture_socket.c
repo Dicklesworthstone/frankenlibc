@@ -1,6 +1,7 @@
 /* fixture_socket.c — socket syscall semantics smoke fixture (bd-15n.2)
  * Exit 0 = PASS, nonzero = FAIL with diagnostics.
  */
+#include "fixture_provider.h"
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -65,6 +66,12 @@ static int test_invalid_fd_errors(void) {
 }
 
 int main(void) {
+    REQUIRE_PROVIDER(socket);
+    REQUIRE_PROVIDER(getsockopt);
+    REQUIRE_PROVIDER(bind);
+    REQUIRE_PROVIDER(send);
+    REQUIRE_PROVIDER(recv);
+    REQUIRE_PROVIDER(shutdown);
     int fails = 0;
     fails += test_socket_and_getsockopt();
     fails += test_invalid_fd_errors();

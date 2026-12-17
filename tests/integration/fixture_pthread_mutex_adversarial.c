@@ -1,6 +1,7 @@
 /* fixture_pthread_mutex_adversarial.c — mutex-only adversarial fixture (bd-1qy)
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
+#include "fixture_provider.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -105,6 +106,14 @@ static int test_mutex_destroy_while_locked(void) {
 }
 
 int main(void) {
+    REQUIRE_PROVIDER(pthread_mutex_init);
+    REQUIRE_PROVIDER(pthread_mutex_destroy);
+    REQUIRE_PROVIDER(pthread_mutex_lock);
+    REQUIRE_PROVIDER(pthread_mutex_trylock);
+    REQUIRE_PROVIDER(pthread_mutex_unlock);
+    REQUIRE_PROVIDER(pthread_mutexattr_init);
+    REQUIRE_PROVIDER(pthread_mutexattr_settype);
+    REQUIRE_PROVIDER(pthread_mutexattr_destroy);
     int fails = 0;
     fails += test_mutex_init_destroy();
     fails += test_mutex_lock_trylock_busy_unlock();

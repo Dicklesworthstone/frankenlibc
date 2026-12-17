@@ -5,6 +5,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "fixture_provider.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,9 +94,11 @@ static volatile int g_counter = 0;
 static void *increment_thread(void *arg) {
     (void)arg;
     for (int i = 0; i < THREAD_ITERS; i++) {
-        pthread_mutex_lock(&g_mtx);
+        if (pthread_mutex_lock(&g_mtx) != 0)
+            return &g_mtx;
         g_counter++;
-        pthread_mutex_unlock(&g_mtx);
+        if (pthread_mutex_unlock(&g_mtx) != 0)
+            return &g_mtx;
     }
     return NULL;
 }
@@ -111,7 +114,11 @@ static int test_mutex_contention(void) {
         }
     }
     for (int i = 0; i < nthreads; i++) {
-        pthread_join(threads[i], NULL);
+        void *result = NULL;
+        if (pthread_join(threads[i], &result) != 0 || result != NULL) {
+            fprintf(stderr, "FAIL: contention worker or pthread_join %d\n", i);
+            return 1;
+        }
     }
 
     int expected = nthreads * THREAD_ITERS;
@@ -352,6 +359,15 @@ static int startup_attribute_fixture(const char *candidate) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--startup-attributes") == 0)
         return startup_attribute_fixture(argc >= 3 ? argv[2] : NULL);
+    REQUIRE_PROVIDER(pthread_mutex_init);
+    REQUIRE_PROVIDER(pthread_mutex_destroy);
+    REQUIRE_PROVIDER(pthread_mutex_lock);
+    REQUIRE_PROVIDER(pthread_mutex_trylock);
+    REQUIRE_PROVIDER(pthread_mutex_unlock);
+    REQUIRE_PROVIDER(pthread_create);
+    REQUIRE_PROVIDER(pthread_join);
+    REQUIRE_PROVIDER(pthread_self);
+    REQUIRE_PROVIDER(pthread_equal);
     int fails = 0;
     fails += test_mutex_init_destroy();
     fails += test_mutex_lock_unlock();

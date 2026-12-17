@@ -1,6 +1,7 @@
 /* fixture_ctype.c — ctype conformance smoke fixture (bd-15n.2)
  * Exit 0 = PASS, nonzero = FAIL with diagnostics.
  */
+#include "fixture_provider.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -64,11 +65,11 @@ static int test_case_map(void) {
         fprintf(stderr, "FAIL: case conversion changed EOF\n");
         return 1;
     }
-    if (tolower('Q') != 'q') {
+    if (lower('Q') != 'q') {
         fprintf(stderr, "FAIL: tolower('Q')\n");
         return 1;
     }
-    if (toupper('q') != 'Q') {
+    if (upper('q') != 'Q') {
         fprintf(stderr, "FAIL: toupper('q')\n");
         return 1;
     }
@@ -76,6 +77,20 @@ static int test_case_map(void) {
 }
 
 int main(void) {
+    REQUIRE_PROVIDER(isalpha);
+    REQUIRE_PROVIDER(isdigit);
+    REQUIRE_PROVIDER(isalnum);
+    REQUIRE_PROVIDER(isspace);
+    REQUIRE_PROVIDER(isupper);
+    REQUIRE_PROVIDER(islower);
+    REQUIRE_PROVIDER(isprint);
+    REQUIRE_PROVIDER(ispunct);
+    REQUIRE_PROVIDER(isxdigit);
+    REQUIRE_PROVIDER(isblank);
+    REQUIRE_PROVIDER(iscntrl);
+    REQUIRE_PROVIDER(isgraph);
+    REQUIRE_PROVIDER(tolower);
+    REQUIRE_PROVIDER(toupper);
     int fails = 0;
     fails += test_classification();
     fails += test_case_map();
