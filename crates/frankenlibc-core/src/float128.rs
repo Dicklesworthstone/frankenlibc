@@ -391,26 +391,23 @@ impl BigUint {
         self.mul_pow5(p).shl_bits(p)
     }
 
-    fn from_decimal(digits: &[u8]) -> BigUint {
+    fn from_decimal(digits: impl Iterator<Item = u8>) -> BigUint {
         let mut b = BigUint { limbs: Vec::new() };
-        let len = digits.len();
-        let mut i = len % 9;
-        if i > 0 {
-            let mut v = 0u32;
-            for &d in &digits[..i] {
-                v = v * 10 + (d - b'0') as u32;
+        let mut chunk = 0u32;
+        let mut len = 0;
+        for digit in digits {
+            chunk = chunk * 10 + u32::from(digit - b'0');
+            len += 1;
+            if len == 9 {
+                b.mul_small(1_000_000_000);
+                b.add_small(chunk);
+                chunk = 0;
+                len = 0;
             }
-            b.limbs.push(v);
-            b.normalize();
         }
-        while i < len {
-            let mut v = 0u32;
-            for &d in &digits[i..i + 9] {
-                v = v * 10 + (d - b'0') as u32;
-            }
-            b.mul_small(1_000_000_000);
-            b.add_small(v);
-            i += 9;
+        if len != 0 {
+            b.mul_small(10u32.pow(len));
+            b.add_small(chunk);
         }
         b
     }
@@ -619,25 +616,25 @@ pub fn decimal_to_binary(
     format: BinaryFormat,
     rounding: RoundingMode,
 ) -> BinaryConversion {
-    // Drop leading zeros; an all-zero significand is a signed zero.
-    let lead = match digits.iter().position(|&d| d != b'0') {
-        Some(s) => s,
-        None => return exact_binary(format.sign(negative)),
-    };
-    let mut digits = &digits[lead..];
-    // Drop trailing zeros into the exponent to keep S small.
-    let mut dexp = dexp;
-    let mut end = digits.len();
-    while end > 1 && digits[end - 1] == b'0' {
-        end -= 1;
-        dexp = dexp.saturating_add(1);
-    }
-    digits = &digits[..end];
+    decimal_parts_to_binary(negative, digits, &[], dexp, format, rounding)
+}
 
-    // Bound public core callers too: the ABI's scanner is not the only
-    // entrypoint. Saturated exponents must never become enormous powers or
-    // overflow when negated to construct a denominator.
-    let decimal_exponent = dexp.saturating_add(digits.len() as i64);
+fn decimal_parts_to_binary(
+    negative: bool,
+    integer: &[u8],
+    fraction: &[u8],
+    dexp: i64,
+    format: BinaryFormat,
+    rounding: RoundingMode,
+) -> BinaryConversion {
+    // dexp already accounts for the radix. Keep the two slices separate so
+    // even a million-digit token needs no copy of its significand.
+    let digits = integer.iter().chain(fraction).copied();
+    let Some(lead) = digits.clone().position(|d| d != b'0') else {
+        return exact_binary(format.sign(negative));
+    };
+    let length = integer.len() + fraction.len() - lead;
+    let decimal_exponent = dexp.saturating_add(length as i64);
     let (minimum_order, maximum_order) = match format {
         BinaryFormat::Binary32 => (-60, 50),
         BinaryFormat::Binary64 => (-400, 400),
@@ -650,7 +647,26 @@ pub fn decimal_to_binary(
         return tiny_binary(negative, format, rounding);
     }
 
-    let s = BigUint::from_decimal(digits);
+    // Bound the exact arithmetic even when a long significand cancels a
+    // large negative exponent. If x >= 10^(order-1), then x >= 2^lower
+    // since 10 < 16. At precision p every possible rounding boundary
+    // (including midpoints) at this magnitude is a multiple of 2^(lower-p).
+    // The subnormal grid is coarser still. Hence all boundaries terminate
+    // within p-lower decimal places. A nonzero tail past that grid can be
+    // replaced by a single 1: the value stays in the same open interval,
+    // preserving both directed rounding and exactness.
+    let lower = 4 * (decimal_exponent - 1).min(0);
+    let limit = (decimal_exponent + i64::from(format.precision()) - lower) as usize;
+    let trailing = digits.clone().rev().take_while(|&d| d == b'0').count();
+    let significant = length - trailing;
+    let kept = significant.min(limit);
+    let mut s = BigUint::from_decimal(digits.skip(lead).take(kept));
+    let mut dexp = decimal_exponent - kept as i64;
+    if significant > kept {
+        s.mul_small(10);
+        s.add_small(1);
+        dexp -= 1;
+    }
     // value = num/den, exact.
     let (num, den) = if dexp >= 0 {
         (s.mul_pow10(dexp as u32), BigUint::one())
@@ -1684,10 +1700,7 @@ pub fn parse_binary_c(s: &[u8], format: BinaryFormat, rounding: RoundingMode) ->
     let dexp = dexp_e.saturating_sub(fraction.len() as i64);
     let converted = short_decimal(negative, integer, fraction, dexp, format, rounding)
         .unwrap_or_else(|| {
-            let mut digits = Vec::with_capacity(integer.len() + fraction.len());
-            digits.extend_from_slice(integer);
-            digits.extend_from_slice(fraction);
-            decimal_to_binary(negative, &digits, dexp, format, rounding)
+            decimal_parts_to_binary(negative, integer, fraction, dexp, format, rounding)
         });
     BinaryParse {
         bits: converted.bits,
@@ -3110,6 +3123,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn long_decimal_tails_preserve_midpoints_and_directed_rounding() {
+        let tail = "0".repeat(4096);
+        for format in [
+            BinaryFormat::Binary32,
+            BinaryFormat::Binary64,
+            BinaryFormat::X87,
+            BinaryFormat::Binary128,
+        ] {
+            // 1 + 2^-p = 1 + 5^p / 10^p is exactly halfway to the next value.
+            let p = format.precision();
+            let digits = BigUint::one().mul_pow5(p).into_decimal_digits();
+            let fraction = String::from_utf8(digits).unwrap();
+            let tie = format!("1.{:0>width$}", fraction, width = p as usize);
+            for negative in [false, true] {
+                let sign = if negative { "-" } else { "" };
+                let one = format.encode(negative, 1 << (p - 1), format.bias() as u16);
+                for rounding in [
+                    RoundingMode::Nearest,
+                    RoundingMode::Upward,
+                    RoundingMode::Downward,
+                    RoundingMode::TowardZero,
+                ] {
+                    let away = matches!(
+                        (negative, rounding),
+                        (true, RoundingMode::Downward) | (false, RoundingMode::Upward)
+                    );
+                    for (suffix, up) in
+                        [("", away), ("1", away || rounding == RoundingMode::Nearest)]
+                    {
+                        let input = format!("{sign}000{tie}{tail}{suffix}!");
+                        let parsed = parse_binary_c(input.as_bytes(), format, rounding);
+                        assert_eq!(parsed.bits, one + u128::from(up));
+                        assert_eq!(parsed.consumed, input.len() - 1);
+                        assert_eq!(
+                            parsed.status,
+                            FloatStatus {
+                                inexact: true,
+                                ..FloatStatus::default()
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_decimal_exponent_cancellation_preserves_exactness_and_range_flags() {
+        let tail = "0".repeat(1_000_000);
+        let one = format!("1{tail}e-{}!", tail.len());
+        let exact = parse_binary_c(
+            one.as_bytes(),
+            BinaryFormat::Binary64,
+            RoundingMode::Nearest,
+        );
+        assert_eq!(exact.consumed, one.len() - 1);
+        assert_eq!(exact.bits, u128::from(1f64.to_bits()));
+        assert_eq!(exact.status, FloatStatus::default());
+
+        // A nonzero digit far past the retained prefix must break a tie at
+        // half the least binary32 subnormal, even for the public digits API.
+        let mut half = BigUint::one().mul_pow5(150).into_decimal_digits();
+        half.extend_from_slice(tail.as_bytes());
+        let exponent = -150 - tail.len() as i64;
+        let convert = |d: &[u8], e| {
+            decimal_to_binary(false, d, e, BinaryFormat::Binary32, RoundingMode::Nearest)
+        };
+        let tie = convert(&half, exponent);
+        assert_eq!(tie.bits, 0);
+        assert!(tie.status.underflow && tie.status.inexact);
+        half.push(b'1');
+        let above = convert(&half, exponent - 1);
+        assert_eq!(above.bits, 1);
+        assert_eq!(above.status, tie.status);
     }
 
     #[test]
