@@ -271,6 +271,7 @@ def interpose_args(capacity, units):
         "-Z", "checksum-freshness", "-p", "frankenlibc-abi", "--message-format=json-render-diagnostics",
         "--config", f'build.rustc-wrapper="./{RUSTC_WRAPPER}"',
         "--config", f'env.FLC_RELEASE_TRACE="{capacity["trace_id"]}"',
+        "--config", f'env.FLC_RELEASE_UNITS="{units}"',
         *codegen_args(units),
     ]
 
@@ -284,34 +285,61 @@ def compiler_codegen(command):
             kinds = next(args, "") if arg == "--crate-type" else arg.split("=", 1)[1]
             options.extend("crate-type=" + kind for kind in kinds.split(","))
             continue
-        if arg in ("-C", "--codegen"):
+        if arg.startswith("@"):
+            # rustc expands response files after the wrapper sees argv.
+            # Their contents cannot be inferred from this measurement.
+            options.append("unverified-response-file")
+            continue
+        if arg in ("-C", "--codegen", "-Z"):
             option = next(args, "")
-        elif arg.startswith("-C"):
+        elif arg.startswith(("-C", "-Z")):
             option = arg[2:]
         elif arg.startswith("--codegen="):
             option = arg.split("=", 1)[1]
         else:
             continue
-        if option.partition("=")[0] in ("opt-level", "codegen-units", "lto", "linker-plugin-lto", "llvm-args"):
-            options.append(option)
+        # rustc also accepts underscores in option names. Preserve duplicate
+        # settings so an override cannot hide behind an earlier correct flag.
+        key, sep, value = option.removeprefix("=").partition("=")
+        key = key.replace("_", "-")
+        if key in ("opt-level", "codegen-units", "lto", "linker-plugin-lto", "llvm-args",
+                   "target-cpu", "target-feature", "threads", "no-parallel-llvm"):
+            options.append(key + sep + value)
     return sorted(options)
 
 
-def check_compiler_codegen(log, trace, units):
+def expected_compiler_codegen(units):
     # Cargo's requested profile alone cannot show what reached the ABI compiler.
-    expected = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc", "opt-level=3"]
+    # All measured profiles use the workspace's four frontend threads and
+    # the target's default ISA. Runtime-dispatched kernels remain legal.
+    if type(units) is not int or units not in CODEGEN_UNITS:
+        raise ValueError("unsupported_codegen_units")
+    expected = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc",
+                "opt-level=3", "threads=4"]
     if units == 1:
         expected.extend(["crate-type=staticlib", "crate-type=rlib"])
     else:
         expected.append("lto=thin")
+    return sorted(expected)
+
+
+def check_compiler_codegen(log, trace, units):
+    expected = expected_compiler_codegen(units)
     samples = [line for line in log.splitlines() if line.startswith("FLC_CODEGEN:")]
-    if samples != [f"FLC_CODEGEN:{trace}:{json.dumps(sorted(expected))}"]:
+    if samples != [f"FLC_CODEGEN:{trace}:{json.dumps(expected)}"]:
         raise ValueError(f"worker_codegen_mismatch: expected {expected}, observed {samples}")
 
 
-def run_abi_compiler(command, trace, library):
+def run_abi_compiler(command, trace, library, units):
     """Run the worker's compiler with Cargo's standard streams and jobserver FDs."""
-    print(f"FLC_CODEGEN:{trace}:{json.dumps(compiler_codegen(command))}", file=sys.stderr, flush=True)
+    observed = compiler_codegen(command)
+    print(f"FLC_CODEGEN:{trace}:{json.dumps(observed)}", file=sys.stderr, flush=True)
+    # Avoid consuming the worker's memory on a run we already know cannot
+    # qualify. No compiler measurement or ELF receipt exists for this case.
+    expected = expected_compiler_codegen(units)
+    if observed != expected:
+        print(f"worker_codegen_mismatch: expected {expected}, observed {observed}", file=sys.stderr)
+        return 2
     start = time.monotonic_ns()
     pid = os.posix_spawnp(command[0], command, os.environ, setsigdef=(signal.SIGPIPE,))
     _, status, usage = os.wait4(pid, 0)
@@ -411,7 +439,8 @@ def run_arm_cross_link(request, variant, target, output):
     target.mkdir()
     compiled = target / ARM_TARGET / "release" / INTERPOSE_LIB
     env = dict(CARGO_TARGET_DIR=str(target), RUSTC_WRAPPER=str(ROOT / RUSTC_WRAPPER),
-               FLC_RELEASE_TRACE=row["trace_id"], CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc",
+               FLC_RELEASE_TRACE=row["trace_id"], FLC_RELEASE_UNITS=str(row["codegen_units"]),
+               CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc",
                AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar",
                CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc")
     if row["standalone"]:

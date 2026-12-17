@@ -2395,7 +2395,9 @@ scripts/rch_build_preflight.sh --build-standalone x86_64 "target/conformance/sta
 scripts/rch_build_preflight.sh --build-standalone aarch64 "target/conformance/standalone-arm-$units" "$units"
 ```
 
-The one-unit control builds all three library formats from the manifest. Cargo skips cross-crate LTO when the outputs include an `rlib`, so the multi-unit experiments select only the shared library with `cargo rustc --crate-type cdylib`. For interposition, RCH runs the dependency-free driver in `tools/abi_codegen` to preserve the clean Git checkout and source receipt. The worker records the actual crate types, optimization flags and codegen units. A missing ThinLTO flag or an extra library format disqualifies a candidate.
+The one-unit control builds all three library formats from the manifest. Cargo skips cross-crate LTO when the outputs include an `rlib`, so the multi-unit experiments select only the shared library with `cargo rustc --crate-type cdylib`. For interposition, RCH runs the dependency-free driver in `tools/abi_codegen` to preserve the clean Git checkout and source receipt.
+
+Before starting the ABI compiler, the worker checks the actual crate types, codegen units, LTO mode, optimization level, TLS descriptor flag and four compiler threads. CPU and target-feature overrides would change the baseline ISA. Response files could hide those overrides. Either causes the worker to stop before compilation. The log records the observed settings on the `FLC_CODEGEN` line so the receiver can repeat the check.
 
 The AArch64 replacement library links with LLD through `aarch64-linux-gnu-gcc`. The driver must locate GCC’s `crtbeginS.o` and `crtendS.o` for DSO finalization and unwind tables. The library link skips glibc’s `crti.o` and `crtn.o`. Cross-compiling C fixtures still requires target headers.
 

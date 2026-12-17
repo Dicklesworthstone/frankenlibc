@@ -6,6 +6,7 @@ set -euo pipefail
 if [[ $# -gt 0 && "${1##*/}" == rustc ]]; then
     if [[ "${CARGO_CRATE_NAME:-}" == frankenlibc_abi ]]; then
         [[ "${FLC_RELEASE_TRACE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
+        [[ "${FLC_RELEASE_UNITS:-}" =~ ^(1|4|8|16)$ ]] || exit 2
         out_dir=""
         previous=""
         for arg in "$@"; do
@@ -25,8 +26,8 @@ from ws8_build import INTERPOSE_LIB, run_abi_compiler, worker_available_kib, wor
 out = pathlib.Path(sys.argv[2])
 if not worker_capacity_ok(out, worker_available_kib()):
     sys.exit("worker_capacity_changed")
-sys.exit(run_abi_compiler(sys.argv[4:], sys.argv[3], out / INTERPOSE_LIB))
-' "$(dirname "${BASH_SOURCE[0]}")" "$out_dir" "$FLC_RELEASE_TRACE" "$@"
+sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sys.argv[4])))
+' "$(dirname "${BASH_SOURCE[0]}")" "$out_dir" "$FLC_RELEASE_TRACE" "$FLC_RELEASE_UNITS" "$@"
     fi
     exec "$@"
 fi

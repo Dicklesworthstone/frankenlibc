@@ -241,7 +241,8 @@ class MeasuredInterpose(unittest.TestCase):
         self.library.write_bytes(b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00" + bytes(44))
 
     def log(self, units=1):
-        options = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc", "opt-level=3"]
+        options = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc",
+                   "opt-level=3", "threads=4"]
         if units == 1:
             options.extend(["crate-type=rlib", "crate-type=staticlib"])
         else:
@@ -628,6 +629,7 @@ class MeasuredInterpose(unittest.TestCase):
                 self.assertIn("-p", cargo[7:])
                 self.assertNotIn("--job", cmd)
             self.assertIn(f"profile.release.package.frankenlibc-abi.codegen-units={units}", cmd)
+            self.assertIn(f'env.FLC_RELEASE_UNITS="{units}"', cmd)
             self.assertEqual('profile.release.lto="thin"' in cmd, units != 1)
         for units in (True, 0, 3, 32):
             with self.assertRaises(ValueError):
@@ -658,9 +660,11 @@ class MeasuredInterpose(unittest.TestCase):
         for action, expected in (("pass", 0), ("raise SystemExit(17)", 17),
                                  ("import signal; signal.raise_signal(signal.SIGTERM)", 143)):
             with self.subTest(expected=expected):
-                command = [sys.executable, "-B", "-c", f"import time; time.sleep(0.02); {action}"]
+                command = [sys.executable, "-B", "-c", f"import time; time.sleep(0.02); {action}",
+                           "--crate-type=cdylib,rlib,staticlib", "-Copt-level=3", "-Zthreads=4",
+                           "-Cllvm-args=-enable-tlsdesc", "-Ccodegen-units=1"]
                 with redirect_stderr(io.StringIO()) as output:
-                    self.assertEqual(run_abi_compiler(command, trace, self.library), expected)
+                    self.assertEqual(run_abi_compiler(command, trace, self.library, 1), expected)
                 log = output.getvalue()
                 sample = compiler_measurements(log, trace)
                 self.assertEqual(sample["compiler_exit_code"], expected)
@@ -674,11 +678,11 @@ class MeasuredInterpose(unittest.TestCase):
     def test_worker_observes_actual_codegen_arguments_including_overrides(self):
         trace = self.row["trace_id"]
         args = ["--crate-type", "cdylib", "-C", "opt-level=3", "-Cllvm-args=-enable-tlsdesc", "--codegen=codegen-units=4",
-                "--codegen", "lto=thin", "-C", "metadata=unrelated"]
+                "--codegen", "lto=thin", "-Zthreads=4", "-C", "metadata=unrelated"]
         # Exercise argv capture through the real wrapper with a lightweight child.
         with redirect_stderr(io.StringIO()) as output:
             self.assertEqual(run_abi_compiler([sys.executable, "-B", "-c", "pass", *args],
-                                              trace, self.library), 0)
+                                              trace, self.library, 4), 0)
         log = output.getvalue()
         check_compiler_codegen(log, trace, 4)
         for invalid in ("", log + log, log.replace(trace, "b" * 32), log.replace("opt-level=3", "opt-level=1"),
@@ -691,7 +695,7 @@ class MeasuredInterpose(unittest.TestCase):
 
     def test_mixed_outputs_cannot_masquerade_as_thin_lto(self):
         trace = self.row["trace_id"]
-        args = ["rustc", "-Copt-level=3", "-Cllvm-args=-enable-tlsdesc"]
+        args = ["rustc", "-Copt-level=3", "-Cllvm-args=-enable-tlsdesc", "-Zthreads=4"]
 
         def verify(units, *flags):
             observed = compiler_codegen([*args, f"-Ccodegen-units={units}", *flags])
@@ -706,6 +710,43 @@ class MeasuredInterpose(unittest.TestCase):
                           ["--crate-type=cdylib", "--crate-type=staticlib", "-Clto=thin"]):
                 with self.subTest(units=units, flags=flags), self.assertRaisesRegex(ValueError, "worker_codegen"):
                     verify(units, *flags)
+
+    def test_release_measurements_reject_nonbaseline_codegen_overrides(self):
+        trace = self.row["trace_id"]
+        common = ["rustc", "-Copt-level=3", "-Cllvm-args=-enable-tlsdesc", "-Z", "threads=4"]
+        for units, output in ((1, ["--crate-type=cdylib,rlib,staticlib"]),
+                              (4, ["--crate-type", "cdylib", "-Clto=thin"])):
+            args = [*common, f"-Ccodegen-units={units}", *output]
+
+            def verify(command, count=units):
+                settings = json.dumps(compiler_codegen(command))
+                check_compiler_codegen(f"FLC_CODEGEN:{trace}:{settings}", trace, count)
+
+            verify(args)
+            for override in (["-Ctarget-cpu=native"], ["-C", "target-feature=+avx2,+fma"],
+                             ["--codegen=target-cpu=x86-64-v3"], ["--codegen", "target_feature=+sse4.2"],
+                             ["-Ccodegen_units=32"], ["-C", "opt_level=1"], ["-Cllvm_args=-other"],
+                             ["-Zthreads=8"], ["-Z", "no-parallel-llvm"], ["@overrides.rsp"]):
+                with self.subTest(units=units, override=override), self.assertRaisesRegex(
+                    ValueError, "worker_codegen_mismatch"
+                ):
+                    verify([*args, *override])
+            with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
+                verify([*common[:-2], *args[len(common):]])
+
+    def test_worker_refuses_wrong_profile_before_starting_the_compiler(self):
+        sentinel = self.library.parent / "started"
+        args = [sys.executable, "-B", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()",
+                str(sentinel), "--crate-type=cdylib", "-Zthreads=4", "-Copt-level=3",
+                "-Cllvm-args=-enable-tlsdesc", "-Ccodegen-units=4", "-Clto=thin"]
+        for requested, extra in ((8, []), (4, ["-Ctarget-cpu=native"]), (4, ["-Zthreads=8"])):
+            with self.subTest(units=requested, extra=extra), redirect_stderr(io.StringIO()) as output:
+                status = run_abi_compiler([*args, *extra], self.row["trace_id"], self.library, requested)
+                self.assertEqual(status, 2)
+                self.assertFalse(sentinel.exists())
+                self.assertIn("worker_codegen_mismatch", output.getvalue())
+                self.assertNotIn("FLC_RELEASE:", output.getvalue())
+                self.assertNotIn("FLC_ELF:", output.getvalue())
 
     def test_thin_lto_requires_the_worker_driver_sources_and_only_the_shared_library(self):
         source, _, _ = self.retained_interpose()
@@ -898,7 +939,7 @@ class StandalonePair(unittest.TestCase):
     def test_standalone_separates_abi_compiler_from_cargo_and_checks_both(self):
         trace = "f" * 32
         timing = (f'FLC_CODEGEN:{trace}:["codegen-units=1", "crate-type=cdylib", "crate-type=rlib", '
-                  '"crate-type=staticlib", "llvm-args=-enable-tlsdesc", "opt-level=3"]\n'
+                  '"crate-type=staticlib", "llvm-args=-enable-tlsdesc", "opt-level=3", "threads=4"]\n'
                   f"FLC_RELEASE:{trace}:123456:7.03:0\n")
         hashed = f"FLC_ELF:{trace}:{digest(self.library)}\n"
         build = dict(stderr=timing + hashed, elapsed_seconds=25.65, exit_code=0)
@@ -1220,7 +1261,7 @@ class StandalonePair(unittest.TestCase):
             ("standalone-replace", self.library, ARM_LIBRARY_COMMAND, FEATURES),
         ):
             log = (f'FLC_CODEGEN:{trace}:["codegen-units=1", "crate-type=cdylib", "crate-type=rlib", '
-                   '"crate-type=staticlib", "llvm-args=-enable-tlsdesc", "opt-level=3"]\n'
+                   '"crate-type=staticlib", "llvm-args=-enable-tlsdesc", "opt-level=3", "threads=4"]\n'
                    f"FLC_RELEASE:{trace}:123456:7.03:0\nFLC_ELF:{trace}:{digest(artifact)}\n")
             path = self.root / f"{variant}.compiler.log"
             path.write_text(log)

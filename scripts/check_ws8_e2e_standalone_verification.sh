@@ -357,6 +357,7 @@ def build_standalone(arch) -> dict[str, Any]:
     build = run_cmd(library_command, timeout=1800, env={
         **env, "CARGO_PROFILE_RELEASE_PANIC": "immediate-abort",
         "RUSTC_WRAPPER": str(ROOT / ws8_build.RUSTC_WRAPPER), "FLC_RELEASE_TRACE": worker_trace,
+        "FLC_RELEASE_UNITS": str(units),
     })
     cargo_peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     compiled = target / "release/libfrankenlibc_abi.so"
