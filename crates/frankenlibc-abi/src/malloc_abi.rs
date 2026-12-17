@@ -3975,8 +3975,20 @@ pub(crate) unsafe fn prepare_host_realloc_buffer(
     if ptr.is_null() {
         return Some(ptr);
     }
-    if segment_owned_index(ptr as usize).is_some() {
-        let (_, requested) = segment_exact_live_view(ptr)?;
+    if let Some((segment_index, base)) = segment_owned_location(ptr as usize) {
+        let (view, requested) = segment_exact_live_view(ptr)?;
+        // An exact live pointer is either the strict slot base or the user
+        // address after a hardened header. Never hand a damaged slot to the
+        // host, or retire its header as if it were a strict allocation.
+        let guarded = if ptr as usize == view.user_base {
+            None
+        } else {
+            if !verify_hardened_segment_integrity(ptr as usize, requested) {
+                record_hardened_segment_corruption(ptr as usize);
+                return None;
+            }
+            Some(enter_allocator_reentry_guard()?)
+        };
         // SAFETY: this allocation is intentionally host-owned because the
         // next operation may invoke host realloc directly.
         let host = unsafe { native_libc_malloc(capacity.max(1)) };
@@ -3998,7 +4010,16 @@ pub(crate) unsafe fn prepare_host_realloc_buffer(
                 requested.min(capacity),
             );
         }
-        if !matches!(segment_free(None, ptr), SegmentFreeResult::Freed { .. }) {
+        let retired = if let Some(guard) = guarded {
+            let _signal_guard =
+                enter_signal_critical_section(SignalCriticalSectionKind::MallocFastbinMutation);
+            // SAFETY: the live guard owns the thread's quarantine. The caller
+            // exclusively owns this exact, verified slot until retirement.
+            unsafe { free_hardened_segment_and_record(guard, ptr, segment_index, base) }
+        } else {
+            matches!(segment_free(None, ptr), SegmentFreeResult::Freed { .. })
+        };
+        if !retired {
             // SAFETY: `host` was allocated immediately above and has not
             // escaped if the segment lifecycle check unexpectedly failed.
             unsafe { native_libc_free(host) };
@@ -11943,7 +11964,7 @@ unsafe fn free_hardened_segment_and_record(
     ptr: *mut c_void,
     segment_index: usize,
     base: usize,
-) {
+) -> bool {
     let outcome = segment_free_hardened(reentry_guard.slot, ptr, segment_index, base);
     if let HardenedSegmentFreeOutcome::Freed {
         size,
@@ -11952,9 +11973,13 @@ unsafe fn free_hardened_segment_and_record(
     } = outcome
     {
         record_free_stats_binned(Some(reentry_guard.slot), size, bin);
-        return;
+        return true;
     }
+    // A corrupted allocation still leaves the live set on retirement.
+    let retired = matches!(outcome, HardenedSegmentFreeOutcome::Freed { .. });
+    // SAFETY: the outcome describes the slot retired under this guard.
     unsafe { record_hardened_segment_free_heal(reentry_guard, ptr, outcome) };
+    retired
 }
 
 #[cold]
