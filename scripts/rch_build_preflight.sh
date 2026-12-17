@@ -132,23 +132,30 @@ except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.Subpr
     sys.exit(f"Cannot prepare {sys.argv[2]}: {exc}")
 PY
 fi
-if [[ "${1:-}" == --smoke-library ]]; then
+if [[ "${1:-}" == --smoke-library || "${1:-}" == --allocator-candidate ]]; then
+    if [[ "$1" == --allocator-candidate && $# != 1 ]]; then exit 2; fi
     if [[ $# != 1 && ( $# != 2 || ! "$2" =~ ^--(existing-only|e2e|fixtures|reuse-fixtures)$ ) ]]; then
         echo "usage: $0 --smoke-library [--existing-only|--e2e|--fixtures|--reuse-fixtures]" >&2
         exit 2
     fi
     # stdout is captured as LD_PRELOAD by callers. Keep diagnostics on stderr.
-    exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "${2:-}" <<'PY'
+    exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "${2:-$1}" <<'PY'
+import os
 import subprocess
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from ws8_build import smoke_library
+from ws8_build import select_library_path, smoke_library
 
 try:
     mode = sys.argv[2]
-    print(smoke_library(existing_only=mode in ("--existing-only", "--reuse-fixtures"),
-                        e2e=mode == "--e2e", fixtures=mode in ("--fixtures", "--reuse-fixtures")))
+    if mode == "--allocator-candidate":
+        # These fixtures diagnose wrong providers inside every process. Their
+        # runners also require the ELF export check before awarding a pass.
+        print(select_library_path(fixtures=True, existing_only=bool(os.environ.get("FLC_FIXTURE_REUSE_DIR"))))
+    else:
+        print(smoke_library(existing_only=mode in ("--existing-only", "--reuse-fixtures"),
+                            e2e=mode == "--e2e", fixtures=mode in ("--fixtures", "--reuse-fixtures")))
 except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
     print(f"Cannot select smoke library: {exc}", file=sys.stderr)
     sys.exit(2)

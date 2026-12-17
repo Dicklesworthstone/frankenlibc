@@ -20,6 +20,36 @@ fn workspace_root() -> PathBuf {
     }
 }
 
+fn allocator_library(root: &Path) -> Option<PathBuf> {
+    let explicit = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB");
+    if explicit.is_none()
+        && std::env::var_os("FRANKENLIBC_E2E_LIB_PATH").is_none()
+        && std::env::var_os("FRANKENLIBC_TEST_LIBRARY").is_none()
+        && std::env::var_os("FRANKENLIBC_LIB").is_none()
+        && std::env::var_os("FRANKENLIBC_SMOKE_LIB_PATH").is_none()
+        && std::env::var_os("E2E_EXPECTED_LIBRARY_SHA256").is_none()
+    {
+        return None;
+    }
+    let mut command = Command::new(root.join("scripts/rch_build_preflight.sh"));
+    if let Some(path) = explicit {
+        if let Some(pin) = std::env::var_os("FRANKENLIBC_SMOKE_LIB_PATH") {
+            assert_eq!(
+                fs::canonicalize(pin).unwrap(),
+                fs::canonicalize(&path).unwrap()
+            );
+        }
+        command.env("FRANKENLIBC_SMOKE_LIB_PATH", path);
+    }
+    let output = command
+        .args(["--smoke-library", "--reuse-fixtures"])
+        .output()
+        .expect("validate pinned allocator library");
+    assert!(output.status.success(), "{output:?}");
+    let path = String::from_utf8(output.stdout).unwrap();
+    Some(PathBuf::from(path.trim()))
+}
+
 #[test]
 fn malloc_mt_and_calloc_hot_path_contracts_are_wired() {
     let root = workspace_root();
@@ -229,6 +259,11 @@ fn malloc_stress_rejects_host_fallback_in_both_candidate_modes() {
     let output = Command::new("bash")
         .arg(root.join("scripts/check_allocator_e2e.sh"))
         .env("FRANKENLIBC_LIB", &empty)
+        // This negative control deliberately supplies a different DSO.
+        .env_remove("FRANKENLIBC_SMOKE_LIB_PATH")
+        .env_remove("FRANKENLIBC_TEST_LIBRARY")
+        .env_remove("FRANKENLIBC_E2E_LIB_PATH")
+        .env_remove("E2E_EXPECTED_LIBRARY_SHA256")
         .env_remove("LD_PRELOAD")
         .env_remove("LD_AUDIT")
         .output()
@@ -271,7 +306,15 @@ fn malloc_signal_provider_mismatch_invalidates_every_ratio() {
         .unwrap();
     assert!(build.status.success(), "{build:?}");
     let check = |lib: &Path, run: &str, expected: i32| {
-        let output = Command::new("bash")
+        let mut command = Command::new("bash");
+        if run == "wrong-provider" {
+            command
+                .env_remove("FRANKENLIBC_LIB")
+                .env_remove("FRANKENLIBC_TEST_LIBRARY")
+                .env_remove("FRANKENLIBC_E2E_LIB_PATH")
+                .env_remove("E2E_EXPECTED_LIBRARY_SHA256");
+        }
+        let output = command
             .arg(root.join("scripts/ld_preload_smoke.sh"))
             .arg("--allocator-work-only")
             .env("FRANKENLIBC_SMOKE_LIB_PATH", lib)
@@ -294,7 +337,7 @@ live = sys.argv[2] == "live"
 common, stress, observed = (report[k] for k in ("common_work", "candidate_stress", "call_observations"))
 assert [len(common), len(stress), len(observed)] == [18, 6, 8]
 assert report["passed"] is live
-assert len(report["errors"]) == (0 if live else 24)
+assert len(report["errors"]) == (0 if live else 24), report["errors"]
 assert {r["arm"] for r in common} == {"no-timer", "count"}
 assert {(r["arm"], r["mode"]) for r in stress} == {("reentry", "strict"), ("reentry", "hardened")}
 rows = common + stress + observed
@@ -328,25 +371,18 @@ print(sys.argv[2], "rows", len(rows), "errors", len(report["errors"]), "scored",
     check(&empty, "wrong-provider", 1);
     // As in the fork/calloc test below, an explicitly supplied release ABI
     // requires the live run. A host-only run proves rejection only.
-    if let Some(lib) = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB") {
-        check(Path::new(&lib), "live", 0);
+    if let Some(lib) = allocator_library(&root) {
+        check(&lib, "live", 0);
     }
 }
 
 #[test]
 fn malloc_mt_fork_and_calloc_live_preload_gate_passes() {
     let root = workspace_root();
-    let explicit_lib = std::env::var_os("FRANKENLIBC_MALLOC_TEST_LIB").map(PathBuf::from);
-    let lib = explicit_lib
-        .clone()
-        .unwrap_or_else(|| root.join("target/release/libfrankenlibc_abi.so"));
-    if explicit_lib.is_some() {
-        assert!(
-            lib.is_file(),
-            "FRANKENLIBC_MALLOC_TEST_LIB must point to an existing release libfrankenlibc_abi.so: {}",
-            lib.display()
-        );
-    }
+    let lib = allocator_library(&root).or_else(|| {
+        let release = root.join("target/release/libfrankenlibc_abi.so");
+        release.is_file().then_some(release)
+    });
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -370,6 +406,7 @@ fn malloc_mt_fork_and_calloc_live_preload_gate_passes() {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "allocator_provider.h"
 
 #define WORKERS 4
 #define OPS 200000L
@@ -442,6 +479,7 @@ static void *worker(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    if (!allocator_provider_ok()) return 2;
     if (argc == 2 && strcmp(argv[1], "sig-realloc") == 0) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
@@ -560,51 +598,67 @@ int main(int argc, char **argv) {
             "-Werror",
             "-pthread",
         ])
+        .arg("-I")
+        .arg(root.join("tests/integration"))
         .arg(&probe_c)
+        .arg("-ldl")
         .arg("-o")
         .arg(&probe_bin)
         .status()
         .expect("cc probe_mt_calloc");
     assert!(st.success(), "failed compiling probe_mt_calloc.c");
 
-    if !lib.is_file() {
-        let st = Command::new("cc")
-            .args([
-                "-std=c11",
-                "-pthread",
-                "-fsyntax-only",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-            ])
-            .arg(root.join("tests/integration/fixture_fork_mt.c"))
-            .status()
-            .expect("cc syntax check");
-        assert!(st.success(), "fixture_fork_mt.c syntax check failed");
-        return;
-    }
-
     // 1. fixture_fork_mt byte-identical output vs host glibc in strict + hardened:
     let fork_bin = tmp.join("fixture_fork_mt");
     let st = Command::new("cc")
-        .args(["-O2", "-pthread"])
+        .args(["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .args(["-fno-builtin-malloc", "-fno-builtin-free"])
         .arg(root.join("tests/integration/fixture_fork_mt.c"))
+        .arg("-ldl")
         .arg("-o")
         .arg(&fork_bin)
         .status()
         .expect("cc fixture_fork_mt");
     assert!(st.success(), "failed compiling fixture_fork_mt.c");
 
-    let host_fork = Command::new(&fork_bin)
-        .env_remove("LD_PRELOAD")
-        .output()
-        .expect("host fixture_fork_mt");
-    assert!(host_fork.status.success(), "host fixture_fork_mt failed");
+    // Keep timeout itself on the host. A loader that ignores LD_PRELOAD
+    // must fail the in-process provider check before any stress work.
+    let run = |program: &Path, candidate: Option<(&Path, &str)>| {
+        let mut cmd = Command::new("timeout");
+        cmd.args(["-k", "5", "90", "env"])
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_AUDIT")
+            .env_remove("FRANKENLIBC_MODE")
+            .env_remove("FRANKENLIBC_ALLOCATOR_RECORD");
+        if let Some((library, mode)) = candidate {
+            cmd.arg(format!("LD_PRELOAD={}", library.display()))
+                .env("FRANKENLIBC_MODE", mode)
+                .env("FRANKENLIBC_ALLOCATOR_PROVIDER", library);
+        } else {
+            cmd.env("FRANKENLIBC_ALLOCATOR_PROVIDER", "host");
+        }
+        cmd.arg(program);
+        cmd
+    };
+    for program in [&fork_bin, &probe_bin] {
+        let rejected = run(program, None)
+            .env("FRANKENLIBC_ALLOCATOR_PROVIDER", program)
+            .output()
+            .expect("reject host fallback");
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("provider or mode mismatch"));
+    }
+    let host_fork = run(&fork_bin, None).output().expect("host fixture_fork_mt");
+    assert!(
+        host_fork.status.success(),
+        "host fixture_fork_mt failed: {host_fork:?}"
+    );
+    let Some(lib) = lib else {
+        return;
+    };
 
     for mode in ["strict", "hardened"] {
-        let cand = Command::new(&fork_bin)
-            .env("LD_PRELOAD", &lib)
-            .env("FRANKENLIBC_MODE", mode)
+        let cand = run(&fork_bin, Some((&lib, mode)))
             .output()
             .expect("candidate fixture_fork_mt");
         assert!(
@@ -620,9 +674,7 @@ int main(int argc, char **argv) {
 
     for mode in ["strict", "hardened"] {
         for native_threads in ["0", "1"] {
-            let out = Command::new(&probe_bin)
-                .env("LD_PRELOAD", &lib)
-                .env("FRANKENLIBC_MODE", mode)
+            let out = run(&probe_bin, Some((&lib, mode)))
                 .env("FRANKENLIBC_THREAD_NATIVE", native_threads)
                 .output()
                 .expect("probe_mt_calloc run");
@@ -638,10 +690,8 @@ int main(int argc, char **argv) {
                 "missing PASS banner in {mode} (native={native_threads})"
             );
 
-            let sig_out = Command::new(&probe_bin)
+            let sig_out = run(&probe_bin, Some((&lib, mode)))
                 .arg("sig-realloc")
-                .env("LD_PRELOAD", &lib)
-                .env("FRANKENLIBC_MODE", mode)
                 .env("FRANKENLIBC_THREAD_NATIVE", native_threads)
                 .output()
                 .expect("probe_mt_calloc sig-realloc run");

@@ -200,6 +200,11 @@ fn checker_validates_allocator_e2e_completion_contract() -> TestResult {
     assert_eq!(report["status"].as_str(), Some("pass"));
     assert_eq!(report["source_bead"].as_str(), Some("bd-2x5.5"));
     assert_eq!(report["completion_debt_bead"].as_str(), Some("bd-2x5.5.1"));
+    let execution = &report["execution"];
+    assert_eq!(execution["trials"], 30);
+    if let Ok(sha) = std::env::var("E2E_EXPECTED_LIBRARY_SHA256") {
+        assert_eq!(execution["library_sha256"], sha);
+    }
     assert_eq!(report["summary"]["fixtures_bound"].as_u64(), Some(2));
     assert_eq!(
         report["summary"]["allocator_conformance_cases"].as_u64(),

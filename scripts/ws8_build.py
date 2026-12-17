@@ -657,7 +657,7 @@ def build_interpose(directory, units=1):
     return row
 
 
-def smoke_library(*, existing_only=False, e2e=False, fixtures=False):
+def select_library_path(*, existing_only=False, e2e=False, fixtures=False):
     """Resolve an explicit test input or build a single measured interposer for the suite."""
     keys = ["FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY"]
     if e2e or fixtures:
@@ -698,6 +698,12 @@ def smoke_library(*, existing_only=False, e2e=False, fixtures=False):
     # Callers also interpolate the canonical path into their JSON reports.
     if not library.is_file() or re.search(r'[:\s$"\\\x00-\x1f]', str(library)):
         raise ValueError(f"invalid smoke library path: {library}")
+    if expected and not matches_digest(expected, digest(library)):
+        raise ValueError(f"fixture library SHA-256 mismatch: {library}")
+    return library
+
+
+def require_smoke_exports(library):
     arch, symbols, _ = parse_elf(inspect(["readelf"], "-hW", "--dyn-syms", library))
     if arch != os.uname().machine:
         raise ValueError(f"wrong smoke library architecture: {arch}")
@@ -705,8 +711,11 @@ def smoke_library(*, existing_only=False, e2e=False, fixtures=False):
              and (not s.version or s.default)}
     if missing := REQUIRED_PROVIDERS - names:
         raise ValueError(f"{library}: missing runtime exports: {sorted(missing)}")
-    if expected and not matches_digest(expected, digest(library)):
-        raise ValueError(f"fixture library SHA-256 mismatch: {library}")
+
+
+def smoke_library(*, existing_only=False, e2e=False, fixtures=False):
+    library = select_library_path(existing_only=existing_only, e2e=e2e, fixtures=fixtures)
+    require_smoke_exports(library)
     return library
 
 
@@ -943,6 +952,12 @@ def caller_receipt(log, hashes, source_name="caller.c"):
     return receipt
 
 
+def fixture_compiler(probe, fallback):
+    comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True, timeout=10)
+    return next((line.split("]", 1)[1].strip() for line in comments.splitlines()
+                 if "]  GCC:" in line or ("]" in line and "clang version" in line)), fallback)
+
+
 def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c", object_only=False):
     """Stage a closed set of link inputs. Only the probe is a build output."""
     directory = directory.resolve(strict=True)
@@ -974,9 +989,7 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
     for name, source in inputs.items():
         if not all(matches_digest(digest(path), hashes[name]) for path in (source, build / name)):
             raise ValueError(f"caller input changed during compilation: {name}")
-    comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True, timeout=10)
-    compiler = next((line.split("]", 1)[1].strip() for line in comments.splitlines()
-                     if "]  GCC:" in line or ("]" in line and "clang version" in line)), command[0])
+    compiler = fixture_compiler(probe, command[0])
     result = dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
                   input_sha256=hashes, source_sha256=hashes[source_name], log_sha256=digest(log_path))
     result["object_sha256" if object_only else "executable_sha256"] = digest(probe)
@@ -1650,7 +1663,8 @@ def workload_link_inputs(compiler, arguments, runtime, libraries):
     return inputs, command, loader, tuple(providers), dirs
 
 
-def build_workload_probe(output, source, *flags, runtime=None, libraries=(), libs=(), object_only=False):
+def build_workload_probe(output, source, *flags, runtime=None, libraries=(), libs=(), object_only=False,
+                         link_source=None):
     """Build one WS8 workload on RCH and verify the returned file before publication."""
     if output.exists() or output.is_symlink():
         raise ValueError(f"workload output already exists: {output}")
@@ -1659,6 +1673,11 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
     name = "input.elf" if source.suffix == ".o" else source.name
     inputs = {name: source} if source.suffix == ".o" else fixture_inputs(source)
     compiler = "g++" if source.suffix == ".cpp" else "gcc"
+    if link_source is not None:
+        if source.suffix != ".o" or link_source.suffix != ".c" or object_only or runtime is not None:
+            raise ValueError("additional C source requires a host object link")
+        inputs.update(fixture_inputs(link_source))
+        libs = (link_source.name, *libs)
     if runtime is None:
         if libraries:
             raise ValueError("installed workload libraries require a runtime")
@@ -1685,6 +1704,29 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
         json.dump(receipt, stream, sort_keys=True)
     os.replace(binary, output)
     return receipt
+
+
+def build_allocator_signal_probes(source, binary):
+    """Time the original object and use the exact same object for the call-count control."""
+    obj = binary.with_suffix(".o")
+    observer = binary.with_suffix(".observer.c")
+    observed = binary.with_suffix(".observed")
+    flags = ("-O2", "-pthread", "-fno-builtin-malloc", "-fno-builtin-free")
+    wrap = ("-O2", "-pthread", "-Wl,--wrap=malloc,--wrap=free")
+    if on_rch_worker():
+        # A remote cargo test is already on the worker. Never nest RCH.
+        subprocess.run(["gcc", *flags, "-c", source, "-o", obj], check=True, timeout=300)
+        obj_sha = digest(obj)
+        subprocess.run(["gcc", "-pthread", obj, "-ldl", "-o", binary], check=True, timeout=300)
+        subprocess.run(["gcc", *wrap, obj, observer, "-ldl", "-o", observed], check=True, timeout=300)
+        if not matches_digest(digest(obj), obj_sha):
+            raise ValueError("allocator signal object changed between links")
+        return
+    compiled = build_workload_probe(obj, source, *flags, object_only=True)
+    timed = build_workload_probe(binary, obj, "-pthread", libs=("-ldl",))
+    counted = build_workload_probe(observed, obj, *wrap, libs=("-ldl",), link_source=observer)
+    if not all(matches_digest(link["source_sha256"], compiled["object_sha256"]) for link in (timed, counted)):
+        raise ValueError("allocator signal probes linked against different objects")
 
 
 def build_workload_pair(source, obj, host, installed, runtime, *flags, libs=()):

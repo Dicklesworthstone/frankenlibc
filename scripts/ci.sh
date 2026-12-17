@@ -531,6 +531,8 @@ if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
         export FRANKENLIBC_TEST_LIBRARY="$abi_library" E2E_EXPECTED_LIBRARY_SHA256="$abi_sha"
         export FLC_FIXTURE_REUSE_DIR="$abi_result/fixtures"
         export FLC_FIXTURE_RESULTS_ROOT="$abi_result/fixture-results"
+        echo "--- allocator host, strict and hardened differential gate ---"
+        scripts/check_allocator_e2e.sh
         echo "--- bd-1qy mutex fixture strict+hardened artifact gate ---"
         scripts/check_bd1qy_mutex_fixture.sh
         echo "--- bd-1f35 pthread stress strict+hardened artifact gate ---"

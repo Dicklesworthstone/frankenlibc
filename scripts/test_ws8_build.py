@@ -281,7 +281,7 @@ class SmokeLibrary(unittest.TestCase):
         cached = self.root / "target/release" / INTERPOSE_LIB
         cached.parent.mkdir(parents=True)
         cached.symlink_to(sys.executable)
-        for script in ("bd1qy_mutex_fixture_run.sh", "bd1f35_thread_stress_run.sh",
+        for script in ("bd1qy_mutex_fixture_run.sh", "bd1f35_thread_stress_run.sh", "check_allocator_e2e.sh",
                        "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh"):
             shutil.copy2(ROOT / "scripts" / script, self.scripts)
             for settings, reason in (
@@ -410,6 +410,22 @@ class SmokeLibrary(unittest.TestCase):
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_mutex_fixture_refuses_ambient_release(self):
         self.assert_blocked_build("bd1qy_mutex_fixture_run.sh")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_allocator_refuses_ambient_release(self):
+        self.assert_blocked_build("check_allocator_e2e.sh")
+
+    def test_allocator_completion_fails_on_invalid_ci_pin_before_workloads(self):
+        gate = ROOT / "scripts/check_allocator_e2e_completion_contract.sh"
+        result = self.invoke(gate, FRANKENLIBC_E2E_LIB_PATH=str(self.root / "missing-ci.so"),
+                             FRANKENLIBC_ALLOCATOR_E2E_COMPLETION_OUT_DIR=str(self.root),
+                             FLC_FIXTURE_RESULTS_ROOT=str(self.root / "fixtures"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing-ci.so", result.stderr)
+        report = json.loads((self.root / "allocator_e2e_completion_contract.report.json").read_text())
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["execution"], {"exit_code": 2, "runs": []})
+        self.assertFalse((self.root / "fixtures").exists())
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_gap_fill_refuses_ambient_release(self):

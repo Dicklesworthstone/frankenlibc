@@ -68,7 +68,13 @@ if [[ -e "${RUN_DIR}" || -L "${RUN_DIR}" ]]; then
 fi
 # Validate FRANKENLIBC_SMOKE_LIB_PATH / FRANKENLIBC_TEST_LIBRARY, or let
 # the shared RCH driver build and verify one release for every workload.
-LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library)" || exit 2
+if [[ "${1:-}" == --allocator-work-only ]]; then
+  # The allocator controls exercise provider mismatches in each process.
+  # Keep the export check mandatory before accepting any timing ratios.
+  LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --allocator-candidate)" || exit 2
+else
+  LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library)" || exit 2
+fi
 
 mkdir -p "${OUT_ROOT}"
 if ! mkdir "${RUN_DIR}"; then
@@ -109,20 +115,12 @@ if [[ "${1:-}" == "--canary-only" ]]; then
   exit 0
 fi
 
-if ! command -v cc >/dev/null 2>&1; then
-  echo "ld_preload_smoke: required compiler 'cc' not found" >&2
-  exit 2
-fi
-
 MALLOC_SIGNAL_BIN="${BIN_DIR}/fixture_malloc_signal_reentry"
 MALLOC_SIGNAL_SRC="${ROOT}/tests/integration/fixture_malloc_signal_reentry.c"
-cc -O2 -pthread -fno-builtin-malloc -fno-builtin-free -c "${MALLOC_SIGNAL_SRC}" -o "${MALLOC_SIGNAL_BIN}.o"
-cc -pthread "${MALLOC_SIGNAL_BIN}.o" -ldl -o "${MALLOC_SIGNAL_BIN}"
 
 # Link the very same optimized object with independent call counters. Counting
 # alters contention, so this executable must never supply a timing ratio.
-cc -O2 -pthread "${MALLOC_SIGNAL_BIN}.o" -Wl,--wrap=malloc,--wrap=free -ldl \
-  -o "${MALLOC_SIGNAL_BIN}.observed" -x c - <<'C'
+cat > "${MALLOC_SIGNAL_BIN}.observer.c" <<'C'
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,10 +147,20 @@ __attribute__((destructor)) static void observed_calls(void) {
 }
 C
 
+python3 -B - "${ROOT}/scripts" "${MALLOC_SIGNAL_SRC}" "${MALLOC_SIGNAL_BIN}" <<'PY'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import build_allocator_signal_probes
+
+build_allocator_signal_probes(Path(sys.argv[2]), Path(sys.argv[3]))
+PY
+
 # Keep the original timed corpus case. Its host and candidate handlers do
 # different work, so measure comparable work separately and require both.
 run_malloc_signal_comparison() {
-  python3 - "${MALLOC_SIGNAL_BIN}" "${LIB_PATH}" "${RUN_DIR}/malloc-signal.json" \
+  python3 -B - "${MALLOC_SIGNAL_BIN}" "${LIB_PATH}" "${RUN_DIR}/malloc-signal.json" \
     "${TIMEOUT_SECONDS}" "${MALLOC_SIGNAL_SRC}" "${BASH_SOURCE[0]}" <<'PY'
 import hashlib
 import json
@@ -166,6 +174,9 @@ import sys
 import time
 
 binary, library, output, timeout, source, script = sys.argv[1:]
+sys.path.insert(0, str(Path(script).resolve().parent))
+from ws8_build import fixture_compiler, require_smoke_exports
+
 observer = binary + ".observed"
 library = str(Path(library).resolve(strict=True))
 env = {k: v for k, v in os.environ.items()
@@ -173,9 +184,11 @@ env = {k: v for k, v in os.environ.items()
 modes = ["host", "strict", "hardened"]
 rows = []
 errors = []
-compiler = subprocess.check_output(["cc", "--version"], text=True).splitlines()[0]
+compiler = fixture_compiler(binary + ".o", "gcc")
 hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-          for p in (binary, binary + ".o", observer, library, source, script)}
+          for p in (binary, binary + ".o", binary + ".observer.c", observer, library, source, script)}
+if os.getenv("E2E_EXPECTED_LIBRARY_SHA256") not in (None, "", hashes[library]):
+    sys.exit("allocator library SHA-256 mismatch before timing")
 
 
 def cpu_seconds():
@@ -257,7 +270,6 @@ if len(rows) != len(expected_keys) or actual_keys != expected_keys:
     errors.append("missing, duplicate or unexpected allocator arm")
 if any(hashlib.sha256(Path(p).read_bytes()).hexdigest() != h for p, h in hashes.items()):
     errors.append("allocator inputs changed during measurement")
-
 # Independent glibc rand_r replay (seeds 1..8, live slot map) counted
 # 1,000,124 allocations of 200,022,662 bytes. Pin its per-worker hashes
 # too, so shortening or changing *all* arms equally cannot buy a speedup.
@@ -268,6 +280,12 @@ for row in rows:
         row["error"] = "worker allocation trace differs from independent replay"
     if "error" in row:
         errors.append(f"{row['arm']}/{row['mode']}/{row['iteration']}: {row['error']}")
+
+if not errors:
+    try:
+        require_smoke_exports(Path(library))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        errors.append(str(exc))
 
 ratios = {}
 if not errors:
@@ -480,7 +498,7 @@ cc -O2 "${ROOT}/tests/integration/fixture_gettext_catalogs.c" -o "${GETTEXT_CATA
 WIDE_CTYPE_BIN="${BIN_DIR}/fixture_wide_ctype"
 cc -O2 "${ROOT}/tests/integration/fixture_wide_ctype.c" -o "${WIDE_CTYPE_BIN}"
 FORK_MT_BIN="${BIN_DIR}/fixture_fork_mt"
-cc -O2 -pthread "${ROOT}/tests/integration/fixture_fork_mt.c" -o "${FORK_MT_BIN}"
+cc -O2 -pthread -fno-builtin-malloc -fno-builtin-free "${ROOT}/tests/integration/fixture_fork_mt.c" -ldl -o "${FORK_MT_BIN}"
 PTHREAD_ROBUST_BIN="${BIN_DIR}/fixture_pthread_robust"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_robust.c" -o "${PTHREAD_ROBUST_BIN}"
 PTHREAD_PSHARED_IPC_BIN="${BIN_DIR}/fixture_pthread_pshared_ipc"

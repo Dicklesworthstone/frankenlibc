@@ -17,6 +17,7 @@ LOG="$LOG" \
 python3 - <<'PY'
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -395,34 +396,47 @@ require_set(conformance_binding.get("required_test_refs"), REQUIRED_CONFORMANCE_
 # a bad stress signature must fail the JSON report as well as the shell exit.
 execution = None
 if not errors:
-    candidates = [ROOT / "target/release/libfrankenlibc_abi.so",
-                  pathlib.Path("/data/tmp/cargo-target/release/libfrankenlibc_abi.so")]
-    if os.environ.get("CARGO_TARGET_DIR"):
-        candidates.insert(0, pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "release/libfrankenlibc_abi.so")
-    if os.environ.get("FRANKENLIBC_LIB"):
-        candidates = [pathlib.Path(os.environ["FRANKENLIBC_LIB"])]
-    library = next((p.resolve() for p in candidates if p.is_file()), None)
-    if library is None:
-        err("allocator E2E requires a deployed ABI library")
+    # The runner owns pin resolution and any necessary measured build. Check
+    # the fresh run it returns, including every provider and perturbation.
+    run = subprocess.run(["bash", str(ROOT / "scripts/check_allocator_e2e.sh")],
+                         capture_output=True, text=True)
+    run_dirs = re.findall(r"^run_dir=(.+)$", run.stdout, re.M)
+    execution = {"exit_code": run.returncode, "runs": run_dirs}
+    if run.returncode or len(run_dirs) != 1:
+        print(run.stdout, run.stderr, file=sys.stderr)
+        err("allocator E2E execution failed or did not report one run")
     else:
-        run = subprocess.run(["bash", str(ROOT / "scripts/check_allocator_e2e.sh")],
-                             env=dict(os.environ, FRANKENLIBC_LIB=str(library)),
-                             capture_output=True, text=True)
-        run_dirs = re.findall(r"^run_dir=(.+)$", run.stdout, re.M)
-        execution = {"library": str(library), "exit_code": run.returncode, "runs": run_dirs}
-        if run.returncode or len(run_dirs) != 1:
-            print(run.stdout, run.stderr, file=sys.stderr)
-            err("allocator E2E execution failed or did not report one run")
-        else:
-            try:
-                report = json.loads((pathlib.Path(run_dirs[0]) / "report.json").read_text())
-                counts = {row["fixture"]: row["runs_per_mode"] for row in report["fixtures"]
-                          if row["fixture_ok"] is True}
-                require(report["overall_ok"] is True and len(report["fixtures"]) == 2 and
-                        counts == {"fixture_malloc": 1, "fixture_malloc_stress": 9},
-                        "allocator E2E incomplete fixture coverage")
-            except (OSError, KeyError, TypeError, ValueError) as exc:
-                err(f"invalid allocator E2E report: {exc}")
+        try:
+            directory = pathlib.Path(run_dirs[0])
+            report = json.loads((directory / "report.json").read_text())
+            library = pathlib.Path(report["library"]).resolve(strict=True)
+            with library.open("rb") as stream:
+                sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            require(report["library_sha256"] == sha and
+                    os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") in (None, "", sha),
+                    "allocator E2E library digest mismatch")
+            counts = {row["fixture"]: row["runs_per_mode"] for row in report["fixtures"]
+                      if row["fixture_ok"] is True}
+            require(report["overall_ok"] is True and len(report["fixtures"]) == 2 and
+                    counts == {"fixture_malloc": 1, "fixture_malloc_stress": 9},
+                    "allocator E2E incomplete fixture coverage")
+            trials = [json.loads(line) for line in (directory / "cases.jsonl").read_text().splitlines()]
+            expected = {(fixture, mode, perturb, trial)
+                        for mode in ("host", "strict", "hardened")
+                        for fixture in REQUIRED_FIXTURES
+                        for perturb in ((None,) if fixture == "fixture_malloc" else (None, "85", "170"))
+                        for trial in range(1 if fixture == "fixture_malloc" else 3)}
+            observed = {(row["fixture"], row["mode"], row["perturb"], row["trial"]) for row in trials}
+            require(len(trials) == len(expected) and observed == expected, "allocator E2E missing or duplicate trial")
+            for row in trials:
+                require(row["first_failure"] is None and row["exit_code"] == 0 and
+                        row["actual"] == row["expected"] and row["candidate_sha256"] == sha and
+                        (pathlib.Path(row["provider"]).name == "libc.so.6" if row["mode"] == "host"
+                         else row["provider_sha256"] == sha and library.samefile(row["provider"])),
+                        f"allocator E2E trial mismatch: {row['trace_id']}")
+            execution.update(library=str(library), library_sha256=sha, trials=len(trials))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            err(f"invalid allocator E2E report: {exc}")
 
 source_commit = git_head()
 status = "fail" if errors else "pass"

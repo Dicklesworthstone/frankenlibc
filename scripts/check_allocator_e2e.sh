@@ -8,80 +8,23 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_ROOT="${ROOT}/target/allocator_e2e"
+OUT_ROOT="${FLC_FIXTURE_RESULTS_ROOT:-${ROOT}/target}/allocator_e2e"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_DIR="${OUT_ROOT}/${RUN_ID}"
 BIN_DIR="${RUN_DIR}/bin"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-20}"
 
-LIB_CANDIDATES=()
-if [[ -n "${FRANKENLIBC_LIB:-}" ]]; then
-  if [[ ! -f "${FRANKENLIBC_LIB}" ]]; then
-    echo "check_allocator_e2e: missing requested library ${FRANKENLIBC_LIB}" >&2
-    exit 2
-  fi
-  LIB_CANDIDATES+=("${FRANKENLIBC_LIB}")
-fi
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-  LIB_CANDIDATES+=("${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so")
-fi
-LIB_CANDIDATES+=(
-  "${ROOT}/target/release/libfrankenlibc_abi.so"
-  "/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-)
-
-LIB_PATH=""
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
+DRIVER="${ROOT}/scripts/rch_build_preflight.sh"
+LIB_PATH="$("${DRIVER}" --allocator-candidate)" || exit 2
+LIB_SHA256="$(sha256sum -- "${LIB_PATH}" | cut -d' ' -f1)"
 
 mkdir -p "${OUT_ROOT}"
 mkdir "${RUN_DIR}" "${BIN_DIR}"
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "check_allocator_e2e: building frankenlibc-abi release artifact..."
-  rch exec --require-remote -- cargo build -p frankenlibc-abi --release --keep-going
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "check_allocator_e2e: could not locate libfrankenlibc_abi.so" >&2
-  exit 2
-fi
-
-if ! command -v cc >/dev/null 2>&1; then
-  echo "check_allocator_e2e: required compiler 'cc' not found" >&2
-  exit 2
-fi
 
 fixtures=(
   "fixture_malloc"
   "fixture_malloc_stress"
 )
-
-compile_fixture() {
-  local name="$1"
-  local src="${ROOT}/tests/integration/${name}.c"
-  local bin="${BIN_DIR}/${name}"
-  local cflags="-O2 -Wall -Wextra"
-  local ldflags="-ldl"
-  if [[ "${name}" == *"stress" ]]; then
-    ldflags="-pthread -ldl"
-  fi
-  if [[ ! -f "${src}" ]]; then
-    echo "check_allocator_e2e: missing fixture source ${src}" >&2
-    return 1
-  fi
-  cc ${cflags} "${src}" -o "${bin}" ${ldflags}
-}
 
 echo "=== allocator_e2e (bd-2x5.5) ==="
 echo "run_dir=${RUN_DIR}"
@@ -90,12 +33,12 @@ echo "timeout=${TIMEOUT_SECONDS}s"
 echo ""
 
 for fixture in "${fixtures[@]}"; do
-  compile_fixture "${fixture}"
+  "${DRIVER}" --fixture-binary "${fixture}" "${BIN_DIR}"
 done
 
 echo "--- Running baseline + strict/hardened ---"
 REPORT_PATH="${RUN_DIR}/report.json"
-python3 - "${ROOT}" "${RUN_DIR}" "${LIB_PATH}" "${TIMEOUT_SECONDS}" "${fixtures[@]}" <<'PY'
+python3 -B - "${ROOT}" "${RUN_DIR}" "${LIB_PATH}" "${TIMEOUT_SECONDS}" "${LIB_SHA256}" "${fixtures[@]}" <<'PY'
 import hashlib
 import json
 import os
@@ -107,12 +50,16 @@ import time
 from pathlib import Path
 
 root, run_dir, library = map(Path, sys.argv[1:4])
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import fixture_compiler, require_smoke_exports
+
 library = library.resolve(strict=True)
 timeout = int(sys.argv[4])
-fixtures = sys.argv[5:]
+library_sha = sys.argv[5]
+fixtures = sys.argv[6:]
 report_path = run_dir / "report.json"
 source = root / "tests/integration"
-compiler = subprocess.check_output(["cc", "--version"], text=True).splitlines()[0]
+compilers = {name: fixture_compiler(run_dir / "bin" / name, "gcc") for name in fixtures}
 clean = {k: v for k, v in os.environ.items()
          if k not in ("LD_PRELOAD", "LD_AUDIT", "MALLOC_PERTURB_", "FRANKENLIBC_MODE",
                       "FRANKENLIBC_LOG", "FRANKENLIBC_ALLOCATOR_PROVIDER",
@@ -122,7 +69,9 @@ def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
-library_sha = digest(library)
+if digest(library) != library_sha or os.getenv("E2E_EXPECTED_LIBRARY_SHA256") not in (None, "", library_sha):
+    sys.exit("allocator library changed during fixture preparation")
+binary_hashes = {name: digest(run_dir / "bin" / name) for name in fixtures}
 
 def stress_signature():
     # Compute the expected byte stream without consulting any allocator.
@@ -198,11 +147,12 @@ def run_case(fixture, mode, perturb, trial):
              (observed.name == "libc.so.6" if mode == "host" else observed.samefile(library)))
     fault = next((name for name, ok in (
         ("provider", bound), ("exit_code", rc == 0), ("stdout", stdout == expected[fixture]),
+        ("binary", digest(binary) == binary_hashes[fixture]),
         ("stderr", not stderr)) if not ok), None)
     index = re.search(rb"\bi=(\d+)(?: j=(\d+))?", stderr)
     row = dict(trace_id=f"{run_dir.name}/{fixture}/{mode}/{label}", bead_id="bd-reality-202609-lx578q.87",
                fixture=fixture, source_sha256=digest(source / (fixture + ".c")),
-               header_sha256=digest(source / "allocator_provider.h"), compiler=compiler,
+               header_sha256=digest(source / "allocator_provider.h"), compiler=compilers[fixture],
                architecture=platform.machine(), cpu="native", mode=mode, perturb=perturb,
                trial=trial, argv=[str(binary)], env=env, timeout=timeout,
                binary_sha256=digest(binary), expected_provider=provider, provider=path,
@@ -253,6 +203,12 @@ for fixture in fixtures:
     )
 
 overall_ok = overall_ok and digest(library) == library_sha
+if overall_ok:
+    try:
+        require_smoke_exports(library)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Allocator export check failed: {exc}", file=sys.stderr)
+        overall_ok = False
 payload = {
     "schema_version": "v1",
     "bead": "bd-2x5.5",
@@ -260,6 +216,7 @@ payload = {
     "fixtures": rows,
     "cases": str(run_dir / "cases.jsonl"),
     "prediction": prediction,
+    "library": str(library),
     "library_sha256": library_sha,
     "overall_ok": overall_ok,
 }

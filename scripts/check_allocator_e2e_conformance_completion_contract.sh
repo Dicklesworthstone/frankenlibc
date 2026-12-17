@@ -79,7 +79,7 @@ failures = []
 
 def emit(event: str, outcome: str, **details) -> None:
     row = {
-        "timestamp": "2026-05-10T00:00:00Z",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "trace_id": f"{EXPECTED_BEAD}::{event}",
         "bead_id": EXPECTED_BEAD,
         "original_bead": EXPECTED_ORIGINAL_BEAD,
@@ -285,6 +285,7 @@ emit(
 )
 
 source_e2e = {"status": "skipped", "reason": "set FRANKENLIBC_ALLOCATOR_COMPLETION_RUN_SOURCE_E2E=1 to execute"}
+artifacts = [rel(gate_path)]
 if RUN_SOURCE_E2E and not failures:
     run = subprocess.run(
         ["bash", str(gate_path)],
@@ -299,14 +300,19 @@ if RUN_SOURCE_E2E and not failures:
         "stdout_tail": run.stdout.splitlines()[-20:],
         "stderr_tail": run.stderr.splitlines()[-20:],
     }
-    if run.returncode != 0:
+    runs = [ROOT / line.removeprefix("run_dir=") for line in run.stdout.splitlines() if line.startswith("run_dir=")]
+    if len(runs) == 1:
+        source_e2e["run_dir"] = rel(runs[0])
+        artifacts.extend(rel(runs[0] / name) for name in ("report.json", "cases.jsonl") if (runs[0] / name).is_file())
+    if run.returncode != 0 or len(artifacts) != 3:
+        source_e2e["status"] = "fail"
         fail("allocator source e2e gate failed", "scripts/check_allocator_e2e.sh failed", **source_e2e)
 
 emit(
     "allocator_completion_e2e_status",
     source_e2e["status"],
     mode="strict+hardened",
-    artifact_refs=[rel(gate_path), "target/allocator_e2e"],
+    artifact_refs=artifacts,
     source_e2e=source_e2e,
 )
 

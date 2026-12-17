@@ -909,7 +909,7 @@
       "write_count": 11
     },
     {
-      "access_count": 7,
+      "access_count": 11,
       "accesses": [
         {
           "line": 823,
@@ -917,6 +917,27 @@
           "path": "crates/frankenlibc-harness/tests/e2e_suite_test.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_E2E_LIB_PATH\", reports.join(\"missing.so\"))"
+        },
+        {
+          "line": 26,
+          "operation": "read",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": "&& std::env::var_os(\"FRANKENLIBC_E2E_LIB_PATH\").is_none()"
+        },
+        {
+          "line": 265,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": ".env_remove(\"FRANKENLIBC_E2E_LIB_PATH\")"
+        },
+        {
+          "line": 314,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": ".env_remove(\"FRANKENLIBC_E2E_LIB_PATH\")"
         },
         {
           "line": 232,
@@ -954,6 +975,13 @@
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
+          "line": 420,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "result = self.invoke(gate, FRANKENLIBC_E2E_LIB_PATH=str(self.root / \"missing-ci.so\"),"
+        },
+        {
           "line": 664,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
@@ -973,9 +1001,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 0,
-      "reference_count": 6,
-      "write_count": 1
+      "read_count": 1,
+      "reference_count": 8,
+      "write_count": 2
     },
     {
       "access_count": 38,
@@ -1322,7 +1350,7 @@
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 742,
+          "line": 744,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -1857,7 +1885,7 @@
       "write_count": 5
     },
     {
-      "access_count": 49,
+      "access_count": 44,
       "accesses": [
         {
           "line": 606,
@@ -1902,60 +1930,25 @@
           "snippet": ".env(\"FRANKENLIBC_LIB\", &release_so)"
         },
         {
-          "line": 231,
+          "line": 28,
+          "operation": "read",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": "&& std::env::var_os(\"FRANKENLIBC_LIB\").is_none()"
+        },
+        {
+          "line": 261,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_LIB\", &empty)"
         },
         {
-          "line": 18,
-          "operation": "read",
-          "path": "scripts/check_allocator_e2e.sh",
-          "scope": "scripts",
-          "snippet": "if [[ -n \"${FRANKENLIBC_LIB:-}\" ]]; then"
-        },
-        {
-          "line": 19,
-          "operation": "read",
-          "path": "scripts/check_allocator_e2e.sh",
-          "scope": "scripts",
-          "snippet": "if [[ ! -f \"${FRANKENLIBC_LIB}\" ]]; then"
-        },
-        {
-          "line": 20,
-          "operation": "read",
-          "path": "scripts/check_allocator_e2e.sh",
-          "scope": "scripts",
-          "snippet": "echo \"check_allocator_e2e: missing requested library ${FRANKENLIBC_LIB}\" >&2"
-        },
-        {
-          "line": 23,
-          "operation": "read",
-          "path": "scripts/check_allocator_e2e.sh",
-          "scope": "scripts",
-          "snippet": "LIB_CANDIDATES+=(\"${FRANKENLIBC_LIB}\")"
-        },
-        {
-          "line": 402,
-          "operation": "read",
-          "path": "scripts/check_allocator_e2e_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "if os.environ.get(\"FRANKENLIBC_LIB\"):"
-        },
-        {
-          "line": 403,
-          "operation": "read",
-          "path": "scripts/check_allocator_e2e_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "candidates = [pathlib.Path(os.environ[\"FRANKENLIBC_LIB\"])]"
-        },
-        {
-          "line": 409,
-          "operation": "write",
-          "path": "scripts/check_allocator_e2e_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "env=dict(os.environ, FRANKENLIBC_LIB=str(library)),"
+          "line": 312,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": ".env_remove(\"FRANKENLIBC_LIB\")"
         },
         {
           "line": 287,
@@ -2215,9 +2208,9 @@
         "parse_rule": "shell path lookup with existence check",
         "safety_impact": "medium"
       },
-      "read_count": 33,
-      "reference_count": 6,
-      "write_count": 10
+      "read_count": 28,
+      "reference_count": 7,
+      "write_count": 9
     },
     {
       "access_count": 52,
@@ -2377,7 +2370,7 @@
           "snippet": "child_env.update(FRANKENLIBC_LOG=str(runtime_log), FRANKENLIBC_HEAL_LOG=\"0\")"
         },
         {
-          "line": 118,
+          "line": 65,
           "operation": "reference",
           "path": "scripts/check_allocator_e2e.sh",
           "scope": "scripts",
@@ -2517,7 +2510,7 @@
           "snippet": "unset FRANKENLIBC_LOG"
         },
         {
-          "line": 172,
+          "line": 183,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
@@ -2952,7 +2945,7 @@
       "write_count": 11
     },
     {
-      "access_count": 688,
+      "access_count": 687,
       "accesses": [
         {
           "line": 196,
@@ -4684,21 +4677,14 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 607,
-          "operation": "write",
+          "line": 631,
+          "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
           "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+          "snippet": ".env_remove(\"FRANKENLIBC_MODE\")"
         },
         {
-          "line": 625,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
-          "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
-        },
-        {
-          "line": 644,
+          "line": 635,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
           "scope": "harness",
@@ -5034,21 +5020,21 @@
           "snippet": "child_env = dict(env, LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 117,
+          "line": 64,
           "operation": "reference",
           "path": "scripts/check_allocator_e2e.sh",
           "scope": "scripts",
           "snippet": "if k not in (\"LD_PRELOAD\", \"LD_AUDIT\", \"MALLOC_PERTURB_\", \"FRANKENLIBC_MODE\","
         },
         {
-          "line": 182,
+          "line": 131,
           "operation": "write",
           "path": "scripts/check_allocator_e2e.sh",
           "scope": "scripts",
           "snippet": "env.update(FRANKENLIBC_MODE=mode, LD_PRELOAD=provider)"
         },
         {
-          "line": 255,
+          "line": 256,
           "operation": "reference",
           "path": "scripts/check_allocator_e2e_completion_contract.sh",
           "scope": "scripts",
@@ -7120,63 +7106,63 @@
           "snippet": "if ! run_cmd env FRANKENLIBC_MODE=\"${MODE}\" \"${ROOT_DIR}/scripts/gentoo/build-package.sh\" \"${atom}\" \"${out_dir}\"; then"
         },
         {
-          "line": 172,
+          "line": 183,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "if k not in (\"LD_PRELOAD\", \"LD_AUDIT\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\")}"
         },
         {
-          "line": 189,
+          "line": 202,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "child_env.update(LD_PRELOAD=library, FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 794,
+          "line": 812,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' \"${baseline}\" > \"${baseline%.txt}.normalized.txt\" || [[ \"$?\" == 1 ]] || return 1"
         },
         {
-          "line": 795,
+          "line": 813,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' \"${preloaded}\" > \"${preloaded%.txt}.normalized.txt\" || [[ \"$?\" == 1 ]] || return 1"
         },
         {
-          "line": 843,
+          "line": 861,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 907,
+          "line": 925,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 974,
+          "line": 992,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 1105,
+          "line": 1123,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 1602,
+          "line": 1620,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
@@ -7372,14 +7358,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1937,
+          "line": 1979,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2141,
+          "line": 2183,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -7790,8 +7776,8 @@
         "safety_impact": "high"
       },
       "read_count": 57,
-      "reference_count": 219,
-      "write_count": 417
+      "reference_count": 220,
+      "write_count": 415
     },
     {
       "access_count": 3,
@@ -10504,7 +10490,7 @@
       "write_count": 0
     },
     {
-      "access_count": 22,
+      "access_count": 26,
       "accesses": [
         {
           "line": 110,
@@ -10521,7 +10507,35 @@
           "snippet": "json!(\"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 277,
+          "line": 29,
+          "operation": "read",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": "&& std::env::var_os(\"FRANKENLIBC_SMOKE_LIB_PATH\").is_none()"
+        },
+        {
+          "line": 36,
+          "operation": "read",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": "if let Some(pin) = std::env::var_os(\"FRANKENLIBC_SMOKE_LIB_PATH\") {"
+        },
+        {
+          "line": 42,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": "command.env(\"FRANKENLIBC_SMOKE_LIB_PATH\", path);"
+        },
+        {
+          "line": 263,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": ".env_remove(\"FRANKENLIBC_SMOKE_LIB_PATH\")"
+        },
+        {
+          "line": 320,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
           "scope": "harness",
@@ -10640,7 +10654,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 1985,
+          "line": 2001,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10673,9 +10687,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 5,
-      "reference_count": 10,
-      "write_count": 7
+      "read_count": 7,
+      "reference_count": 11,
+      "write_count": 8
     },
     {
       "access_count": 15,
@@ -10876,7 +10890,7 @@
       "write_count": 2
     },
     {
-      "access_count": 113,
+      "access_count": 116,
       "accesses": [
         {
           "line": 93,
@@ -10947,6 +10961,27 @@
           "path": "crates/frankenlibc-harness/tests/e2e_suite_test.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_TEST_LIBRARY\", suite_library(&root))"
+        },
+        {
+          "line": 27,
+          "operation": "read",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": "&& std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\").is_none()"
+        },
+        {
+          "line": 264,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": ".env_remove(\"FRANKENLIBC_TEST_LIBRARY\")"
+        },
+        {
+          "line": 313,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
+          "scope": "harness",
+          "snippet": ".env_remove(\"FRANKENLIBC_TEST_LIBRARY\")"
         },
         {
           "line": 189,
@@ -11565,7 +11600,7 @@
           "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\""
         },
         {
-          "line": 686,
+          "line": 688,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -11635,7 +11670,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 1985,
+          "line": 2001,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11682,8 +11717,8 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 10,
-      "reference_count": 41,
+      "read_count": 11,
+      "reference_count": 43,
       "write_count": 62
     },
     {
@@ -11929,14 +11964,14 @@
           "snippet": "cmd.env_remove(\"FRANKENLIBC_THREAD_NATIVE\");"
         },
         {
-          "line": 626,
+          "line": 678,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_THREAD_NATIVE\", native_threads)"
         },
         {
-          "line": 645,
+          "line": 695,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
           "scope": "harness",
@@ -12551,7 +12586,7 @@
   ],
   "schema_version": "v1",
   "summary": {
-    "keys_with_reads": 62,
+    "keys_with_reads": 63,
     "keys_with_writes": 49,
     "scanned_extensions": [
       ".py",
