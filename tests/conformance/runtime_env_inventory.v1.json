@@ -10640,28 +10640,28 @@
           "snippet": "for script, args, pin in ((\"ld_preload_smoke.sh\", [\"--performance-only\"], \"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 318,
+          "line": 325,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))"
         },
         {
-          "line": 331,
+          "line": 338,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_SMOKE_LIB_PATH\": str(ambiguous)}, \"invalid smoke library path\"),"
         },
         {
-          "line": 332,
+          "line": 339,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 1930,
+          "line": 1937,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11635,21 +11635,21 @@
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 330,
+          "line": 337,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
         },
         {
-          "line": 332,
+          "line": 339,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 1930,
+          "line": 1937,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
