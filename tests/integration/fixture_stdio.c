@@ -3317,8 +3317,10 @@ static int test_fork_stream_lock(int backing, int caller_owned) {
     pid_t child = fork();
     if (child == 0) {
         alarm(3);
-        if (!fork_stream_lock_handler_ok || ftrylockfile(fp) != 0) _exit(11);
-        if (ftrylockfile(fp) != 0 || ferror(fp) != expected_error) _exit(12);
+        if (!fork_stream_lock_handler_ok) _exit(11);
+        if (ftrylockfile(fp) != 0) _exit(14);
+        if (ftrylockfile(fp) != 0) _exit(12);
+        if (ferror(fp) != expected_error) _exit(15);
         if (backing < 3 && (fputc('x', fp) != 'x' || fflush(fp) != 0)) _exit(13);
         funlockfile(fp);
         funlockfile(fp);
@@ -3330,7 +3332,22 @@ static int test_fork_stream_lock(int backing, int caller_owned) {
         int status = 0;
         pid_t waited;
         do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-        failed |= waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+        if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            const char *stage = "wait";
+            if (waited == child && WIFEXITED(status)) {
+                switch (WEXITSTATUS(status)) {
+                case 11: stage = "atfork-handler"; break;
+                case 12: stage = "recursive-lock"; break;
+                case 13: stage = "write-flush"; break;
+                case 14: stage = "first-lock"; break;
+                case 15: stage = "error-indicator"; break;
+                default: stage = "unexpected-exit"; break;
+                }
+            }
+            fprintf(stderr, "FAIL locks fork backing=%d caller=%d child=%s status=%d\n",
+                    backing, caller_owned, stage, status);
+            failed = 1;
+        }
     }
 
     /* The parent must still have both levels, then one, then none. Observe
@@ -3345,7 +3362,11 @@ static int test_fork_stream_lock(int backing, int caller_owned) {
             acquired = ftrylockfile(fp) == 0;
             if (acquired) funlockfile(fp);
         }
-        failed |= acquired != (stage == 2);
+        if (acquired != (stage == 2)) {
+            fprintf(stderr, "FAIL locks fork backing=%d caller=%d parent-depth=%d acquired=%d\n",
+                    backing, caller_owned, 2 - stage, acquired);
+            failed = 1;
+        }
         if (stage < 2) {
             if (caller_owned) {
                 funlockfile(fp);
