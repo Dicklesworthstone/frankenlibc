@@ -114,14 +114,6 @@ done
 # ---------------------------------------------------------------------------
 # Library resolution
 # ---------------------------------------------------------------------------
-LIB_CANDIDATES=(
-    "${ROOT}/target/release/libfrankenlibc_abi.so"
-    "/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-)
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-    LIB_CANDIDATES+=("${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so")
-fi
-
 if ! command -v python3 >/dev/null 2>&1; then
     echo "e2e_suite: required runtime 'python3' not found" >&2
     exit 2
@@ -132,14 +124,31 @@ if [[ ! -f "${FLAKE_POLICY}" ]]; then
     exit 2
 fi
 
-mkdir -p "${OUT_DIR}"
-: > "${QUARANTINE_TSV}"
+if [[ "${DRY_RUN_MANIFEST}" -eq 1 ]]; then
+    LIB_PATH="dry-run-manifest"
+    LIB_SHA256=""
+else
+    # Check FRANKENLIBC_E2E_LIB_PATH alongside the shared test and smoke
+    # pins. The driver owns capacity checks and the isolated RCH target.
+    LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library --e2e)" || exit 2
+    LIB_SHA256="$(sha256sum -- "${LIB_PATH}" | cut -d' ' -f1)" || exit 2
+    if [[ -n "${E2E_EXPECTED_LIBRARY_SHA256:-}" && "${LIB_SHA256}" != "${E2E_EXPECTED_LIBRARY_SHA256}" ]]; then
+        echo "e2e_suite: interposer does not match the measured library digest" >&2
+        exit 2
+    fi
+    if ! command -v cc >/dev/null 2>&1; then
+        echo "e2e_suite: required compiler 'cc' not found" >&2
+        exit 2
+    fi
+fi
 
-LIB_PATH="${FRANKENLIBC_E2E_LIB_PATH:-}"
+mkdir -p "${ROOT}/target/e2e_suite"
+mkdir "${OUT_DIR}" || exit 2
+: > "${QUARANTINE_TSV}"
 
 echo "=== E2E Suite v${SUITE_VERSION} ==="
 echo "run_id=${RUN_ID}"
-echo "lib=${LIB_PATH:-unresolved}"
+echo "lib=${LIB_PATH}"
 echo "seed=${E2E_SEED}"
 echo "scenario=${SCENARIO_CLASS}"
 echo "mode=${MODE_FILTER}"
@@ -151,44 +160,6 @@ echo "retry_on_nonzero=${RETRY_ON_NONZERO}"
 echo "retryable_codes=${RETRYABLE_CODES}"
 echo "flake_quarantine_threshold=${FLAKE_QUARANTINE_THRESHOLD}"
 echo ""
-
-if [[ "${DRY_RUN_MANIFEST}" -eq 0 ]]; then
-    if [[ -z "${LIB_PATH}" ]]; then
-        for candidate in "${LIB_CANDIDATES[@]}"; do
-            if [[ -f "${candidate}" ]]; then
-                LIB_PATH="${candidate}"
-                break
-            fi
-        done
-    fi
-
-    if [[ -z "${LIB_PATH}" ]]; then
-        echo "e2e_suite: building frankenlibc-abi release artifact..."
-        if ! command -v rch >/dev/null 2>&1; then
-            echo "e2e_suite: rch is required for cargo build offload but was not found in PATH" >&2
-            exit 2
-        fi
-        rch exec -- cargo build -p frankenlibc-abi --release
-        for candidate in "${LIB_CANDIDATES[@]}"; do
-            if [[ -f "${candidate}" ]]; then
-                LIB_PATH="${candidate}"
-                break
-            fi
-        done
-    fi
-
-    if [[ -z "${LIB_PATH}" ]]; then
-        echo "e2e_suite: could not locate libfrankenlibc_abi.so" >&2
-        exit 2
-    fi
-
-    if ! command -v cc >/dev/null 2>&1; then
-        echo "e2e_suite: required compiler 'cc' not found" >&2
-        exit 2
-    fi
-else
-    LIB_PATH="${LIB_PATH:-dry-run-manifest}"
-fi
 
 # ---------------------------------------------------------------------------
 # JSONL structured log helpers
@@ -410,6 +381,7 @@ PY
 
 emit_pack_report() {
     PACK_REPORT_FILE_PATH="${PACK_REPORT_FILE}" \
+    E2E_RUN_ID="${RUN_ID}" \
     PACK_FAILS_SMOKE="${PACK_FAILS["smoke"]:-0}" \
     PACK_FAILS_STRESS="${PACK_FAILS["stress"]:-0}" \
     PACK_FAILS_FAULT="${PACK_FAILS["fault"]:-0}" \
@@ -462,6 +434,7 @@ for name in ("smoke", "stress", "fault", "stability"):
 
 payload = {
     "schema_version": "v1",
+    "run_id": os.environ["E2E_RUN_ID"],
     "packs": packs,
 }
 
@@ -509,10 +482,11 @@ compute_replay_key() {
 
 compute_env_fingerprint() {
     local mode="$1"
-    printf '%s|%s|%s|%s|%s|%s\n' \
+    printf '%s|%s|%s|%s|%s|%s|%s\n' \
         "${E2E_SEED}" \
         "${TIMEOUT_SECONDS}" \
         "${LIB_PATH}" \
+        "${LIB_SHA256}" \
         "${MANIFEST_SHA256}" \
         "${mode}" \
         "${MANIFEST_PATH}" \
@@ -980,7 +954,7 @@ run_smoke() {
     local integ_bin="${OUT_DIR}/bin/link_test"
     mkdir -p "$(dirname "${integ_bin}")"
     if [[ ! -f "${integ_bin}" ]]; then
-        cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${integ_bin}"
+        cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${integ_bin}" || exit 2
     fi
 
     local smoke_fixture="${OUT_DIR}/fixtures/smoke_shadow_input.txt"
@@ -1026,7 +1000,7 @@ run_stress() {
     local integ_bin="${OUT_DIR}/bin/link_test"
     mkdir -p "$(dirname "${integ_bin}")"
     if [[ ! -f "${integ_bin}" ]]; then
-        cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${integ_bin}"
+        cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${integ_bin}" || exit 2
     fi
 
     for i in $(seq 1 "${iterations}"); do
@@ -1048,7 +1022,7 @@ run_stability() {
     local integ_bin="${OUT_DIR}/bin/link_test"
     mkdir -p "$(dirname "${integ_bin}")"
     if [[ ! -f "${integ_bin}" ]]; then
-        cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${integ_bin}"
+        cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${integ_bin}" || exit 2
     fi
 
     for i in $(seq 1 "${iterations}"); do
@@ -1110,7 +1084,7 @@ int main(void) {
     return 0;
 }
 CEOF
-        cc -O2 "${OUT_DIR}/bin/fault_test.c" -o "${fault_bin}"
+        cc -O2 "${OUT_DIR}/bin/fault_test.c" -o "${fault_bin}" || exit 2
     fi
 
     run_e2e_case "${mode}" "fault" "malloc_zero" "${fault_bin}" || failed=1
@@ -1219,11 +1193,13 @@ emit_log "info" "suite_end" "" "" "" "" "" "\"details\":{\"passes\":${passes},\"
 E2E_OUT_DIR="${OUT_DIR}" \
 E2E_INDEX_FILE="${INDEX_FILE}" \
 E2E_RUN_ID="${RUN_ID}" \
+E2E_LIBRARY="${LIB_PATH}" \
+E2E_LIBRARY_SHA256="${LIB_SHA256}" \
 E2E_GENERATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 E2E_PASSES="${passes}" \
 E2E_FAILS="${fails}" \
 E2E_SKIPS="${skips}" \
-python3 - <<'PY'
+python3 - <<'PY' || exit 2
 import hashlib
 import json
 import os
@@ -1318,6 +1294,11 @@ index = {
     "artifacts": artifacts,
 }
 
+if sha := os.environ["E2E_LIBRARY_SHA256"]:
+    library = Path(os.environ["E2E_LIBRARY"])
+    if hashlib.sha256(library.read_bytes()).hexdigest() != sha:
+        raise SystemExit("e2e_suite: interposer changed during execution")
+    index.update(lib_path=str(library), library_sha256=sha)
 index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
 PY
 

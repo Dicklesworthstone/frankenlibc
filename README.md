@@ -272,6 +272,12 @@ ENFORCE_PARITY_MODES=strict,hardened ENFORCE_PERF_MODES=strict,hardened \
   bash scripts/ld_preload_smoke.sh
 ```
 
+Both `ld_preload_smoke.sh` and `e2e_suite.sh` request a fresh measured RCH release by default.
+Set `FRANKENLIBC_TEST_LIBRARY` or `FRANKENLIBC_SMOKE_LIB_PATH` to test an existing build.
+The E2E runner also accepts `FRANKENLIBC_E2E_LIB_PATH`. All supplied paths must resolve
+to the same library. Use `--dry-run-manifest` with the E2E runner to inspect scenarios
+without building or loading a library.
+
 In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass` together for each mode. A zero failure count alone can also mean no startup limit was applied.
 
 ### Known broken or not yet freshly evidenced under preload

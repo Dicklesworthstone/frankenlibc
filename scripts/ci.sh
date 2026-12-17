@@ -208,16 +208,31 @@ run_remote_cargo clippy --workspace --all-targets --keep-going -- -D warnings
 echo "PASS"
 echo ""
 
-echo "--- cargo test --workspace --all-targets --no-fail-fast ---"
-run_remote_cargo test --workspace --all-targets --no-fail-fast --keep-going --locked
-echo "PASS"
-echo ""
-
 echo "--- cargo build -p frankenlibc-abi --release ---"
 abi_result="$(mktemp -d "$ROOT/target/abi-release-XXXXXXXX")"
 echo "Measured ABI build: $abi_result"
 run_remote_cargo build -p frankenlibc-abi --release --locked
 test_release_callers "$abi_result" "$abi_result" --with-c-fixture
+echo "PASS"
+echo ""
+
+# RCH excludes target/ from source transfers. Give the worker a content-addressed
+# input and let Cargo resolve it from the worker workspace. The E2E tests must
+# never dispatch a second build from inside the remote test process.
+echo "--- cargo test --workspace --all-targets --no-fail-fast ---"
+read -r abi_sha _ < "$abi_result/library.sha256"
+abi_library="$abi_result/cargo-target/release/libfrankenlibc_abi.so"
+abi_pin="ci-artifacts/${abi_sha}.elf"
+mkdir -p "$ROOT/ci-artifacts"
+if [[ ! -e "$ROOT/$abi_pin" ]]; then
+    ln -T "$abi_library" "$ROOT/$abi_pin"
+fi
+printf '%s  %s\n' "$abi_sha" "$ROOT/$abi_pin" | sha256sum --check --strict
+run_remote_cargo test --workspace --all-targets --no-fail-fast --locked \
+    --config "env.FRANKENLIBC_E2E_LIB_PATH.value=\"$abi_pin\"" \
+    --config env.FRANKENLIBC_E2E_LIB_PATH.relative=true \
+    --config "env.E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\""
+sha256sum --check --strict "$abi_result/library.sha256"
 echo "PASS"
 echo ""
 
@@ -666,7 +681,10 @@ if [[ "${FRANKENLIBC_EXTENDED_GATES:-0}" == "1" ]]; then
     echo ""
 
     echo "--- deterministic E2E CI gate (bd-b5a.3 / bd-2ez) ---"
-    scripts/check_e2e_suite.sh
+    sha256sum --check --strict "$abi_result/library.sha256"
+    E2E_EXPECTED_LIBRARY_SHA256="$abi_sha" FRANKENLIBC_TEST_LIBRARY="$abi_library" \
+        scripts/check_e2e_suite.sh
+    sha256sum --check --strict "$abi_result/library.sha256"
     echo "PASS"
     echo ""
 

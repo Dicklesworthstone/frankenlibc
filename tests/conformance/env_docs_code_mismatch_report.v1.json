@@ -5,8 +5,8 @@
   "generator": "scripts/generate_docs_env_mismatch_report.py",
   "schema_version": "v1",
   "summary": {
-    "code_keys": 69,
-    "docs_keys": 69,
+    "code_keys": 71,
+    "docs_keys": 71,
     "missing_in_code_count": 0,
     "missing_in_docs_count": 0,
     "semantic_drift_count": 0,

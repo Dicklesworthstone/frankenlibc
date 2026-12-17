@@ -32,8 +32,8 @@ sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sy
     exec "$@"
 fi
 if [[ "${1:-}" == --smoke-library ]]; then
-    if [[ $# != 1 && ( $# != 2 || "$2" != --existing-only ) ]]; then
-        echo "usage: $0 --smoke-library [--existing-only]" >&2
+    if [[ $# != 1 && ( $# != 2 || ( "$2" != --existing-only && "$2" != --e2e ) ) ]]; then
+        echo "usage: $0 --smoke-library [--existing-only|--e2e]" >&2
         exit 2
     fi
     # stdout is captured as LD_PRELOAD by callers. Keep diagnostics on stderr.
@@ -45,7 +45,7 @@ sys.path.insert(0, sys.argv[1])
 from ws8_build import smoke_library
 
 try:
-    print(smoke_library(existing_only=sys.argv[2] == "--existing-only"))
+    print(smoke_library(existing_only=sys.argv[2] == "--existing-only", e2e=sys.argv[2] == "--e2e"))
 except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
     print(f"Cannot select smoke library: {exc}", file=sys.stderr)
     sys.exit(2)

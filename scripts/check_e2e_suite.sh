@@ -343,12 +343,12 @@ if ! python3 "${ROOT}/scripts/validate_e2e_manifest.py" validate --manifest "${R
     echo "  manifest validation failed"
     tool_fail=1
 fi
-if ! grep -Fq "rch exec -- cargo build -p frankenlibc-abi --release" "${ROOT}/scripts/e2e_suite.sh"; then
-    echo "  missing rch offload build command in scripts/e2e_suite.sh"
-    tool_fail=1
-fi
-if ! grep -Fq "rch is required for cargo build offload" "${ROOT}/scripts/e2e_suite.sh"; then
-    echo "  missing rch-required guard in scripts/e2e_suite.sh"
+# Exercise the runners with bad pins and check the actual dispatch arguments.
+# A direct cargo command here would bypass the measured release preflight.
+if ! PYTHONPATH="${ROOT}/scripts" python3 -B -m unittest -q \
+    test_ws8_build.SmokeLibrary.test_primary_suites_reject_wrong_providers_before_workloads \
+    test_ws8_build.MeasuredInterpose.test_worker_command_keeps_cargo_visible_and_limits_experiments; then
+    echo "  E2E library selection or remote build contract failed"
     tool_fail=1
 fi
 if [[ "${tool_fail}" -ne 0 ]]; then
@@ -361,9 +361,10 @@ echo ""
 
 echo "--- Check 3: Flake policy unit tests ---"
 mkdir -p "${SCRATCH_DIR}"
+SCRATCH_DIR="$(mktemp -d "${SCRATCH_DIR%/}/e2e-gate-XXXXXXXX")"
 flake_policy_log="${SCRATCH_DIR%/}/e2e_flake_policy_test.log"
 set +e
-python3 -m unittest "${ROOT}/tests/conformance/test_e2e_flake_policy.py" -q >"${flake_policy_log}" 2>&1
+python3 -B "${ROOT}/tests/conformance/test_e2e_flake_policy.py" -q >"${flake_policy_log}" 2>&1
 ut_rc=$?
 set -e
 if [[ "${ut_rc}" -ne 0 ]]; then
@@ -402,13 +403,23 @@ set +e
 bash "${ROOT}/scripts/e2e_suite.sh" fault >"${e2e_gate_run_log}" 2>&1
 suite_rc=$?
 set -e
-latest_run="$(ls -td "${ROOT}"/target/e2e_suite/e2e-*"-s${GATE_SEED}" 2>/dev/null | head -1)"
-if [[ -z "${latest_run}" ]]; then
-    echo "FAIL: no E2E run directory generated for seed ${GATE_SEED}"
-    failures=$((failures + 1))
-else
-    echo "PASS: suite generated output at ${latest_run} (exit=${suite_rc})"
+# Exit 1 is a completed functional failure. An infrastructure error or
+# interrupted run cannot borrow an earlier invocation's same-seed reports.
+mapfile -t run_ids < <(sed -n 's/^run_id=//p' "${e2e_gate_run_log}")
+if (( suite_rc > 1 || ${#run_ids[@]} != 1 )) ||
+   [[ ! "${run_ids[0]}" =~ ^e2e-v[0-9]+-[0-9]{8}T[0-9]{6}Z-p[0-9]+-s[A-Za-z0-9_.-]+$ ||
+      "${run_ids[0]}" != *"-s${GATE_SEED}" ]]; then
+    echo "FAIL: E2E suite did not produce a current run (exit=${suite_rc})" >&2
+    tail -n 10 "${e2e_gate_run_log}" >&2
+    exit 1
 fi
+run_id="${run_ids[0]}"
+latest_run="${ROOT}/target/e2e_suite/${run_id}"
+if ! grep -Fxq "artifact_index=${latest_run}/artifact_index.json" "${e2e_gate_run_log}"; then
+    echo "FAIL: suite did not finish its artifact index for ${run_id}" >&2
+    exit 1
+fi
+echo "PASS: suite generated output at ${latest_run} (exit=${suite_rc})"
 echo ""
 
 echo "--- Check 6: Structured log validation ---"
@@ -433,8 +444,8 @@ with open("${latest_run}/trace.jsonl", "r", encoding="utf-8") as fh:
             if field not in obj:
                 print(f"line {i}: missing {field}")
                 errors += 1
-        if "::" not in str(obj.get("trace_id", "")):
-            print(f"line {i}: malformed trace_id")
+        if not str(obj.get("trace_id", "")).startswith("bd-2ez::${run_id}::"):
+            print(f"line {i}: wrong run or malformed trace_id")
             errors += 1
         event = obj.get("event", "")
         if event.startswith("case_") or event == "manifest_case":
@@ -502,6 +513,8 @@ if [[ -n "${latest_run}" && -f "${latest_run}/artifact_index.json" ]]; then
     idx_check="$(python3 - <<PY
 import json
 idx = json.load(open("${latest_run}/artifact_index.json", "r", encoding="utf-8"))
+if idx.get("run_id") != "${run_id}":
+    raise SystemExit("FAIL: wrong artifact index run_id")
 errors = []
 joined_artifacts = 0
 log_joined = 0
@@ -571,6 +584,8 @@ if [[ -n "${latest_run}" && -f "${latest_run}/mode_pair_report.json" ]]; then
 import json
 report = json.load(open("${latest_run}/mode_pair_report.json", "r", encoding="utf-8"))
 errors = []
+if report.get("run_id") != "${run_id}":
+    errors.append("wrong mode-pair run_id")
 for key in ("schema_version", "run_id", "pair_count", "mismatch_count", "pairs"):
     if key not in report:
         errors.append(f"missing {key}")
@@ -609,6 +624,8 @@ import json
 q = json.load(open("${latest_run}/flake_quarantine_report.json", "r", encoding="utf-8"))
 p = json.load(open("${latest_run}/scenario_pack_report.json", "r", encoding="utf-8"))
 errors = []
+if q.get("run_id") != "${run_id}" or p.get("run_id") != "${run_id}":
+    errors.append("wrong quarantine or scenario pack run_id")
 for key in ("schema_version", "quarantined_count", "quarantined_cases", "remediation_workflow"):
     if key not in q:
         errors.append(f"quarantine missing {key}")

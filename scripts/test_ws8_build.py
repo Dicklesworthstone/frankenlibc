@@ -236,12 +236,37 @@ class SmokeLibrary(unittest.TestCase):
             shutil.copy2(ROOT / "scripts" / name, self.scripts / name)
         self.env = dict(os.environ, RCH_WORKER="missing-" + secrets.token_hex(16),
                         CARGO_TARGET_DIR=str(self.root / "cargo-target"))
-        for key in ("FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY", "LD_PRELOAD", "LD_AUDIT"):
+        for key in ("FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY", "FRANKENLIBC_E2E_LIB_PATH",
+                    "FRANKENLIBC_SMOKE_OUT_ROOT", "LD_PRELOAD", "LD_AUDIT"):
             self.env.pop(key, None)
 
     def invoke(self, script, *args, **env):
         return subprocess.run(["bash", self.scripts / script, *args], cwd=self.root, env={**self.env, **env},
                               check=False, capture_output=True, text=True, timeout=30)
+
+    def test_primary_suites_reject_wrong_providers_before_workloads(self):
+        # A loader can ignore a missing preload and run a successful host command.
+        # Place a cached artifact beside the runners so fallback is observable.
+        for name in ("e2e_suite.sh", "ld_preload_smoke.sh", "e2e_flake_policy.py"):
+            shutil.copy2(ROOT / "scripts" / name, self.scripts / name)
+        cached = self.root / "target/release" / INTERPOSE_LIB
+        cached.parent.mkdir(parents=True)
+        cached.symlink_to(sys.executable)
+        host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        for script, args, pin in (("ld_preload_smoke.sh", ["--performance-only"], "FRANKENLIBC_SMOKE_LIB_PATH"),
+                                  ("e2e_suite.sh", ["fault"], "FRANKENLIBC_E2E_LIB_PATH")):
+            for settings, reason in (
+                ({pin: str(self.root / "missing-pin.so")}, "missing-pin.so"),
+                ({"FRANKENLIBC_TEST_LIBRARY": host}, "missing runtime exports"),
+                ({pin: host, "FRANKENLIBC_TEST_LIBRARY": str(cached)}, "conflicting"),
+            ):
+                with self.subTest(script=script, reason=reason):
+                    result = self.invoke(script, *args, **settings)
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertIn(reason, result.stderr)
+                    self.assertNotIn("run_id=", result.stdout)
+                    self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
 
     def test_bad_explicit_library_never_falls_through_to_cached_release_or_build(self):
         cached = self.root / "target/release" / INTERPOSE_LIB
@@ -281,11 +306,39 @@ class SmokeLibrary(unittest.TestCase):
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_runtime_suite_stops_on_single_blocked_build_before_components(self):
-        script = "check_runtime_math_live_e2e.sh"
+        self.assert_blocked_build("check_runtime_math_live_e2e.sh")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_preload_runner_refuses_ambient_release(self):
+        self.assert_blocked_build("ld_preload_smoke.sh", "--performance-only")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_e2e_runner_refuses_ambient_release(self):
+        shutil.copy2(ROOT / "scripts/e2e_flake_policy.py", self.scripts)
+        self.assert_blocked_build("e2e_suite.sh", "fault")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_adversarial_lane_requires_fresh_measured_build(self):
+        shutil.copy2(ROOT / "scripts/ld_preload_smoke.sh", self.scripts)
+        summary = Path("tests/conformance/ld_preload_smoke_summary.v1.json")
+        (self.root / summary.parent).mkdir(parents=True)
+        shutil.copy2(ROOT / summary, self.root / summary)
+        self.assert_blocked_build("check_adversarial_smoke_lane.sh", run_glob="adversarial_smoke/*/build")
+        run, = (self.root / "target/adversarial_smoke").iterdir()
+        events = [json.loads(row) for row in (run / "trace.jsonl").read_text().splitlines()]
+        self.assertEqual([row["event"] for row in events], ["start", "build_start", "build_failed"])
+        self.assertEqual(Path(events[1]["target_dir"]), run / "build/cargo-target")
+        self.assertFalse((self.root / "target/ld_preload_smoke").exists())
+
+    def assert_blocked_build(self, script, *args, run_glob="smoke-interpose-*"):
+        cached = self.root / "target/release" / INTERPOSE_LIB
+        cached.parent.mkdir(parents=True)
+        cached.symlink_to(sys.executable)
         shutil.copy2(ROOT / "scripts" / script, self.scripts / script)
-        result = self.invoke(script)
+        result = self.invoke(script, *args)
         self.assertEqual(result.returncode, 2, result)
         self.assertNotIn("Phase 1", result.stdout)
+        self.assertNotIn("run_id=", result.stdout)
         target = self.root / "target"
         events = (target / "conformance/rch_build_preflight.log.jsonl").read_bytes().splitlines()
         self.assertEqual(len(events), 1)
@@ -293,9 +346,12 @@ class SmokeLibrary(unittest.TestCase):
         self.assertEqual(preflight["status"], "blocked")
         self.assertIsNone(preflight["worker_id"])
         self.assertIn(preflight["reason"], result.stderr)
-        runs = list(target.glob("smoke-interpose-*/library_build.jsonl"))
+        runs = list(target.glob(f"{run_glob}/library_build.jsonl"))
         self.assertEqual(len(runs), 1)
         build = worker_record(runs[0].read_bytes(), "smoke_build")
+        isolated = runs[0].parent / "cargo-target"
+        self.assertEqual(Path(build["target_dir"]), isolated)
+        self.assertEqual(list(isolated.iterdir()), [])
         for key in ("trace_id", "worker_id", "source_commit", "status", "reason"):
             self.assertEqual(build[key], preflight[key])
         self.assertIsNone(build["exit_code"])

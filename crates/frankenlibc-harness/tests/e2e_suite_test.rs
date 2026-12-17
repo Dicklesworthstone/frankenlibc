@@ -14,9 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::thread::sleep;
-use std::time::Duration;
+use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 fn workspace_root() -> PathBuf {
     let manifest = env!("CARGO_MANIFEST_DIR");
@@ -48,23 +47,52 @@ fn latest_run_dir(root: &Path, parent: &str, prefix: &str) -> Option<PathBuf> {
     runs.last().map(|e| e.path())
 }
 
-fn latest_e2e_seed_run_dir(root: &Path, seed: &str) -> Option<PathBuf> {
-    let e2e_dir = root.join("target/e2e_suite");
-    if !e2e_dir.exists() {
-        return None;
-    }
+// Share one measured release (or one explicit pin) even when libtest runs
+// the infrastructure checks concurrently. A blocked dispatch is shared too.
+fn suite_library(root: &Path) -> &'static str {
+    static LIBRARY: OnceLock<Output> = OnceLock::new();
+    let selected = LIBRARY.get_or_init(|| {
+        Command::new(root.join("scripts/rch_build_preflight.sh"))
+            .args(["--smoke-library", "--e2e"])
+            .output()
+            .expect("run E2E library selector")
+    });
+    assert!(
+        selected.status.success(),
+        "E2E interposer unavailable: {}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    std::str::from_utf8(&selected.stdout).unwrap().trim_end()
+}
 
-    let suffix = format!("-s{seed}");
-    let mut runs: Vec<_> = std::fs::read_dir(&e2e_dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("e2e-") && name.ends_with(&suffix)
-        })
-        .collect();
-    runs.sort_by_key(|e| e.file_name());
-    runs.last().map(|e| e.path())
+fn suite_command(root: &Path) -> Command {
+    let mut cmd = Command::new("bash");
+    cmd.arg(root.join("scripts/e2e_suite.sh"))
+        .env("FRANKENLIBC_TEST_LIBRARY", suite_library(root));
+    cmd
+}
+
+fn suite_output(root: &Path, output: &Output, seed: &str) -> PathBuf {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Exit 1 can represent a completed run with functional failures.
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "E2E infrastructure failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut ids = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("run_id="));
+    let id = ids.next().expect("suite must identify its run");
+    assert!(ids.next().is_none(), "ambiguous E2E run");
+    assert!(id.starts_with("e2e-") && id.ends_with(&format!("-s{seed}")) && !id.contains('/'));
+    let run = root.join("target/e2e_suite").join(id);
+    let index = run.join("artifact_index.json");
+    let expected = format!("artifact_index={}", index.display());
+    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(index).unwrap()).unwrap();
+    assert_eq!(data["run_id"], id);
+    run
 }
 
 #[test]
@@ -122,7 +150,7 @@ fn ld_preload_smoke_script_declares_abi_parity_contract() {
         "signature_guard_triggered",
         "classify_failure_signature",
         "case_startup_path",
-        "rch is required for cargo build offload",
+        "rch_build_preflight.sh\" --smoke-library",
         "abi_compat_report.json",
         "CASE_TSV",
         "BEAD_ID",
@@ -306,8 +334,7 @@ fn e2e_suite_runs_and_produces_jsonl() {
     let seed = "43001";
 
     // Run just the fault scenario with a very short timeout
-    let output = Command::new("bash")
-        .arg(root.join("scripts/e2e_suite.sh"))
+    let output = suite_command(&root)
         .arg("fault")
         .arg("strict")
         .env("TIMEOUT_SECONDS", "2")
@@ -319,93 +346,43 @@ fn e2e_suite_runs_and_produces_jsonl() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("E2E Suite v1"), "Should print suite header");
 
-    if let Some(latest) = latest_e2e_seed_run_dir(&root, seed) {
-        let trace_path = latest.join("trace.jsonl");
-        if trace_path.exists() {
-            let content = std::fs::read_to_string(&trace_path).unwrap();
-            let mut valid_lines = 0;
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let obj: serde_json::Value =
-                    serde_json::from_str(line).expect("trace.jsonl should contain valid JSON");
-                assert!(obj["timestamp"].is_string(), "Missing timestamp");
-                assert!(obj["trace_id"].is_string(), "Missing trace_id");
-                assert!(obj["level"].is_string(), "Missing level");
-                assert!(obj["event"].is_string(), "Missing event");
-
-                let tid = obj["trace_id"].as_str().unwrap();
-                assert!(tid.contains("::"), "trace_id should contain ::");
-                assert!(
-                    tid.starts_with("bd-2ez::"),
-                    "trace_id should start with bd-2ez::"
-                );
-                let event = obj["event"].as_str().unwrap();
-                if event.starts_with("case_") || event == "manifest_case" {
-                    assert!(obj["mode"].is_string(), "{event} must include mode field");
-                    assert!(
-                        obj["scenario_id"].is_string(),
-                        "{event} must include scenario_id field"
-                    );
-                    assert!(
-                        obj["scenario_pack"].is_string(),
-                        "{event} must include scenario_pack field"
-                    );
-                    assert!(
-                        obj["expected_outcome"].is_string(),
-                        "{event} must include expected_outcome field"
-                    );
-                    assert!(
-                        obj["artifact_policy"].is_object(),
-                        "{event} must include artifact_policy object"
-                    );
-                    assert!(
-                        obj["retry_count"].is_i64() || obj["retry_count"].is_u64(),
-                        "{event} must include retry_count integer"
-                    );
-                    assert!(
-                        obj["flake_score"].is_number(),
-                        "{event} must include flake_score number"
-                    );
-                    assert!(
-                        obj["artifact_refs"].is_array(),
-                        "{event} must include artifact_refs array"
-                    );
-                    assert!(
-                        obj["verdict"].is_string(),
-                        "{event} must include verdict string"
-                    );
-                    if event.starts_with("case_") {
-                        assert!(
-                            obj["replay_key"].is_string(),
-                            "{event} must include replay_key"
-                        );
-                        assert!(
-                            obj["env_fingerprint"].is_string(),
-                            "{event} must include env_fingerprint"
-                        );
-                    }
-                }
-                if event == "mode_pair_result" {
-                    assert!(
-                        obj["mode_pair_result"].is_string(),
-                        "mode_pair_result event must include result"
-                    );
-                    assert!(
-                        obj["drift_flags"].is_array(),
-                        "mode_pair_result event must include drift_flags array"
-                    );
-                }
-                valid_lines += 1;
+    let run = suite_output(&root, &output, seed);
+    let prefix = format!("bd-2ez::{}::", run.file_name().unwrap().to_str().unwrap());
+    let content = std::fs::read_to_string(run.join("trace.jsonl")).unwrap();
+    let mut events = BTreeSet::new();
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        let obj: serde_json::Value = serde_json::from_str(line).expect("valid trace JSON");
+        assert!(obj["timestamp"].is_string());
+        assert!(obj["level"].is_string());
+        assert!(obj["trace_id"].as_str().unwrap().starts_with(&prefix));
+        let event = obj["event"].as_str().expect("event");
+        events.insert(event.to_string());
+        if event.starts_with("case_") || event == "manifest_case" {
+            for key in [
+                "mode",
+                "scenario_id",
+                "scenario_pack",
+                "expected_outcome",
+                "verdict",
+            ] {
+                assert!(obj[key].is_string(), "{event} missing {key}");
             }
-            assert!(
-                valid_lines >= 2,
-                "Expected at least suite_start + suite_end, got {} lines",
-                valid_lines
-            );
+            assert!(obj["artifact_policy"].is_object());
+            assert!(obj["retry_count"].is_i64() || obj["retry_count"].is_u64());
+            assert!(obj["flake_score"].is_number());
+            assert!(obj["artifact_refs"].is_array());
+            if event.starts_with("case_") {
+                assert!(obj["replay_key"].is_string());
+                assert!(obj["env_fingerprint"].is_string());
+            }
         }
+        if event == "mode_pair_result" {
+            assert!(obj["mode_pair_result"].is_string());
+            assert!(obj["drift_flags"].is_array());
+        }
+    }
+    for required in ["suite_start", "case_start", "case_attempt", "suite_end"] {
+        assert!(events.contains(required), "missing {required}");
     }
 }
 
@@ -438,174 +415,97 @@ fn e2e_suite_supports_manifest_dry_run() {
 #[test]
 fn e2e_artifact_index_valid() {
     let root = workspace_root();
-    let script = root.join("scripts/e2e_suite.sh");
     let seed = "902";
-    let _ = Command::new("bash")
-        .arg(&script)
+    let output = suite_command(&root)
         .arg("fault")
         .env("TIMEOUT_SECONDS", "1")
         .env("FRANKENLIBC_E2E_SEED", seed)
         .output()
         .expect("e2e_suite.sh should execute for artifact index validation");
 
-    let e2e_dir = root.join("target/e2e_suite");
-    if !e2e_dir.exists() {
-        return;
-    }
+    let run = suite_output(&root, &output, seed);
+    let content = std::fs::read(run.join("artifact_index.json")).unwrap();
+    let idx: serde_json::Value = serde_json::from_slice(&content).unwrap();
+    assert_eq!(idx["index_version"], 1);
+    assert_eq!(idx["bead_id"], "bd-2ez");
+    assert!(idx["retention_policy"].is_object());
+    let library = idx["lib_path"].as_str().unwrap();
+    assert_eq!(library, suite_library(&root));
+    let sha = Command::new("sha256sum").arg(library).output().unwrap();
+    assert!(sha.status.success());
+    assert_eq!(
+        idx["library_sha256"],
+        &String::from_utf8(sha.stdout).unwrap()[..64]
+    );
 
-    let mut runs: Vec<_> = std::fs::read_dir(&e2e_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("e2e-") && name.ends_with(&format!("-s{seed}"))
-        })
-        .collect();
-    runs.sort_by_key(|e| e.file_name());
-
-    if let Some(latest) = runs.last() {
-        let index_path = latest.path().join("artifact_index.json");
-        if index_path.exists() {
-            let content = std::fs::read_to_string(&index_path).unwrap();
-            let idx: serde_json::Value =
-                serde_json::from_str(&content).expect("artifact_index.json should be valid JSON");
-
-            assert_eq!(
-                idx["index_version"].as_u64().unwrap(),
-                1,
-                "Expected index_version 1"
-            );
-            assert_eq!(
-                idx["bead_id"].as_str().unwrap(),
-                "bd-2ez",
-                "Expected bead_id bd-2ez"
-            );
-            assert!(idx["run_id"].is_string(), "Expected run_id string");
-            assert!(
-                idx["retention_policy"].is_object(),
-                "Expected retention_policy object"
-            );
-            assert!(idx["artifacts"].is_array(), "Expected artifacts array");
-
-            let artifacts = idx["artifacts"].as_array().unwrap();
-            let mut joined_artifacts = 0usize;
-            let mut trace_log_joined = false;
-            for art in artifacts {
-                assert!(art["path"].is_string(), "Artifact missing path");
-                assert!(art["kind"].is_string(), "Artifact missing kind");
+    let mut trace_log_joined = false;
+    let prefix = format!("bd-2ez::{}::", idx["run_id"].as_str().unwrap());
+    for art in idx["artifacts"].as_array().unwrap() {
+        for field in ["path", "kind", "retention_tier", "sha256"] {
+            assert!(art[field].is_string(), "Artifact missing {field}");
+        }
+        if let Some(join_keys) = art.get("join_keys") {
+            assert!(join_keys.is_object());
+            let ids = join_keys["trace_ids"].as_array().unwrap();
+            for id in ids {
                 assert!(
-                    art["retention_tier"].is_string(),
-                    "Artifact missing retention_tier"
+                    id.as_str().unwrap().starts_with(&prefix),
+                    "wrong trace {id}"
                 );
-                assert!(art["sha256"].is_string(), "Artifact missing sha256");
-                if let Some(join_keys) = art.get("join_keys") {
-                    assert!(join_keys.is_object(), "join_keys must be an object");
-                    let trace_ids = join_keys["trace_ids"]
-                        .as_array()
-                        .expect("join_keys.trace_ids must be an array when present");
-                    if !trace_ids.is_empty() {
-                        joined_artifacts += 1;
-                        for trace_id in trace_ids {
-                            let trace_id = trace_id
-                                .as_str()
-                                .expect("trace_ids entries must be strings");
-                            assert!(
-                                trace_id.contains("::"),
-                                "artifact join trace_id should be canonical: {trace_id}"
-                            );
-                        }
-                        if art["path"].as_str() == Some("trace.jsonl") {
-                            trace_log_joined = true;
-                        }
-                    }
-                }
             }
-            assert!(
-                joined_artifacts > 0,
-                "artifact index should include at least one joined artifact entry"
-            );
-            assert!(
-                trace_log_joined,
-                "trace.jsonl entry should carry join_keys.trace_ids"
-            );
+            trace_log_joined |= art["path"] == "trace.jsonl" && !ids.is_empty();
         }
     }
+    assert!(
+        trace_log_joined,
+        "trace.jsonl must carry join_keys.trace_ids"
+    );
 }
 
 #[test]
 fn e2e_mode_pair_report_valid() {
     let root = workspace_root();
-    let script = root.join("scripts/e2e_suite.sh");
     let seed = "889";
-    let _ = Command::new("bash")
-        .arg(&script)
+    let output = suite_command(&root)
         .arg("fault")
         .env("TIMEOUT_SECONDS", "1")
         .env("FRANKENLIBC_E2E_SEED", seed)
         .output()
         .expect("e2e_suite.sh should execute for mode-pair report");
 
-    let e2e_dir = root.join("target/e2e_suite");
-    if !e2e_dir.exists() {
-        return; // No runs yet
-    }
-
-    let mut runs: Vec<_> = std::fs::read_dir(&e2e_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("e2e-") && name.ends_with(&format!("-s{seed}"))
-        })
-        .collect();
-    runs.sort_by_key(|e| e.file_name());
-
-    if let Some(latest) = runs.last() {
-        let report_path = latest.path().join("mode_pair_report.json");
+    let run = suite_output(&root, &output, seed);
+    let report = suite_report(&run, "mode_pair_report.json");
+    let pairs = report["pairs"].as_array().unwrap();
+    assert!(!pairs.is_empty(), "expected at least one scenario pair");
+    assert_eq!(report["pair_count"], pairs.len());
+    for pair in pairs {
+        assert!(pair["scenario_id"].is_string());
+        let pair_result = pair["mode_pair_result"].as_str().unwrap();
         assert!(
-            report_path.exists(),
-            "mode_pair_report.json should exist for non-dry-run runs"
+            ["match", "mismatch", "incomplete"].contains(&pair_result),
+            "unexpected mode_pair_result value: {pair_result}"
         );
-        let content = std::fs::read_to_string(&report_path).unwrap();
-        let report: serde_json::Value =
-            serde_json::from_str(&content).expect("mode_pair_report.json should be valid JSON");
-
-        assert_eq!(
-            report["schema_version"].as_str().unwrap(),
-            "v1",
-            "Expected schema_version v1"
-        );
-        assert!(report["run_id"].is_string(), "Expected run_id string");
-        assert!(report["pairs"].is_array(), "Expected pairs array");
-
-        let pairs = report["pairs"].as_array().unwrap();
-        assert!(
-            !pairs.is_empty(),
-            "mode_pair_report should contain at least one scenario pair"
-        );
-        for pair in pairs {
-            assert!(pair["scenario_id"].is_string(), "Pair missing scenario_id");
-            assert!(
-                pair["mode_pair_result"].is_string(),
-                "Pair missing mode_pair_result"
-            );
-            let pair_result = pair["mode_pair_result"].as_str().unwrap();
-            assert!(
-                ["match", "mismatch", "incomplete"].contains(&pair_result),
-                "unexpected mode_pair_result value: {pair_result}"
-            );
-            assert!(pair["drift_flags"].is_array(), "Pair missing drift_flags");
-        }
+        assert!(pair["drift_flags"].is_array());
     }
+}
+
+fn suite_report(run: &Path, name: &str) -> serde_json::Value {
+    let bytes = std::fs::read(run.join(name)).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report["schema_version"], "v1", "{name}");
+    assert_eq!(
+        report["run_id"],
+        run.file_name().unwrap().to_str().unwrap(),
+        "{name}"
+    );
+    report
 }
 
 #[test]
 fn e2e_quarantine_and_pack_reports_valid() {
     let root = workspace_root();
-    let script = root.join("scripts/e2e_suite.sh");
     let seed = "901";
-    let _ = Command::new("bash")
-        .arg(&script)
+    let output = suite_command(&root)
         .arg("fault")
         .env("TIMEOUT_SECONDS", "1")
         .env("FRANKENLIBC_E2E_SEED", seed)
@@ -613,77 +513,20 @@ fn e2e_quarantine_and_pack_reports_valid() {
         .output()
         .expect("e2e_suite.sh should execute for quarantine/pack reports");
 
-    let e2e_dir = root.join("target/e2e_suite");
-    if !e2e_dir.exists() {
-        return;
-    }
+    let run = suite_output(&root, &output, seed);
+    let q = suite_report(&run, "flake_quarantine_report.json");
+    let quarantined = q["quarantined_cases"].as_array().unwrap();
+    assert_eq!(q["quarantined_count"], quarantined.len());
+    assert!(q["remediation_workflow"].as_array().unwrap().len() >= 2);
 
-    let mut runs: Vec<_> = std::fs::read_dir(&e2e_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("e2e-") && name.ends_with(&format!("-s{seed}"))
-        })
-        .collect();
-    runs.sort_by_key(|e| e.file_name());
-
-    if let Some(latest) = runs.last() {
-        let quarantine_report = latest.path().join("flake_quarantine_report.json");
-        let pack_report = latest.path().join("scenario_pack_report.json");
-        assert!(
-            quarantine_report.exists(),
-            "flake_quarantine_report.json should exist"
-        );
-        assert!(
-            pack_report.exists(),
-            "scenario_pack_report.json should exist"
-        );
-
-        let q: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&quarantine_report).unwrap())
-                .expect("flake_quarantine_report.json should be valid JSON");
-        assert_eq!(
-            q["schema_version"].as_str().unwrap(),
-            "v1",
-            "quarantine report schema version must be v1"
-        );
-        assert!(
-            q["quarantined_cases"].is_array(),
-            "quarantine report must include quarantined_cases array"
-        );
-        assert!(
-            q["remediation_workflow"].is_array(),
-            "quarantine report must include remediation_workflow array"
-        );
-
-        let p: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&pack_report).unwrap())
-                .expect("scenario_pack_report.json should be valid JSON");
-        assert_eq!(
-            p["schema_version"].as_str().unwrap(),
-            "v1",
-            "pack report schema version must be v1"
-        );
-        let packs = p["packs"]
-            .as_array()
-            .expect("scenario pack report must include packs array");
-        assert!(
-            !packs.is_empty(),
-            "scenario pack report must include at least one pack row"
-        );
-        for pack in packs {
-            assert!(
-                pack["scenario_pack"].is_string(),
-                "pack row missing scenario_pack"
-            );
-            assert!(pack["counts"].is_object(), "pack row missing counts");
-            assert!(
-                pack["thresholds"].is_object(),
-                "pack row missing thresholds"
-            );
-            assert!(pack["verdict"].is_string(), "pack row missing verdict");
-        }
+    let p = suite_report(&run, "scenario_pack_report.json");
+    let packs = p["packs"].as_array().unwrap();
+    assert!(!packs.is_empty(), "expected at least one pack row");
+    for pack in packs {
+        assert!(pack["scenario_pack"].is_string());
+        assert!(pack["counts"].is_object());
+        assert!(pack["thresholds"].is_object());
+        assert!(matches!(pack["verdict"].as_str(), Some("pass" | "fail")));
     }
 }
 
@@ -710,7 +553,6 @@ fn replay_keys_are_deterministic_for_same_seed_and_manifest() {
         "first dry-run should pass: {}",
         String::from_utf8_lossy(&out1.stderr)
     );
-    sleep(Duration::from_secs(1));
     let out2 = run_dry(&script, seed);
     assert!(
         out2.status.success(),
@@ -718,23 +560,9 @@ fn replay_keys_are_deterministic_for_same_seed_and_manifest() {
         String::from_utf8_lossy(&out2.stderr)
     );
 
-    let e2e_dir = root.join("target/e2e_suite");
-    let mut runs: Vec<_> = std::fs::read_dir(&e2e_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with("e2e-") && name.ends_with(&format!("-s{seed}"))
-        })
-        .collect();
-    runs.sort_by_key(|e| e.file_name());
-    assert!(
-        runs.len() >= 2,
-        "expected at least two dry-run outputs for deterministic replay-key test"
-    );
-
-    let latest = runs[runs.len() - 1].path().join("trace.jsonl");
-    let previous = runs[runs.len() - 2].path().join("trace.jsonl");
+    let previous = suite_output(&root, &out1, seed).join("trace.jsonl");
+    let latest = suite_output(&root, &out2, seed).join("trace.jsonl");
+    assert_ne!(previous, latest);
 
     fn replay_key_map(trace_path: &Path) -> BTreeMap<String, String> {
         let content = std::fs::read_to_string(trace_path).expect("trace.jsonl should exist");
@@ -771,19 +599,30 @@ fn replay_keys_are_deterministic_for_same_seed_and_manifest() {
 #[test]
 fn e2e_suite_supports_scenario_filter() {
     let root = workspace_root();
-    let script = root.join("scripts/e2e_suite.sh");
+    let seed = "43002";
 
     // Verify that passing a scenario class filter works
-    let output = Command::new("bash")
-        .arg(&script)
+    let output = suite_command(&root)
         .arg("smoke")
         .arg("strict")
+        .env("FRANKENLIBC_E2E_SEED", seed)
         .env("TIMEOUT_SECONDS", "1")
         .output()
         .expect("e2e_suite.sh should execute with filters");
 
+    let run = suite_output(&root, &output, seed);
+    let trace = std::fs::read_to_string(run.join("trace.jsonl")).unwrap();
+    let mut starts = 0;
+    for line in trace.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        if row["event"] == "case_start" {
+            assert_eq!(row["scenario_pack"], "smoke");
+            assert_eq!(row["mode"], "strict");
+            starts += 1;
+        }
+    }
+    assert!(starts > 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Should only run smoke, not stress or fault
     assert!(
         stdout.contains("scenario=smoke"),
         "Should show smoke scenario filter"
@@ -946,6 +785,51 @@ fn completion_debt_evidence_binds_missing_audit_items() {
             "telemetry evidence should require field {field}"
         );
     }
+}
+
+#[test]
+fn e2e_rejects_changed_ci_provider_before_workloads() {
+    let root = workspace_root();
+    let result = suite_command(&root)
+        .arg("fault")
+        .env("E2E_EXPECTED_LIBRARY_SHA256", "0".repeat(64))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("measured library digest"));
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("run_id="));
+}
+
+#[test]
+fn gate_rejects_failed_run_with_earlier_same_seed_reports() {
+    let root = workspace_root();
+    let seed = std::process::id().to_string();
+    let reports = root.join(format!("target/e2e-gate-test-{seed}"));
+    std::fs::create_dir_all(&reports).unwrap();
+    let mut gate = Command::new("bash");
+    gate.arg(root.join("scripts/check_e2e_suite.sh"))
+        .env_remove("FRANKENLIBC_E2E_COMPLETION_ONLY")
+        .env("FRANKENLIBC_E2E_GATE_SEED", &seed)
+        .env("FRANKENLIBC_TEST_LIBRARY", suite_library(&root))
+        .env(
+            "FRANKENLIBC_E2E_COMPLETION_REPORT",
+            reports.join("report.json"),
+        )
+        .env("FRANKENLIBC_E2E_COMPLETION_LOG", reports.join("log.jsonl"));
+    let first = gate.output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let prior = std::fs::read(reports.join("report.json")).unwrap();
+    let second = gate
+        .env("FRANKENLIBC_E2E_LIB_PATH", reports.join("missing.so"))
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    let error = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        error.contains("missing.so") && error.contains("exit=2"),
+        "{second:?}"
+    );
+    assert_eq!(prior, std::fs::read(reports.join("report.json")).unwrap());
 }
 
 #[test]

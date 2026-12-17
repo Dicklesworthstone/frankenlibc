@@ -229,8 +229,8 @@ fn ld_preload_smoke_script_emits_canonical_run_dir_root() -> TestResult {
     let src =
         std::fs::read_to_string(&script_path).map_err(|e| format!("ld_preload_smoke.sh: {e}"))?;
     require(
-        src.contains("OUT_ROOT=\"${ROOT}/target/ld_preload_smoke\""),
-        "ld_preload_smoke.sh OUT_ROOT must point at target/ld_preload_smoke (telemetry root)",
+        src.contains("OUT_ROOT=\"${FRANKENLIBC_SMOKE_OUT_ROOT:-${ROOT}/target/ld_preload_smoke}\""),
+        "ld_preload_smoke.sh must default to the canonical telemetry root",
     )?;
     require(
         src.contains("REPORT_FILE=\"${RUN_DIR}/abi_compat_report.json\""),
@@ -301,28 +301,29 @@ fn ld_preload_smoke_rch_build_is_remote_and_target_isolated() -> TestResult {
     let src =
         std::fs::read_to_string(&script_path).map_err(|e| format!("ld_preload_smoke.sh: {e}"))?;
     require(
-        src.contains(
-            ": \"${CARGO_TARGET_DIR:=${TMPDIR:-/tmp}/rch_target_frankenlibc_ld_preload_smoke_${RUN_ID}}\"",
-        ),
-        "ld_preload_smoke.sh must default to a per-run isolated Cargo target dir",
+        src.contains("rch_build_preflight.sh\" --smoke-library)")
+            && !src.contains("cargo build")
+            && !src.contains("LIB_CANDIDATES"),
+        "smoke runs must use the measured selector without a separate build or cache fallback",
     )?;
+    let result = std::process::Command::new("python3")
+        .current_dir(root.join("scripts"))
+        .args([
+            "-B",
+            "-m",
+            "unittest",
+            "test_ws8_build.MeasuredInterpose.test_worker_command_keeps_cargo_visible_and_limits_experiments",
+            "test_ws8_build.MeasuredInterpose.test_used_run_is_refused_before_dispatch",
+            "test_ws8_build.SmokeLibrary.test_primary_suites_reject_wrong_providers_before_workloads",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
     require(
-        src.contains("case \",${RCH_ENV_ALLOWLIST:-},\" in"),
-        "ld_preload_smoke.sh must inspect RCH_ENV_ALLOWLIST as comma-delimited tokens",
-    )?;
-    require(
-        src.contains("export RCH_ENV_ALLOWLIST=\"${RCH_ENV_ALLOWLIST},CARGO_TARGET_DIR\""),
-        "ld_preload_smoke.sh must forward CARGO_TARGET_DIR through rch",
-    )?;
-    let remote_required = src
-        .find("export RCH_REQUIRE_REMOTE=1")
-        .ok_or_else(|| "ld_preload_smoke.sh must require remote rch execution".to_string())?;
-    let rch_build = src
-        .find("rch exec -- cargo build -p frankenlibc-abi --release")
-        .ok_or_else(|| "ld_preload_smoke.sh must build frankenlibc-abi through rch".to_string())?;
-    require(
-        remote_required < rch_build,
-        "ld_preload_smoke.sh must require remote rch before invoking cargo build",
+        result.status.success()
+            && diagnostics.contains("Ran 3 tests")
+            && !diagnostics.contains("skipped"),
+        format!("remote build contract: {diagnostics}"),
     )
 }
 

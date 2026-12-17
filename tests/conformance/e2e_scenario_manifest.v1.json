@@ -16,12 +16,12 @@
     "next_audit_score_threshold": 800,
     "test_source": "crates/frankenlibc-harness/tests/e2e_suite_test.rs",
     "implementation_refs": [
-      "scripts/e2e_suite.sh:198",
-      "scripts/e2e_suite.sh:495",
-      "scripts/e2e_suite.sh:522",
-      "scripts/e2e_suite.sh:724",
-      "scripts/e2e_suite.sh:1153",
-      "scripts/e2e_suite.sh:1217",
+      "scripts/e2e_suite.sh:169",
+      "scripts/e2e_suite.sh:468",
+      "scripts/e2e_suite.sh:496",
+      "scripts/e2e_suite.sh:698",
+      "scripts/e2e_suite.sh:1127",
+      "scripts/e2e_suite.sh:1191",
       "scripts/check_e2e_suite.sh:1",
       "tests/conformance/e2e_scenario_manifest.v1.json:1"
     ],

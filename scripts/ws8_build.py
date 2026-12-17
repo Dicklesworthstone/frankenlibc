@@ -657,14 +657,16 @@ def build_interpose(directory, units=1):
     return row
 
 
-def smoke_library(*, existing_only=False):
+def smoke_library(*, existing_only=False, e2e=False):
     """Resolve an explicit test input or build a single measured interposer for the suite."""
-    supplied = [pathlib.Path(os.environ[key]).resolve(strict=True)
-                for key in ("FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY") if os.environ.get(key)]
+    keys = ["FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY"]
+    if e2e:
+        keys.append("FRANKENLIBC_E2E_LIB_PATH")
+    supplied = {key: pathlib.Path(os.environ[key]).resolve(strict=True) for key in keys if os.environ.get(key)}
     if supplied:
-        library = supplied[0]
-        if not all(library.samefile(path) for path in supplied[1:]):
-            raise ValueError("conflicting FRANKENLIBC_SMOKE_LIB_PATH and FRANKENLIBC_TEST_LIBRARY")
+        library = next(iter(supplied.values()))
+        if not all(library.samefile(path) for path in supplied.values()):
+            raise ValueError("conflicting library pins: " + ", ".join(supplied))
     elif existing_only:
         # The legacy CRT probe explicitly runs against an existing build.
         targets = [ROOT / "target", pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or "/data/tmp/cargo-target")]

@@ -21,19 +21,6 @@ case "${RUN_ID}" in
 esac
 RUN_DIR="${OUT_ROOT}/${RUN_ID}"
 BIN_DIR="${RUN_DIR}/bin"
-: "${CARGO_TARGET_DIR:=${TMPDIR:-/tmp}/rch_target_frankenlibc_ld_preload_smoke_${RUN_ID}}"
-export CARGO_TARGET_DIR
-case ",${RCH_ENV_ALLOWLIST:-}," in
-  *,CARGO_TARGET_DIR,*)
-    ;;
-  ,,)
-    export RCH_ENV_ALLOWLIST="CARGO_TARGET_DIR"
-    ;;
-  *)
-    export RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST},CARGO_TARGET_DIR"
-    ;;
-esac
-export RCH_REQUIRE_REMOTE=1
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-10}"
 STRESS_ITERS="${STRESS_ITERS:-5}"
 ENFORCE_PARITY_MODES="${ENFORCE_PARITY_MODES:-strict,hardened}"
@@ -75,27 +62,13 @@ TROUBLESHOOT_FILE="${RUN_DIR}/startup_troubleshooting.md"
 BEAD_ID="${BEAD_ID:-bd-1ah8}"
 FAILURE_SIGNATURE_DENYLIST="${FAILURE_SIGNATURE_DENYLIST:-startup_timeout,startup_segv,startup_abort,startup_symbol_lookup_error,startup_loader_missing_library,startup_glibc_version_mismatch,startup_elf_class_mismatch}"
 
-LIB_CANDIDATES=(
-  "${FRANKENLIBC_SMOKE_LIB_PATH:-}"
-  "${ROOT}/target/release/libfrankenlibc_abi.so"
-  "/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-)
-LIB_CANDIDATES+=(
-  "${CARGO_TARGET_DIR}/release/libfrankenlibc_abi.so"
-  "${CARGO_TARGET_DIR}/debug/libfrankenlibc_abi.so"
-)
-
-LIB_PATH=""
-if [[ -n "${FRANKENLIBC_SMOKE_LIB_PATH:-}" && ! -f "${FRANKENLIBC_SMOKE_LIB_PATH}" ]]; then
-  echo "ld_preload_smoke: requested library missing: ${FRANKENLIBC_SMOKE_LIB_PATH}" >&2
+if [[ -e "${RUN_DIR}" || -L "${RUN_DIR}" ]]; then
+  echo "ld_preload_smoke: a fresh run directory is required: ${RUN_DIR}" >&2
   exit 2
 fi
-for candidate in "${LIB_CANDIDATES[@]}"; do
-  if [[ -f "${candidate}" ]]; then
-    LIB_PATH="${candidate}"
-    break
-  fi
-done
+# Validate FRANKENLIBC_SMOKE_LIB_PATH / FRANKENLIBC_TEST_LIBRARY, or let
+# the shared RCH driver build and verify one release for every workload.
+LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library)" || exit 2
 
 mkdir -p "${OUT_ROOT}"
 if ! mkdir "${RUN_DIR}"; then
@@ -105,26 +78,6 @@ fi
 mkdir -p "${BIN_DIR}"
 : > "${TRACE_FILE}"
 printf 'mode\tlabel\tstatus\tworkload\tstartup_path\tfailure_signature\tsignature_guard_triggered\tparity_required\tparity_pass\tperf_required\tperf_pass\tlatency_ratio_ppm\tbaseline_rc\tpreload_rc\tstdout_match\tstderr_match\tbaseline_latency_ns\tpreload_latency_ns\tvalgrind_checked\tvalgrind_pass\n' > "${CASE_TSV}"
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "ld_preload_smoke: building frankenlibc-abi release artifact..."
-  if ! command -v rch >/dev/null 2>&1; then
-    echo "ld_preload_smoke: rch is required for cargo build offload but was not found in PATH" >&2
-    exit 2
-  fi
-  rch exec -- cargo build -p frankenlibc-abi --release
-  for candidate in "${LIB_CANDIDATES[@]}"; do
-    if [[ -f "${candidate}" ]]; then
-      LIB_PATH="${candidate}"
-      break
-    fi
-  done
-fi
-
-if [[ -z "${LIB_PATH}" ]]; then
-  echo "ld_preload_smoke: could not locate libfrankenlibc_abi.so" >&2
-  exit 2
-fi
 
 run_deployed_overhead() {
   # The same provider-pinned deployed runner is used by the bench crate.

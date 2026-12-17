@@ -15,14 +15,15 @@
 #   2 - Infrastructure error (missing tools, build failure)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 COMMITTED_SUMMARY="${ROOT}/tests/conformance/ld_preload_smoke_summary.v1.json"
 SMOKE_SCRIPT="${ROOT}/scripts/ld_preload_smoke.sh"
-TRACE_FILE="${ROOT}/target/adversarial_smoke/trace.jsonl"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-30}"
 STRESS_ITERS="${STRESS_ITERS:-5}"
 REGENERATE="${REGENERATE:-false}"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+SMOKE_OUT="${ROOT}/target/adversarial_smoke/${RUN_ID}"
+TRACE_FILE="${SMOKE_OUT}/trace.jsonl"
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 
@@ -49,36 +50,43 @@ command -v rch >/dev/null 2>&1 || die "rch required; this gate must not fall bac
 [[ -f "${COMMITTED_SUMMARY}" ]] || die "Committed summary not found: ${COMMITTED_SUMMARY}"
 [[ "${STRESS_ITERS}" =~ ^[0-9]+$ ]] || die "STRESS_ITERS must be a non-negative integer"
 
-mkdir -p "$(dirname "${TRACE_FILE}")"
-: > "${TRACE_FILE}"
+mkdir -p "${ROOT}/target/adversarial_smoke"
+mkdir "${SMOKE_OUT}" || die "Expected a new run directory: ${SMOKE_OUT}"
 
 log "=== Adversarial Smoke Lane [bd-3yr14.6] ==="
 log_json "start" "committed_summary" "${COMMITTED_SUMMARY}"
 
-BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target/adversarial_smoke/cargo_target/${RUN_ID}}"
-BUILD_CMD_DISPLAY="CARGO_TARGET_DIR=${BUILD_TARGET_DIR} RCH_ENV_ALLOWLIST=CARGO_TARGET_DIR RCH_REQUIRE_REMOTE=1 rch exec -- cargo build -p frankenlibc-abi --release"
-mkdir -p "${BUILD_TARGET_DIR}"
+DRIVER="${ROOT}/scripts/rch_build_preflight.sh"
+BUILD_DIR="${SMOKE_OUT}/build"
+BUILD_TARGET_DIR="${BUILD_DIR}/cargo-target"
 
 log "Rebuilding library..."
-log_json "build_start" "command" "${BUILD_CMD_DISPLAY}" "target_dir" "${BUILD_TARGET_DIR}"
+log_json "build_start" "command" "${DRIVER} --build-interpose ${BUILD_DIR}" "target_dir" "${BUILD_TARGET_DIR}"
 
-if ! CARGO_TARGET_DIR="${BUILD_TARGET_DIR}" RCH_ENV_ALLOWLIST=CARGO_TARGET_DIR RCH_REQUIRE_REMOTE=1 \
-  rch exec -- cargo build -p frankenlibc-abi --release >/dev/null 2>&1; then
-  log_json "build_failed" "reason" "cargo_error"
-  die "Library build failed"
+if ! build="$("${DRIVER}" --build-interpose "${BUILD_DIR}")"; then
+  log_json "build_failed" "reason" "measured_build_failed"
+  die "Library build failed: ${build}"
 fi
-BUILT_LIB="${BUILD_TARGET_DIR}/release/libfrankenlibc_abi.so"
-[[ -f "${BUILT_LIB}" ]] || die "Library build did not produce ${BUILT_LIB}"
+verify_build() {
+  local verified
+  if ! verified="$("${DRIVER}" --verify-interpose "${BUILD_DIR}")" || [[ "${verified}" != "${build}" ]]; then
+    log_json "build_failed" "reason" "release_verification_failed"
+    die "Release verification failed: ${verified}"
+  fi
+}
+verify_build
+BUILT_LIB="$(realpath -e "${BUILD_TARGET_DIR}/release/libfrankenlibc_abi.so")" || die "Missing measured library"
 export FRANKENLIBC_SMOKE_LIB_PATH="${BUILT_LIB}"
-log_json "build_done" "lib_path" "${BUILT_LIB}"
+log_json "build_done" "lib_path" "${BUILT_LIB}" "artifact_sha256" "$(jq -er .artifact_sha256 <<<"${build}")"
 
 log "Running smoke test..."
-SMOKE_OUT="${ROOT}/target/adversarial_smoke/${RUN_ID}"
-mkdir -p "${SMOKE_OUT}"
 
 export TIMEOUT_SECONDS
 export STRESS_ITERS
 export FRANKENLIBC_SMOKE_RUN_ID="${RUN_ID}"
+export FRANKENLIBC_SMOKE_OUT_ROOT="${ROOT}/target/ld_preload_smoke"
+SMOKE_REPORT_DIR="${FRANKENLIBC_SMOKE_OUT_ROOT}/${RUN_ID}"
+[[ ! -e "${SMOKE_REPORT_DIR}" && ! -L "${SMOKE_REPORT_DIR}" ]] || die "Smoke output already exists"
 log_json "smoke_start" "timeout" "${TIMEOUT_SECONDS}"
 
 SMOKE_RC=0
@@ -89,14 +97,18 @@ else
   log "Warning: Smoke script exited with code ${SMOKE_RC}"
 fi
 log_json "smoke_done" "exit_code" "${SMOKE_RC}"
+verify_build
+(( SMOKE_RC <= 1 )) || die "Smoke infrastructure failed (exit=${SMOKE_RC})"
 
-SMOKE_REPORT_DIR="${ROOT}/target/ld_preload_smoke/${RUN_ID}"
 if [[ ! -f "${SMOKE_REPORT_DIR}/abi_compat_report.json" ]]; then
   log_json "smoke_no_report" "reason" "missing_output"
   die "Smoke run did not produce abi_compat_report.json"
 fi
 
 FRESH_REPORT="${SMOKE_REPORT_DIR}/abi_compat_report.json"
+jq -es --arg run "${RUN_ID}" --arg lib "${BUILT_LIB}" --argjson rc "${SMOKE_RC}" \
+  'length == 1 and (.[0] | .run_id == $run and .lib_path == $lib and .summary.overall_failed == ($rc == 1))' \
+  "${FRESH_REPORT}" >/dev/null || die "Smoke report does not match the invocation"
 log "Fresh report: ${FRESH_REPORT}"
 
 # Extract .summary.<key> as a raw token: a numeric string when present,
@@ -303,7 +315,7 @@ if [[ "${DIVERGED}" == "true" ]]; then
 
   if [[ "${REGENERATE}" == "true" ]]; then
     log "Regenerating committed summary..."
-    FRESH_SUMMARY="${ROOT}/target/adversarial_smoke/ld_preload_smoke_summary.v1.json.new"
+    FRESH_SUMMARY="${SMOKE_OUT}/ld_preload_smoke_summary.v1.json.new"
 
     # Legacy contract: regenerated summaries preserve the verified fresh total
     # instead of recomputing only passes + fails: "total_cases": ${FRESH_TOTAL}.
