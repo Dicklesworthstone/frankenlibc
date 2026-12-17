@@ -888,6 +888,64 @@ class StandalonePair(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason + "_mismatch"):
                 package_inputs(self.root, self.identity)
 
+    def test_standalone_comparison_binds_both_libraries_and_one_loader(self):
+        from ws8_build import verify_standalone_codegen_pair
+
+        def retain(units, payload, loader_bytes=b"same-ld", trace="candidate"):
+            directory = Path(tempfile.mkdtemp(dir=self.root))
+            library, loader, receipt, _, _, inventory = build_outputs(directory)
+            library.parent.mkdir()
+            library.write_bytes(payload)
+            loader.write_bytes(loader_bytes)
+            loader.chmod(0o755)
+            command, _ = standalone_commands("x86_64", units)
+            build = dict(self.data, command=command, codegen_units=units, trace_id=trace,
+                         artifact_sha256=digest(library), artifact_bytes=len(payload), ld_so_sha256=digest(loader),
+                         artifact_state=dict(status="current", sha256=digest(library), path=str(library)),
+                         build_provenance=dict(self.data["build_provenance"], build_command=command))
+            receipt.write_text(json.dumps(build))
+            row = dict(build, event="standalone_build", status="pass", reason="measured_standalone_build",
+                       bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/job")
+            (directory / "library_build.jsonl").write_text(json.dumps(row))
+            inventory.write_text(json.dumps(dict(
+                schema_version="abi_audit.v1", profile="standalone-replace-release-linux-x86_64",
+                arch="x86_64", library_sha256=digest(library), exports=[dict(name="malloc", matched=True)],
+                errors=[], missing=[], inventory_errors=[], release_elf=release_elf(),
+                summary=dict(entries=1, expected_entries=1, errors=0))))
+            return directory
+
+        baseline = retain(1, b"one", trace="one")
+        for units in (4, 8, 16):
+            candidate = retain(units, b"multi")
+            pair = verify_standalone_codegen_pair(candidate, baseline, units, self.identity, "x86_64")
+            self.assertEqual(pair["candidate"]["measurement"]["codegen_units"], units)
+            self.assertEqual(pair["baseline"]["measurement"]["codegen_units"], 1)
+            build_outputs(candidate)[1].write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "ld_so_sha256_mismatch"):
+                verify_standalone_codegen_pair(candidate, baseline, units, self.identity, "x86_64")
+        for candidate, reason in (
+            (retain(4, b"one"), "independent"),
+            (retain(4, b"multi", trace="one"), "independent"),
+            (retain(4, b"multi", b"other-ld"), "same loader"),
+            (retain(8, b"multi"), "codegen_units_mismatch"),
+        ):
+            with self.assertRaisesRegex(ValueError, reason):
+                verify_standalone_codegen_pair(candidate, baseline, 4, self.identity, "x86_64")
+
+    def test_standalone_benchmark_rejects_bad_inputs_before_dispatch(self):
+        script = ROOT / "scripts/check_membrane_access.py"
+        out = self.root / "latency"
+        for arguments, reason in (
+            ([], "requires --benchmark or --compare-codegen"),
+            (["--compare-codegen", "4"], "requires --incumbent"),
+            (["--benchmark"], "standalone loader"),
+        ):
+            result = run_cmd([sys.executable, "-B", script, str(self.library), "--standalone",
+                              "--output", str(out), *arguments])
+            self.assertEqual(result["exit_code"], 2, result)
+            self.assertIn(reason, result["stderr"])
+            self.assertFalse(out.exists())
+
     def test_measured_probe_rejects_incomplete_input_and_preserves_release_outputs(self):
         run = self.root / "measured"
         run.mkdir()

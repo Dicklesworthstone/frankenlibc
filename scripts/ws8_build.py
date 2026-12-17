@@ -923,8 +923,9 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
     return result
 
 
-def build_c_caller(source, directory, *flags, log_name="rch.log"):
-    command = ["gcc", *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
+def build_c_caller(source, directory, *flags, log_name="rch.log", arch="x86_64"):
+    cc = {"x86_64": ["gcc"], "aarch64": ["clang", "--target=aarch64-linux-gnu"]}[arch]
+    command = [*cc, *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
     return remote_caller(directory, {"caller.c": source}, command, log_name)
 
 
@@ -1345,6 +1346,22 @@ def verify_standalone_build(directory, identity, arch, units):
     if audit["status"] != "pass":
         raise ValueError(audit["reason"])
     return dict(measurement=metrics, build=build, abi_audit_sha256=audit["sha256"])
+
+
+def verify_standalone_codegen_pair(candidate, baseline, units, identity, arch):
+    """Keep the loader fixed while comparing two independent library builds."""
+    if units == 1:
+        raise ValueError("expected a ThinLTO candidate")
+    current = verify_standalone_build(candidate, identity, arch, units)
+    previous = verify_standalone_build(baseline, identity, arch, 1)
+    left, right = current["build"], previous["build"]
+    if left["trace_id"] == right["trace_id"] or matches_digest(left["artifact_sha256"], right["artifact_sha256"]):
+        raise ValueError("codegen comparison requires independent builds and distinct libraries")
+    if not matches_digest(left["ld_so_sha256"], right["ld_so_sha256"]):
+        raise ValueError("standalone comparison requires the same loader")
+    for pair in (current, previous):
+        pair["elf_sha256"] = pair["build"]["artifact_sha256"]
+    return {"candidate": current, "baseline": previous}
 
 
 def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, trace_id, units=1):

@@ -2434,6 +2434,16 @@ The runner verifies both builds and compares ELF bindings before timing. It prel
 
 RCH compiles the C caller. Each round runs host glibc and both interposers in strict and hardened modes. The runner checks providers and output, then compares each candidate time with the baseline time from the same round. A median ratio above 1.02 fails that case. The 54 comparisons cover stack and heap `strlen` and `memcmp` at six lengths, two 100,000-line sorts and a Python JSON and regex workload. The original short-call and sort budgets still apply.
 
+For standalone builds, run the comparison on the target architecture. The two builds must have identical loader bytes.
+
+```bash
+python3 -B scripts/check_membrane_access.py target/conformance/standalone-x86-4 \
+  --standalone --compare-codegen 4 --incumbent target/conformance/standalone-x86-1 \
+  --output target/conformance/standalone-latency-4
+```
+
+The standalone runner launches the C caller and GNU sort through each build's loader. It checks the providers and live process mappings, then applies the same paired limit to 52 comparisons across both modes. The Python workload runs only with the interposer.
+
 `benchmark.raw.jsonl` contains the timings, including two excluded warmup rounds. `benchmark.json` records the paired ratios, live glibc comparisons, compiler measurements and post-run build checks. For exploratory comparisons, `--benchmark --incumbent` takes two library files in place of run directories and leaves `codegen_builds` empty. Only the one-unit build can enter release replay and promotion.
 
 The default target is **baseline x86-64** (`.cargo/config.toml` adds no target features). Its SSE4.2/AVX/AVX2/AVX-512 string and memory kernels and AVX2+FMA math variants require runtime dispatch. `scripts/check_baseline_isa.sh` qualifies an actual artifact using an objdump allow-list, C fixtures and selected programs under `qemu-x86_64 -cpu Nehalem` and `-cpu qemu64`. Source configuration alone is not that artifact qualification. The `release-x86-64-v3` profile (`cargo build -p frankenlibc-abi --profile release-x86-64-v3`, output in `target/release-x86-64-v3/`) enables `+avx2,+fma` for A/B benchmarking and requires those CPU extensions; it is not the default release artifact.
@@ -4227,9 +4237,9 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,957 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 307,955 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 307,959 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,510 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,050 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,218 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |

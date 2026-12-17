@@ -6,6 +6,7 @@ Add --benchmark for the deployed overhead group (also used by the bench crate
 and ld_preload_smoke.sh). It returns 1 on unmet performance targets, 2 on setup
 or behavior/provider failure, and never calls a partial measurement a pass.
 Use --compare-codegen with two measured run directories for a paired comparison.
+Add --standalone to benchmark native replacement libraries with their own loader.
 No missing compiler, missing library, timeout, wrong provider, or failed case is
 counted as a pass. The gate never uses a reference libc for invalid accesses.
 """
@@ -27,7 +28,12 @@ import tempfile
 import time
 
 from audit_abi_exports import linkage_changes, read_library
-from ws8_build import INTERPOSE_LIB, build_c_caller, verify_codegen_pair
+from link_standalone import inspect_interpreter, installed_runtime
+from ws8_build import (
+    INTERPOSE_LIB, build_c_caller, build_outputs, coreutils_program, matches_digest, source_identity,
+    stage_app_libraries, stage_runtime, verify_codegen_pair, verify_standalone_codegen_pair,
+    workload_command, workload_maps, workload_process,
+)
 
 OPERATIONS = (
     "memcpy-dst", "memcpy-src", "memmove-dst", "memmove-src", "memset",
@@ -87,6 +93,59 @@ def paired_latency(samples, cases, count):
     return rows
 
 
+def measured_pair(args):
+    if args.standalone:
+        return verify_standalone_codegen_pair(args.library, args.incumbent, args.compare_codegen,
+                                              source_identity(), os.uname().machine)
+    return verify_codegen_pair(args.library, args.incumbent, args.compare_codegen)
+
+
+def standalone_loader(library):
+    loader = library.with_name("ld-frankenlibc.so")
+    if (library.name != "libfrankenlibc_replace.so" or loader.is_symlink()
+            or not loader.is_file() or not os.access(loader, os.X_OK)):
+        raise ValueError(f"expected a replacement library and executable standalone loader in {library.parent}")
+    machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[os.uname().machine]
+    _, sonames = inspect_interpreter(["readelf"], loader, machine=machine)
+    if sonames != ["ld-frankenlibc.so"]:
+        raise ValueError("wrong standalone loader SONAME")
+    return loader
+
+
+def standalone_programs(arms, executable, sort, output, artifacts, builds):
+    """Preflight both programs outside the timed interval. Observe the actual GNU sort mappings."""
+    apps = output / "apps"
+    stage_app_libraries(apps, [sort])
+    inputs = {path: sha256(path) for path in apps.iterdir()}
+    runtimes, commands, mappings = {}, {}, []
+    for arm, path, mode in arms:
+        if path is None:
+            continue
+        if path not in runtimes:
+            label = "baseline" if arm.startswith("incumbent-") else "candidate"
+            runtime = output / label
+            loader = standalone_loader(path)
+            expected = builds[label]["build"]["ld_so_sha256"] if builds else sha256(loader)
+            stage_runtime(runtime, path, loader)
+            staged, interpreter = installed_runtime(runtime)
+            inputs.update({loader: expected, interpreter: expected, staged: artifacts[path]})
+            if not matches_digest(sha256(staged), artifacts[path]) or not matches_digest(sha256(interpreter), expected):
+                raise ValueError(f"{label} runtime changed during staging")
+            runtimes[path] = runtime
+        runtime = runtimes[path]
+        micro, _ = workload_command(executable, output, mode, runtime, apps)
+        macro, child_env = workload_command(sort, output, mode, runtime, apps)
+        child_env["FRANKENLIBC_RUNTIME_MATH"] = "on"
+        commands[arm] = (micro, macro, runtime / "libfrankenlibc_replace.so")
+        with workload_process(macro, output, child_env) as process:
+            maps = workload_maps(process, output / f"{arm}.maps", runtime, (Path(sort),))
+            result, errors = process.communicate(b"b\na\n", timeout=10)
+            if process.returncode or errors or result != b"a\nb\n":
+                raise ValueError(f"standalone sort control failed: {arm}")
+        mappings.append(dict(arm=arm, kind="sort", maps=maps, maps_sha256=sha256(Path(maps))))
+    return commands, mappings, inputs
+
+
 def deployed_benchmark(args, library, source, executable, output, env, *, incumbent, builds, caller) -> int:
     """Measure the deployed ABI, not representative Rust or an rlib.
 
@@ -97,10 +156,10 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
         raise ValueError("deployed benchmark requires Linux/GNU libc")
     allowed = sorted(os.sched_getaffinity(0))
     os.sched_setaffinity(0, {allowed[0]})
-    sort = shutil.which("sort")
+    sort = str(coreutils_program("sort", require_gnu=True)) if args.standalone else shutil.which("sort")
     if not sort:
         raise ValueError("sort executable is required")
-    env = dict(env, LC_ALL="C")
+    env = dict(LC_ALL="C", HOME=str(output), TMPDIR=str(output)) if args.standalone else dict(env, LC_ALL="C")
     arms = [("glibc", None, "strict"), ("strict", library, "strict"),
             ("hardened", library, "hardened")]
     if incumbent:
@@ -136,7 +195,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     lengths = (0, 1, 7, 15, 31, 63)
     workloads = [("sort100k-lexical", 100_000, [sort, str(corpus)]),
                  ("sort100k-numeric", 100_000, [sort, "-g", str(corpus)])]
-    if incumbent:
+    if incumbent and not args.standalone:
         workloads.append(("python3-json-regex", 6000, [sys.executable, "-I", "-c", PYTHON_WORKLOAD]))
     programs = {command[0]: sha256(Path(command[0])) for _, _, command in workloads}
     samples = {}
@@ -144,6 +203,10 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     providers = {}
     versions = {}
     bindings = []
+    standalone = {}
+    if args.standalone:
+        standalone, bindings, inputs = standalone_programs(arms, executable, sort, output, artifacts, builds)
+        programs.update({str(path): checksum for path, checksum in inputs.items()})
     load_before = Path("/proc/loadavg").read_text().strip()
 
     def host_sample():
@@ -153,12 +216,12 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
 
     def arm_env(path, mode):
         child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH="on")
-        if path is not None:
+        if path is not None and not args.standalone:
             child_env["LD_PRELOAD"] = str(path)
         return child_env
 
     versioned_calls = []
-    if builds:
+    if builds and not args.standalone:
         # A matching dynamic symbol table cannot tell whether dlvsym returns
         # an imported ThinLTO copy. Check both measured builds in both modes.
         probe = source.with_name("test_preload_release.py")
@@ -180,8 +243,9 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                 for length in lengths:
                     for arm, path, mode in order:
                         host = host_sample()
+                        micro, _, expected = standalone.get(arm, ([executable], None, path))
                         result = subprocess.run(
-                            [str(executable), str(path) if path else "host", "benchmark",
+                            [*micro, str(expected) if expected else "host", "benchmark",
                              operation, str(length), str(args.iterations)],
                             env=arm_env(path, mode), capture_output=True, text=True, timeout=30,
                         )
@@ -196,7 +260,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                             type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] <= 0):
                             raise ValueError(f"invalid measured result: {row}")
                         provider = Path(row["provider"]).resolve(strict=True)
-                        if path is not None and not provider.samefile(path):
+                        if expected is not None and not provider.samefile(expected):
                             raise ValueError(f"measured provider differs from requested artifact: {row}")
                         if arm in providers and providers[arm] != str(provider):
                             raise ValueError("provider changed within invocation")
@@ -218,17 +282,25 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                     (output / f"{operation}.expected").write_bytes(reference.stdout)
                 for arm, path, mode in order:
                     child_env = arm_env(path, mode)
-                    if round_index == -2:
+                    check_bindings = round_index == -2 and arm not in standalone
+                    if check_bindings:
                         child_env["LD_DEBUG"] = "bindings"
+                    invocation = [*standalone[arm][1], *command[1:]] if arm in standalone else command
                     host = host_sample()
                     start = time.perf_counter_ns()
-                    result = subprocess.run(command, env=child_env, capture_output=True, timeout=30)
+                    try:
+                        result = subprocess.run(invocation, env=child_env, capture_output=True, timeout=30)
+                    except subprocess.TimeoutExpired as exc:
+                        raw.write(json.dumps(dict(operation=operation, length=length, arm=arm,
+                                                  round=round_index, warmup=warmup, status="timeout",
+                                                  timeout_seconds=exc.timeout, host=host)) + "\n")
+                        raise ValueError(f"{operation}/{arm}: timeout after {exc.timeout}s") from exc
                     elapsed = time.perf_counter_ns() - start
                     if result.returncode or result.stdout != reference.stdout:
                         (output / f"{operation}-{arm}-failure.stdout").write_bytes(result.stdout)
                         (output / f"{operation}-{arm}-failure.stderr").write_bytes(result.stderr)
                         raise ValueError(f"parity failed: {operation}/{arm}, returncode={result.returncode}")
-                    if round_index == -2:
+                    if check_bindings:
                         (output / f"{operation}-{arm}.bindings").write_bytes(result.stderr)
                         found = {}
                         for line in result.stderr.decode(errors="replace").splitlines():
@@ -295,10 +367,15 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
             or any(sha256(Path(path)) != expected for path, expected in programs.items())
             or sha256(source) != caller["source_sha256"] or sha256(executable) != caller["executable_sha256"]):
         raise ValueError("benchmark input changed during measurement")
-    if builds and verify_codegen_pair(args.library, args.incumbent, args.compare_codegen) != builds:
+    if args.standalone:
+        for _, _, staged in standalone.values():
+            installed_runtime(staged.parent)
+    if builds and measured_pair(args) != builds:
         raise ValueError("codegen builds changed during measurement")
     report = dict(schema="frankenlibc.deployed_overhead.v1", passed=not failures,
-                  scope="short-call batch means and 100k sort, plus Python for paired comparisons",
+                  profile="standalone-replace" if args.standalone else "interpose",
+                  scope="short-call batch means and 100k sort" + (
+                      ", plus Python" if incumbent and not args.standalone else ""),
                   library=str(library), library_sha256=artifacts[library],
                   fixture_sha256=caller["source_sha256"], runner_sha256=sha256(Path(__file__)),
                   executable_sha256=caller["executable_sha256"], sort=str(Path(sort).resolve()),
@@ -834,6 +911,8 @@ def main() -> int:
     modes.add_argument("--benchmark", action="store_true", help="enforce deployed short-call and sort100k budgets")
     modes.add_argument("--compare-codegen", type=int, choices=(4, 8, 16),
                        help="benchmark a measured ThinLTO run against a measured one-unit --incumbent run")
+    parser.add_argument("--standalone", action="store_true",
+                        help="run native replacement libraries under their adjacent ld-frankenlibc.so")
     modes.add_argument("--multithread-sort-gate", action="store_true",
                         help="enforce multithreaded sort100k latency and gettid syscall ceiling")
     modes.add_argument("--owned-tls-cache-gate", action="store_true",
@@ -853,15 +932,23 @@ def main() -> int:
     parser.add_argument("--incumbent", type=Path, help="comparison DSO, or one-unit run directory with --compare-codegen")
     args = parser.parse_args()
     benchmark = args.benchmark or args.compare_codegen is not None
+    if args.standalone and not benchmark:
+        parser.error("--standalone requires --benchmark or --compare-codegen")
     builds = None
     incumbent = None
     library = args.library.resolve(strict=True)
     if args.compare_codegen:
         if not args.incumbent:
             parser.error("--compare-codegen requires --incumbent ONE_UNIT_RUN_DIR")
-        builds = verify_codegen_pair(library, args.incumbent, args.compare_codegen)
-        library = Path(builds["candidate"]["target_dir"]) / "release" / INTERPOSE_LIB
-        incumbent = Path(builds["baseline"]["target_dir"]) / "release" / INTERPOSE_LIB
+        args.library = library
+        args.incumbent = args.incumbent.resolve(strict=True)
+        builds = measured_pair(args)
+        if args.standalone:
+            library = build_outputs(args.library)[0]
+            incumbent = build_outputs(args.incumbent)[0]
+        else:
+            library = Path(builds["candidate"]["target_dir"]) / "release" / INTERPOSE_LIB
+            incumbent = Path(builds["baseline"]["target_dir"]) / "release" / INTERPOSE_LIB
         baseline_sha, before = read_library(incumbent)
         candidate_sha, after = read_library(library)
         if baseline_sha != builds["baseline"]["elf_sha256"] or candidate_sha != builds["candidate"]["elf_sha256"]:
@@ -880,6 +967,10 @@ def main() -> int:
             parser.error("benchmark needs >=3 samples and 1..100000000 iterations")
         if incumbent and (not incumbent.is_file() or sha256(library) == sha256(incumbent)):
             raise ValueError("benchmark requires distinct libraries")
+        if args.standalone:
+            loader = standalone_loader(library)
+            if incumbent and not matches_digest(sha256(loader), sha256(standalone_loader(incumbent))):
+                raise ValueError("standalone comparison requires the same loader")
     root = Path(__file__).resolve().parent.parent
     source = root / "tests/integration/fixture_membrane_access.c"
     output = args.output.resolve()
@@ -895,7 +986,8 @@ def main() -> int:
     if args.multithread_sort_gate:
         return multithread_sort_gate(args, library, output, env)
     build = output if benchmark else Path(tempfile.mkdtemp(prefix="build-", dir=output))
-    caller = build_c_caller(source, build, "-std=c11", "-fno-builtin", log_name="compile.log")
+    caller = build_c_caller(source, build, "-std=c11", "-fno-builtin", log_name="compile.log",
+                            arch=os.uname().machine if args.standalone else "x86_64")
     executable = build / "caller/probe"
     if args.owned_tls_cache_gate:
         return owned_tls_cache_gate(args, library, source, executable, output, env)

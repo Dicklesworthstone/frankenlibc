@@ -33,7 +33,7 @@
           "snippet": "ARTIFACT = Path(os.environ.get(\"FRANKENLIBC_AARCH64_ARTIFACT\","
         },
         {
-          "line": 41,
+          "line": 43,
           "operation": "reference",
           "path": "scripts/run_aarch64_smoke.sh",
           "scope": "scripts",
@@ -2295,7 +2295,7 @@
           "snippet": "\"FRANKENLIBC_LOG\", \"FRANKENLIBC_ALLOCATOR_PROVIDER\","
         },
         {
-          "line": 893,
+          "line": 984,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -5288,28 +5288,28 @@
           "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
-          "line": 155,
+          "line": 218,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 384,
+          "line": 461,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 549,
+          "line": 626,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 918,
+          "line": 1010,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -7262,14 +7262,14 @@
           "snippet": "[[ -n \"${mode_env}\" ]] && env_cmd+=(FRANKENLIBC_MODE=\"${mode_env}\")"
         },
         {
-          "line": 200,
+          "line": 242,
           "operation": "reference",
           "path": "scripts/run_aarch64_smoke.sh",
           "scope": "scripts",
           "snippet": "const char *mode = getenv(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 333,
+          "line": 378,
           "operation": "reference",
           "path": "scripts/run_aarch64_smoke.sh",
           "scope": "scripts",
@@ -7339,14 +7339,14 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1770,
+          "line": 1787,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 1974,
+          "line": 1991,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -9734,7 +9734,7 @@
       "write_count": 0
     },
     {
-      "access_count": 69,
+      "access_count": 70,
       "accesses": [
         {
           "line": 337,
@@ -9870,28 +9870,35 @@
           "snippet": "\"FRANKENLIBC_THREAD_NATIVE\": native, \"FRANKENLIBC_RUNTIME_MATH\": \"off\","
         },
         {
-          "line": 155,
+          "line": 138,
+          "operation": "reference",
+          "path": "scripts/check_membrane_access.py",
+          "scope": "scripts",
+          "snippet": "child_env[\"FRANKENLIBC_RUNTIME_MATH\"] = \"on\""
+        },
+        {
+          "line": 218,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 384,
+          "line": 461,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 549,
+          "line": 626,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 918,
+          "line": 1010,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -10238,7 +10245,7 @@
         "safety_impact": "high"
       },
       "read_count": 1,
-      "reference_count": 13,
+      "reference_count": 14,
       "write_count": 55
     },
     {
