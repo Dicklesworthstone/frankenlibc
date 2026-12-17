@@ -1,10 +1,7 @@
-//! ABI layer for `<iconv.h>` phase-1 conversions.
+//! ABI layer for `<iconv.h>` conversions.
 //!
-//! Supported encoding names:
-//! - `UTF-8`
-//! - `ISO-8859-1` / `LATIN1`
-//! - `UTF-16LE`
-//! - `UTF-32`
+//! Core resolves encoding names, aliases and options. Hardened mode refuses
+//! UTF-7 and ISO-2022-JP in either direction before creating a descriptor.
 //!
 //! This module provides deterministic error semantics (`E2BIG`, `EILSEQ`, `EINVAL`)
 //! and tracks descriptor validity to avoid invalid/double-close behavior.
@@ -14,7 +11,7 @@ use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use frankenlibc_core::errno;
-use frankenlibc_core::iconv::{self, IconvDescriptor};
+use frankenlibc_core::iconv::{self, IconvDescriptor, IconvOpenRequest};
 use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction};
 
 use crate::errno_abi::set_abi_errno;
@@ -55,22 +52,10 @@ fn iconv_error_return() -> usize {
 /// Returns whether hardened mode must reject an iconv encoding pair before
 /// descriptor creation.
 ///
-/// ISO-2022-JP and UTF-7 are implemented for strict compatibility, but the
-/// hardened phase-1 contract deliberately keeps their stateful decoder paths
-/// out of the trusted conversion surface. Normalize exactly as core iconv does
-/// so punctuation and case variants cannot bypass the policy.
+/// The conformance runner uses the same resolved codec identities as `iconv_open`.
 #[must_use]
 pub fn hardened_iconv_open_denied(tocode: &[u8], fromcode: &[u8]) -> bool {
-    fn normalized_is_deferred(raw: &[u8]) -> bool {
-        let normalized: Vec<u8> = raw
-            .iter()
-            .filter(|&&byte| !matches!(byte, b'-' | b'_' | b' ' | b'\t'))
-            .map(|byte| byte.to_ascii_uppercase())
-            .collect();
-        matches!(normalized.as_slice(), b"ISO2022JP" | b"UTF7")
-    }
-
-    normalized_is_deferred(tocode) || normalized_is_deferred(fromcode)
+    IconvOpenRequest::resolve(tocode, fromcode).denied_in_hardened_mode()
 }
 
 type IconvHandle = Arc<Mutex<IconvDescriptor>>;
@@ -268,8 +253,9 @@ pub unsafe extern "C" fn iconv_open(tocode: *const c_char, fromcode: *const c_ch
     let to = unsafe { resolve_locale_charset(to) };
     let from = unsafe { resolve_locale_charset(from) };
 
+    let request = IconvOpenRequest::resolve(&to, &from);
     if frankenlibc_membrane::config::safety_level().heals_enabled()
-        && hardened_iconv_open_denied(&to, &from)
+        && request.denied_in_hardened_mode()
     {
         // Hardened mode excludes these stateful decoder paths by contract.
         // SAFETY: sets thread-local errno.
@@ -278,7 +264,7 @@ pub unsafe extern "C" fn iconv_open(tocode: *const c_char, fromcode: *const c_ch
         return iconv_error_handle();
     }
 
-    match iconv::iconv_open_detailed(&to, &from) {
+    match request.open() {
         Ok((desc, _dispatch)) => {
             let raw = register_handle(desc);
             runtime_policy::observe(ApiFamily::Locale, decision.profile, 12, false);

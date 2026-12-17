@@ -143,9 +143,17 @@ fn fl_encode(name: &str, cp: u32) -> Option<Vec<u8>> {
     }
 }
 
-// The same supplemental aliases wired into the codec (raw spellings as a program
-// would pass them, not the internal normalized form).
+// Use spellings a C caller can pass directly to glibc.
 const ALIASES: &[&str] = &[
+    // These names used to collide across codec records. Check both owners
+    // even when a particular input byte happens to have the same mapping.
+    "GREEK8",
+    "HP-GREEK8",
+    "ISO-8859-7",
+    "KOI8-RU",
+    "IBM-1167",
+    "RK1048",
+    "STRK1048-2002",
     "OS2LATIN1",
     "CSIBM1124",
     "IBM848",

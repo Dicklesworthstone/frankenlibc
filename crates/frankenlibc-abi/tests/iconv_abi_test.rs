@@ -1127,154 +1127,102 @@ fn hardened_mode_iconv_invalid_utf8_reports_eilseq() {
 // ---------------------------------------------------------------------------
 // Hardened-mode deferred-codec policy (bd-xh08pf)
 //
-// `hardened_iconv_open_denied` normalizes an encoding name — dropping `-`, `_`,
-// space and tab, then upper-casing — before matching ISO-2022-JP and UTF-7, so
-// punctuation and case variants cannot walk past the hardened phase-1 contract.
-// Both tests below replace one dead inline `#[cfg(test)]` fn that had never
-// compiled; the second is the half the original was missing.
+// Admission follows the codec selected by core, including aliases and options.
 // ---------------------------------------------------------------------------
 
 use frankenlibc_abi::iconv_abi::hardened_iconv_open_denied;
 use std::process::Command;
 
+const DEFERRED_NAMES: &[&str] = &[
+    "ISO-2022-JP",
+    "iso_2022_jp",
+    "csISO2022JP",
+    "ISO-2022-JP//TRANSLIT",
+    "cs_iso_2022_jp//ignore,translit",
+    "UTF-7",
+    "utf 7",
+    "UTF-7//IGNORE",
+    "UNICODE-1-1-UTF-7",
+    "csUnicode11UTF7",
+    "csUnicode11UTF7//",
+    "utf\t7//unknown",
+];
+const ADMITTED_NAMES: &[&str] = &[
+    "UTF-16LE",
+    "ISO-2022-JP-2",
+    "csISO2022JP3//IGNORE",
+    "UTF-7-IMAP//TRANSLIT",
+    "UTF-8//UTF-7",
+];
+
 #[test]
 fn hardened_iconv_policy_normalizes_deferred_codec_aliases() {
-    for encoding in [
-        b"ISO-2022-JP".as_slice(),
-        b"iso_2022_jp".as_slice(),
-        b"UTF-7".as_slice(),
-        b"utf 7".as_slice(),
-    ] {
-        let shown = String::from_utf8_lossy(encoding).into_owned();
-        assert!(
-            hardened_iconv_open_denied(b"UTF-8", encoding),
-            "{shown} must be denied as a SOURCE encoding"
-        );
-        assert!(
-            hardened_iconv_open_denied(encoding, b"UTF-8"),
-            "{shown} must be denied as a DESTINATION encoding"
-        );
+    for (names, denied) in [(DEFERRED_NAMES, true), (ADMITTED_NAMES, false)] {
+        for &name in names {
+            let encoding = name.as_bytes();
+            assert_eq!(
+                hardened_iconv_open_denied(b"UTF-8", encoding),
+                denied,
+                "source {name:?}"
+            );
+            assert_eq!(
+                hardened_iconv_open_denied(encoding, b"UTF-8"),
+                denied,
+                "destination {name:?}"
+            );
+        }
     }
-    // The predicate must stay narrow. UTF-16LE is an ordinary phase-1 codec, and
-    // ISO-2022-JP-2 is a DIFFERENT codec whose name merely has ISO-2022-JP as a
-    // prefix — normalizing it yields "ISO2022JP2", which must not match.
-    assert!(!hardened_iconv_open_denied(b"UTF-8", b"UTF-16LE"));
-    assert!(!hardened_iconv_open_denied(b"ISO-2022-JP-2", b"UTF-8"));
 }
 
-/// Env var naming the alias the child should hand to `iconv_open`.
-const HARDENED_ALIAS_ENV: &str = "FRANKENLIBC_ICONV_HARDENED_ALIAS";
-
-/// Marker the child prints its verdict behind.
-const MARKER: &str = "ICONV_OPEN";
-
-/// Ask a CHILD process to open `alias` under `mode` and report what happened.
-///
-/// A child is not ceremony here. `frankenlibc_membrane::config::safety_level()`
-/// resolves `FRANKENLIBC_MODE` **once** and caches it in a process-global atomic,
-/// so an in-process `set_var` only takes effect if nothing in the binary has
-/// asked for the level yet — which under libtest's default parallelism is a race,
-/// not a setting. Every mode assertion made in-process is therefore reporting
-/// whichever test happened to run first. Spawning the case is what makes the mode
-/// real.
-fn open_alias_in_mode(mode: &str, alias: &str) -> (bool, i32) {
-    let current_exe = std::env::current_exe().expect("current_exe");
-    let output = Command::new(&current_exe)
-        .args([
-            "--exact",
-            "iconv_hardened_alias_child",
-            "--nocapture",
-            "--test-threads",
-            "1",
-        ])
-        .env("FRANKENLIBC_MODE", mode)
-        .env(HARDENED_ALIAS_ENV, alias)
-        .output()
-        .unwrap_or_else(|e| panic!("spawning {current_exe:?} for {mode}/{alias}: {e}"));
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    // Scan for the marker as a SUBSTRING, not as a line prefix. Under
-    // `--nocapture` libtest writes `test <name> ... ` with NO trailing newline
-    // and the test's own output continues that same line, so the marker never
-    // starts one. A line-prefix match here failed while the child ran perfectly
-    // and exited 0 — exactly the shape a silent "the mode could not be tested"
-    // skip would have swallowed.
-    //
-    // A child that says nothing at all is worth naming loudly: it means the
-    // helper never ran (renamed test, filter matched nothing, crash before the
-    // print), which is a broken gate rather than evidence about fl.
-    let Some(after) = stdout.find(MARKER).map(|i| &stdout[i + MARKER.len()..]) else {
-        panic!(
-            "the {mode} child for {alias:?} printed no {MARKER} line. status: {:?}\nstdout:\n{stdout}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    let line = after.split('\n').next().unwrap_or_default();
-    let mut parts = line.split_whitespace();
-    let opened = parts.next() == Some("ok");
-    let errno = parts
-        .next()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| panic!("malformed {MARKER} payload {line:?}"));
-    (opened, errno)
-}
+const ALIAS_CHILD_ENV: &str = "FRANKENLIBC_ICONV_ALIAS_CHILD";
 
 #[test]
 fn iconv_hardened_alias_child() {
-    let Ok(alias) = std::env::var(HARDENED_ALIAS_ENV) else {
-        return; // not the child invocation
+    let Ok(mode) = std::env::var(ALIAS_CHILD_ENV) else {
+        return;
     };
-    let name = std::ffi::CString::new(alias).expect("alias has no interior NUL");
-    // SAFETY: `name` outlives the call; UTF-8 is a static NUL-terminated literal.
-    unsafe {
-        *__errno_location() = 0;
-        let cd = iconv_open(name.as_ptr(), c_str(b"UTF-8\0"));
-        let errno = *__errno_location();
-        let opened = cd != iconv_error_handle() && !cd.is_null();
-        if opened {
-            assert_eq!(iconv_close(cd), 0);
+    for (names, deferred) in [(DEFERRED_NAMES, true), (ADMITTED_NAMES, false)] {
+        for &name in names {
+            let alias = std::ffi::CString::new(name).unwrap();
+            for (to, from) in [(alias.as_c_str(), c"UTF-8"), (c"UTF-8", alias.as_c_str())] {
+                // SAFETY: both C strings live through open. Close each successful handle once.
+                unsafe {
+                    *__errno_location() = 0;
+                    let cd = iconv_open(to.as_ptr(), from.as_ptr());
+                    let errno = *__errno_location();
+                    if deferred && mode == "hardened" {
+                        assert_eq!(cd, iconv_error_handle(), "{mode} {from:?} -> {to:?}");
+                        assert_eq!(errno, core_iconv::ICONV_EINVAL, "{from:?} -> {to:?}");
+                    } else {
+                        assert_ne!(cd, iconv_error_handle(), "{mode} {from:?} -> {to:?}");
+                        assert!(!cd.is_null());
+                        assert_eq!(iconv_close(cd), 0);
+                    }
+                }
+            }
         }
-        println!("{MARKER} {} {}", if opened { "ok" } else { "err" }, errno);
-        // Flush explicitly: this stdout is a pipe, so it is block buffered and
-        // the parent only reads it after wait().
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
     }
+    println!("ICONV_OPEN checked {mode}");
 }
 
 #[test]
 fn hardened_mode_rejects_deferred_codec_alias_through_iconv_open() {
-    const ALIASES: &[&str] = &["ISO-2022-JP", "iso_2022_jp", "UTF-7", "utf 7"];
-
-    let mut accepted_in_strict = Vec::new();
-    for alias in ALIASES {
-        let (hardened_opened, hardened_errno) = open_alias_in_mode("hardened", alias);
+    // The mode is cached per process. A strict open for every spelling rules
+    // out ordinary unsupported-codec errors masquerading as hardened refusals.
+    for mode in ["strict", "hardened"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "iconv_hardened_alias_child", "--nocapture"])
+            .env("FRANKENLIBC_MODE", mode)
+            .env(ALIAS_CHILD_ENV, mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A zero-match libtest filter also exits successfully.
         assert!(
-            !hardened_opened,
-            "hardened mode accepted the deferred codec {alias}; \
-             hardened_iconv_open_denied is not wired into iconv_open"
+            output.status.success() && stdout.contains(&format!("ICONV_OPEN checked {mode}")),
+            "{mode} child exited {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(
-            hardened_errno,
-            core_iconv::ICONV_EINVAL,
-            "hardened refusal of {alias} must report EINVAL"
-        );
-
-        let (strict_opened, _) = open_alias_in_mode("strict", alias);
-        if strict_opened {
-            accepted_in_strict.push(*alias);
-        }
     }
-
-    // Without this the test is hollow: if strict rejected every spelling too, the
-    // hardened refusals above would be the ordinary unsupported-codec path and
-    // would still pass with the policy check deleted. At least one spelling has
-    // to be a codec fl really implements, so that the ONLY thing turning it away
-    // in hardened mode is the policy.
-    assert!(
-        !accepted_in_strict.is_empty(),
-        "strict mode rejected all of {ALIASES:?}, so the hardened refusals prove \
-         nothing about the deferred-codec policy — pick spellings fl actually \
-         supports, or this gate is measuring the unsupported-codec path"
-    );
 }

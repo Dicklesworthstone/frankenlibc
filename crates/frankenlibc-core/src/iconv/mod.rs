@@ -946,7 +946,7 @@ const PHASE1_CODEC_TABLE: [CodecSpec; 302] = [
         encoding: Encoding::Rk1048,
         canonical: "RK1048",
         normalized: "RK1048",
-        aliases: &["STRK10482002", "KZ1048"],
+        aliases: &["KZ1048"],
     },
     CodecSpec {
         encoding: Encoding::Mulelao,
@@ -2111,7 +2111,8 @@ const PHASE1_CODEC_TABLE: [CodecSpec; 302] = [
         encoding: Encoding::HpGreek8,
         canonical: "HP-GREEK8",
         normalized: "HPGREEK8",
-        aliases: &["HPGREEK8", "GREEK8"],
+        // Bare GREEK8 selects ISO-8859-7 in glibc.
+        aliases: &["HPGREEK8"],
     },
     CodecSpec {
         encoding: Encoding::HpThai8,
@@ -2135,7 +2136,7 @@ const PHASE1_CODEC_TABLE: [CodecSpec; 302] = [
         encoding: Encoding::Ibm1167,
         canonical: "IBM-1167",
         normalized: "IBM1167",
-        aliases: &["IBM1167", "CP1167", "1167", "KOI8RU"],
+        aliases: &["IBM1167", "CP1167", "1167"],
     },
     CodecSpec {
         encoding: Encoding::Cwi,
@@ -2147,7 +2148,7 @@ const PHASE1_CODEC_TABLE: [CodecSpec; 302] = [
         encoding: Encoding::Strk10482002,
         canonical: "STRK1048-2002",
         normalized: "STRK10482002",
-        aliases: &["RK1048", "KZ1048"],
+        aliases: &[],
     },
     CodecSpec {
         encoding: Encoding::Csn369103,
@@ -2570,11 +2571,9 @@ const PHASE1_CODEC_TABLE: [CodecSpec; 302] = [
     CodecSpec {
         encoding: Encoding::Braille,
         canonical: "ISO/TR_11548-1",
-        // `normalize_encoding_label` strips `-`/`_` but keeps `/`, so the
-        // canonical form normalizes with the slash retained; "ISO11548-1" and
-        // "ISO_11548-1" both fold to the slash-free alias below.
+        // The slash is significant. ISO11548-1 owns the slash-free spelling.
         normalized: "ISO/TR115481",
-        aliases: &["ISO115481"],
+        aliases: &[],
     },
     CodecSpec {
         encoding: Encoding::Big5,
@@ -2604,19 +2603,13 @@ const PHASE1_CODEC_TABLE: [CodecSpec; 302] = [
         encoding: Encoding::Gb2312,
         canonical: "GB2312",
         normalized: "GB2312",
-        aliases: &[
-            "EUC-CN",
-            "EUCCN",
-            "CSGB2312",
-            "GB2312-1980",
-            "CSISO58GB231280",
-        ],
+        aliases: &["EUCCN", "CSGB2312", "GB23121980", "CSISO58GB231280"],
     },
     CodecSpec {
         encoding: Encoding::Gb18030,
         canonical: "GB18030",
         normalized: "GB18030",
-        aliases: &["GB18030-2000", "GB18030-2005"],
+        aliases: &["GB180302000", "GB180302005"],
     },
     CodecSpec {
         encoding: Encoding::Johab,
@@ -42786,46 +42779,56 @@ fn utf8_to_dbcs2_enc_direct(to: Encoding) -> Option<&'static [u32]> {
     })
 }
 
-/// Opens a character set conversion descriptor with deterministic dispatch metadata.
-///
-/// Equivalent to C `iconv_open`. Converts from `fromcode` encoding to `tocode` encoding.
-/// Returns explicit fallback policy metadata when the conversion is unsupported.
-pub fn iconv_open_detailed(
-    tocode: &[u8],
-    fromcode: &[u8],
-) -> Result<(IconvDescriptor, IconvDispatchMetadata), IconvOpenError> {
-    let (tocode, to_flags) = split_iconv_suffix(tocode);
-    let (fromcode, _) = split_iconv_suffix(fromcode);
-    let to_lookup = classify_encoding(tocode);
-    let from_lookup = classify_encoding(fromcode);
+/// A resolved pair of codecs and the options for this conversion. The ABI can
+/// check admission before constructing a descriptor using the same lookups.
+pub struct IconvOpenRequest {
+    to: EncodingLookup,
+    from: EncodingLookup,
+    flags: IconvSuffixFlags,
+}
 
-    let dispatch = IconvDispatchMetadata {
-        to_codec: to_lookup.canonical,
-        from_codec: from_lookup.canonical,
-        to_dispatch_path: to_lookup.dispatch_path,
-        from_dispatch_path: from_lookup.dispatch_path,
-    };
+impl IconvOpenRequest {
+    /// Resolve both names after the caller has substituted any locale defaults.
+    #[must_use]
+    pub fn resolve(tocode: &[u8], fromcode: &[u8]) -> Self {
+        let (tocode, flags) = split_iconv_suffix(tocode);
+        let (fromcode, _) = split_iconv_suffix(fromcode);
+        Self {
+            to: classify_encoding(tocode),
+            from: classify_encoding(fromcode),
+            flags,
+        }
+    }
 
-    let Some(to) = to_lookup.encoding else {
-        let policy = if matches!(to_lookup.dispatch_path, CodecDispatchPath::ExcludedFamily) {
-            IconvFallbackPolicy::ExcludedCodecFamily
-        } else {
-            IconvFallbackPolicy::UnsupportedCodec
+    /// Hardened mode defers these two stateful codecs in either direction.
+    /// Unknown names are handled separately by the normal open error path.
+    #[must_use]
+    pub fn denied_in_hardened_mode(&self) -> bool {
+        [self.to.encoding, self.from.encoding]
+            .into_iter()
+            .any(|enc| matches!(enc, Some(Encoding::Iso2022Jp | Encoding::Utf7)))
+    }
+
+    /// Construct a descriptor from the previously resolved codec identities.
+    pub fn open(self) -> Result<(IconvDescriptor, IconvDispatchMetadata), IconvOpenError> {
+        let dispatch = IconvDispatchMetadata {
+            to_codec: self.to.canonical,
+            from_codec: self.from.canonical,
+            to_dispatch_path: self.to.dispatch_path,
+            from_dispatch_path: self.from.dispatch_path,
         };
-        return Err(IconvOpenError { policy, dispatch });
-    };
-
-    let Some(from) = from_lookup.encoding else {
-        let policy = if matches!(from_lookup.dispatch_path, CodecDispatchPath::ExcludedFamily) {
-            IconvFallbackPolicy::ExcludedCodecFamily
-        } else {
-            IconvFallbackPolicy::UnsupportedCodec
+        let require_encoding = |lookup: EncodingLookup| {
+            lookup.encoding.ok_or(IconvOpenError {
+                policy: match lookup.dispatch_path {
+                    CodecDispatchPath::ExcludedFamily => IconvFallbackPolicy::ExcludedCodecFamily,
+                    _ => IconvFallbackPolicy::UnsupportedCodec,
+                },
+                dispatch,
+            })
         };
-        return Err(IconvOpenError { policy, dispatch });
-    };
-
-    Ok((
-        IconvDescriptor {
+        let to = require_encoding(self.to)?;
+        let from = require_encoding(self.from)?;
+        let descriptor = IconvDescriptor {
             from,
             to,
             emit_bom: matches!(to, Encoding::Utf32 | Encoding::Utf16 | Encoding::Unicode),
@@ -42870,12 +42873,23 @@ pub fn iconv_open_detailed(
             ibm930_in_shifted: false,
             dbcs_pending_mark: None,
             dbcs_pending_base: None,
-            translit: to_flags.translit,
+            translit: self.flags.translit,
             translit_utf8_locale: false,
-            ignore: to_flags.ignore,
-        },
-        dispatch,
-    ))
+            ignore: self.flags.ignore,
+        };
+        Ok((descriptor, dispatch))
+    }
+}
+
+/// Opens a character set conversion descriptor with deterministic dispatch metadata.
+///
+/// Equivalent to C `iconv_open`. Converts from `fromcode` encoding to `tocode` encoding.
+/// Returns explicit fallback policy metadata when the conversion is unsupported.
+pub fn iconv_open_detailed(
+    tocode: &[u8],
+    fromcode: &[u8],
+) -> Result<(IconvDescriptor, IconvDispatchMetadata), IconvOpenError> {
+    IconvOpenRequest::resolve(tocode, fromcode).open()
 }
 
 /// Error-handling suffixes of an iconv charset name.
@@ -51818,6 +51832,73 @@ mod tests {
     }
 
     #[test]
+    fn iconv_open_policy_covers_registry_names_and_options() {
+        let check = |name: &str, canonical: &str| {
+            let denied = matches!(canonical, "ISO-2022-JP" | "UTF-7");
+            let with_options = format!("{name}//ignore,translit");
+            for label in [name.as_bytes(), with_options.as_bytes()] {
+                let to = IconvOpenRequest::resolve(label, b"UTF-8");
+                let from = IconvOpenRequest::resolve(b"UTF-8", label);
+                assert_eq!(to.denied_in_hardened_mode(), denied, "to {name}");
+                assert_eq!(from.denied_in_hardened_mode(), denied, "from {name}");
+                let (encoder, output) = to.open().unwrap_or_else(|e| panic!("to {name}: {e:?}"));
+                let (decoder, input) = from.open().unwrap_or_else(|e| panic!("from {name}: {e:?}"));
+                assert_eq!(output.to_codec, canonical, "to {name}");
+                assert_eq!(input.from_codec, canonical, "from {name}");
+                assert_eq!(encoder.ignore, label == with_options.as_bytes());
+                assert_eq!(encoder.translit, encoder.ignore);
+                assert!(!decoder.ignore && !decoder.translit);
+            }
+        };
+        for spec in &PHASE1_CODEC_TABLE {
+            check(spec.canonical, spec.canonical);
+            for &alias in spec.aliases {
+                check(alias, spec.canonical);
+            }
+        }
+        for &(alias, canonical) in ICONV_GLIBC_ALIAS_SUPPLEMENT {
+            check(alias, canonical);
+        }
+    }
+
+    #[test]
+    fn versioned_gb_names_dispatch_to_the_existing_converters() {
+        for (alias, canonical, text, bytes) in [
+            ("gb2312-1980", "GB2312", "中", b"\xd6\xd0".as_slice()),
+            ("EUC-CN", "GB2312", "中", b"\xd6\xd0"),
+            ("gb18030-2000", "GB18030", "中", b"\xd6\xd0"),
+            ("GB18030-2005", "GB18030", "😀", b"\x94\x39\xfc\x36"),
+        ] {
+            let (mut encoder, output) = iconv_open_detailed(alias.as_bytes(), b"UTF-8").unwrap();
+            let (mut decoder, input) = iconv_open_detailed(b"UTF-8", alias.as_bytes()).unwrap();
+            assert_eq!(output.to_codec, canonical);
+            assert_eq!(input.from_codec, canonical);
+            assert_eq!(output.to_dispatch_path, CodecDispatchPath::IncludedAlias);
+            assert_eq!(input.from_dispatch_path, CodecDispatchPath::IncludedAlias);
+            let mut out = [0; 8];
+            let encoded = iconv(&mut encoder, Some(text.as_bytes()), &mut out).unwrap();
+            assert_eq!(&out[..encoded.out_written], bytes, "{alias}");
+            let decoded = iconv(&mut decoder, Some(bytes), &mut out).unwrap();
+            assert_eq!(&out[..decoded.out_written], text.as_bytes(), "{alias}");
+        }
+    }
+
+    #[test]
+    fn iconv_open_policy_keeps_unsupported_labels_distinct() {
+        for name in [b"UTF-7/IMAP".as_slice(), b"unknown//UTF-7", &[b'X'; 65]] {
+            let request = IconvOpenRequest::resolve(name, b"utf-8");
+            assert!(!request.denied_in_hardened_mode());
+            let error = request.open().expect_err("unknown codec");
+            assert_eq!(error.policy, IconvFallbackPolicy::UnsupportedCodec);
+            assert_eq!(
+                error.dispatch.to_dispatch_path,
+                CodecDispatchPath::UnsupportedCodec
+            );
+            assert_eq!(error.dispatch.from_codec, "UTF-8");
+        }
+    }
+
+    #[test]
     fn iconv_open_rejects_out_of_scope_codecs() {
         for codec in ICONV_PHASE1_EXCLUDED_CODEC_FAMILIES {
             assert!(
@@ -55352,6 +55433,24 @@ mod tests {
     fn hpgreek8_accepts_alias() {
         let cd = iconv_open(b"UTF-8", b"HPGREEK8");
         assert!(cd.is_some());
+    }
+
+    #[test]
+    fn greek8_and_hp_greek8_have_distinct_mappings() {
+        let bytes = [0xbc, 0xcb, 0xd9];
+        for (name, text) in [
+            ("GREEK8", "ΌΛΩ"),
+            ("ISO-8859-7", "ΌΛΩ"),
+            ("HP-GREEK8", "ϊΚΨ"),
+        ] {
+            let mut decoder = iconv_open(b"UTF-8", name.as_bytes()).unwrap();
+            let mut encoder = iconv_open(name.as_bytes(), b"UTF-8").unwrap();
+            let mut out = [0; 8];
+            let decoded = iconv(&mut decoder, Some(&bytes), &mut out).unwrap();
+            assert_eq!(&out[..decoded.out_written], text.as_bytes(), "{name}");
+            let encoded = iconv(&mut encoder, Some(text.as_bytes()), &mut out).unwrap();
+            assert_eq!(&out[..encoded.out_written], bytes, "{name}");
+        }
     }
 
     #[test]

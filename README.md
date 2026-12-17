@@ -659,11 +659,13 @@ The shadow files providers (`_nss_files_getspnam_r`, `_nss_files_getspent_r`, `_
 
 `crates/frankenlibc-core/src/iconv/` implements about 300 encodings, including UTF-8/16/32, UCS-2, UTF-7, ASCII, ISO-8859, Windows and DOS code pages, KOI8 variants, and East Asian multibyte sets (EUC-*, Shift_JIS/CP932, BIG5, GBK/GB18030, ISO-2022-*). It also supports `//TRANSLIT` and `//IGNORE`. The [phase-1 ledger](tests/conformance/iconv_codec_scope_ledger.v1.json) is stale. It still lists Big5-HKSCS as excluded. See `PHASE1_CODEC_TABLE` in the [core module](crates/frankenlibc-core/src/iconv/mod.rs) for current codec names and aliases.
 
+`GREEK8` selects ISO-8859-7. Use `HP-GREEK8` for the HP mapping. FrankenLibC also accepts `GB2312-1980`, `GB18030-2000` and `GB18030-2005` as aliases for the existing GB2312 and GB18030 converters. These names do not select separate historical mapping tables.
+
 For the ten mixed single-byte and double-byte IBM EBCDIC pages, resume after `E2BIG` with the same descriptor and the updated input pointer. A shift byte may already have been written for the next character. IBM-1390 and IBM-1399 can also have a combining mark waiting for output space after the last input cell. Flush with a null input and an output buffer to emit any pending mark or final shift.
 
 Shift_JISX0213 and Big5-HKSCS can consume a base character at the end of an input chunk without writing it yet. The next chunk may start with a combining mark that changes the encoded bytes. Keep the descriptor across chunks and flush at the end of the stream, including when the last input chunk was fully consumed.
 
-`iconv_open` / `iconv` / `iconv_close` are native (`Implemented`) in the ABI support matrix. Hardened mode adds bounds-clamp repair on output-buffer overflow.
+`iconv_open` / `iconv` / `iconv_close` are native (`Implemented`) in the ABI support matrix. Strict mode accepts UTF-7 and ISO-2022-JP. Hardened mode rejects either codec as source or destination with `EINVAL`, including aliases and names with `//IGNORE` or `//TRANSLIT`. UTF-7-IMAP, ISO-2022-JP-2 and ISO-2022-JP-3 remain available. Hardened mode also clamps input and output lengths to known buffer bounds.
 
 ---
 
