@@ -302,6 +302,13 @@ class SmokeLibrary(unittest.TestCase):
                 result = self.invoke("bd1f35_thread_stress_run.sh", **{key: "0"})
                 self.assertEqual(result.returncode, 2, result)
                 self.assertIn("positive integer", result.stderr)
+        # A value that wraps to zero in Bash arithmetic must never skip the loop and pass.
+        for count in ("0", "00", "-1", str(2**63), str(2**64)):
+            with self.subTest(count=count):
+                result = self.invoke("rch_build_preflight.sh", "--fixture-test", "strict",
+                                     "pthread_mutex_core_test", "futex_mutex_roundtrip_and_trylock_busy", count)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertEqual(result.stdout, "")
 
     def test_bad_explicit_library_never_falls_through_to_cached_release_or_build(self):
         cached = self.root / "target/release" / INTERPOSE_LIB

@@ -62,7 +62,7 @@ if [[ "${1:-}" == --fixture-test ]]; then
     # One exact libtest per iteration. The harness can itself be running
     # under RCH, where a second dispatch would contend with its own build.
     [[ $# == 5 && "$2" =~ ^(strict|hardened)$ && "$3" =~ ^pthread_(thread_lifecycle|mutex_core)_test$ &&
-       "$4" =~ ^[a-z0-9_]+$ && "$5" =~ ^[1-9][0-9]*$ ]] || exit 2
+       "$4" =~ ^[a-z0-9_]+$ && "$5" =~ ^[1-9][0-9]*$ && "$5" == "$((10#$5))" ]] || exit 2
     cd "$(dirname "${BASH_SOURCE[0]}")/.."
     dispatch=(rch exec --require-remote --)
     if [[ "${RCH_CARGO_WRAPPER_ORIGIN:-}" == rch && "${RCH_CARGO_WRAPPER_BYPASS:-}" == 1 ]]; then
