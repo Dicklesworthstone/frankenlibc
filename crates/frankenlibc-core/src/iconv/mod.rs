@@ -3292,6 +3292,31 @@ impl SingleByteCodec {
     }
 }
 
+/// ISO-2022-CN-EXT input state at a restartable byte boundary.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CnExtInput {
+    /// Announced G1 (0 unset, 1 GB2312, 2 CNS-1, 3 ISO-IR-165).
+    g1: u8,
+    /// SO captures G1 until SI. A new designation alone leaves this unchanged.
+    active_g1: u8,
+    /// CNS plane designated to G3 (0 unset, 3..=7 otherwise).
+    g3: u8,
+}
+
+impl CnExtInput {
+    fn designate(&mut self, slot: u8, set: u8) -> bool {
+        match (slot, set) {
+            (b')', b'A') => self.g1 = 1,
+            (b')', b'G') => self.g1 = 2,
+            (b')', b'E') => self.g1 = 3,
+            (b'*', b'H') => {} // G2 always designates CNS plane 2.
+            (b'+', b'I'..=b'M') => self.g3 = 3 + (set - b'I'),
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Opaque conversion descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IconvDescriptor {
@@ -3390,17 +3415,12 @@ pub struct IconvDescriptor {
     iso2022cn_out_shifted: bool,
     iso2022cn_in_g1: u8,
     iso2022cn_in_shifted: bool,
-    /// ISO-2022-CN-EXT (bd-etxccg). DECODE: `_in_g1` = SO charset (1=GB2312,
-    /// 2=CNS-1, 3=ISO-IR-165), `_in_g3` = the CNS plane (3..=7, 0=none)
-    /// designated to G3, `_in_shifted` = SO active. ENCODE mirrors glibc's
+    iso2022cnext_in: CnExtInput,
+    /// ISO-2022-CN-EXT (bd-etxccg). ENCODE mirrors glibc's
     /// `set`/`ann` model: `_out_set` is the current charset (0=ASCII, 1=GB,
     /// 2=CNS-1, 3=IR165, 4=CNS-2, 5..=9 = CNS planes 3..=7) and doubles as the
     /// shift state (non-ASCII => shifted-out); `_out_ann_*` are the per-slot
     /// designation announcements, cleared on newline.
-    iso2022cnext_in_g1: u8,
-    iso2022cnext_in_g1act: u8,
-    iso2022cnext_in_g3: u8,
-    iso2022cnext_in_shifted: bool,
     iso2022cnext_out_set: u8,
     iso2022cnext_out_ann_so: u8,
     iso2022cnext_out_ann_ss2: bool,
@@ -3520,10 +3540,7 @@ impl IconvDescriptor {
         self.iso2022cn_out_g1 = 0;
         self.iso2022cn_out_g2 = false;
         self.iso2022cn_out_shifted = false;
-        self.iso2022cnext_in_g1 = 0;
-        self.iso2022cnext_in_g1act = 0;
-        self.iso2022cnext_in_g3 = 0;
-        self.iso2022cnext_in_shifted = false;
+        self.iso2022cnext_in = CnExtInput::default();
         self.iso2022cnext_out_set = 0;
         self.iso2022cnext_out_ann_so = 0;
         self.iso2022cnext_out_ann_ss2 = false;
@@ -42861,10 +42878,7 @@ impl IconvOpenRequest {
             iso2022cn_out_shifted: false,
             iso2022cn_in_g1: 1,
             iso2022cn_in_shifted: false,
-            iso2022cnext_in_g1: 0,
-            iso2022cnext_in_g1act: 0,
-            iso2022cnext_in_g3: 0,
-            iso2022cnext_in_shifted: false,
+            iso2022cnext_in: CnExtInput::default(),
             iso2022cnext_out_set: 0,
             iso2022cnext_out_ann_so: 0,
             iso2022cnext_out_ann_ss2: false,
@@ -45607,29 +45621,29 @@ fn encode_isoir165(ch: char) -> Option<[u8; 2]> {
 /// ISO-IR-165 (`ESC $ ) E`); G3 holds CNS 11643 planes 3-7 (`ESC $ + I/J/K/L/M`)
 /// reached one char at a time via SS3 (`ESC O`). SS2/SS3 are TRUE single shifts
 /// (glibc's decoder reverts to the SO/ASCII state after one char — even though
-/// its encoder makes them sticky). A newline (in ASCII) resets G1 to GB2312 and
-/// clears G3.
+/// its encoder makes them sticky). The decoder retains designations across LF.
 fn iso2022cnext_decode(
     cd: &mut IconvDescriptor,
     input: &[u8],
     outbuf: &mut [u8],
 ) -> Result<IconvResult, IconvError> {
-    let mut chars: Vec<char> = Vec::new();
-    // `g1` is the ANNOUNCED G1 (updated by `ESC $ ) X` at any time); `g1act` is
-    // the ACTIVE G1 used while shifted, captured from `g1` only at SO — a glibc
-    // quirk: a designator issued while already SO-shifted does not change the
-    // running decode set until the next SI->SO cycle.
-    let mut g1 = cd.iso2022cnext_in_g1; // 0 none, 1 GB2312, 2 CNS plane 1, 3 ISO-IR-165
-    let mut g1act = cd.iso2022cnext_in_g1act;
-    let mut g3 = cd.iso2022cnext_in_g3; // 0 none, 3..=7 CNS plane in G3
-    let mut shifted = cd.iso2022cnext_in_shifted;
+    // On an output error the caller retries all controls since the last
+    // emitted scalar. On an input error, valid preceding controls stand.
+    let mut state = cd.iso2022cnext_in;
+    // Check space for one target unit before reporting an unrepresentable
+    // scalar. UCS-2 needs two bytes even for a non-BMP input.
+    let min_output = match cd.to {
+        Encoding::Unicode | Encoding::Ucs2Le | Encoding::Ucs2Be => 2,
+        _ => 1,
+    };
     let mut i = 0usize;
-    let mut consumed_end = 0usize;
+    let mut committed = 0usize;
+    let mut written = 0usize;
     let mut err: Option<i32> = None;
     let gl = |b: u8| (0x21..=0x7E).contains(&b);
     while i < input.len() {
         let b = input[i];
-        if b == 0x1B {
+        let (ch, width) = if b == 0x1B {
             let have = input.len() - i;
             if have < 2 {
                 err = Some(ICONV_EINVAL);
@@ -45645,29 +45659,25 @@ fn iso2022cnext_decode(
                 // glibc consumes the ESC N (inptr += 2) BEFORE decoding the
                 // ku-ten, so an invalid CNS-2 cell errors with ESC N consumed.
                 i += 2;
-                consumed_end = i;
                 let (c0, c1) = (input[i], input[i + 1]);
                 if gl(c0)
                     && gl(c1)
                     && let Ok((ch, 4)) = decode_euctw(&[0x8E, 0xA2, c0 | 0x80, c1 | 0x80])
                 {
-                    chars.push(ch);
-                    i += 2;
-                    consumed_end = i;
-                    continue;
+                    (ch, 2)
+                } else {
+                    err = Some(ICONV_EILSEQ);
+                    break;
                 }
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-            // SS3 (ESC O): one char from the plane designated to G3.
-            if b1 == 0x4F {
+            } else if b1 == 0x4F {
+                // SS3 (ESC O): one char from the plane designated to G3.
                 // Incomplete (need ESC O + 2 bytes) takes priority; unlike SS2,
                 // glibc does NOT consume ESC O when the SS3 char is invalid.
                 if have < 4 {
                     err = Some(ICONV_EINVAL);
                     break;
                 }
-                if g3 == 0 {
+                if state.g3 == 0 {
                     err = Some(ICONV_EILSEQ);
                     break;
                 }
@@ -45676,99 +45686,63 @@ fn iso2022cnext_decode(
                     err = Some(ICONV_EILSEQ);
                     break;
                 }
-                let plane_byte = 0xA1 + (g3 - 1); // plane N -> SS2 selector 0xA1+(N-1)
+                let plane_byte = 0xA0 + state.g3;
                 match decode_euctw(&[0x8E, plane_byte, c0 | 0x80, c1 | 0x80]) {
-                    Ok((ch, 4)) => {
-                        chars.push(ch);
-                        i += 4;
-                        consumed_end = i;
-                        continue;
-                    }
+                    Ok((ch, 4)) => (ch, 4),
                     _ => {
                         err = Some(ICONV_EILSEQ);
                         break;
                     }
                 }
-            }
-            // Unlike ISO-2022-CN, the EXT decoder processes designators while
-            // SO-shifted too (glibc keeps the shift and re-designates in place).
-            if b1 == 0x24 {
-                if have < 3 {
+            } else {
+                // Designations also apply while shifted. Unknown escape
+                // sequences start with a literal ESC, even in SO mode.
+                if b1 == 0x24 && have < 3 {
                     err = Some(ICONV_EINVAL);
                     break;
                 }
-                let b2 = input[i + 2];
-                if b2 == 0x29 || b2 == 0x2A || b2 == 0x2B {
+                if b1 == 0x24 && matches!(input[i + 2], b')' | b'*' | b'+') {
                     if have < 4 {
                         err = Some(ICONV_EINVAL);
                         break;
                     }
-                    match (b2, input[i + 3]) {
-                        (0x29, 0x41) => g1 = 1, // GB2312 -> G1
-                        (0x29, 0x47) => g1 = 2, // CNS plane 1 -> G1
-                        (0x29, 0x45) => g1 = 3, // ISO-IR-165 -> G1
-                        (0x2A, 0x48) => {}      // CNS plane 2 -> G2 (default; no-op)
-                        (0x2B, 0x49) => g3 = 3, // CNS plane 3 -> G3
-                        (0x2B, 0x4A) => g3 = 4, // plane 4
-                        (0x2B, 0x4B) => g3 = 5, // plane 5
-                        (0x2B, 0x4C) => g3 = 6, // plane 6
-                        (0x2B, 0x4D) => g3 = 7, // plane 7
-                        _ => {
-                            chars.push('\u{1B}');
-                            i += 1;
-                            consumed_end = i;
-                            continue;
-                        }
+                    if state.designate(input[i + 2], input[i + 3]) {
+                        i += 4;
+                        continue;
                     }
-                    i += 4;
-                    consumed_end = i;
-                    continue;
                 }
-                chars.push('\u{1B}');
-                i += 1;
-                consumed_end = i;
-                continue;
+                ('\x1b', 1)
             }
-            chars.push('\u{1B}');
-            i += 1;
-            consumed_end = i;
-            continue;
-        }
-        if b == 0x0E {
-            // SO consumes one byte; shifting into an UNANNOUNCED G1 is EILSEQ
-            // (glibc has no default SO charset — `ESC $ ) X` must precede SO).
-            i += 1;
-            consumed_end = i;
-            if g1 == 0 {
+        } else if b == 0x0E {
+            // An SO before the first G1 designation remains unconsumed.
+            if state.g1 == 0 {
                 err = Some(ICONV_EILSEQ);
                 break;
             }
-            g1act = g1; // capture the announced G1 as the active set on shift-out
-            shifted = true;
-            continue;
-        }
-        if b == 0x0F {
-            shifted = false;
+            state.active_g1 = state.g1;
             i += 1;
-            consumed_end = i;
             continue;
-        }
-        if shifted {
-            if !gl(b) {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
+        } else if b == 0x0F {
+            state.active_g1 = 0;
+            i += 1;
+            continue;
+        } else if b >= 0x80 {
+            err = Some(ICONV_EILSEQ);
+            break;
+        } else if state.active_g1 != 0 {
+            // For a seven-bit lead glibc waits for the full cell before
+            // checking the graphic range of either byte.
             if i + 1 >= input.len() {
                 err = Some(ICONV_EINVAL);
                 break;
             }
             let b1 = input[i + 1];
-            if !gl(b1) {
+            if !gl(b) || !gl(b1) {
                 err = Some(ICONV_EILSEQ);
                 break;
             }
             let euc = [b | 0x80, b1 | 0x80];
-            let decoded = match g1act {
+            let decoded = match state.active_g1 {
                 2 => decode_euctw(&euc),
                 3 => decode_isoir165(b, b1)
                     .map(|c| (c, 2))
@@ -45776,63 +45750,42 @@ fn iso2022cnext_decode(
                 _ => decode_gb2312(&euc),
             };
             match decoded {
-                Ok((ch, 2)) => {
-                    chars.push(ch);
-                    i += 2;
-                    consumed_end = i;
-                }
+                Ok((ch, 2)) => (ch, 2),
                 _ => {
                     err = Some(ICONV_EILSEQ);
                     break;
                 }
             }
-        } else if b < 0x80 {
+        } else {
             // ASCII passthrough — unlike ISO-2022-CN, the EXT decoder accepts
             // 0x7F (DEL) as a plain byte.
-            chars.push(b as char);
-            i += 1;
-            consumed_end = i;
-            // Unlike the encoder (which re-announces after a newline), the glibc
-            // decoder keeps its G1/G3 announcements across a newline.
-        } else {
-            err = Some(ICONV_EILSEQ);
-            break;
+            (b as char, 1)
+        };
+        written = write_pending_bom(cd, outbuf, committed, written)?;
+        if outbuf.len() - written < min_output {
+            return Err(IconvError {
+                code: ICONV_E2BIG,
+                in_consumed: committed,
+                out_written: written,
+            });
         }
+        written += dbcs_write_scalar(cd.to, ch, outbuf, committed, written)?;
+        i += width;
+        committed = i;
+        cd.iso2022cnext_in = state;
     }
-    let mut out: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 8];
-    for &ch in &chars {
-        match encode_char(cd.to, ch, &mut tmp) {
-            Ok(n) => out.extend_from_slice(&tmp[..n]),
-            Err(_) => {
-                err = Some(ICONV_EILSEQ);
-                break;
-            }
-        }
-    }
-    if out.len() > outbuf.len() {
-        return Err(IconvError {
-            code: ICONV_E2BIG,
-            in_consumed: 0,
-            out_written: 0,
-        });
-    }
-    outbuf[..out.len()].copy_from_slice(&out);
-    cd.iso2022cnext_in_g1 = g1;
-    cd.iso2022cnext_in_g1act = g1act;
-    cd.iso2022cnext_in_g3 = g3;
-    cd.iso2022cnext_in_shifted = shifted;
+    cd.iso2022cnext_in = state;
     if let Some(code) = err {
         return Err(IconvError {
             code,
-            in_consumed: consumed_end,
-            out_written: out.len(),
+            in_consumed: i,
+            out_written: written,
         });
     }
     Ok(IconvResult {
         non_reversible: 0,
-        in_consumed: consumed_end,
-        out_written: out.len(),
+        in_consumed: i,
+        out_written: written,
     })
 }
 
@@ -46358,6 +46311,34 @@ fn ebcdic_tables_for(enc: Encoding) -> Option<&'static EbcdicTables> {
         Encoding::Ibm1399 => ebcdic_ibm1399(),
         _ => return None,
     })
+}
+
+/// Emit the destination BOM only after decoding the first scalar. The BOM
+/// itself can fit even when the scalar has to wait for the next call.
+#[inline]
+fn write_pending_bom(
+    cd: &mut IconvDescriptor,
+    outbuf: &mut [u8],
+    in_consumed: usize,
+    out_written: usize,
+) -> Result<usize, IconvError> {
+    if !cd.emit_bom {
+        return Ok(out_written);
+    }
+    let bom: &[u8] = match cd.to {
+        Encoding::Utf32 => &[0xFF, 0xFE, 0x00, 0x00],
+        Encoding::Utf16 | Encoding::Unicode => &[0xFF, 0xFE],
+        _ => &[],
+    };
+    let end = out_written + bom.len();
+    let dst = outbuf.get_mut(out_written..end).ok_or(IconvError {
+        code: ICONV_E2BIG,
+        in_consumed,
+        out_written,
+    })?;
+    dst.copy_from_slice(bom);
+    cd.emit_bom = false;
+    Ok(end)
 }
 
 fn dbcs_write_scalar(
@@ -49115,7 +49096,7 @@ fn iconv_core(
     if cd.to == Encoding::Iso2022Cn {
         return iso2022cn_convert(cd, input, outbuf);
     }
-    // ISO-2022-CN-EXT (either side): SO/SI + SS2/SS3 stateful codec, whole-buffer.
+    // ISO-2022-CN-EXT uses SO/SI and SS2/SS3 shifts.
     if cd.from == Encoding::Iso2022CnExt {
         return iso2022cnext_decode(cd, input, outbuf);
     }
@@ -51096,28 +51077,7 @@ fn iconv_core(
             }
         };
 
-        // A character successfully decoded — emit any pending destination BOM
-        // now (lazily), so it precedes the first real output and is omitted
-        // entirely when nothing converts (matching glibc).
-        if cd.emit_bom {
-            let bom: &[u8] = match cd.to {
-                Encoding::Utf32 => &[0xFF, 0xFE, 0x00, 0x00],
-                Encoding::Utf16 | Encoding::Unicode => &[0xFF, 0xFE],
-                _ => &[],
-            };
-            if !bom.is_empty() {
-                if outbuf.len() - out_pos < bom.len() {
-                    return Err(IconvError {
-                        code: ICONV_E2BIG,
-                        in_consumed: in_pos,
-                        out_written: out_pos,
-                    });
-                }
-                outbuf[out_pos..out_pos + bom.len()].copy_from_slice(bom);
-                out_pos += bom.len();
-            }
-            cd.emit_bom = false;
-        }
+        out_pos = write_pending_bom(cd, outbuf, in_pos, out_pos)?;
 
         let written = match encode_one(cd, ch, &mut outbuf[out_pos..]) {
             Ok(v) => v,
@@ -51937,6 +51897,99 @@ mod tests {
             meta.from_dispatch_path,
             CodecDispatchPath::IncludedCanonical
         );
+    }
+
+    #[test]
+    fn cnext_error_progress_distinguishes_shifts_and_incomplete_cells() {
+        for (input, code, consumed) in [
+            (b"\x0e".as_slice(), ICONV_EILSEQ, 0),
+            (b"\x0f\x0e", ICONV_EILSEQ, 1),
+            (b"\x1bN  ", ICONV_EILSEQ, 2),
+            (b"\x1bO!!", ICONV_EILSEQ, 0),
+            (b"\x1b$+I\x1bO  ", ICONV_EILSEQ, 4),
+            (b"\x1bN!", ICONV_EINVAL, 0),
+            (b"\x1b$)A\x0e\x7f", ICONV_EINVAL, 5),
+            (b"\x1b$)A\x0e\x80", ICONV_EILSEQ, 5),
+        ] {
+            let mut cd = iconv_open(b"UTF-8", b"ISO-2022-CN-EXT").unwrap();
+            let e = iconv(&mut cd, Some(input), &mut []).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (code, consumed, 0));
+        }
+
+        let mut cd = iconv_open(b"UTF-8", b"ISO-2022-CN-EXT").unwrap();
+        let mut out = [0; 8];
+        let e = iconv(&mut cd, Some(b"\x1b$)A\x0eV"), &mut out).unwrap_err();
+        assert_eq!((e.code, e.in_consumed), (ICONV_EINVAL, 5));
+        let r = iconv(&mut cd, Some(b"VP"), &mut out).unwrap();
+        assert_eq!(&out[..r.out_written], "中".as_bytes());
+        iconv(&mut cd, None, &mut out).unwrap();
+        let e = iconv(&mut cd, Some(b"X\x0eY"), &mut out).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EILSEQ, 1, 1));
+        assert_eq!(out[0], b'X');
+    }
+
+    #[test]
+    fn cnext_short_output_retries_from_last_written_scalar() {
+        let input = b"A\x1b$)A\x0eVP\x0fZ";
+        for (cap, consumed, written) in [(0, 0, 0), (1, 1, 1), (3, 1, 1), (4, 8, 4)] {
+            let mut cd = iconv_open(b"UTF-8", b"ISO-2022-CN-EXT").unwrap();
+            let mut out = [0x55; 8];
+            let e = iconv(&mut cd, Some(input), &mut out[..cap]).unwrap_err();
+            assert_eq!(
+                (e.code, e.in_consumed, e.out_written),
+                (ICONV_E2BIG, consumed, written)
+            );
+            assert!(out[written..].iter().all(|&b| b == 0x55));
+            let r = iconv(&mut cd, Some(&input[consumed..]), &mut out[written..]).unwrap();
+            assert_eq!(consumed + r.in_consumed, input.len());
+            assert_eq!(&out[..written + r.out_written], "A中Z".as_bytes());
+        }
+    }
+
+    #[test]
+    fn cnext_failed_output_does_not_commit_unwritten_designations() {
+        for (input, probe) in [
+            (b"\x1b$)A\x0eVP".as_slice(), b"\x0eVP".as_slice()),
+            (b"\x1b$+I\x1bO!!", b"\x1bO!!"),
+        ] {
+            let mut cd = iconv_open(b"UTF-8", b"ISO-2022-CN-EXT").unwrap();
+            let mut out = [0; 8];
+            let e = iconv(&mut cd, Some(input), &mut out[..2]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 0));
+            let e = iconv(&mut cd, Some(probe), &mut out).unwrap_err();
+            assert_eq!((e.code, e.in_consumed), (ICONV_EILSEQ, 0));
+        }
+        let mut cd = iconv_open(b"ASCII", b"ISO-2022-CN-EXT").unwrap();
+        let mut out = [0; 8];
+        let e = iconv(&mut cd, Some(b"A\x1b$)A\x0eVP"), &mut out).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EILSEQ, 1, 1));
+        assert_eq!(out[0], b'A');
+    }
+
+    #[test]
+    fn cnext_short_ucs2_output_precedes_unrepresentable_scalar() {
+        let input = b"\x1b$+J\x1bO!!";
+        for encoding in [b"UNICODE", b"UCS-2LE", b"UCS-2BE"] {
+            let mut cd = iconv_open(encoding, b"ISO-2022-CN-EXT").unwrap();
+            let mut out = [0; 4];
+            let bom = if encoding == b"UNICODE" { 2 } else { 0 };
+            let e = iconv(&mut cd, Some(input), &mut out[..bom + 1]).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, bom));
+            let e = iconv(&mut cd, Some(input), &mut out).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_EILSEQ, 0, 0));
+        }
+    }
+
+    #[test]
+    fn cnext_bom_can_fit_before_the_first_scalar() {
+        let mut cd = iconv_open(b"UTF-16", b"ISO-2022-CN-EXT").unwrap();
+        let mut out = [0; 4];
+        let input = b"\x1b$)A\x0eVP";
+        let e = iconv(&mut cd, Some(input), &mut out[..3]).unwrap_err();
+        assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 2));
+        let r = iconv(&mut cd, Some(input), &mut out[2..]).unwrap();
+        assert_eq!((r.in_consumed, r.out_written), (input.len(), 2));
+        assert_eq!(out, [0xff, 0xfe, 0x2d, 0x4e]);
     }
 
     #[test]
