@@ -13,17 +13,25 @@ OUT_DIR="${ROOT}/target/conformance"
 RUN_ID="aarch64-crosscompile-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 RUN_MODE="rch"
 LINK_MODE="link"
+CODEGEN_UNITS=1
+codegen_args=()
+REPORT_REF="target/conformance/aarch64_crosscompile.report.json"
+LOG_REF="target/conformance/aarch64_crosscompile.log"
 TARGET_DIR="${AARCH64_CROSSCOMPILE_TARGET_DIR:-${ROOT}/target/aarch64_crosscompile}"
 
 usage() {
   cat <<'EOF'
-Usage: check_aarch64_crosscompile.sh [--rch|--local] [--link|--interpose-only|--check-only]
+Usage: check_aarch64_crosscompile.sh [--rch|--local] [--link|--interpose-only|--check-only] [--codegen-units 1|4|8|16]
 
 Runs the aarch64 cross-compile gate (native NEON enabled) and, by default,
 links the interposer, standalone replacement and ld-frankenlibc-aarch64.so.
 --interpose-only skips the replacement and loader. --check-only skips linking.
 Release links use the ABI capacity preflight and retain compiler measurements
 in target/conformance/<run_id>/library_build.jsonl.
+--codegen-units selects an isolated link experiment. 1 uses the release
+baseline. 4, 8 and 16 use ThinLTO for both libraries. The loader is unchanged.
+Products and the report go to target/conformance/<run_id>-cgu<N> regardless
+of AARCH64_CROSSCOMPILE_TARGET_DIR.
 EOF
 }
 
@@ -41,11 +49,37 @@ while [[ $# -gt 0 ]]; do
     --link) LINK_MODE="link" ;;
     --interpose-only) LINK_MODE="interpose-only" ;;
     --check-only) LINK_MODE="check-only" ;;
+    --codegen-units)
+      if (( ${#codegen_args[@]} )) || [[ ! "${2:-}" =~ ^(1|4|8|16)$ ]]; then
+        usage >&2
+        exit 2
+      fi
+      CODEGEN_UNITS="$2"
+      codegen_args=(--codegen-units "$CODEGEN_UNITS")
+      shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "FAIL: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+
+if (( ${#codegen_args[@]} )); then
+  if [[ "$LINK_MODE" == check-only ]]; then
+    echo "FAIL: --codegen-units requires a release link" >&2
+    exit 2
+  fi
+  # Never replace the most recent release products or report with an
+  # experiment. The worker continues to return its usual isolated run.
+  experiment="$RUN_ID-cgu$CODEGEN_UNITS"
+  REPORT_REF="target/conformance/$experiment/aarch64_crosscompile.report.json"
+  LOG_REF="target/conformance/$experiment/aarch64_crosscompile.log"
+  if [[ "$RUN_MODE" != worker ]]; then
+    mkdir -p "$OUT_DIR"
+    OUT_DIR="$OUT_DIR/$experiment"
+    mkdir "$OUT_DIR"
+    TARGET_DIR="$OUT_DIR"
+  fi
+fi
 
 if [[ "$RUN_MODE" == worker ]]; then
   # RCH workers can share a checkout with results owned by another user.
@@ -103,6 +137,11 @@ cross_python() {
   PYTHONPATH="$ROOT/scripts" python3 -B "$@"
 }
 
+cross_request() {
+  cross_python -c 'import json, sys, ws8_build
+print(json.dumps(ws8_build.arm_cross_request(sys.argv[1] == "rch", int(sys.argv[2]))))' "$RUN_MODE" "$CODEGEN_UNITS"
+}
+
 # Keep checks and both release links on one admitted worker. A check-only
 # job does not link a library and needs no release trace.
 REQUEST=""
@@ -113,11 +152,12 @@ if [[ "$RUN_MODE" == "rch" ]]; then
     exit 1
   fi
   # A failed or interrupted transfer must not leave the previous run green.
-  printf '{"run_id":"%s","link_mode":"%s","status":"blocked"}\n' "$RUN_ID" "$LINK_MODE" >"$REPORT"
+  printf '{"run_id":"%s","link_mode":"%s","codegen_units":%s,"status":"blocked"}\n' \
+    "$RUN_ID" "$LINK_MODE" "$CODEGEN_UNITS" >"$REPORT"
   printf 'Awaiting AArch64 run %s\n' "$RUN_ID" >"$LOG"
   selection=()
   if [[ "$LINK_MODE" != "check-only" ]]; then
-    REQUEST="$(cross_python -c 'import json, ws8_build; print(json.dumps(ws8_build.arm_cross_request(True)))')" || exit 2
+    REQUEST="$(cross_request)" || exit 2
     worker="$(cross_python -c 'import json, sys; print(json.loads(sys.argv[1])["worker_id"])' "$REQUEST")"
     selection=(--worker "$worker")
     sbh check --need 20G >>"$LOG" || { echo "FAIL: dispatcher disk preflight failed" >&2; exit 2; }
@@ -126,7 +166,7 @@ if [[ "$RUN_MODE" == "rch" ]]; then
   RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
     rch exec --require-remote "${selection[@]}" --job --result-dir "$result" -- \
       env "FLC_ARM_CROSS_REQUEST=$REQUEST" bash scripts/check_aarch64_crosscompile.sh \
-      --worker "$RUN_ID" "--$LINK_MODE" || status=$?
+      --worker "$RUN_ID" "--$LINK_MODE" "${codegen_args[@]}" || status=$?
   if (( status != 0 )); then
     echo "FAIL: AArch64 run $RUN_ID did not complete successfully (results: $result)" >&2
     exit "$status"
@@ -137,7 +177,7 @@ if [[ "$RUN_MODE" == "rch" ]]; then
       exit 1
     }
   done
-  cross_python - "$result/${REPORT##*/}" "$RUN_ID" "$LINK_MODE" "$REQUEST" <<'PY'
+  cross_python - "$result/${REPORT##*/}" "$RUN_ID" "$LINK_MODE" "$REQUEST" "$CODEGEN_UNITS" <<'PY'
 import json, pathlib, sys
 import ws8_build
 with open(sys.argv[1]) as handle:
@@ -149,7 +189,8 @@ expected = {"frankenlibc_core": "pass", "frankenlibc_abi": "pass",
             "link_standalone": "pass" if mode == "link" else "skipped"}
 if (report.get("schema_version") != "v1" or report.get("target") != "aarch64-unknown-linux-gnu"
         or report.get("run_id") != sys.argv[2] or report.get("run_mode") != "worker"
-        or report.get("link_mode") != mode or report.get("checks") != expected):
+        or report.get("link_mode") != mode or report.get("checks") != expected
+        or type(report.get("codegen_units")) is not int or report["codegen_units"] != int(sys.argv[5])):
     sys.exit("FAIL: wrong or incomplete AArch64 build result")
 if mode != "check-only":
     request = json.loads(sys.argv[4])
@@ -161,6 +202,7 @@ PY
   publish "$result"
   install -m 644 -T "$result/${LOG##*/}" "$LOG"
   install -m 644 -T "$result/${REPORT##*/}" "$REPORT"
+  if (( ${#codegen_args[@]} )); then echo "AArch64 experiment: $TARGET_DIR"; fi
   exit 0
 fi
 
@@ -169,11 +211,11 @@ if [[ "$RUN_MODE" == "worker" ]]; then
   REQUEST="${FLC_ARM_CROSS_REQUEST:-}"
   BASE="${RCH_TARGET_BASE:-/data/tmp}"
 else
-  EVIDENCE="$OUT_DIR/$RUN_ID"
+  EVIDENCE="$ROOT/target/conformance/$RUN_ID"
   mkdir "$EVIDENCE"
   BASE="$TARGET_DIR/cargo"
   if [[ "$LINK_MODE" != "check-only" ]]; then
-    REQUEST="$(cross_python -c 'import json, ws8_build; print(json.dumps(ws8_build.arm_cross_request(False)))')"
+    REQUEST="$(cross_request)"
   fi
 fi
 mkdir -p "$BASE"
@@ -231,10 +273,12 @@ run_loader_link() {
 if [[ "${RUN_MODE}" == "local" || "${RUN_MODE}" == "worker" ]]; then
   sbh check --need 20G >>"${LOG}" || { echo "FAIL: worker disk preflight failed" >&2; exit 1; }
   if [[ "$LINK_MODE" != "check-only" ]]; then
-    cross_python - "$REQUEST" "$BUILD_DIR" <<'PY'
+    cross_python - "$REQUEST" "$BUILD_DIR" "$CODEGEN_UNITS" <<'PY'
 import json, sys
 import ws8_build
 request = json.loads(sys.argv[1])
+if type(request.get("codegen_units")) is not int or request["codegen_units"] != int(sys.argv[3]):
+    sys.exit("FAIL: wrong AArch64 codegen request")
 if not ws8_build.worker_capacity_ok(sys.argv[2], ws8_build.worker_available_kib()):
     sys.exit("FAIL: worker capacity changed before AArch64 checks")
 ws8_build.source_identity(request["identity"])
@@ -342,6 +386,7 @@ cat >"${REPORT}" <<JSON
   "target": "${TARGET}",
   "run_mode": "${RUN_MODE}",
   "link_mode": "${LINK_MODE}",
+  "codegen_units": ${CODEGEN_UNITS},
   "neon_disabled_blindfold": false,
   "commands": {
     "frankenlibc_core": "${CORE_COMMAND}",
@@ -356,8 +401,8 @@ cat >"${REPORT}" <<JSON
   },
   "artifacts": [
     "scripts/check_aarch64_crosscompile.sh",
-    "target/conformance/aarch64_crosscompile.report.json",
-    "target/conformance/aarch64_crosscompile.log"
+    "${REPORT_REF}",
+    "${LOG_REF}"
   ]
 }
 JSON

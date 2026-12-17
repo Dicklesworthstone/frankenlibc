@@ -235,6 +235,17 @@ def codegen_args(units):
     return args
 
 
+def abi_library_command(library, units):
+    """Keep the one-unit build intact and restrict ThinLTO experiments to the cdylib."""
+    args = codegen_args(units)
+    if units == 1:
+        return library
+    # Cargo skips cross-crate LTO if any requested output is an rlib.
+    # The worker already runs inside an RCH job and can select the
+    # cdylib directly without changing the workspace manifest.
+    return ["cargo", "rustc", "--crate-type", "cdylib", *library[2:], *args]
+
+
 def standalone_commands(arch, units):
     if arch == "x86_64":
         library, loader = LIBRARY_COMMAND, LOADER_COMMAND
@@ -242,15 +253,7 @@ def standalone_commands(arch, units):
         library, loader = ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND
     else:
         raise ValueError("unsupported_build_architecture")
-    args = codegen_args(units)
-    # Keep the canonical command (one CGU in Cargo.toml) and the independently
-    # built dynamic loader unchanged. Only the ABI build is under comparison.
-    if units != 1:
-        # Cargo skips cross-crate LTO if any requested output is an rlib.
-        # The worker already runs inside an RCH job and can select the
-        # cdylib directly without changing the workspace manifest.
-        library = ["cargo", "rustc", "--crate-type", "cdylib", *library[2:], *args]
-    return library, loader
+    return abi_library_command(library, units), loader
 
 
 def interpose_args(capacity, units):
@@ -408,8 +411,9 @@ def standalone_build_metrics(build, compiled, trace, cargo_peak, *, units=1):
     return row
 
 
-def arm_cross_request(remote):
+def arm_cross_request(remote, units):
     """Pin one worker and one source identity for both links in the cross-compile gate."""
+    codegen_args(units)  # Reject an unsupported profile before dispatch or source hashing.
     trace = secrets.token_hex(16)
     worker = "local"
     if remote:
@@ -421,17 +425,19 @@ def arm_cross_request(remote):
     identity = source_identity()
     if remote and identity["source_commit"] != commit:
         raise ValueError("source_changed_during_preflight")
-    return dict(identity=identity, worker_id=worker, trace_id=trace)
+    return dict(identity=identity, worker_id=worker, trace_id=trace, codegen_units=units)
 
 
 def arm_cross_fields(request, variant):
     if variant not in ("interpose", "standalone-replace"):
         raise ValueError("unknown AArch64 link profile")
     standalone = variant == "standalone-replace"
+    units = request["codegen_units"]
+    library = ARM_LIBRARY_COMMAND if standalone else ARM_INTERPOSE_COMMAND
     return dict(event="library_build", bead_id="bd-reality-202609-lx578q.88", **request["identity"],
                 worker_id=request["worker_id"], trace_id=request["trace_id"], profile="release",
-                target=ARM_TARGET, codegen_units=1, standalone=standalone, features=FEATURES if standalone else [],
-                command=ARM_LIBRARY_COMMAND if standalone else ARM_INTERPOSE_COMMAND)
+                target=ARM_TARGET, codegen_units=units, standalone=standalone, features=FEATURES if standalone else [],
+                command=abi_library_command(library, units))
 
 
 def run_arm_cross_link(request, variant, target, output):
@@ -451,7 +457,8 @@ def run_arm_cross_link(request, variant, target, output):
         raise ValueError("worker_capacity_changed")
     build = run_cmd(row["command"], timeout=1800, env=env)
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    row.update(target_dir=str(target), **standalone_build_metrics(build, compiled, row["trace_id"], peak))
+    row.update(target_dir=str(target), **standalone_build_metrics(
+        build, compiled, row["trace_id"], peak, units=row["codegen_units"]))
     with (output / f"{variant}.compiler.log").open("x") as stream:
         stream.write(build["stderr"])
     with (output / "library_build.jsonl").open("a") as stream:
@@ -489,7 +496,7 @@ def verify_arm_cross_links(request, mode, evidence, products):
         hashes.add(sha)
         trace = request["trace_id"]
         check_compiler_elf(log, trace, sha)
-        check_compiler_codegen(log, trace, 1)
+        check_compiler_codegen(log, trace, request["codegen_units"])
         expected = dict(arm_cross_fields(request, variant), status="built", exit_code=0,
                         artifact_sha256=sha, artifact_bytes=library.stat().st_size,
                         **compiler_measurements(log, trace))

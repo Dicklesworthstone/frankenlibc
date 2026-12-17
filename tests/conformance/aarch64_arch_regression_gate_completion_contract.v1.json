@@ -34,13 +34,13 @@
       {
         "id": "aarch64-core-crosscheck",
         "path": "scripts/check_aarch64_crosscompile.sh",
-        "line": 208,
+        "line": 250,
         "required_text": "cargo check --target \"${TARGET}\" -p frankenlibc-core"
       },
       {
         "id": "aarch64-abi-crosscheck",
         "path": "scripts/check_aarch64_crosscompile.sh",
-        "line": 221,
+        "line": 263,
         "required_text": "cargo check --target \"${TARGET}\" -p frankenlibc-abi"
       },
       {

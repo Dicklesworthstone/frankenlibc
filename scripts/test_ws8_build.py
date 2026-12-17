@@ -32,6 +32,8 @@ from ws8_build import (
     REQUIRED_PROVIDERS,
     ROOT,
     RUSTC_WRAPPER,
+    arm_cross_fields,
+    arm_cross_request,
     audit_staged_library,
     build_interpose,
     build_outputs,
@@ -1303,15 +1305,60 @@ class StandalonePair(unittest.TestCase):
                 self.assertFalse((out / report["run_id"]).exists())
                 self.assertFalse((root / "products").exists())
 
-    def test_arm_cross_link_never_reuses_a_previous_target(self):
+        latest = (out / "aarch64_crosscompile.report.json").read_bytes()
+        gate = ["bash", scripts / "check_aarch64_crosscompile.sh"]
+        for units in (1, 4, 8, 16):
+            with self.subTest(units=units):
+                result = subprocess.run([*gate, "--codegen-units", str(units)], env=env, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(worker_record(result.stderr, "arm_dispatch_error")["status"], "blocked")
+                reports = list(out.glob(f"*-cgu{units}/aarch64_crosscompile.report.json"))
+                self.assertEqual(len(reports), 1)
+                report = worker_record(reports[0].read_bytes(), "arm_experiment")
+                self.assertEqual((report["status"], report["codegen_units"]), ("blocked", units))
+                self.assertFalse((out / report["run_id"]).exists())
+        before = (out / "rch_build_preflight.log.jsonl").read_bytes()
+        for args in ([], ["0"], ["04"], ["2"], ["8", "--check-only"], ["8", "--codegen-units", "4"]):
+            with self.subTest(args=args):
+                result = subprocess.run([*gate, "--codegen-units", *args], env=env, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual((out / "rch_build_preflight.log.jsonl").read_bytes(), before)
+        self.assertEqual((out / "aarch64_crosscompile.report.json").read_bytes(), latest)
+        self.assertFalse((root / "products").exists())
+
+    def test_arm_cross_commands_bind_both_variants_to_requested_units(self):
         request = dict(identity=self.identity, worker_id="builder", trace_id="a" * 32)
+        for units in (1, 4, 8, 16):
+            for variant, base in (("interpose", ARM_INTERPOSE_COMMAND), ("standalone-replace", ARM_LIBRARY_COMMAND)):
+                with self.subTest(units=units, variant=variant):
+                    fields = arm_cross_fields(dict(request, codegen_units=units), variant)
+                    expected = base if units == 1 else [
+                        "cargo", "rustc", "--crate-type", "cdylib", *base[2:], "--config",
+                        f"profile.release.package.frankenlibc-abi.codegen-units={units}",
+                        "--config", 'profile.release.lto="thin"',
+                    ]
+                    self.assertEqual(fields["codegen_units"], units)
+                    self.assertEqual(fields["command"], expected)
+                    if variant == "standalone-replace":
+                        self.assertEqual(expected, standalone_commands("aarch64", units)[0])
+        for units in (None, True, 2, "4", 8.0):
+            with self.subTest(units=units):
+                with self.assertRaisesRegex(ValueError, "unsupported_codegen_units"):
+                    arm_cross_request(False, units)
+                with self.assertRaisesRegex(ValueError, "unsupported_codegen_units"):
+                    arm_cross_fields(dict(request, codegen_units=units), "interpose")
+
+    def test_arm_cross_link_never_reuses_a_previous_target(self):
+        request = dict(identity=self.identity, worker_id="builder", trace_id="a" * 32, codegen_units=1)
         with self.assertRaises(FileExistsError):
             run_arm_cross_link(request, "interpose", self.root, self.root)
         self.assertFalse((self.root / "library_build.jsonl").exists())
 
     def test_arm_cross_transfer_replays_each_link_before_publish(self):
         trace = "f" * 32
-        request = dict(identity=self.identity, worker_id="builder", trace_id=trace)
+        request = dict(identity=self.identity, worker_id="builder", trace_id=trace, codegen_units=1)
         interpose = self.root / "interpose_libfrankenlibc_abi.so"
         interpose.write_bytes(b"synthetic-interposer")
         telemetry = self.root / "library_build.jsonl"
@@ -1355,6 +1402,25 @@ class StandalonePair(unittest.TestCase):
             path.write_text(stale)
             with self.subTest(stale=stale), self.assertRaises(ValueError):
                 verify(rows)
+        request["codegen_units"] = 4
+        thin = []
+        for row, variant in zip(rows, ("interpose", "standalone-replace"), strict=True):
+            thin.append(dict(row, **arm_cross_fields(request, variant)))
+            marker = (f'FLC_CODEGEN:{trace}:["codegen-units=4", "crate-type=cdylib", '
+                      '"llvm-args=-enable-tlsdesc", "lto=thin", "opt-level=3", "threads=4"]\n')
+            (self.root / f"{variant}.compiler.log").write_text(
+                marker + f"FLC_RELEASE:{trace}:123456:7.03:0\nFLC_ELF:{trace}:{row['artifact_sha256']}\n")
+        verify(thin)
+        verify(thin[:1], "interpose-only")
+        with self.assertRaisesRegex(ValueError, "wrong AArch64"):
+            verify([thin[0], rows[1]])
+        path.write_text(log)
+        with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
+            verify(thin)
+        request["codegen_units"] = 1
+        with self.assertRaisesRegex(ValueError, "worker_codegen_mismatch"):
+            verify(rows)
+        (self.root / "interpose.compiler.log").write_text(log.replace(digest(self.library), digest(interpose)))
         path.write_text(log)
         self.library.write_bytes(b"stale")
         with self.assertRaisesRegex(ValueError, "worker_elf_mismatch"):
