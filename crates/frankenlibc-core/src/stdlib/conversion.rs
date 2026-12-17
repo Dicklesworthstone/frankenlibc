@@ -38,6 +38,24 @@ pub(crate) fn is_eight_digits(word: u64) -> bool {
         == 0x3333_3333_3333_3333
 }
 
+/// End of the ASCII digit run at `start`. Load only full words inside the
+/// slice. A rejected word can contain a valid prefix, including a final
+/// digit immediately before a NUL or a non-ASCII delimiter.
+#[inline]
+pub(crate) fn decimal_digits_end(s: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while let Some(word) = s[i..].first_chunk::<8>() {
+        if !is_eight_digits(u64::from_le_bytes(*word)) {
+            break;
+        }
+        i += 8;
+    }
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
 /// Parse 8 ASCII decimal digits packed in a little-endian word into their
 /// integer value (the classic Lemire/fast_float SWAR `parse_eight_digits`).
 /// Caller must have validated the 8 bytes via [`is_eight_digits`]. `word`'s low
@@ -1024,23 +1042,16 @@ fn decimal_prefix(s: &[u8]) -> Option<(&str, usize)> {
     {
         return None;
     }
-    while i < s.len() && s[i].is_ascii_digit() {
-        i += 1;
-    }
+    i = decimal_digits_end(s, i);
     if s.get(i) == Some(&b'.') {
-        i += 1;
-        while i < s.len() && s[i].is_ascii_digit() {
-            i += 1;
-        }
+        i = decimal_digits_end(s, i + 1);
     }
     if matches!(s.get(i), Some(b'e' | b'E')) {
         i += 1;
         if matches!(s.get(i), Some(b'+' | b'-')) {
             i += 1;
         }
-        while i < s.len() && s[i].is_ascii_digit() {
-            i += 1;
-        }
+        i = decimal_digits_end(s, i);
     }
     Some((core::str::from_utf8(&s[start..i]).ok()?, i))
 }
@@ -1962,6 +1973,27 @@ mod tests {
         let (val, consumed) = strtod(b"nan(a-b)\0");
         assert!(val.is_nan());
         assert_eq!(consumed, 3);
+    }
+
+    #[test]
+    fn decimal_scan_stops_at_each_byte_in_a_word() {
+        for offset in 0..8 {
+            for n in 0..=24 {
+                let mut bytes = [b'7'; 48];
+                let end = offset + n;
+                assert_eq!(decimal_digits_end(&bytes[..end], offset), end);
+                for byte in 0..=u8::MAX {
+                    if !byte.is_ascii_digit() {
+                        bytes[end] = byte;
+                        assert_eq!(
+                            decimal_digits_end(&bytes, offset),
+                            end,
+                            "{offset} {n} {byte}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1659,6 +1659,8 @@ fn short_decimal(
 /// or environment mutations occur, so callers may discard a speculative
 /// prefix without leaking exception flags.
 pub fn parse_binary_c(s: &[u8], format: BinaryFormat, rounding: RoundingMode) -> BinaryParse {
+    use crate::stdlib::conversion::decimal_digits_end;
+
     let at = |i: usize| -> u8 { s.get(i).copied().unwrap_or(0) };
     let is_digit = |b: u8| b.is_ascii_digit();
     let is_hex = |b: u8| b.is_ascii_hexdigit();
@@ -1784,17 +1786,13 @@ pub fn parse_binary_c(s: &[u8], format: BinaryFormat, rounding: RoundingMode) ->
     }
 
     let int_start = i;
-    while is_digit(at(i)) && i < s.len() {
-        i += 1;
-    }
+    i = decimal_digits_end(s, i);
     let int_end = i;
     let (mut frac_start, mut frac_end) = (i, i);
     if at(i) == b'.' {
         i += 1;
         frac_start = i;
-        while is_digit(at(i)) && i < s.len() {
-            i += 1;
-        }
+        i = decimal_digits_end(s, i);
         frac_end = i;
     }
     if int_end == int_start && frac_end == frac_start {
