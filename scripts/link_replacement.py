@@ -183,12 +183,31 @@ def arm_objcopy():
     return tool
 
 
+def arm_startfiles(driver, args):
+    """Keep GCC's DSO lifetime and unwind objects without glibc's startup code."""
+    if "-nostdlib" in args or "-nostartfiles" in args:
+        return args
+    # rustc passes -nodefaultlibs, which still lets GCC insert the target
+    # glibc's crti.o and crtn.o. A compiler-only cross sysroot lacks both.
+    # crtbeginS supplies __dso_handle and the finalizer used by thread exit
+    # registration. crtendS terminates its tables and must follow our objects.
+    def compiler_object(name):
+        path = Path(subprocess.check_output([driver, f"-print-file-name={name}"],
+                                            text=True, timeout=15).strip())
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError(f"{driver} did not locate {name}")
+        return str(path)
+
+    return ["-nostartfiles", compiler_object("crtbeginS.o"), *args, compiler_object("crtendS.o")]
+
+
 def prepare_arm_inputs(args, directory, named):
     """Keep AArch64 compiler fallbacks and loader data from capturing ABI definitions."""
     from generate_host_delegation_census import parse_version_script
 
+    # With rustc -o NAME.so the object stem is NAME.frankenlibc_abi.<hash>.
     objects = [Path(arg) for arg in args if arg.endswith(".rcgu.o")
-               and Path(arg).name.startswith(("frankenlibc_abi.", "frankenlibc_abi-"))]
+               and re.search(r"(?:^|\.)frankenlibc_abi[.-]", Path(arg).name)]
     archives = [(i, Path(arg)) for i, arg in enumerate(args)
                 if re.fullmatch(r"libcompiler_builtins(?:-[\da-f]+)?\.rlib", Path(arg).name)]
     if not objects or len(archives) != 1:
@@ -263,6 +282,7 @@ def main(args):
         args[index] = SCRIPT + str(work / "bindings.map")
         if arm:
             prepare_arm_inputs(args, work, named)
+            args = arm_startfiles(driver, args)
         args.extend(["-fuse-ld=lld", *aliases])
     os.execvp(driver, [driver, *args])
 
