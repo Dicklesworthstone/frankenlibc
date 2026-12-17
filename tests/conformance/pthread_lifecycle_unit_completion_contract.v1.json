@@ -46,6 +46,7 @@
       "source_bead": "bd-1f35",
       "required_scenarios": [
         "fanout_fanin_single",
+        "parallel_batch",
         "create_join_churn",
         "mixed_detach_join",
         "c_fixture_pthread_common_adversarial"

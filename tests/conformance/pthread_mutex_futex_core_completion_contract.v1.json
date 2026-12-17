@@ -189,7 +189,7 @@
         "tests/integration/fixture_pthread_mutex_adversarial.c:1",
         "tests/integration/fixture_pthread_mutex_adversarial.c:128",
         "scripts/bd1qy_mutex_fixture_run.sh:179",
-        "scripts/bd1qy_mutex_fixture_run.sh:186",
+        "scripts/bd1qy_mutex_fixture_run.sh:192",
         "crates/frankenlibc-harness/tests/pthread_mutex_conformance_test.rs:410",
         "crates/frankenlibc-harness/tests/pthread_mutex_conformance_test.rs:447"
       ],

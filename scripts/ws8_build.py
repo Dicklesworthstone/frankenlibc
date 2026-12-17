@@ -1065,6 +1065,66 @@ def prepare_fixture(directory, source, name, command, *, reuse_only=False):
     return destination / "caller/probe", destination / "rch.log", record
 
 
+def on_rch_worker():
+    return (os.environ.get("RCH_CARGO_WRAPPER_ORIGIN") == "rch"
+            and os.environ.get("RCH_CARGO_WRAPPER_BYPASS") == "1")
+
+
+def fixture_test_binary(output, package, target, retrieved):
+    """Resolve only the named libtest from this invocation's Cargo messages."""
+    messages = [json.loads(line) for line in output.splitlines() if line.startswith('{"reason":')]
+    if [m["success"] is True for m in messages if m["reason"] == "build-finished"] != [True]:
+        raise ValueError(f"missing successful Cargo build for {target}")
+    (artifact,) = [m for m in messages if m["reason"] == "compiler-artifact"
+                   and m["target"]["name"] == target and m["target"]["kind"] == ["test"]
+                   and m["target"]["test"] is True and m["profile"]["test"] is True]
+    binary = pathlib.Path(artifact["executable"])
+    if (not binary.is_absolute() or artifact["filenames"] != [str(binary)]
+            or not re.fullmatch(re.escape(target) + r"-[0-9a-f]{16}", binary.name)):
+        raise ValueError(f"unexpected Cargo executable for {target}: {binary}")
+    if retrieved is not None:
+        # RCH rewrites the target root. Accept Cargo's conventional deps layout
+        # and its per-package build layout, never a glob over cached targets.
+        suffix = binary.name[-16:]
+        for directory in (pathlib.Path("debug/deps"), pathlib.Path("debug/build", package, suffix, "out")):
+            relative = directory / binary.name
+            if binary.parts[-len(relative.parts):] == relative.parts:
+                binary = retrieved / relative
+                break
+        else:
+            raise ValueError(f"unknown Cargo artifact layout: {binary}")
+    if binary.resolve(strict=True) != binary or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"missing executable for {target}: {binary}")
+    return binary
+
+
+def build_fixture_test(package, target):
+    """Build once before timing cases, including when nested in a remote harness."""
+    env = os.environ.copy()
+    retrieved = None
+    dispatch = []
+    if not on_rch_worker():
+        base = ROOT / (env.get("CARGO_TARGET_DIR") or "target")
+        base.mkdir(parents=True, exist_ok=True)
+        retrieved = pathlib.Path(tempfile.mkdtemp(prefix="pthread-", dir=base.resolve()))
+        env["CARGO_TARGET_DIR"] = str(retrieved)
+        allowlist = env.get("RCH_ENV_ALLOWLIST", "").split(",")
+        if "CARGO_TARGET_DIR" not in allowlist:
+            env["RCH_ENV_ALLOWLIST"] = ",".join(filter(None, [*allowlist, "CARGO_TARGET_DIR"]))
+        dispatch = ["rch", "exec", "--require-remote", "--source-content-receipt", "--"]
+    command = [*dispatch, "cargo", "test", "--locked", "-j", "1", "-p", package, "--test", target,
+               "--no-run", "--message-format=json-render-diagnostics"]
+    # RCH can forward Cargo JSON over stderr. Keep its diagnostics and source
+    # receipt visible while reserving the caller's stdout for the executable.
+    result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, check=False, timeout=1800)
+    for line in result.stdout.splitlines():
+        if not line.startswith('{"reason":'):
+            print(line, file=sys.stderr)
+    result.check_returncode()
+    return fixture_test_binary(result.stdout, package, target, retrieved)
+
+
 def stage_fixture(name, bin_dir):
     """Use the CI suite's checked executable, or compile the spec command once on RCH."""
     spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
@@ -1078,12 +1138,10 @@ def stage_fixture(name, bin_dir):
     ((output, command),) = fixture_commands(source, fixture)
     binary = bin_dir / output
     reuse = os.environ.get("FLC_FIXTURE_REUSE_DIR")
-    on_worker = (os.environ.get("RCH_CARGO_WRAPPER_ORIGIN") == "rch"
-                 and os.environ.get("RCH_CARGO_WRAPPER_BYPASS") == "1")
-    if not reuse and on_worker:
+    if not reuse and on_rch_worker():
         # A harness integration test already on a worker must not dispatch recursively.
         command[command.index("-o") + 1] = str(binary)
-        subprocess.run(command, cwd=source.parent, check=True, stdout=sys.stderr)
+        subprocess.run(command, cwd=source.parent, check=True, stdout=sys.stderr, timeout=300)
     else:
         if reuse:
             directory = pathlib.Path(reuse).resolve(strict=True)

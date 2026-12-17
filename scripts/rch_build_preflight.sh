@@ -32,7 +32,7 @@ sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sy
     exec "$@"
 fi
 if [[ "${1:-}" == --mutex-probe ]]; then
-    [[ $# == 2 && "$2" =~ ^fixture_pthread_(robust|mutex_adversarial)$ ]] || exit 2
+    [[ $# == 2 && "$2" =~ ^fixture_pthread(_robust|_mutex_adversarial)?$ ]] || exit 2
     root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
     driver="$root/scripts/rch_build_preflight.sh"
     library="$("$driver" --smoke-library --fixtures)"
@@ -51,6 +51,8 @@ if [[ "${1:-}" == --mutex-probe ]]; then
     if [[ "$2" == fixture_pthread_robust ]]; then
         grep -q '^PI counter=' "$run/host.txt"
         diff -u "$run/host.txt" "$run/strict.txt"
+    elif [[ "$2" == fixture_pthread ]]; then
+        grep -Fxq 'fixture_pthread: PASS (7 tests)' "$run/strict.txt"
     else
         grep -Fxq 'fixture_pthread_mutex_adversarial: PASS (4 tests)' "$run/strict.txt"
     fi
@@ -58,23 +60,59 @@ if [[ "${1:-}" == --mutex-probe ]]; then
     echo "$2 passed ($run)"
     exit 0
 fi
+if [[ "${1:-}" == --fixture-test-binary ]]; then
+    [[ $# == 2 && "$2" =~ ^pthread_(thread_lifecycle|mutex_core)_test$ ]] || exit 2
+    exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "$2" <<'PY'
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import build_fixture_test
+
+try:
+    print(build_fixture_test("frankenlibc-abi", sys.argv[2]))
+except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+    sys.exit(f"Cannot prepare {sys.argv[2]}: {exc}")
+PY
+fi
 if [[ "${1:-}" == --fixture-test ]]; then
-    # One exact libtest per iteration. The harness can itself be running
-    # under RCH, where a second dispatch would contend with its own build.
-    [[ $# == 5 && "$2" =~ ^(strict|hardened)$ && "$3" =~ ^pthread_(thread_lifecycle|mutex_core)_test$ &&
+    [[ ( $# == 5 || $# == 6 ) && "$2" =~ ^(strict|hardened)$ && "$3" =~ ^pthread_(thread_lifecycle|mutex_core)_test$ &&
        "$4" =~ ^[a-z0-9_]+$ && "$5" =~ ^[1-9][0-9]*$ && "$5" == "$((10#$5))" ]] || exit 2
-    cd "$(dirname "${BASH_SOURCE[0]}")/.."
-    dispatch=(rch exec --require-remote --)
-    if [[ "${RCH_CARGO_WRAPPER_ORIGIN:-}" == rch && "${RCH_CARGO_WRAPPER_BYPASS:-}" == 1 ]]; then
-        dispatch=()
+    # Standalone replay builds once. An explicit empty path means preparation
+    # failed in the suite, so report that failure without dispatching again.
+    binary="${6:-}"
+    if [[ $# == 5 ]]; then binary="$("${BASH_SOURCE[0]}" --fixture-test-binary "$3")"; fi
+    if [[ ! -x "$binary" || ! -f "$binary" || ! "${binary##*/}" =~ ^${3}-[0-9a-f]{16}$ ]]; then
+        echo "Missing libtest executable for $3" >&2
+        exit 2
     fi
-    export RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST:+$RCH_ENV_ALLOWLIST,}CARGO_TARGET_DIR,FRANKENLIBC_THREAD_STRESS_SEED"
-    for ((i=0; i<$5; i++)); do
-        "${dispatch[@]}" cargo test -p frankenlibc-abi --test "$3" \
-            --config "env.FRANKENLIBC_MODE.value=\"$2\"" --config env.FRANKENLIBC_MODE.force=true \
-            "$4" -- --exact --nocapture --test-threads=1 --color never |
-            awk '/^test result: ok\. 1 passed; 0 failed;/ {n++} {print}
-                 END {if (n != 1) {print "Missing exact libtest pass" > "/dev/stderr"; exit 1}}'
+    cd "$(dirname "${BASH_SOURCE[0]}")/../crates/frankenlibc-abi" || exit 2
+    export FRANKENLIBC_MODE="$2"
+    # Match the caps in pthread_thread_lifecycle_test::env_usize. Split
+    # larger requests so the recorded operation count is never clamped.
+    remaining="$5"
+    while ((remaining > 0)); do
+        batch=1
+        flags=()
+        case "$4" in
+            pthread_create_join_roundtrip_stress)
+                batch=$((remaining < 128 ? remaining : 128))
+                export FRANKENLIBC_THREAD_ROUNDTRIP_STRESS_ITERS="$batch"
+                flags=(--ignored) ;;
+            pthread_detach_join_esrch_stress)
+                batch=$((remaining < 128 ? remaining : 128))
+                export FRANKENLIBC_THREAD_DETACH_STRESS_ITERS="$batch"
+                flags=(--ignored) ;;
+            pthread_create_join_parallel_batch_stress)
+                batch=$((remaining < 32 ? remaining : 32))
+                export FRANKENLIBC_THREAD_PARALLEL_BATCH="$batch"
+                flags=(--ignored) ;;
+        esac
+        "$binary" "$4" --exact "${flags[@]}" --test-threads=1 --color never |
+            awk -v name="$4" '$0 == "test " name " ... ok" {passed++}
+                 /^test result: ok\. 1 passed; 0 failed; 0 ignored;/ {n++} {print}
+                 END {if (passed != 1 || n != 1) {print "Missing exact libtest pass for " name > "/dev/stderr"; exit 1}}'
+        remaining=$((remaining - batch))
     done
     exit 0
 fi

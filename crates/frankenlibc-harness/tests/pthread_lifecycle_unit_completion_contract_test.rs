@@ -149,7 +149,7 @@ fn manifest_binds_pthread_lifecycle_unit_completion_items() -> TestResult {
         surface["stress_support"]["required_scenarios"]
             .as_array()
             .map(Vec::len),
-        Some(4)
+        Some(5)
     );
     assert_eq!(
         surface["stress_support"]["required_modes"]
@@ -197,7 +197,7 @@ fn checker_validates_pthread_lifecycle_unit_contract_and_emits_report_log() -> T
         report["stress_support"]["scenarios"]
             .as_array()
             .map(Vec::len),
-        Some(4)
+        Some(5)
     );
     assert_eq!(
         string_set(&report["stress_support"]["modes"])?,

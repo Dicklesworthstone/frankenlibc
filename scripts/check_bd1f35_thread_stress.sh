@@ -52,8 +52,8 @@ required_scenarios = {
     for row in spec.get("scenarios", [])
     if isinstance(row, dict) and isinstance(row.get("id"), str)
 }
-if len(required_scenarios) < 4:
-    raise SystemExit("FAIL: scenario spec must declare at least 4 scenarios")
+if len(required_scenarios) < 5 or "parallel_batch" not in required_scenarios:
+    raise SystemExit("FAIL: scenario spec must include parallel_batch and at least 5 scenarios")
 for row in spec.get("scenarios", []):
     if not isinstance(row, dict):
         continue
@@ -114,8 +114,8 @@ if pending:
     raise SystemExit(f"FAIL: missing thread results: {sorted(pending)}")
 if seen_modes != {"strict", "hardened"}:
     raise SystemExit(f"FAIL: expected strict+hardened results, saw {sorted(seen_modes)}")
-if result_events < 8:
-    raise SystemExit(f"FAIL: expected at least 8 test_result events, saw {result_events}")
+if result_events < 10:
+    raise SystemExit(f"FAIL: expected at least 10 test_result events, saw {result_events}")
 
 missing_scenarios = sorted(required_scenarios - seen_scenarios)
 if missing_scenarios:
@@ -145,13 +145,16 @@ for item in arts:
 report = json.loads(report_path.read_text(encoding="utf-8"))
 if hashlib.sha256(pathlib.Path(report["lib_path"]).read_bytes()).hexdigest() != report["lib_sha256"]:
     raise SystemExit("FAIL: thread fixture library changed")
+with pathlib.Path(report["rust_test_binary"]).open("rb") as binary:
+    if hashlib.file_digest(binary, "sha256").hexdigest() != report["rust_test_sha256"]:
+        raise SystemExit("FAIL: thread test executable changed")
 if report.get("schema_version") != "v1":
     raise SystemExit(f"FAIL: report schema_version must be v1, got {report.get('schema_version')!r}")
 if report.get("bead") != "bd-1f35":
     raise SystemExit(f"FAIL: report bead must be bd-1f35, got {report.get('bead')!r}")
 summary = report.get("summary", {})
-if int(summary.get("total_cases", 0)) < 8:
-    raise SystemExit(f"FAIL: report total_cases too small: {summary.get('total_cases')!r}")
+if summary.get("total_cases") != result_events or summary.get("pass_count") != result_events:
+    raise SystemExit("FAIL: report totals disagree with thread results")
 if int(summary.get("fail_count", 1)) != 0:
     raise SystemExit(f"FAIL: report fail_count must be 0, got {summary.get('fail_count')!r}")
 

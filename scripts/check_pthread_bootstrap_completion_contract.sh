@@ -59,6 +59,7 @@ EXPECTED_BEHAVIORS = {
 }
 EXPECTED_STRESS_SCENARIOS = {
     "fanout_fanin_single",
+    "parallel_batch",
     "create_join_churn",
     "mixed_detach_join",
     "c_fixture_pthread_common_adversarial",
@@ -372,7 +373,7 @@ def validate_stress_catalog(sources: dict[str, pathlib.Path]) -> list[str]:
     summary = catalog.get("summary", {})
     if isinstance(summary, dict):
         require(summary.get("mode_count") == 2, "stress catalog summary.mode_count must be 2")
-        require(summary.get("scenario_count") >= 4, "stress catalog summary.scenario_count must be >= 4")
+        require(summary.get("scenario_count") == len(scenarios), "stress catalog scenario_count mismatch")
     else:
         err("stress catalog summary must be an object")
     append_event(
@@ -440,6 +441,11 @@ append_event(
 )
 stress_scenarios = validate_stress_catalog(sources)
 
+# completion-contract-class: executes
+if not errors:
+    probe = subprocess.run(["bash", ROOT / "scripts/rch_build_preflight.sh", "--mutex-probe", "fixture_pthread"])
+    require(probe.returncode == 0, f"fixture_pthread failed with exit {probe.returncode}")
+
 status = "fail" if errors else "pass"
 append_event(
     "pthread_bootstrap.completion_contract_validated" if status == "pass" else "pthread_bootstrap.completion_contract_failed",
@@ -483,20 +489,3 @@ print(
     f"telemetry_refs={len(telemetry_refs)} stress_scenarios={len(stress_scenarios)} events={len(events)}"
 )
 PY
-
-# completion-contract-class: executes
-ABI_SO="$ROOT/target/release/libfrankenlibc_abi.so"
-if [[ ! -f "$ABI_SO" ]] && [[ -n "${CARGO_TARGET_DIR:-}" ]] && [[ -f "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]] && [[ -f "/data/tmp/cargo-target/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]]; then
-  echo "FAIL: libfrankenlibc_abi.so not found; executing completion contract requires deployed ABI" >&2
-  exit 1
-fi
-EXEC_TMP_BIN="$(mktemp)"
-trap 'rm -f "$EXEC_TMP_BIN"' EXIT
-gcc -O2 "$ROOT/tests/integration/fixture_pthread.c" -o "$EXEC_TMP_BIN" -lpthread -lm
-LD_PRELOAD="$ABI_SO" FRANKENLIBC_MODE=strict "$EXEC_TMP_BIN" >/dev/null

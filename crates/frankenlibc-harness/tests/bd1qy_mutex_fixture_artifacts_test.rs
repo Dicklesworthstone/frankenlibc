@@ -57,6 +57,10 @@ fn mutex_fixture_gate_emits_valid_bd1qy_artifacts() {
     assert!(index_path.exists(), "missing {}", index_path.display());
     assert!(report_path.exists(), "missing {}", report_path.display());
 
+    let report = load_json(&report_path);
+    let binary = Path::new(report["rust_test_binary"].as_str().unwrap());
+    assert!(binary.is_file());
+    let filename = binary.file_name().unwrap().to_str().unwrap();
     let trace = std::fs::read_to_string(&trace_path).expect("trace should be readable");
     let mut result_rows = 0usize;
     let mut strict_seen = false;
@@ -79,6 +83,10 @@ fn mutex_fixture_gate_emits_valid_bd1qy_artifacts() {
                 other => panic!("unexpected mode in test_result row: {other:?}"),
             }
             assert!(row["artifact_refs"].is_array());
+            if row["symbol"].as_str().unwrap().starts_with("rust_") {
+                let command = row["details"]["command"].as_str().unwrap();
+                assert!(command.contains(filename));
+            }
         }
     }
 
@@ -94,7 +102,6 @@ fn mutex_fixture_gate_emits_valid_bd1qy_artifacts() {
         .expect("artifacts should be array");
     assert!(!artifacts.is_empty(), "artifact index should not be empty");
 
-    let report = load_json(&report_path);
     if let Ok(pin) = std::env::var("E2E_EXPECTED_LIBRARY_SHA256") {
         assert_eq!(report["lib_sha256"], pin);
     }

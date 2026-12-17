@@ -219,7 +219,7 @@ fn checker_validates_contract_and_emits_report_log() -> TestResult {
             "pthread_detach".to_string()
         ])
     );
-    assert_eq!(report["stress_scenarios"].as_array().map(Vec::len), Some(4));
+    assert_eq!(report["stress_scenarios"].as_array().map(Vec::len), Some(5));
 
     let events = read_jsonl(&out_dir.join("pthread_bootstrap_completion_contract.log.jsonl"))?;
     assert!(events.len() >= 5, "expected structured checker events");

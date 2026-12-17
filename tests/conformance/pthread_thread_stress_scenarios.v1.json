@@ -24,26 +24,37 @@
       "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_equal_reflexive_and_distinct_threads_not_equal 1"
     },
     {
+      "id": "parallel_batch",
+      "description": "Create eight threads before joining any, checking the return value for each slot.",
+      "expected_exit": 0,
+      "op_counts": {
+        "create": 8,
+        "join": 8,
+        "detach": 0
+      },
+      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_create_join_parallel_batch_stress 8"
+    },
+    {
       "id": "create_join_churn",
-      "description": "Deterministic repeated create/join churn loop.",
+      "description": "Reuse process state across repeated create/join pairs and verify each returned argument.",
       "expected_exit": 0,
       "op_counts": {
         "create": "$FLC_BD1F35_FANOUT_ITERS",
         "join": "$FLC_BD1F35_FANOUT_ITERS",
         "detach": 0
       },
-      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_equal_reflexive_and_distinct_threads_not_equal ${FLC_BD1F35_FANOUT_ITERS:-3}"
+      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_create_join_roundtrip_stress ${FLC_BD1F35_FANOUT_ITERS:-3}"
     },
     {
       "id": "mixed_detach_join",
-      "description": "Mixed detach/join lifecycle churn sequence with deterministic current-mode contract capture.",
+      "description": "Repeat create and detach in one process, checking that every subsequent join returns ESRCH.",
       "expected_exit": 0,
       "op_counts": {
         "create": "$FLC_BD1F35_DETACH_JOIN_ITERS",
         "join": "$FLC_BD1F35_DETACH_JOIN_ITERS",
         "detach": "$FLC_BD1F35_DETACH_JOIN_ITERS"
       },
-      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_detach_makes_subsequent_join_fail_with_esrch ${FLC_BD1F35_DETACH_JOIN_ITERS:-3}"
+      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_detach_join_esrch_stress ${FLC_BD1F35_DETACH_JOIN_ITERS:-3}"
     },
     {
       "id": "c_fixture_pthread_common_adversarial",
@@ -58,7 +69,7 @@
     }
   ],
   "summary": {
-    "scenario_count": 4,
+    "scenario_count": 5,
     "mode_count": 2
   }
 }

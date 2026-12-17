@@ -16,6 +16,7 @@ import json
 import pathlib
 import re
 import shlex
+import subprocess
 import sys
 from collections import Counter
 from typing import Any
@@ -98,6 +99,7 @@ EXPECTED_TEST_REFS = {
 }
 EXPECTED_STRESS_SCENARIOS = {
     "fanout_fanin_single",
+    "parallel_batch",
     "create_join_churn",
     "mixed_detach_join",
     "c_fixture_pthread_common_adversarial",
@@ -417,6 +419,11 @@ if not isinstance(unit_primary, dict):
 unit_bindings = validate_unit_refs(unit_primary, paths)
 stress_support = validate_stress_support(paths)
 
+# completion-contract-class: executes
+if not errors:
+    probe = subprocess.run(["bash", ROOT / "scripts/rch_build_preflight.sh", "--mutex-probe", "fixture_pthread"])
+    require(probe.returncode == 0, f"fixture_pthread failed with exit {probe.returncode}")
+
 status = "fail" if errors else "pass"
 append_event(
     "pthread_lifecycle_unit.completion_contract",
@@ -455,20 +462,3 @@ print(
     f"stress_scenarios={len(stress_support.get('scenarios', []))}"
 )
 PY
-
-# completion-contract-class: executes
-ABI_SO="$ROOT/target/release/libfrankenlibc_abi.so"
-if [[ ! -f "$ABI_SO" ]] && [[ -n "${CARGO_TARGET_DIR:-}" ]] && [[ -f "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]] && [[ -f "/data/tmp/cargo-target/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]]; then
-  echo "FAIL: libfrankenlibc_abi.so not found; executing completion contract requires deployed ABI" >&2
-  exit 1
-fi
-EXEC_TMP_BIN="$(mktemp)"
-trap 'rm -f "$EXEC_TMP_BIN"' EXIT
-gcc -O2 "$ROOT/tests/integration/fixture_pthread.c" -o "$EXEC_TMP_BIN" -lpthread -lm
-LD_PRELOAD="$ABI_SO" FRANKENLIBC_MODE=strict "$EXEC_TMP_BIN" >/dev/null

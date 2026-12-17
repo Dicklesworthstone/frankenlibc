@@ -90,14 +90,14 @@ fn thread_stress_gate_emits_valid_bd1f35_artifacts() {
         }
     }
 
-    assert!(result_rows >= 8, "expected at least 8 test_result rows");
+    assert_eq!(result_rows, 10);
     assert!(strict_seen, "strict mode test_result rows missing");
     assert!(hardened_seen, "hardened mode test_result rows missing");
 
     let spec = load_json(&spec_path);
     assert_eq!(spec["schema_version"].as_str(), Some("v1"));
     assert_eq!(spec["bead"].as_str(), Some("bd-1f35"));
-    assert_eq!(spec["summary"]["scenario_count"].as_i64(), Some(4));
+    assert_eq!(spec["summary"]["scenario_count"].as_i64(), Some(5));
 
     let index = load_json(&index_path);
     assert_eq!(index["index_version"].as_i64(), Some(1));
@@ -108,6 +108,38 @@ fn thread_stress_gate_emits_valid_bd1f35_artifacts() {
     assert!(!artifacts.is_empty(), "artifact index should not be empty");
 
     let report = load_json(&report_path);
+    let binary = report["rust_test_binary"].as_str().unwrap();
+    assert!(Path::new(binary).is_file());
+    for mode in ["strict", "hardened"] {
+        for (scenario, test) in [
+            (
+                "parallel_batch",
+                "pthread_create_join_parallel_batch_stress",
+            ),
+            ("create_join_churn", "pthread_create_join_roundtrip_stress"),
+            ("mixed_detach_join", "pthread_detach_join_esrch_stress"),
+        ] {
+            let stdout =
+                std::fs::read_to_string(out_dir.join(mode).join(scenario).join("stdout.txt"))
+                    .unwrap();
+            // Both replay iterations must share a process and run the stress profile.
+            assert_eq!(stdout.matches("test result: ok. 1 passed").count(), 1);
+            assert!(stdout.contains(&format!("test {test} ... ok")));
+        }
+    }
+    let missing = Command::new(root.join("scripts/rch_build_preflight.sh"))
+        .args([
+            "--fixture-test",
+            "strict",
+            "pthread_thread_lifecycle_test",
+            "missing_lifecycle_filter",
+            "1",
+            binary,
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("0 passed"));
     if let Ok(pin) = std::env::var("E2E_EXPECTED_LIBRARY_SHA256") {
         assert_eq!(report["lib_sha256"], pin);
     }

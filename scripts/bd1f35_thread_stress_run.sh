@@ -35,7 +35,7 @@ if [[ ! -f "${SCENARIO_SPEC}" ]]; then
   exit 2
 fi
 for numeric_var in TIMEOUT_SECONDS FANOUT_ITERS DETACH_JOIN_ITERS; do
-  if ! [[ "${!numeric_var}" =~ ^[1-9][0-9]*$ ]]; then
+  if ! [[ "${!numeric_var}" =~ ^[1-9][0-9]*$ && "${!numeric_var}" == "$((10#${!numeric_var}))" ]]; then
     echo "FAIL: ${numeric_var} must be a positive integer (got '${!numeric_var}')" >&2
     exit 2
   fi
@@ -129,7 +129,7 @@ run_case() {
   else
     local iterations
     iterations="$(jq -er '.create' <<<"${op_counts_json}")"
-    command=("${DRIVER}" --fixture-test "${mode}" pthread_thread_lifecycle_test "$3" "${iterations}")
+    command=("${DRIVER}" --fixture-test "${mode}" pthread_thread_lifecycle_test "$3" "${iterations}" "${RUST_BIN}")
   fi
   local cmd
   printf -v cmd '%q ' "${command[@]}"
@@ -222,19 +222,28 @@ run_case() {
 }
 
 FIXTURE_BIN="$("${DRIVER}" --fixture-binary fixture_pthread "${BIN_DIR}")" || exit 2
-fanout_test=pthread_equal_reflexive_and_distinct_threads_not_equal
-detach_test=pthread_detach_makes_subsequent_join_fail_with_esrch
+RUST_SHA256=""
+if RUST_BIN="$(CARGO_TARGET_DIR="${THREAD_STRESS_TARGET_DIR}" "${DRIVER}" --fixture-test-binary pthread_thread_lifecycle_test)"; then
+  RUST_SHA256="$(sha256sum -- "${RUST_BIN}" | cut -d' ' -f1)"
+else
+  RUST_BIN="" # Record failed Rust cases while still exercising the independent C fixture.
+fi
 
 for mode in strict hardened; do
-  run_case "${mode}" "fanout_fanin_single" "${fanout_test}" '{"create":1,"join":1,"detach":0}'
-  run_case "${mode}" "create_join_churn" "${fanout_test}" "$(jq -nc --argjson n "${FANOUT_ITERS}" '{create:$n,join:$n,detach:0}')"
-  run_case "${mode}" "mixed_detach_join" "${detach_test}" "$(jq -nc --argjson n "${DETACH_JOIN_ITERS}" '{create:$n,join:$n,detach:$n}')"
+  run_case "${mode}" "fanout_fanin_single" pthread_equal_reflexive_and_distinct_threads_not_equal '{"create":1,"join":1,"detach":0}'
+  run_case "${mode}" "parallel_batch" pthread_create_join_parallel_batch_stress '{"create":8,"join":8,"detach":0}'
+  run_case "${mode}" "create_join_churn" pthread_create_join_roundtrip_stress "$(jq -nc --argjson n "${FANOUT_ITERS}" '{create:$n,join:$n,detach:0}')"
+  run_case "${mode}" "mixed_detach_join" pthread_detach_join_esrch_stress "$(jq -nc --argjson n "${DETACH_JOIN_ITERS}" '{create:$n,join:$n,detach:$n}')"
   run_case "${mode}" "c_fixture_pthread_common_adversarial" "${FIXTURE_BIN}" '{"create":4,"join":4,"detach":0}'
 done
 
 printf '%s  %s\n' "${LIB_SHA256}" "${LIB_PATH}" | sha256sum --check --strict
+if [[ -n "${RUST_BIN}" ]]; then
+  printf '%s  %s\n' "${RUST_SHA256}" "${RUST_BIN}" | sha256sum --check --strict
+fi
 report_payload="$(jq -nc \
   --arg lib_path "${LIB_PATH}" --arg lib_sha256 "${LIB_SHA256}" \
+  --arg rust_test_binary "${RUST_BIN}" --arg rust_test_sha256 "${RUST_SHA256}" \
   --arg schema_version "v1" \
   --arg bead "bd-1f35" \
   --arg run_id "${RUN_ID}" \
@@ -258,6 +267,8 @@ report_payload="$(jq -nc \
     schema_version: $schema_version,
     lib_path: $lib_path,
     lib_sha256: $lib_sha256,
+    rust_test_binary: $rust_test_binary,
+    rust_test_sha256: $rust_test_sha256,
     bead: $bead,
     run_id: $run_id,
     generated_at: $generated_at,
@@ -273,8 +284,8 @@ report_payload="$(jq -nc \
       fail_count: $fail_count
     },
     mode_profiles: {
-      strict: { expected_pass: 4, observed_pass: $strict_pass, observed_fail: $strict_fail },
-      hardened: { expected_pass: 4, observed_pass: $hardened_pass, observed_fail: $hardened_fail }
+      strict: { expected_pass: 5, observed_pass: $strict_pass, observed_fail: $strict_fail },
+      hardened: { expected_pass: 5, observed_pass: $hardened_pass, observed_fail: $hardened_fail }
     },
     scenarios: $scenarios,
     artifacts: {

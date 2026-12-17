@@ -55,6 +55,7 @@ from ws8_build import (
     failed_standalone_sample,
     fixture_commands,
     fixture_inputs,
+    fixture_test_binary,
     installed_pair,
     interpose_args,
     mapping_issues,
@@ -309,6 +310,53 @@ class SmokeLibrary(unittest.TestCase):
                                      "pthread_mutex_core_test", "futex_mutex_roundtrip_and_trylock_busy", count)
                 self.assertEqual(result.returncode, 2, result)
                 self.assertEqual(result.stdout, "")
+
+    def test_fixture_libtest_requires_exact_cargo_output_and_retrieval(self):
+        package, name, suffix = "frankenlibc-abi", "pthread_mutex_core_test", "0123456789abcdef"
+        finished = '{"reason":"build-finished","success":true}'
+        for folder in (Path("debug/deps"), Path("debug/build", package, suffix, "out")):
+            relative = folder / f"{name}-{suffix}"
+            remote = str(Path("/worker/target") / relative)
+            artifact = json.dumps({
+                "reason": "compiler-artifact", "target": {"name": name, "kind": ["test"], "test": True},
+                "profile": {"test": True}, "executable": remote, "filenames": [remote],
+            }, separators=(",", ":"))
+            output = f"RCH diagnostic\n{artifact}\n{finished}"
+            binary = self.root / relative
+            binary.parent.mkdir(parents=True)
+            with self.assertRaises(FileNotFoundError):
+                fixture_test_binary(output, package, name, self.root)
+            # Only exercise path selection. Do not execute a stand-in as a fixture.
+            shutil.copy2(self.scripts / "rch_build_preflight.sh", binary)
+            self.assertEqual(fixture_test_binary(output, package, name, self.root), binary)
+            for bad in (finished, artifact, artifact + "\n" + output,
+                        output.replace('"success":true', '"success":false'),
+                        output.replace('["test"]', '["bin"]'),
+                        output.replace('"test":true', '"test":false'),
+                        output.replace('/debug/', '/release/'),
+                        output.replace(remote, remote + ".d"),
+                        output.replace(name, "pthread_thread_lifecycle_test")):
+                with self.subTest(folder=folder, bad=bad), self.assertRaises(ValueError):
+                    fixture_test_binary(bad, package, name, self.root)
+
+    def test_failed_libtest_preparation_cannot_redispatch_or_pass(self):
+        for binary in ("", str(self.scripts / "rch_build_preflight.sh")):
+            result = self.invoke("rch_build_preflight.sh", "--fixture-test", "strict",
+                                 "pthread_mutex_core_test", "futex_mutex_roundtrip_and_trylock_busy", "1", binary)
+            self.assertEqual(result.returncode, 2, result)
+            self.assertIn("Missing libtest executable", result.stderr)
+
+    def test_pthread_contracts_include_probe_failure_in_final_status(self):
+        for gate in ("bootstrap", "lifecycle_unit", "family"):
+            with self.subTest(gate=gate):
+                name = f"pthread_{gate}_completion_contract"
+                result = self.invoke(ROOT / "scripts" / f"check_{name}.sh", "", str(self.root),
+                                     FRANKENLIBC_TEST_LIBRARY=str(self.root / "missing-pin.so"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing-pin.so", result.stderr)
+                report = json.loads((self.root / f"{name}.report.json").read_text())
+                self.assertEqual(report["status"], "fail")
+                self.assertEqual(report["errors"], ["fixture_pthread failed with exit 2"])
 
     def test_bad_explicit_library_never_falls_through_to_cached_release_or_build(self):
         cached = self.root / "target/release" / INTERPOSE_LIB

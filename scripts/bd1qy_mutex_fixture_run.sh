@@ -101,7 +101,7 @@ run_case() {
   local mode="$1"
   local label="$2"
   local expected_exit=0
-  local -a command=("${DRIVER}" --fixture-test "${mode}" pthread_mutex_core_test "$3" 1)
+  local -a command=("${DRIVER}" --fixture-test "${mode}" pthread_mutex_core_test "$3" 1 "${RUST_BIN}")
   if [[ "$3" == "${FIXTURE_BIN}" ]]; then
     command=(env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_TEST_LIBRARY="${LIB_PATH}" LD_PRELOAD="${LIB_PATH}" "$3")
   fi
@@ -177,6 +177,12 @@ run_case() {
 }
 
 FIXTURE_BIN="$("${DRIVER}" --fixture-binary fixture_pthread_mutex_adversarial "${BIN_DIR}")" || exit 2
+RUST_SHA256=""
+if RUST_BIN="$("${DRIVER}" --fixture-test-binary pthread_mutex_core_test)"; then
+  RUST_SHA256="$(sha256sum -- "${RUST_BIN}" | cut -d' ' -f1)"
+else
+  RUST_BIN="" # Record failed Rust cases while still exercising the independent C fixture.
+fi
 
 for mode in strict hardened; do
   run_case "${mode}" rust_mutex_roundtrip_trylock_busy futex_mutex_roundtrip_and_trylock_busy
@@ -187,8 +193,12 @@ for mode in strict hardened; do
 done
 
 printf '%s  %s\n' "${LIB_SHA256}" "${LIB_PATH}" | sha256sum --check --strict
+if [[ -n "${RUST_BIN}" ]]; then
+  printf '%s  %s\n' "${RUST_SHA256}" "${RUST_BIN}" | sha256sum --check --strict
+fi
 report_payload="$(jq -nc \
   --arg lib_path "${LIB_PATH}" --arg lib_sha256 "${LIB_SHA256}" \
+  --arg rust_test_binary "${RUST_BIN}" --arg rust_test_sha256 "${RUST_SHA256}" \
   --arg schema_version "v1" \
   --arg bead "bd-1qy" \
   --arg run_id "${RUN_ID}" \
@@ -207,6 +217,8 @@ report_payload="$(jq -nc \
     schema_version: $schema_version,
     lib_path: $lib_path,
     lib_sha256: $lib_sha256,
+    rust_test_binary: $rust_test_binary,
+    rust_test_sha256: $rust_test_sha256,
     bead: $bead,
     run_id: $run_id,
     generated_at: $generated_at,

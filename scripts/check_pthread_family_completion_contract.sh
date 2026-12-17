@@ -14,6 +14,7 @@ python3 - "${ROOT}" "${CONTRACT_PATH}" "${REPORT_PATH}" "${LOG_PATH}" <<'PY'
 import hashlib
 import json
 import pathlib
+import subprocess
 import sys
 from typing import Any
 
@@ -504,6 +505,11 @@ summary: dict[str, Any] = {}
 if isinstance(manifest, dict) and paths:
     summary = validate_manifest(manifest, paths)
 
+# completion-contract-class: executes
+if not errors:
+    probe = subprocess.run(["bash", ROOT / "scripts/rch_build_preflight.sh", "--mutex-probe", "fixture_pthread"])
+    require(probe.returncode == 0, f"fixture_pthread failed with exit {probe.returncode}")
+
 status = "fail" if errors else "pass"
 append_event(
     "pthread_family_completion.final",
@@ -537,20 +543,3 @@ if errors:
 
 print(f"pthread family completion contract passed: {REPORT_PATH}")
 PY
-
-# completion-contract-class: executes
-ABI_SO="$ROOT/target/release/libfrankenlibc_abi.so"
-if [[ ! -f "$ABI_SO" ]] && [[ -n "${CARGO_TARGET_DIR:-}" ]] && [[ -f "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]] && [[ -f "/data/tmp/cargo-target/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]]; then
-  echo "FAIL: libfrankenlibc_abi.so not found; executing completion contract requires deployed ABI" >&2
-  exit 1
-fi
-EXEC_TMP_BIN="$(mktemp)"
-trap 'rm -f "$EXEC_TMP_BIN"' EXIT
-gcc -O2 "$ROOT/tests/integration/fixture_pthread.c" -o "$EXEC_TMP_BIN" -lpthread -lm
-LD_PRELOAD="$ABI_SO" FRANKENLIBC_MODE=strict "$EXEC_TMP_BIN" >/dev/null

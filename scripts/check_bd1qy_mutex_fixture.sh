@@ -109,6 +109,9 @@ for item in arts:
 report = json.loads(report_path.read_text(encoding="utf-8"))
 if hashlib.sha256(pathlib.Path(report["lib_path"]).read_bytes()).hexdigest() != report["lib_sha256"]:
     raise SystemExit("FAIL: mutex fixture library changed")
+with pathlib.Path(report["rust_test_binary"]).open("rb") as binary:
+    if hashlib.file_digest(binary, "sha256").hexdigest() != report["rust_test_sha256"]:
+        raise SystemExit("FAIL: mutex test executable changed")
 if report.get("schema_version") != "v1":
     raise SystemExit(f"FAIL: report schema_version must be v1, got {report.get('schema_version')!r}")
 if report.get("bead") != "bd-1qy":
