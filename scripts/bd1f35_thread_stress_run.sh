@@ -300,8 +300,8 @@ artifact_paths_json="$(
 )"
 while IFS= read -r rel; do
   [[ -z "${rel}" ]] && continue
-  file="${ROOT}/${rel}"
-  [[ ! -f "${file}" ]] && continue
+  file="${rel}"
+  if [[ "${file}" != /* ]]; then file="${ROOT}/${rel}"; fi
 
   kind="report"
   if [[ "${rel}" == *"trace.jsonl" ]]; then

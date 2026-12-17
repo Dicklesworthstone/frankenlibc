@@ -2,6 +2,7 @@
 // (bd-rc0923-epic-eeuy4f.15). Output must be byte-identical under host glibc
 // and FrankenLibC.
 #define _GNU_SOURCE
+#include "fixture_provider.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -94,7 +95,21 @@ static void *robust_cv_signaller(void *arg) {
   return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  /* The smoke suite also runs this program without a preload as its oracle. */
+  if (argc == 2 && strcmp(argv[1], "--verify-provider") == 0) {
+    if (!getenv("FRANKENLIBC_TEST_LIBRARY")) return 2;
+    REQUIRE_PROVIDER(pthread_mutexattr_setrobust);
+    REQUIRE_PROVIDER(pthread_mutexattr_setpshared);
+    REQUIRE_PROVIDER(pthread_mutexattr_setprotocol);
+    REQUIRE_PROVIDER(pthread_mutex_init);
+    REQUIRE_PROVIDER(pthread_mutex_destroy);
+    REQUIRE_PROVIDER(pthread_mutex_lock);
+    REQUIRE_PROVIDER(pthread_mutex_trylock);
+    REQUIRE_PROVIDER(pthread_mutex_timedlock);
+    REQUIRE_PROVIDER(pthread_mutex_consistent);
+    REQUIRE_PROVIDER(pthread_mutex_unlock);
+  }
   struct shared *sh = mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE,
                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (sh == MAP_FAILED) return 1;

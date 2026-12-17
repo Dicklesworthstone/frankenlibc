@@ -151,12 +151,12 @@
       "implementation_refs": [
         "crates/frankenlibc-core/src/pthread/mutex.rs:29",
         "crates/frankenlibc-core/src/pthread/mutex.rs:102",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:90",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:1774",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:1813",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2259",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2359",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2491"
+        "crates/frankenlibc-abi/src/pthread_abi.rs:149",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:4303",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:4343",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6008",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6163",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6343"
       ],
       "test_refs": [
         "crates/frankenlibc-core/src/pthread/mutex.rs:326",
@@ -179,16 +179,17 @@
       "id": "tests.e2e.primary",
       "kind": "e2e",
       "implementation_refs": [
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2259",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2359",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2430",
-        "crates/frankenlibc-abi/src/pthread_abi.rs:2491"
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6008",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6119",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6163",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6337",
+        "crates/frankenlibc-abi/src/pthread_abi.rs:6343"
       ],
       "test_refs": [
         "tests/integration/fixture_pthread_mutex_adversarial.c:1",
-        "tests/integration/fixture_pthread_mutex_adversarial.c:119",
-        "scripts/bd1qy_mutex_fixture_run.sh:231",
-        "scripts/bd1qy_mutex_fixture_run.sh:242",
+        "tests/integration/fixture_pthread_mutex_adversarial.c:128",
+        "scripts/bd1qy_mutex_fixture_run.sh:179",
+        "scripts/bd1qy_mutex_fixture_run.sh:186",
         "crates/frankenlibc-harness/tests/pthread_mutex_conformance_test.rs:410",
         "crates/frankenlibc-harness/tests/pthread_mutex_conformance_test.rs:447"
       ],

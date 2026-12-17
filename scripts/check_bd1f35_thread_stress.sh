@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNNER="${ROOT}/scripts/bd1f35_thread_stress_run.sh"
-OUT_DIR="${ROOT}/tests/cve_arena/results/bd-1f35"
+OUT_DIR="${FLC_FIXTURE_RESULTS_ROOT:-${ROOT}/tests/cve_arena/results}/bd-1f35"
 TRACE="${OUT_DIR}/trace.jsonl"
 INDEX="${OUT_DIR}/artifact_index.json"
 REPORT="${OUT_DIR}/report.json"
@@ -34,7 +34,8 @@ for f in "${TRACE}" "${INDEX}" "${REPORT}" "${SPEC}"; do
   fi
 done
 
-python3 - "${TRACE}" "${INDEX}" "${REPORT}" "${SPEC}" <<'PY'
+python3 - "${TRACE}" "${INDEX}" "${REPORT}" "${SPEC}" "${ROOT}" <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
@@ -43,7 +44,7 @@ trace_path = pathlib.Path(sys.argv[1])
 index_path = pathlib.Path(sys.argv[2])
 report_path = pathlib.Path(sys.argv[3])
 spec_path = pathlib.Path(sys.argv[4])
-root = trace_path.parents[4]
+root = pathlib.Path(sys.argv[5])
 
 spec = json.loads(spec_path.read_text(encoding="utf-8"))
 required_scenarios = {
@@ -57,15 +58,16 @@ for row in spec.get("scenarios", []):
     if not isinstance(row, dict):
         continue
     expected_exit = row.get("expected_exit")
-    if not isinstance(expected_exit, int):
+    if type(expected_exit) is not int or expected_exit != 0:
         raise SystemExit(
-            f"FAIL: scenario {row.get('id', '<unknown>')} missing integer expected_exit"
+            f"FAIL: scenario {row.get('id', '<unknown>')} must require exit 0"
         )
 
 required_log_fields = {"timestamp", "trace_id", "level", "event", "scenario_id", "mode", "op_counts", "failure_marker", "artifact_refs"}
 seen_modes = set()
 seen_scenarios = set()
 result_events = 0
+pending = {(mode, name) for mode in ("strict", "hardened") for name in required_scenarios}
 
 with trace_path.open("r", encoding="utf-8") as f:
     for i, raw in enumerate(f, 1):
@@ -91,6 +93,11 @@ with trace_path.open("r", encoding="utf-8") as f:
             if not isinstance(scenario_id, str) or not scenario_id:
                 raise SystemExit(f"FAIL: trace line {i} missing scenario_id")
             seen_scenarios.add(scenario_id)
+            details = row.get("details", {})
+            if ((mode, scenario_id) not in pending or row.get("outcome") != "pass"
+                    or details.get("expected_exit") != 0 or details.get("actual_exit") != 0):
+                raise SystemExit(f"FAIL: unexpected, duplicate or failed {mode} {scenario_id}")
+            pending.remove((mode, scenario_id))
 
             op_counts = row.get("op_counts")
             if not isinstance(op_counts, dict):
@@ -103,6 +110,8 @@ with trace_path.open("r", encoding="utf-8") as f:
             if not isinstance(refs, list) or not refs:
                 raise SystemExit(f"FAIL: trace line {i} artifact_refs must be non-empty array")
 
+if pending:
+    raise SystemExit(f"FAIL: missing thread results: {sorted(pending)}")
 if seen_modes != {"strict", "hardened"}:
     raise SystemExit(f"FAIL: expected strict+hardened results, saw {sorted(seen_modes)}")
 if result_events < 8:
@@ -130,8 +139,12 @@ for item in arts:
     path = root / item["path"]
     if not path.exists():
         raise SystemExit(f"FAIL: artifact path missing on disk: {item['path']}")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+        raise SystemExit(f"FAIL: artifact sha mismatch for {item['path']}")
 
 report = json.loads(report_path.read_text(encoding="utf-8"))
+if hashlib.sha256(pathlib.Path(report["lib_path"]).read_bytes()).hexdigest() != report["lib_sha256"]:
+    raise SystemExit("FAIL: thread fixture library changed")
 if report.get("schema_version") != "v1":
     raise SystemExit(f"FAIL: report schema_version must be v1, got {report.get('schema_version')!r}")
 if report.get("bead") != "bd-1f35":

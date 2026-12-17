@@ -34,7 +34,9 @@ fn fixture_gap_fill_gate_emits_valid_bd15n2_artifacts() {
         );
     }
 
+    let results = root.join(format!("target/fixture-results/{}", std::process::id()));
     let output = Command::new(&script)
+        .env("FLC_FIXTURE_RESULTS_ROOT", &results)
         .current_dir(&root)
         .output()
         .expect("failed to run bd-15n.2 fixture gap-fill gate script");
@@ -46,7 +48,7 @@ fn fixture_gap_fill_gate_emits_valid_bd15n2_artifacts() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let out_dir = root.join("tests/cve_arena/results/bd-15n.2");
+    let out_dir = results.join("bd-15n.2");
     let trace_path = out_dir.join("trace.jsonl");
     let index_path = out_dir.join("artifact_index.json");
     let report_path = out_dir.join("report.json");
@@ -114,6 +116,20 @@ fn fixture_gap_fill_gate_emits_valid_bd15n2_artifacts() {
     assert!(!artifacts.is_empty(), "artifact index should not be empty");
 
     let report = load_json(&report_path);
+    if let Ok(pin) = std::env::var("E2E_EXPECTED_LIBRARY_SHA256") {
+        assert_eq!(report["lib_sha256"], pin);
+    }
+    for fixture in ["fixture_ctype", "fixture_math", "fixture_socket"] {
+        let host = Command::new(out_dir.join("bin").join(fixture))
+            .env_remove("LD_PRELOAD")
+            .env(
+                "FRANKENLIBC_TEST_LIBRARY",
+                report["lib_path"].as_str().unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(host.status.code(), Some(2), "{fixture}: {host:?}");
+    }
     assert_eq!(report["schema_version"].as_str(), Some("v1"));
     assert_eq!(report["bead"].as_str(), Some("bd-15n.2"));
     assert_eq!(report["summary"]["fail_count"].as_i64(), Some(0));

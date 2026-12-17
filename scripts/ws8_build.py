@@ -1068,12 +1068,19 @@ def prepare_fixture(directory, source, name, command, *, reuse_only=False):
 def stage_fixture(name, bin_dir):
     """Use the CI suite's checked executable, or compile the spec command once on RCH."""
     spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
-    (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
-    source = ROOT / fixture["source"]
+    if name == "fixture_pthread_robust":
+        # The host-comparison program is outside the PASS-marker catalog.
+        fixture = None
+        source = ROOT / "tests/integration/fixture_pthread_robust.c"
+    else:
+        (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
+        source = ROOT / fixture["source"]
     ((output, command),) = fixture_commands(source, fixture)
     binary = bin_dir / output
     reuse = os.environ.get("FLC_FIXTURE_REUSE_DIR")
-    if not reuse and os.environ.get("RCH_CARGO_WRAPPER_ORIGIN") == "rch" and os.environ.get("RCH_CARGO_WRAPPER_BYPASS") == "1":
+    on_worker = (os.environ.get("RCH_CARGO_WRAPPER_ORIGIN") == "rch"
+                 and os.environ.get("RCH_CARGO_WRAPPER_BYPASS") == "1")
+    if not reuse and on_worker:
         # A harness integration test already on a worker must not dispatch recursively.
         command[command.index("-o") + 1] = str(binary)
         subprocess.run(command, cwd=source.parent, check=True, stdout=sys.stderr)

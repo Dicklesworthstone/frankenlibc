@@ -54,9 +54,9 @@
       "tests/conformance/c_fixture_spec.json:153",
       "scripts/check_c_fixture_suite.sh:276",
       "scripts/check_bd15n2_fixture_gap_fill.sh:44",
-      "scripts/bd15n2_fixture_gap_fill_run.sh:101",
-      "scripts/bd15n2_fixture_gap_fill_run.sh:324",
-      "scripts/bd15n2_fixture_gap_fill_run.sh:330",
+      "scripts/bd15n2_fixture_gap_fill_run.sh:55",
+      "scripts/bd15n2_fixture_gap_fill_run.sh:259",
+      "scripts/bd15n2_fixture_gap_fill_run.sh:265",
       "crates/frankenlibc-harness/tests/c_fixture_suite_test.rs:94",
       "crates/frankenlibc-harness/tests/bd15n2_fixture_gap_fill_artifacts_test.rs:22"
     ],

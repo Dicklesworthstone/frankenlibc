@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNNER="${ROOT}/scripts/bd1qy_mutex_fixture_run.sh"
-OUT_DIR="${ROOT}/tests/cve_arena/results/bd-1qy"
+OUT_DIR="${FLC_FIXTURE_RESULTS_ROOT:-${ROOT}/tests/cve_arena/results}/bd-1qy"
 TRACE="${OUT_DIR}/trace.jsonl"
 INDEX="${OUT_DIR}/artifact_index.json"
 REPORT="${OUT_DIR}/report.json"
@@ -29,7 +29,8 @@ for f in "${TRACE}" "${INDEX}" "${REPORT}"; do
   fi
 done
 
-python3 - "${TRACE}" "${INDEX}" "${REPORT}" <<'PY'
+python3 - "${TRACE}" "${INDEX}" "${REPORT}" "${ROOT}" <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
@@ -37,12 +38,16 @@ import sys
 trace_path = pathlib.Path(sys.argv[1])
 index_path = pathlib.Path(sys.argv[2])
 report_path = pathlib.Path(sys.argv[3])
-root = trace_path.parents[4]
+root = pathlib.Path(sys.argv[4])
 
 required_log_fields = {"timestamp", "trace_id", "level", "event"}
 required_result_fields = {"mode", "symbol", "outcome", "errno", "latency_ns", "artifact_refs"}
 seen_modes = set()
 result_events = 0
+required = {"rust_mutex_roundtrip_trylock_busy", "rust_mutex_contention_counters",
+            "rust_mutex_destroy_while_locked_ebusy", "rust_mutex_unlock_without_lock_eperm",
+            "c_fixture_pthread_mutex_adversarial"}
+pending = {(mode, name) for mode in ("strict", "hardened") for name in required}
 
 with trace_path.open("r", encoding="utf-8") as f:
     for i, raw in enumerate(f, 1):
@@ -67,7 +72,14 @@ with trace_path.open("r", encoding="utf-8") as f:
             if mode not in {"strict", "hardened"}:
                 raise SystemExit(f"FAIL: trace line {i} invalid mode {mode!r}")
             seen_modes.add(mode)
+            name, details = row["symbol"], row.get("details", {})
+            if ((mode, name) not in pending or row["outcome"] != "pass"
+                    or details.get("expected_exit") != 0 or details.get("actual_exit") != 0):
+                raise SystemExit(f"FAIL: unexpected, duplicate or failed {mode} {name}")
+            pending.remove((mode, name))
 
+if pending:
+    raise SystemExit(f"FAIL: missing mutex results: {sorted(pending)}")
 if seen_modes != {"strict", "hardened"}:
     raise SystemExit(f"FAIL: expected strict+hardened results, saw {sorted(seen_modes)}")
 if result_events < 10:
@@ -91,8 +103,12 @@ for item in arts:
     path = root / item["path"]
     if not path.exists():
         raise SystemExit(f"FAIL: artifact path missing on disk: {item['path']}")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+        raise SystemExit(f"FAIL: artifact sha mismatch for {item['path']}")
 
 report = json.loads(report_path.read_text(encoding="utf-8"))
+if hashlib.sha256(pathlib.Path(report["lib_path"]).read_bytes()).hexdigest() != report["lib_sha256"]:
+    raise SystemExit("FAIL: mutex fixture library changed")
 if report.get("schema_version") != "v1":
     raise SystemExit(f"FAIL: report schema_version must be v1, got {report.get('schema_version')!r}")
 if report.get("bead") != "bd-1qy":

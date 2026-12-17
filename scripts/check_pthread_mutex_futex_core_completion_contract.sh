@@ -20,6 +20,7 @@ python3 - <<'PY'
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -330,7 +331,7 @@ def validate_missing_bindings(manifest: dict[str, Any]) -> int:
     return len(actual)
 
 
-def run_prior_gate(gate: dict[str, Any]) -> None:
+def run_prior_gate(gate: dict[str, Any], library: str, digest: str) -> None:
     gate_id = str(gate.get("id", ""))
     script = str(gate.get("script", ""))
     marker = str(gate.get("pass_marker", ""))
@@ -339,7 +340,7 @@ def run_prior_gate(gate: dict[str, Any]) -> None:
         return
     gate_out_dir = GATE_DIR / gate_id
     gate_out_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
+    env = dict(os.environ, FRANKENLIBC_TEST_LIBRARY=library, E2E_EXPECTED_LIBRARY_SHA256=digest)
     if gate_id == "semantics":
         env.update(
             {
@@ -380,9 +381,16 @@ def run_prior_gate(gate: dict[str, Any]) -> None:
 
 def replay_prior_gates(contract: dict[str, Any]) -> None:
     gates = as_list(contract.get("required_prior_gates"), "completion_contract.required_prior_gates")
+    selected = subprocess.run([ROOT / "scripts/rch_build_preflight.sh", "--smoke-library", "--fixtures"],
+                              cwd=ROOT, text=True, capture_output=True, check=False)
+    if selected.returncode:
+        err(f"mutex fixture library unavailable: {selected.stderr.strip()}")
+        return
+    library = selected.stdout.strip()
+    digest = hashlib.sha256(pathlib.Path(library).read_bytes()).hexdigest()
     for gate in gates:
         if isinstance(gate, dict):
-            run_prior_gate(gate)
+            run_prior_gate(gate, library, digest)
     emit("pthread_mutex_futex_core.prior_gates_replayed", gate_count=len(prior_gate_results))
 
 

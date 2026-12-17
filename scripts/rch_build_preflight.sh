@@ -31,6 +31,33 @@ sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sy
     fi
     exec "$@"
 fi
+if [[ "${1:-}" == --mutex-probe ]]; then
+    [[ $# == 2 && "$2" =~ ^fixture_pthread_(robust|mutex_adversarial)$ ]] || exit 2
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+    driver="$root/scripts/rch_build_preflight.sh"
+    library="$("$driver" --smoke-library --fixtures)"
+    checksum="$(sha256sum -- "$library")"
+    mkdir -p "$root/target"
+    run="$(mktemp -d "$root/target/mutex-probe-XXXXXXXX")"
+    binary="$("$driver" --fixture-binary "$2" "$run")"
+    args=()
+    if [[ "$2" == fixture_pthread_robust ]]; then
+        timeout 60 env -u LD_PRELOAD -u LD_AUDIT -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \
+            "$binary" > "$run/host.txt"
+        args=(--verify-provider)
+    fi
+    timeout 60 env -u LD_AUDIT LD_PRELOAD="$library" FRANKENLIBC_TEST_LIBRARY="$library" \
+        FRANKENLIBC_MODE=strict "$binary" "${args[@]}" > "$run/strict.txt"
+    if [[ "$2" == fixture_pthread_robust ]]; then
+        grep -q '^PI counter=' "$run/host.txt"
+        diff -u "$run/host.txt" "$run/strict.txt"
+    else
+        grep -Fxq 'fixture_pthread_mutex_adversarial: PASS (4 tests)' "$run/strict.txt"
+    fi
+    sha256sum --check --strict <<< "$checksum"
+    echo "$2 passed ($run)"
+    exit 0
+fi
 if [[ "${1:-}" == --fixture-test ]]; then
     # One exact libtest per iteration. The harness can itself be running
     # under RCH, where a second dispatch would contend with its own build.

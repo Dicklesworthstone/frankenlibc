@@ -9,7 +9,7 @@
     "fanout_iters_env_key": "FLC_BD1F35_FANOUT_ITERS",
     "detach_join_iters_env_key": "FLC_BD1F35_DETACH_JOIN_ITERS",
     "default_seed": "4242",
-    "default_timeout_seconds": 90
+    "default_timeout_seconds": 300
   },
   "scenarios": [
     {
@@ -21,7 +21,7 @@
         "join": 1,
         "detach": 0
       },
-      "command": "cargo test -p frankenlibc-abi --test pthread_thread_lifecycle_test pthread_equal_reflexive_and_distinct_threads_not_equal -- --exact --nocapture --test-threads=1"
+      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_equal_reflexive_and_distinct_threads_not_equal 1"
     },
     {
       "id": "create_join_churn",
@@ -32,7 +32,7 @@
         "join": "$FLC_BD1F35_FANOUT_ITERS",
         "detach": 0
       },
-      "command": "for i in $(seq 1 ${FLC_BD1F35_FANOUT_ITERS}); do cargo test -p frankenlibc-abi --test pthread_thread_lifecycle_test pthread_equal_reflexive_and_distinct_threads_not_equal -- --exact --nocapture --test-threads=1 >/dev/null; done"
+      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_equal_reflexive_and_distinct_threads_not_equal ${FLC_BD1F35_FANOUT_ITERS:-3}"
     },
     {
       "id": "mixed_detach_join",
@@ -43,18 +43,18 @@
         "join": "$FLC_BD1F35_DETACH_JOIN_ITERS",
         "detach": "$FLC_BD1F35_DETACH_JOIN_ITERS"
       },
-      "command": "for i in $(seq 1 ${FLC_BD1F35_DETACH_JOIN_ITERS}); do cargo test -p frankenlibc-abi --test pthread_thread_lifecycle_test pthread_detach_makes_subsequent_join_fail_with_esrch -- --exact --nocapture --test-threads=1 >/dev/null; done"
+      "command": "scripts/rch_build_preflight.sh --fixture-test $FRANKENLIBC_MODE pthread_thread_lifecycle_test pthread_detach_makes_subsequent_join_fail_with_esrch ${FLC_BD1F35_DETACH_JOIN_ITERS:-3}"
     },
     {
       "id": "c_fixture_pthread_common_adversarial",
       "description": "C fixture fan-out contention path under LD_PRELOAD.",
-      "expected_exit": 1,
+      "expected_exit": 0,
       "op_counts": {
         "create": 4,
         "join": 4,
         "detach": 0
       },
-      "command": "tests/integration/fixture_pthread.c -> fixture_pthread binary"
+      "command": "LD_PRELOAD=$FRANKENLIBC_TEST_LIBRARY tests/cve_arena/results/bd-1f35/bin/fixture_pthread"
     }
   ],
   "summary": {

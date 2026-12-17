@@ -237,7 +237,8 @@ class SmokeLibrary(unittest.TestCase):
         self.env = dict(os.environ, RCH_WORKER="missing-" + secrets.token_hex(16),
                         CARGO_TARGET_DIR=str(self.root / "cargo-target"))
         for key in ("FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY", "FRANKENLIBC_E2E_LIB_PATH",
-                    "FRANKENLIBC_SMOKE_OUT_ROOT", "LD_PRELOAD", "LD_AUDIT"):
+                    "FRANKENLIBC_SMOKE_OUT_ROOT", "FRANKENLIBC_LIB", "E2E_EXPECTED_LIBRARY_SHA256",
+                    "FLC_FIXTURE_REUSE_DIR", "LD_PRELOAD", "LD_AUDIT"):
             self.env.pop(key, None)
 
     def invoke(self, script, *args, **env):
@@ -267,6 +268,40 @@ class SmokeLibrary(unittest.TestCase):
                     self.assertIn(reason, result.stderr)
                     self.assertNotIn("run_id=", result.stdout)
                     self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
+
+    def copy_fixture_specs(self):
+        destination = self.root / "tests/conformance"
+        destination.mkdir(parents=True)
+        for spec in ("c_fixture_spec.json", "pthread_thread_stress_scenarios.v1.json"):
+            shutil.copy2(ROOT / "tests/conformance" / spec, destination)
+
+    def test_fixture_pins_fail_before_staging_or_running_workloads(self):
+        self.copy_fixture_specs()
+        cached = self.root / "target/release" / INTERPOSE_LIB
+        cached.parent.mkdir(parents=True)
+        cached.symlink_to(sys.executable)
+        for script in ("bd1qy_mutex_fixture_run.sh", "bd1f35_thread_stress_run.sh",
+                       "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh"):
+            shutil.copy2(ROOT / "scripts" / script, self.scripts)
+            for settings, reason in (
+                ({"FRANKENLIBC_LIB": str(self.root / "missing.so")}, "missing.so"),
+                ({"FRANKENLIBC_E2E_LIB_PATH": str(cached), "FRANKENLIBC_TEST_LIBRARY": __file__}, "conflicting"),
+                ({"E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "explicit library pin"),
+            ):
+                with self.subTest(script=script, reason=reason):
+                    result = self.invoke(script, **settings)
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertIn(reason, result.stderr)
+                    self.assertFalse((self.root / "tests/cve_arena").exists())
+                    self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
+        result = self.invoke("c_fixture_suite.sh", "--reuse-dir", str(self.root))
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("explicit library pin", result.stderr)
+        for key in ("FLC_BD1F35_FANOUT_ITERS", "FLC_BD1F35_DETACH_JOIN_ITERS", "TIMEOUT_SECONDS"):
+            with self.subTest(key=key):
+                result = self.invoke("bd1f35_thread_stress_run.sh", **{key: "0"})
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("positive integer", result.stderr)
 
     def test_bad_explicit_library_never_falls_through_to_cached_release_or_build(self):
         cached = self.root / "target/release" / INTERPOSE_LIB
@@ -311,6 +346,20 @@ class SmokeLibrary(unittest.TestCase):
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_preload_runner_refuses_ambient_release(self):
         self.assert_blocked_build("ld_preload_smoke.sh", "--performance-only")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_thread_stress_refuses_ambient_release(self):
+        self.copy_fixture_specs()
+        self.assert_blocked_build("bd1f35_thread_stress_run.sh")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_mutex_fixture_refuses_ambient_release(self):
+        self.assert_blocked_build("bd1qy_mutex_fixture_run.sh")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_gap_fill_refuses_ambient_release(self):
+        self.copy_fixture_specs()
+        self.assert_blocked_build("bd15n2_fixture_gap_fill_run.sh")
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_e2e_runner_refuses_ambient_release(self):
@@ -549,6 +598,8 @@ class MeasuredInterpose(unittest.TestCase):
             command = [compiler, *row["compile_flags"], source.name, "-o", "probe", *row["link_flags"]]
             self.assertEqual(next(fixture_commands(source, row)), (row["id"], command))
         self.assertIn("allocator_provider.h", sources["fixture_malloc_stress"])
+        for name in ("fixture_pthread", "fixture_pthread_mutex_adversarial", "fixture_ctype", "fixture_socket"):
+            self.assertIn("fixture_provider.h", sources[name])
         self.assertIn("ws8_maps.hpp", sources["fixture_cxx_runtime"])
         first = ROOT / "tests/integration/fixture_hardened_first_heal.c"
         main, injector = fixture_commands(first, None)
