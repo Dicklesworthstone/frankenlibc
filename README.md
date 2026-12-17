@@ -4239,7 +4239,7 @@ Selected project health snapshot:
 | Tracked Rust files in `crates/` | 2,957 |
 | `crates/frankenlibc-abi/src/` | 142 Rust files, 307,959 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,510 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,218 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,135 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |
