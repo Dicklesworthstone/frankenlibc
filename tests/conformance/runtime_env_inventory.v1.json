@@ -3459,14 +3459,14 @@
           "snippet": "unsafe { std::env::remove_var(\"FRANKENLIBC_MODE\") };"
         },
         {
-          "line": 49,
+          "line": 52,
           "operation": "read",
           "path": "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
           "scope": "abi",
           "snippet": "assert_eq!(std::env::var(\"FRANKENLIBC_MODE\").as_deref(), Ok(\"hardened\"));"
         },
         {
-          "line": 264,
+          "line": 278,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
           "scope": "abi",
@@ -4131,7 +4131,7 @@
           "snippet": "let hardened = std::env::var(\"FRANKENLIBC_MODE\").as_deref() == Ok(\"hardened\");"
         },
         {
-          "line": 236,
+          "line": 249,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs",
           "scope": "abi",
@@ -4145,7 +4145,7 @@
           "snippet": "let hardened = std::env::var(\"FRANKENLIBC_MODE\").as_deref() == Ok(\"hardened\");"
         },
         {
-          "line": 267,
+          "line": 279,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs",
           "scope": "abi",
@@ -9812,7 +9812,7 @@
           "snippet": ".env(\"FRANKENLIBC_RUNTIME_MATH\", \"off\")"
         },
         {
-          "line": 265,
+          "line": 279,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
           "scope": "abi",
@@ -9875,14 +9875,14 @@
           "snippet": ".env(\"FRANKENLIBC_RUNTIME_MATH\", \"off\")"
         },
         {
-          "line": 237,
+          "line": 250,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_RUNTIME_MATH\", \"off\")"
         },
         {
-          "line": 268,
+          "line": 280,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs",
           "scope": "abi",
