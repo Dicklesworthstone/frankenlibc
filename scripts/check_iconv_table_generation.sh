@@ -20,10 +20,12 @@ CVE_INDEX="${CVE_DIR}/artifact_index.json"
 
 RUN_ID="iconv-table-generation-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
-TMP_PACK_A="$(mktemp)"
-TMP_SUM_A="$(mktemp)"
-TMP_PACK_B="$(mktemp)"
-TMP_SUM_B="$(mktemp)"
+STAGE_A="$(mktemp -d)"
+STAGE_B="$(mktemp -d)"
+TMP_PACK_A="${STAGE_A}/${PACK_PATH##*/}"
+TMP_SUM_A="${STAGE_A}/${CHECKSUMS_PATH##*/}"
+TMP_PACK_B="${STAGE_B}/${PACK_PATH##*/}"
+TMP_SUM_B="${STAGE_B}/${CHECKSUMS_PATH##*/}"
 
 cleanup() {
   echo "INFO: leaving temp artifacts for inspection: ${TMP_PACK_A} ${TMP_SUM_A} ${TMP_PACK_B} ${TMP_SUM_B}" >&2
@@ -53,8 +55,8 @@ emit_log() {
 JSON
 }
 
-python3 "${GENERATOR}" -o "${TMP_PACK_A}" --checksums-output "${TMP_SUM_A}"
-python3 "${GENERATOR}" -o "${TMP_PACK_B}" --checksums-output "${TMP_SUM_B}"
+python3 "${GENERATOR}" --stage-dir "${STAGE_A}"
+python3 "${GENERATOR}" --stage-dir "${STAGE_B}"
 
 if ! cmp -s "${TMP_PACK_A}" "${TMP_PACK_B}"; then
   echo "FAIL: generator is not reproducible (pack output mismatch across runs)" >&2
@@ -69,21 +71,12 @@ if ! cmp -s "${TMP_PACK_A}" "${PACK_PATH}"; then
   echo "FAIL: ${PACK_PATH} drifted from deterministic generator output" >&2
   exit 1
 fi
-python3 - "${TMP_SUM_A}" "${CHECKSUMS_PATH}" <<'PY'
-import json
-import sys
-from pathlib import Path
+if ! cmp -s "${TMP_SUM_A}" "${CHECKSUMS_PATH}"; then
+  echo "FAIL: ${CHECKSUMS_PATH} drifted from deterministic generator output" >&2
+  exit 1
+fi
 
-generated = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-committed = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-
-generated.pop("artifact_paths", None)
-committed.pop("artifact_paths", None)
-if generated != committed:
-    raise SystemExit("checksums manifest drifted from deterministic generator output")
-PY
-
-python3 - "${PACK_PATH}" "${CHECKSUMS_PATH}" <<'PY'
+python3 - "${PACK_PATH}" "${CHECKSUMS_PATH}" "${ROOT}" <<'PY'
 import hashlib
 import json
 import sys
@@ -102,10 +95,14 @@ pack_path = Path(sys.argv[1])
 checksums_path = Path(sys.argv[2])
 pack = json.loads(pack_path.read_text(encoding="utf-8"))
 checksums = json.loads(checksums_path.read_text(encoding="utf-8"))
-repo_root = Path.cwd()
+repo_root = Path(sys.argv[3])
 source_ledger = pack.get("source_ledger", {})
 ledger_path = repo_root / source_ledger.get("path", "")
-ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+ledger_bytes = ledger_path.read_bytes()
+ledger_digest = hashlib.sha256(ledger_bytes).hexdigest()
+if source_ledger.get("sha256") != ledger_digest or checksums.get("source_ledger_sha256") != ledger_digest:
+    raise SystemExit("source ledger digest mismatch")
+ledger = json.loads(ledger_bytes.decode("utf-8"))
 
 if pack.get("schema_version") != "v1":
     raise SystemExit("pack schema_version must be v1")

@@ -41,10 +41,27 @@ def sha256_json(payload: Any) -> str:
     return sha256_bytes(canonical_json(payload).encode("utf-8"))
 
 
+def pretty_json(value: Any, indent: str = "") -> str:
+    """Keep scalar arrays inline in the checked-in JSON. Hashing uses canonical_json."""
+    inner = indent + "  "
+    if isinstance(value, dict) and value:
+        fields = (
+            json.dumps(key) + ": " + pretty_json(value[key], inner)
+            for key in sorted(value)
+        )
+        left, right = "{", "}"
+    elif isinstance(value, list) and any(isinstance(v, (dict, list)) for v in value):
+        fields = (pretty_json(v, inner) for v in value)
+        left, right = "[", "]"
+    else:
+        return json.dumps(value, ensure_ascii=True)
+    body = ",\n".join(inner + field for field in fields)
+    return f"{left}\n{body}\n{indent}{right}"
+
+
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    path.write_text(serialized, encoding="utf-8")
+    path.write_text(pretty_json(payload) + "\n", encoding="utf-8")
 
 
 def relpath(path: Path) -> str:
@@ -262,8 +279,15 @@ def build_excluded_families(ledger: dict[str, Any]) -> list[dict[str, Any]]:
     return normalized_families
 
 
-def build_pack_payload(ledger_path: Path, ledger: dict[str, Any]) -> dict[str, Any]:
-    ledger_sha256 = sha256_bytes(ledger_path.read_bytes())
+def build_pack_payload(ledger_path: Path) -> dict[str, Any]:
+    # Bind the provenance digest to the same snapshot used for every table.
+    raw = ledger_path.read_bytes()
+    try:
+        ledger = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid UTF-8 JSON: {exc}") from exc
+    if not isinstance(ledger, dict):
+        raise ValueError("the ledger must be a JSON object")
     tables = build_codec_tables(ledger)
     excluded = build_excluded_families(ledger)
 
@@ -278,7 +302,7 @@ def build_pack_payload(ledger_path: Path, ledger: dict[str, Any]) -> dict[str, A
         "source_ledger": {
             "path": relpath(ledger_path),
             "bead": ledger.get("bead"),
-            "sha256": ledger_sha256,
+            "sha256": sha256_bytes(raw),
         },
         "included_codec_tables": tables,
         "excluded_codec_families": excluded,
@@ -344,7 +368,17 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_CHECKSUMS,
         help="Output path for checksum manifest JSON",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--stage-dir",
+        type=Path,
+        help="Write both default artifacts here while preserving their repository paths in the manifest",
+    )
+    args = parser.parse_args()
+    if args.stage_dir is not None and (
+        args.output != DEFAULT_PACK or args.checksums_output != DEFAULT_CHECKSUMS
+    ):
+        parser.error("--stage-dir cannot be combined with custom output paths")
+    return args
 
 
 def main() -> int:
@@ -353,10 +387,15 @@ def main() -> int:
     output_path = args.output.resolve()
     checksums_path = args.checksums_output.resolve()
 
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    table_pack = build_pack_payload(ledger_path, ledger)
+    try:
+        table_pack = build_pack_payload(ledger_path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"Cannot generate tables from {ledger_path}: {exc}") from exc
     checksums = build_checksums_payload(output_path, checksums_path, table_pack)
 
+    if args.stage_dir is not None:
+        output_path = args.stage_dir / DEFAULT_PACK.name
+        checksums_path = args.stage_dir / DEFAULT_CHECKSUMS.name
     write_json(output_path, table_pack)
     write_json(checksums_path, checksums)
     return 0
