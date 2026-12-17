@@ -2,66 +2,42 @@
 # check_stdio_native.sh — native stdio globals smoke for bd-zh1y.4
 set -euo pipefail
 
+usage() {
+  echo "usage: $0 [--all|--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
+  exit 2
+}
+(( $# <= 1 )) || usage
+option="${1-}"
 GNU_ONLY=0
 GLOBALS_ONLY=0
-READ_ERRORS_ONLY=0
-WRITE_ERRORS_ONLY=0
-POPEN_ONLY=0
-FMEMOPEN_ONLY=0
-COOKIE_LINES_ONLY=0
-INTERNAL_LINES_ONLY=0
-LOCKS_ONLY=0
-FLUSH_ALL_ONLY=0
-EXIT_FLUSH_ONLY=0
-INPUT_FLUSH_ONLY=0
-if [[ "$#" -gt 1 ]]; then
-  echo "usage: $0 [--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
-  exit 2
-fi
-if [[ "${1:-}" == "--gnu-printf" ]]; then
-  GNU_ONLY=1
-elif [[ "${1:-}" == "--globals-only" ]]; then
-  GLOBALS_ONLY=1
-elif [[ "${1:-}" == "--read-errors" ]]; then
-  READ_ERRORS_ONLY=1
-elif [[ "${1:-}" == "--write-errors" ]]; then
-  WRITE_ERRORS_ONLY=1
-elif [[ "${1:-}" == "--popen" ]]; then
-  POPEN_ONLY=1
-elif [[ "${1:-}" == "--fmemopen" ]]; then
-  FMEMOPEN_ONLY=1
-elif [[ "${1:-}" == "--cookie-lines" ]]; then
-  COOKIE_LINES_ONLY=1
-elif [[ "${1:-}" == "--internal-lines" ]]; then
-  INTERNAL_LINES_ONLY=1
-elif [[ "${1:-}" == "--locks" ]]; then
-  LOCKS_ONLY=1
-elif [[ "${1:-}" == "--flush-all" ]]; then
-  FLUSH_ALL_ONLY=1
-elif [[ "${1:-}" == "--exit-flush" ]]; then
-  EXIT_FLUSH_ONLY=1
-elif [[ "${1:-}" == "--input-flush" ]]; then
-  INPUT_FLUSH_ONLY=1
-elif [[ "$#" -ne 0 ]]; then
-  echo "usage: $0 [--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
-  exit 2
-fi
+error_options=()
 BEAD_ID="bd-zh1y.4"
-if [[ "${GNU_ONLY}" -eq 1 ]]; then
-  BEAD_ID="bd-rc0923-epic-eeuy4f.34"
-elif [[ "${GLOBALS_ONLY}" -eq 1 ]]; then
-  BEAD_ID="bd-reality-202609-lx578q.6.2.1"
-elif [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ONLY}" -eq 1 || "${COOKIE_LINES_ONLY}" -eq 1 || "${LOCKS_ONLY}" -eq 1 || "${FLUSH_ALL_ONLY}" -eq 1 || "${EXIT_FLUSH_ONLY}" -eq 1 || "${INPUT_FLUSH_ONLY}" -eq 1 ]]; then
-  BEAD_ID="bd-reality-202609-lx578q.6.2"
-elif [[ "${FMEMOPEN_ONLY}" -eq 1 ]]; then
-  BEAD_ID="bd-reality-202609-lx578q.7.5"
-elif [[ "${INTERNAL_LINES_ONLY}" -eq 1 ]]; then
-  BEAD_ID="bd-reality-202609-lx578q.7.40"
-fi
+case "$option" in
+  '') (( $# == 0 )) || usage ;;
+  --all) error_options=(--read-errors --write-errors --popen --fmemopen --cookie-lines --internal-lines --locks --flush-all) ;;
+  --gnu-printf) GNU_ONLY=1; BEAD_ID="bd-rc0923-epic-eeuy4f.34" ;;
+  --globals-only) GLOBALS_ONLY=1; BEAD_ID="bd-reality-202609-lx578q.6.2.1" ;;
+  --input-flush|--exit-flush) BEAD_ID="bd-reality-202609-lx578q.6.2" ;;
+  --read-errors|--write-errors|--popen|--cookie-lines|--locks|--flush-all)
+    error_options=("$option"); BEAD_ID="bd-reality-202609-lx578q.6.2" ;;
+  --fmemopen) error_options=("$option"); BEAD_ID="bd-reality-202609-lx578q.7.5" ;;
+  --internal-lines) error_options=("$option"); BEAD_ID="bd-reality-202609-lx578q.7.40" ;;
+  *) usage ;;
+esac
 
+unset LD_PRELOAD LD_AUDIT
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DRIVER="$ROOT/scripts/rch_build_preflight.sh"
+selection=--fixtures
+if [[ -n "${FLC_FIXTURE_REUSE_DIR:-}" ]]; then selection=--reuse-fixtures; fi
+LIB="$("$DRIVER" --smoke-library "$selection")"
+BUILD_KIND=executed_build
+if [[ -n "${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}" ]]; then
+  BUILD_KIND=provided_artifact
+fi
 OUT_DIR="${FRANKENLIBC_STDIO_OUT_DIR:-${ROOT}/target/conformance}"
-BIN_DIR="${OUT_DIR}/stdio_native_bins"
+mkdir -p "$OUT_DIR"
+BIN_DIR="$(mktemp -d "$OUT_DIR/stdio_native_bins-XXXXXXXX")"
 REPORT="${OUT_DIR}/stdio_native.report.json"
 LOG="${OUT_DIR}/stdio_native.log.jsonl"
 TEST_LOG="${OUT_DIR}/stdio_native.test_output.log"
@@ -71,31 +47,26 @@ if [[ "${FRANKENLIBC_TEST_PRESERVE_FILES:-}" == 1 ]]; then
   PRESERVE_SCRATCH_FILES=true
 fi
 
-mkdir -p "${OUT_DIR}" "${BIN_DIR}"
-
-LIB="${FRANKENLIBC_TEST_LIBRARY:-}"
-BUILD_KIND="provided_artifact"
 echo "[stdio-native] qualifying native stdio" >"${TEST_LOG}"
-if [[ -z "${LIB}" ]]; then
-  TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | jq -r '.target_directory')"
-  BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-${TARGET_DIR}}"
-  env CARGO_TARGET_DIR="${BUILD_TARGET_DIR}" cargo build -p frankenlibc-abi --release >>"${TEST_LOG}" 2>&1
-  LIB="${BUILD_TARGET_DIR}/release/libfrankenlibc_abi.so"
-  BUILD_KIND="executed_build"
-fi
-
-if [[ ! -f "${LIB}" ]]; then
-  echo "FAIL: expected release library missing at ${LIB}" >&2
-  cat "${TEST_LOG}" >&2
+sha256sum -- "$LIB" >"$BIN_DIR/inputs.sha256"
+read -r LIB_SHA256 _ <"$BIN_DIR/inputs.sha256"
+if [[ -n "${E2E_EXPECTED_LIBRARY_SHA256:-}" && "$LIB_SHA256" != "$E2E_EXPECTED_LIBRARY_SHA256" ]]; then
+  echo "FAIL: stdio library changed after selection" >&2
   exit 1
 fi
-LIB="$(realpath "${LIB}")"
-LIB_SHA256="$(sha256sum "${LIB}" | awk '{print $1}')"
 
-if [[ "${INPUT_FLUSH_ONLY}" -eq 1 ]]; then
+stage_stdio_fixture() {
+  "$DRIVER" --fixture-binary "$1" "$BIN_DIR" >/dev/null
+  sha256sum -- "$BIN_DIR/$1" >>"$BIN_DIR/inputs.sha256"
+}
+
+verify_inputs() {
+  sha256sum --check --quiet --strict "$BIN_DIR/inputs.sha256"
+}
+
+if [[ "$option" == --input-flush || "$option" == --all ]]; then
+  stage_stdio_fixture fixture_stdio_input_flush.bin
   input_bin="${BIN_DIR}/fixture_stdio_input_flush.bin"
-  "${CC:-cc}" -std=c11 -O2 -fno-builtin -Wall -Wextra -Werror \
-    "${ROOT}/tests/integration/fixture_stdio_flush_points.c" -ldl -o "${input_bin}"
   host_provider="$(env -u LD_PRELOAD ldd "${input_bin}" | awk '$1 == "libc.so.6" { print $3 }')"
   if [[ ! -f "${host_provider}" ]]; then
     echo "FAIL: cannot identify live GNU stdio provider" >&2
@@ -148,14 +119,14 @@ if [[ "${INPUT_FLUSH_ONLY}" -eq 1 ]]; then
     done
   done
   if [[ "${failed}" -ne 0 ]]; then exit 1; fi
+  verify_inputs
   echo "check_stdio_native --input-flush: PASS (23 live GNU cases, 46 native cases, 1 provider negative)"
-  exit 0
+  if [[ "$option" != --all ]]; then exit 0; fi
 fi
 
-if [[ "${EXIT_FLUSH_ONLY}" -eq 1 ]]; then
+if [[ "$option" == --exit-flush || "$option" == --all ]]; then
+  stage_stdio_fixture fixture_exit_sequence.bin
   exit_bin="${BIN_DIR}/fixture_exit_sequence.bin"
-  "${CC:-cc}" -std=c11 -O2 -fno-builtin -Wall -Wextra -Werror \
-    "${ROOT}/tests/integration/fixture_exit_sequence.c" -ldl -o "${exit_bin}"
   host_provider="$(env -u LD_PRELOAD ldd "${exit_bin}" | awk '$1 == "libc.so.6" { print $3 }')"
   if [[ ! -f "${host_provider}" ]]; then
     echo "FAIL: cannot identify live GNU stdio provider" >&2
@@ -195,7 +166,7 @@ if [[ "${EXIT_FLUSH_ONLY}" -eq 1 ]]; then
         "${exit_bin}" "${case}" "${LIB}" \
         > "${prefix}.stdout.log" 2> "${prefix}.stderr.log" || status=$?
       printf '%s\n' "${status}" > "${prefix}.status"
-      if [[ "${status}" -ne "${expected_status}" || "${status}" -ne "${host_status}" || -s "${prefix}.stderr.log" ]] || \
+      if [[ "$status" -ne "$expected_status" || "$host_status" -ne "$status" || -s "${prefix}.stderr.log" ]] || \
         ! cmp -s "${host_prefix}.stdout.log" "${prefix}.stdout.log"; then
         echo "FAIL: ${mode} exit/stdio case ${case} (status ${status})" >&2
         failed=1
@@ -203,59 +174,34 @@ if [[ "${EXIT_FLUSH_ONLY}" -eq 1 ]]; then
     done
   done
   if [[ "${failed}" -ne 0 ]]; then exit 1; fi
+  verify_inputs
   echo "check_stdio_native --exit-flush: PASS (5 live GNU cases, 10 native cases, 1 provider negative)"
-  exit 0
+  if [[ "$option" != --all ]]; then exit 0; fi
 fi
 
-if [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ONLY}" -eq 1 || "${FMEMOPEN_ONLY}" -eq 1 || "${COOKIE_LINES_ONLY}" -eq 1 || "${INTERNAL_LINES_ONLY}" -eq 1 || "${LOCKS_ONLY}" -eq 1 || "${FLUSH_ALL_ONLY}" -eq 1 ]]; then
-  error_kind=read
-  error_mode=fd-errors
-  error_cases=112
-  error_option=--read-errors
-  if [[ "${WRITE_ERRORS_ONLY}" -eq 1 ]]; then
-    error_kind=write
-    error_mode=write-errors
-    error_cases=130
-    error_option=--write-errors
-  elif [[ "${POPEN_ONLY}" -eq 1 ]]; then
-    error_kind=popen
-    error_mode=popen
-    error_cases=33
-    error_option=--popen
-  elif [[ "${FMEMOPEN_ONLY}" -eq 1 ]]; then
-    error_kind=fmemopen
-    error_mode=fmemopen
-    error_cases=22
-    error_option=--fmemopen
-  elif [[ "${COOKIE_LINES_ONLY}" -eq 1 ]]; then
-    error_kind=cookie-lines
-    error_mode=cookie-lines
-    error_cases=88
-    error_option=--cookie-lines
-  elif [[ "${INTERNAL_LINES_ONLY}" -eq 1 ]]; then
-    error_kind=internal-lines
-    error_mode=internal-lines
-    error_cases=216
-    error_option=--internal-lines
-  elif [[ "${LOCKS_ONLY}" -eq 1 ]]; then
-    error_kind=locks
-    error_mode=locks
-    error_cases=203
-    error_option=--locks
-  elif [[ "${FLUSH_ALL_ONLY}" -eq 1 ]]; then
-    error_kind=flush-all
-    error_mode=flush-all
-    error_cases=9
-    error_option=--flush-all
-  fi
-  error_bin="${BIN_DIR}/fixture_stdio_${error_kind}_errors.bin"
-  "${CC:-cc}" -std=c11 -O2 -fno-builtin -Wall -Wextra -Werror \
-    "${ROOT}/tests/integration/fixture_stdio.c" -pthread -ldl -o "${error_bin}"
+if (( ${#error_options[@]} )); then
+  stage_stdio_fixture fixture_stdio_errors.bin
+  error_bin="$BIN_DIR/fixture_stdio_errors.bin"
   host_provider="$(env -u LD_PRELOAD ldd "${error_bin}" | awk '$1 == "libc.so.6" { print $3 }')"
   if [[ ! -f "${host_provider}" ]]; then
     echo "FAIL: cannot identify live GNU stdio provider" >&2
     exit 1
   fi
+fi
+for error_option in "${error_options[@]}"; do
+  error_kind="${error_option#--}"
+  error_mode="$error_kind"
+  case "$error_option" in
+    --read-errors) error_kind="read"; error_mode=fd-errors; error_cases=112 ;;
+    --write-errors) error_kind="write"; error_cases=130 ;;
+    --popen) error_cases=33 ;;
+    --fmemopen) error_cases=22 ;;
+    --cookie-lines) error_cases=88 ;;
+    --internal-lines) error_cases=216 ;;
+    --locks) error_cases=203 ;;
+    --flush-all) error_cases=9 ;;
+    *) usage ;;
+  esac
   env -u LD_PRELOAD -u FRANKENLIBC_MODE \
     timeout --kill-after=2s 30s "${error_bin}" "${error_mode}" "${host_provider}" \
     >"${OUT_DIR}/${error_kind}-errors.host.stdout.log" 2>"${OUT_DIR}/${error_kind}-errors.host.stderr.log"
@@ -279,7 +225,7 @@ if [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ON
     exit 1
   fi
   grep -q '^FAIL: wrong stdio provider for ' "${OUT_DIR}/${error_kind}-errors.provider-negative.stderr.log"
-  if [[ "${WRITE_ERRORS_ONLY}" -eq 1 ]]; then
+  if [[ "$error_option" == --write-errors ]]; then
     # A negative write-hook return violates fopencookie's callback contract.
     # Check bounded failure separately from the valid-program GNU comparison.
     for mode in strict hardened; do
@@ -292,9 +238,10 @@ if [[ "${READ_ERRORS_ONLY}" -eq 1 || "${WRITE_ERRORS_ONLY}" -eq 1 || "${POPEN_ON
     done
     echo "check_stdio_native --write-errors: PASS (2 malformed-callback bounded-failure cases)"
   fi
+  verify_inputs
   echo "check_stdio_native ${error_option}: PASS (${error_cases} live GNU cases, $((error_cases * 2)) native cases, 1 provider negative)"
-  exit 0
-fi
+  if [[ "$option" != --all ]]; then exit 0; fi
+done
 
 check_pointer_cell() {
   local symbol="$1"
@@ -380,29 +327,18 @@ if [[ "${GNU_ONLY}" -eq 0 ]]; then
 fi
 
 if [[ "${GLOBALS_ONLY}" -eq 0 ]]; then
-  cc -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wno-format-truncation "${ROOT}/tests/integration/fixture_stdio_printf.c" \
-    -o "${BIN_DIR}/fixture_stdio_printf.bin" -ldl -lm -pthread
-  "${CXX:-c++}" -D_GNU_SOURCE -std=c++17 -O2 -Wall -Wextra -Werror \
-    "${ROOT}/tests/integration/fixture_callback_unwind.cpp" \
-    -o "${BIN_DIR}/fixture_callback_unwind.bin" -ldl -pthread
+  stage_stdio_fixture fixture_stdio_printf.bin
+  stage_stdio_fixture fixture_callback_unwind.bin
 fi
 if [[ "${GNU_ONLY}" -eq 0 ]]; then
   for style in copy pie-copy got; do
-    link_flags=(-fno-pic -no-pie)
-    if [[ "${style}" == got ]]; then
-      link_flags=(-fPIC -pie)
-    elif [[ "${style}" == pie-copy ]]; then
-      link_flags=(-fPIE -pie)
-    fi
-    cc -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -fno-builtin -Wall -Wextra -Werror \
-      "${link_flags[@]}" "${ROOT}/tests/integration/fixture_stdio_globals.c" \
-      -o "${BIN_DIR}/fixture_stdio_globals.${style}.bin" -ldl
-    if [[ "${style}" != got ]]; then
-      for symbol in _IO_2_1_stdin_ _IO_2_1_stdout_ _IO_2_1_stderr_; do
-        readelf --relocs --wide "${BIN_DIR}/fixture_stdio_globals.${style}.bin" \
-          | awk -v sym="${symbol}" '$3 ~ /_COPY$/ && index($5, sym) == 1 { found = 1 } END { exit !found }'
-      done
-    fi
+    stage_stdio_fixture "fixture_stdio_globals.$style.bin"
+    reloc=_COPY
+    if [[ "$style" == got ]]; then reloc=_GLOB_DAT; fi
+    for symbol in _IO_2_1_stdin_ _IO_2_1_stdout_ _IO_2_1_stderr_; do
+      readelf --relocs --wide "$BIN_DIR/fixture_stdio_globals.$style.bin" \
+        | awk -v sym="$symbol" -v reloc="$reloc" '$3 ~ (reloc "$") { sub(/@.*/, "", $5); if ($5 == sym) found = 1 } END { exit !found }'
+    done
   done
 fi
 
@@ -435,7 +371,7 @@ run_case() {
   stderr_file="${OUT_DIR}/${name}.${mode}.stderr.log"
   start_ns="$(date +%s%N)"
   timeout --kill-after=2s 30s env FRANKENLIBC_STDIO_EXPECT_PROVIDER="${LIB}" \
-    FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB}" \
+    FRANKENLIBC_TEST_LIBRARY="$LIB" FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB}" \
     "${bin}" >"${stdout_file}" 2>"${stderr_file}"
   end_ns="$(date +%s%N)"
   latency_ns="$((end_ns - start_ns))"
@@ -462,6 +398,14 @@ run_case() {
 COMMON_REFS='["scripts/check_stdio_native.sh","tests/integration/fixture_stdio_printf.c","tests/integration/fixture_stdio_globals.c","target/conformance/stdio_native.report.json","target/conformance/stdio_native.log.jsonl","target/conformance/stdio_native.test_output.log"]'
 
 if [[ "${GLOBALS_ONLY}" -eq 0 ]]; then
+  provider_status=0
+  timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY="$LIB" \
+    "$BIN_DIR/fixture_stdio_printf.bin" >"$OUT_DIR/printf.provider-negative.stdout.log" \
+    2>"$OUT_DIR/printf.provider-negative.stderr.log" || provider_status=$?
+  if [[ "$provider_status" != 2 ]] || ! grep -q '^FAIL: wrong provider for ' "$OUT_DIR/printf.provider-negative.stderr.log"; then
+    echo "FAIL: printf accepted an omitted-preload provider control" >&2
+    exit 1
+  fi
   run_case "fixture_stdio_printf" "${BIN_DIR}/fixture_stdio_printf.bin" "strict" "fixture_stdio_printf: PASS" "" "${COMMON_REFS}"
   run_case "fixture_stdio_printf" "${BIN_DIR}/fixture_stdio_printf.bin" "hardened" "fixture_stdio_printf: PASS" "" "${COMMON_REFS}"
 fi
@@ -497,6 +441,7 @@ if [[ "${GNU_ONLY}" -eq 0 ]]; then
 fi
 
 if [[ "${GLOBALS_ONLY}" -eq 1 ]]; then
+  verify_inputs
   cat >"${REPORT}" <<JSON
 {"schema_version":"v1","scope":"stdio-globals","bead":"${BEAD_ID}","run_id":"${RUN_ID}","library":"${LIB}","library_sha256":"${LIB_SHA256}","build_kind":"${BUILD_KIND}","preserve_scratch_files":${PRESERVE_SCRATCH_FILES},"pointer_cell_symbols":"pass","file_object_symbols":"pass","link_styles":["copy","pie-copy","got"],"candidate_processes":6,"live_GNU_processes":3,"provider_negative_controls":3,"provider_bound_FILE_semantics_strict":"pass","provider_bound_FILE_semantics_hardened":"pass","full_stdio_gate":"not_run"}
 JSON
@@ -679,6 +624,7 @@ for mode in strict hardened; do
   emit_log_row "${scenario}" "${mode}" "stdio" "pass" "${latency_ns}" "${COMMON_REFS}"
 done
 
+verify_inputs
 if [[ "${GNU_ONLY}" -eq 1 ]]; then
   cat >"${REPORT}" <<JSON
 {"schema_version":"v1","scope":"gnu-printf","bead":"bd-rc0923-epic-eeuy4f.34","run_id":"${RUN_ID}","library":"${LIB}","library_sha256":"${LIB_SHA256}","build_kind":"${BUILD_KIND}","preserve_scratch_files":${PRESERVE_SCRATCH_FILES},"original_printf_cases_per_mode":11,"ordinary_wide_boundary_cases_per_mode":408,"wide_locale_cases_per_mode":400,"precision_input_span_cases_per_mode":256,"wide_registration_boundary_cases_per_mode":80,"registration_limit_cases_per_mode":12,"registration_concurrent_threads_per_mode":6,"callback_unwind_printf_cases_per_mode":142,"callback_unwind_printf_provider_negative":"pass","wide_registration_boundary_provider_negative":"pass","gnu_live_differential_strict":"pass","gnu_live_differential_hardened":"pass","combined_fallback_return_count":"diagnostic_only"}
@@ -695,6 +641,7 @@ cat >"${REPORT}" <<JSON
   "library": "${LIB}",
   "library_sha256": "${LIB_SHA256}",
   "build_kind": "${BUILD_KIND}",
+  "extended_stdio_suites": $([[ "$option" == --all ]] && echo true || echo false),
   "preserve_scratch_files": ${PRESERVE_SCRATCH_FILES},
   "checks": {
     "nm_stdio_pointer_cells": "pass",

@@ -283,7 +283,8 @@ class SmokeLibrary(unittest.TestCase):
         cached.parent.mkdir(parents=True)
         cached.symlink_to(sys.executable)
         for script in ("bd1qy_mutex_fixture_run.sh", "bd1f35_thread_stress_run.sh", "check_allocator_e2e.sh",
-                       "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh", "check_setjmp_native.sh"):
+                       "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh", "check_setjmp_native.sh",
+                       "check_stdio_native.sh"):
             shutil.copy2(ROOT / "scripts" / script, self.scripts)
             for settings, reason in (
                 ({"FRANKENLIBC_LIB": str(self.root / "missing.so")}, "missing.so"),
@@ -296,6 +297,10 @@ class SmokeLibrary(unittest.TestCase):
                     self.assertIn(reason, result.stderr)
                     self.assertFalse((self.root / "tests/cve_arena").exists())
                     self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
+        result = self.invoke("check_stdio_native.sh", "--all", FLC_FIXTURE_REUSE_DIR=str(self.root))
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("explicit library pin", result.stderr)
+        self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
         result = self.invoke("c_fixture_suite.sh", "--reuse-dir", str(self.root))
         self.assertEqual(result.returncode, 2, result)
         self.assertIn("explicit library pin", result.stderr)
@@ -680,6 +685,35 @@ class MeasuredInterpose(unittest.TestCase):
         self.assertEqual(injector[0], "fixture_hardened_first_heal_fork_signal_injector.so")
         self.assertIn("-shared", injector[1])
         self.assertIn("-DFRANKENLIBC_FORK_SIGNAL_INJECTOR", injector[1])
+
+    def test_native_stdio_variants_keep_distinct_linkage_and_provider_checks(self):
+        variants = ws8_build.stdio_fixtures()
+        self.assertEqual(len(variants), 8)
+        self.assertEqual(len({tuple(cmd) for _, cmd in variants.values()}), len(variants))
+        for name, (source, command) in variants.items():
+            with self.subTest(name=name):
+                self.assertTrue(source.is_file())
+                self.assertIn("-ldl", command)
+                self.assertEqual(command[command.index("-o") - 1:command.index("-o") + 2],
+                                 [source.name, "-o", "probe"])
+                if name == "fixture_callback_unwind.bin":
+                    self.assertEqual(command[0], "g++")
+                    self.assertIn("-std=c++17", command)
+                    self.assertIn("-pthread", command)
+                else:
+                    self.assertEqual(command[0], "gcc")
+                    self.assertIn("-std=c11", command)
+                if name == "fixture_stdio_printf.bin":
+                    self.assertEqual(command[-3:], ["-ldl", "-lm", "-pthread"])
+                elif source.suffix == ".c":
+                    self.assertIn("-fno-builtin", command)
+                    self.assertIn("-Werror", command)
+        self.assertEqual(variants["fixture_stdio_errors.bin"][1][-2:], ["-pthread", "-ldl"])
+        for style, flags in (("copy", ["-fno-pic", "-no-pie"]), ("pie-copy", ["-fPIE", "-pie"]),
+                             ("got", ["-fPIC", "-pie"])):
+            source, command = variants[f"fixture_stdio_globals.{style}.bin"]
+            self.assertEqual(source.name, "fixture_stdio_globals.c")
+            self.assertEqual(command[command.index(source.name) - 2:command.index(source.name)], flags)
 
     def test_fixture_replay_binds_transitive_inputs_command_job_and_executable(self):
         directory = self.library.parent
