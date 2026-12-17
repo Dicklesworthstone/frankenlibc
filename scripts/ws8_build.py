@@ -22,7 +22,8 @@ from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
-    PACKAGED_SONAMES, executable_entry, inspect, inspect_interpreter, installed_runtime, link_providers, pie_command,
+    INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter,
+    installed_runtime, link_providers, pie_command,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -882,7 +883,7 @@ def caller_receipt(log, hashes, source_name="caller.c"):
     return receipt
 
 
-def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c"):
+def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c", object_only=False):
     """Stage a closed set of link inputs. Only the probe is a build output."""
     directory = directory.resolve(strict=True)
     build = directory / "caller"
@@ -903,8 +904,12 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
         raise ValueError(f"remote caller compilation failed (exit {rc}), see {log_path}")
     receipt = caller_receipt(log_path.read_text(errors="replace"), hashes, source_name)
     probe = build / "probe"
-    if (not probe.is_file() or probe.resolve() != probe or probe.stat().st_nlink != 1
-            or not os.access(probe, os.X_OK)):
+    if not probe.is_file() or probe.resolve() != probe or probe.stat().st_nlink != 1:
+        raise ValueError("missing or indirect caller output")
+    if object_only:
+        if "-c" not in command or not re.search(r"^\s*Type:\s+REL\b", inspect(["readelf"], "-hW", probe), re.M):
+            raise ValueError("expected a relocatable caller object")
+    elif not os.access(probe, os.X_OK):
         raise ValueError("missing or indirect caller executable")
     for name, source in inputs.items():
         if not all(matches_digest(digest(path), hashes[name]) for path in (source, build / name)):
@@ -912,9 +917,10 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
     comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True, timeout=10)
     compiler = next((line.split("]", 1)[1].strip() for line in comments.splitlines()
                      if "]  GCC:" in line or ("]" in line and "clang version" in line)), command[0])
-    return dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
-                input_sha256=hashes, source_sha256=hashes[source_name], executable_sha256=digest(probe),
-                log_sha256=digest(log_path))
+    result = dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
+                  input_sha256=hashes, source_sha256=hashes[source_name], log_sha256=digest(log_path))
+    result["object_sha256" if object_only else "executable_sha256"] = digest(probe)
+    return result
 
 
 def build_c_caller(source, directory, *flags, log_name="rch.log"):
@@ -1447,7 +1453,84 @@ def probe_build_matches(receipt, probe, arch, library, loader):
             and all(matches_digest(hashes[name], digest(path)) for name, path in inputs.items()))
 
 
-def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",), library_dirs=None):
+def workload_link_inputs(compiler, arguments, runtime, libraries):
+    """Resolve the installed providers locally, including indirect DT_NEEDED aliases."""
+    runtime = runtime.resolve(strict=True)
+    _, loader = installed_runtime(runtime)
+    reader = ["readelf"]
+    identity, providers, dirs = link_providers(reader, loader, runtime / "libc.so.6", libraries, packaged=True)
+    inputs = {"start.S": ROOT / "tools/crt/start.S"}
+    for name, path in providers.items():
+        # -l uses the file name. An indirect DT_NEEDED uses the SONAME.
+        for alias in {name, path.name}:
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", alias) or alias in inputs:
+                raise ValueError(f"invalid or ambiguous workload provider: {alias}")
+            inputs[alias] = path
+        needed, _ = dynamic(inspect(reader, "-dW", path))
+        for dependency in needed:
+            if dependency in PACKAGED_SONAMES and dependency != "libc.so.6":
+                indirect = runtime / dependency
+            elif dependency in (loader.name, INTERPRETER_ALIASES[identity[2]]):
+                indirect = loader
+            else:
+                continue
+            if inputs.setdefault(dependency, indirect) != indirect:
+                raise ValueError(f"ambiguous indirect workload dependency: {dependency}")
+    # GNU ld does not search -L for a DSO's indirect dependencies. Only
+    # the worker link needs this override. The PIE inherits the installed RPATH.
+    command = pie_command([compiler], "start.S", ["-Wl,-rpath-link,.", *arguments], loader, providers.values(),
+                          dirs, "probe", packaged=True, link_dirs=["."] * len(dirs))
+    return inputs, command, loader, tuple(providers), dirs
+
+
+def build_workload_probe(output, source, *flags, runtime=None, libraries=(), libs=(), object_only=False):
+    """Build one WS8 workload on RCH and verify the returned file before publication."""
+    if output.exists() or output.is_symlink():
+        raise ValueError(f"workload output already exists: {output}")
+    # RCH excludes *.o from source sync. Give the immutable input a separate
+    # name so both links receive the exact same object under a checked digest.
+    name = "input.elf" if source.suffix == ".o" else source.name
+    inputs = {name: source} if source.suffix == ".o" else fixture_inputs(source)
+    compiler = "g++" if source.suffix == ".cpp" else "gcc"
+    if runtime is None:
+        if libraries:
+            raise ValueError("installed workload libraries require a runtime")
+        command = [compiler, *flags, *(["-c"] if object_only else []), name, *libs, "-o", "probe"]
+    else:
+        if object_only or libs:
+            raise ValueError("installed workload requires an explicit provider set")
+        providers, command, loader, needed, dirs = workload_link_inputs(compiler, [*flags, name], runtime, libraries)
+        if inputs.keys() & providers.keys():
+            raise ValueError("workload source shadows a provider")
+        inputs.update(providers)
+        loader_hash = digest(loader)
+    work = pathlib.Path(tempfile.mkdtemp(prefix=output.name + "-build-", dir=output.parent))
+    receipt = remote_caller(work, inputs, command, source_name=name, object_only=object_only)
+    binary = work / "caller/probe"
+    if runtime is not None:
+        if (not matches_digest(digest(loader), loader_hash) or not valid_probe_elf(
+                binary, os.uname().machine, loader, dependencies=needed, library_dirs=dirs, require_rpath=True)):
+            raise ValueError("wrong installed workload ELF or interpreter")
+        receipt["ld_so_sha256"] = loader_hash
+    if not matches_digest(digest(binary), receipt["object_sha256" if object_only else "executable_sha256"]):
+        raise ValueError("workload output changed during verification")
+    with (work / "compile.json").open("x") as stream:
+        json.dump(receipt, stream, sort_keys=True)
+    os.replace(binary, output)
+    return receipt
+
+
+def build_workload_pair(source, obj, host, installed, runtime, *flags, libs=()):
+    """Keep compiler and object code identical across the two C providers."""
+    compiled = build_workload_probe(obj, source, "-O2", "-fPIE", *flags, object_only=True)
+    reference = build_workload_probe(host, obj, libs=libs)
+    replacement = build_workload_probe(installed, obj, runtime=runtime)
+    if not all(matches_digest(link["source_sha256"], compiled["object_sha256"]) for link in (reference, replacement)):
+        raise ValueError(f"{source.name}: providers linked against different objects")
+
+
+def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",), library_dirs=None,
+                    require_rpath=False):
     """Check PT_INTERP, library search order and dependencies before execution."""
     machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
     directories = (loader.parent,) if library_dirs is None else library_dirs
@@ -1470,6 +1553,8 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
             return False
         needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", run.stdout)
         if is_probe:
+            if require_rpath and "(RUNPATH)" in run.stdout:
+                return False
             paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", run.stdout, re.M)
             if interpreters != [str(loader)] or needed != list(dependencies) or paths != [search_path]:
                 return False

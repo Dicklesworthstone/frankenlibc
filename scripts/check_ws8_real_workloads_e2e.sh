@@ -49,7 +49,8 @@ from typing import Any
 ROOT = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(ROOT / "scripts"))
 from ws8_build import (
-    build_standalone_probe, compare_installed_workload, coreutils_program, corpus_summary, dependency_issues,
+    build_standalone_probe, build_workload_pair, build_workload_probe, compare_installed_workload,
+    coreutils_program, corpus_summary, dependency_issues,
     evaluate_probe, installed_dpkg_pair, installed_pair, mapping_issues,
     median_sample, runtime_mappings, source_identity, stage_app_libraries,
     valid_probe_elf, validate_outputs, verify_pair, wrong_libm_rejected,
@@ -234,8 +235,6 @@ def main() -> int:
     # Resolve libc/libm/libpthread/libgcc_s directly from the dpkg installation first.
     iso_lib_path = f"{inst_dir}:{app_lib}"
     iso_lib = app_lib
-
-    installed_link = ["python3", str(ROOT / "scripts/link_standalone.py"), "--runtime-dir", str(inst_dir)]
 
     records: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -454,11 +453,10 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     sqlite_bin = run_dir / "standalone_sqlite"
-    cc_sql = run_cmd([*installed_link, "--library", str(app_lib / "libsqlite3.so.0"),
-                      "-o", str(sqlite_bin), "--", str(sqlite_c), "-O2"], env=clean_env({"CC": "cc"}))
-    if cc_sql["exit_code"] != 0 or not valid_probe_elf(
+    build_workload_probe(sqlite_bin, sqlite_c, "-O2", runtime=inst_dir, libraries=[app_lib / "libsqlite3.so.0"])
+    if not valid_probe_elf(
             sqlite_bin, "x86_64", inst_ld, dependencies=("libsqlite3.so.0", "libc.so.6"), library_dirs=(inst_dir, app_lib)):
-        raise ValueError(f"failed to link or verify standalone SQLite PIE: {cc_sql['stderr']}")
+        raise ValueError("failed to verify standalone SQLite PIE")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"sqlite_{fl_mode}.maps"
         res = run_cmd(
@@ -649,14 +647,10 @@ int main(int argc, char **argv) {
     )
     cli_glibc = run_dir / "posix_cli_glibc"
     cli_standalone = run_dir / "posix_cli_standalone"
-    cli_reference = run_cmd(["cc", "-O2", str(cli_c), "-o", str(cli_glibc)])
-    if cli_reference["exit_code"] != 0:
-        raise ValueError(f"failed to build CLI reference: {cli_reference['stderr']}")
-    cli_build = run_cmd([*installed_link, "-o", str(cli_standalone), "--", str(cli_c), "-O2"],
-                        env=clean_env({"CC": "cc"}))
-    if cli_build["exit_code"] != 0 or not valid_probe_elf(
+    build_workload_pair(cli_c, run_dir / "pipeline.o", cli_glibc, cli_standalone, inst_dir)
+    if not valid_probe_elf(
             cli_standalone, "x86_64", inst_ld, dependencies=("libc.so.6",)):
-        raise ValueError(f"failed to link or verify standalone CLI PIE: {cli_build['stderr']}")
+        raise ValueError("failed to verify standalone CLI PIE")
 
     # Warmup + median of 3 runs for stable same-invocation ratio
     def bench_median(cmd: list[str], env: dict[str, str]) -> tuple[dict[str, Any], float]:
@@ -762,15 +756,13 @@ int main(int argc, char **argv) {
                         "dependency_issues": dependencies, "maps": str(maps), "stderr": st_cxx["stderr"][:300]},
             )
 
-    cxx = ["g++", "-O2", "-std=c++20", "-pthread"]
+    cxx = ["-O2", "-std=c++20", "-pthread"]
     for fixture, check in (("fixture_cxx_runtime", "exceptions_threads"),
                            ("fixture_cancel_forced_unwind", "cancel_unwind")):
-        source = str(ROOT / "tests/integration" / f"{fixture}.cpp")
+        source = ROOT / "tests/integration" / f"{fixture}.cpp"
         cxx_bin = run_dir / f"{fixture}_bin"
         cxx_pie = run_dir / f"{fixture}_pie"
-        host_build = run_cmd([*cxx, source, "-o", str(cxx_bin)])
-        if host_build["exit_code"] != 0:
-            raise ValueError(f"{fixture} host build failed: {host_build['stderr']}")
+        build_workload_probe(cxx_bin, source, *cxx)
         glibc_cxx = run_cmd([str(cxx_bin), "--maps", str(run_dir / f"{fixture}_host.maps")])
         output = glibc_cxx["stdout"]
         if check == "cancel_unwind":
@@ -785,11 +777,10 @@ int main(int argc, char **argv) {
         run_cxx(f"cxx20_libstdcxx_{check}", cxx_bin, [*loader_args, str(cxx_bin)], glibc_cxx)
         # Require the installed providers to satisfy the DSO's versioned
         # imports at link time as well as running the resulting executable.
-        pie_build = run_cmd([*installed_link, "--library", str(app_lib / "libstdc++.so.6"),
-                             "-o", str(cxx_pie), "--", *cxx[1:], source], env=clean_env({"CC": cxx[0]}))
-        if pie_build["exit_code"] != 0 or not valid_probe_elf(
+        build_workload_probe(cxx_pie, source, *cxx, runtime=inst_dir, libraries=[app_lib / "libstdc++.so.6"])
+        if not valid_probe_elf(
                 cxx_pie, "x86_64", inst_ld, dependencies=("libstdc++.so.6", "libc.so.6"), library_dirs=(inst_dir, app_lib)):
-            raise ValueError(f"failed to link or verify {fixture} standalone PIE: {pie_build['stderr']}")
+            raise ValueError(f"failed to verify {fixture} standalone PIE")
         run_cxx(f"cxx20_nostdlib_{check}", cxx_pie, [str(cxx_pie)], glibc_cxx)
 
     # 4b. -nostdlib -pie DF_STATIC_TLS + dlmopen + AVX2 libmvec + yescrypt + rseq + cancel + fork + 10k RSS
@@ -801,9 +792,7 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     ie_so = run_dir / "libie_tls.so"
-    ie_build = run_cmd(["cc", "-shared", "-fPIC", "-ftls-model=initial-exec", "-nostdlib", "-o", str(ie_so), str(ie_c)])
-    if ie_build["exit_code"] != 0:
-        raise ValueError(f"failed to build initial-exec TLS DSO: {ie_build['stderr']}")
+    build_workload_probe(ie_so, ie_c, "-shared", "-fPIC", "-ftls-model=initial-exec", "-nostdlib")
 
     ns_c = run_dir / "ns_dso.c"
     ns_c.write_text(
@@ -811,9 +800,7 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     ns_so = run_dir / "libns_dso.so"
-    ns_build = run_cmd(["cc", "-shared", "-fPIC", "-nostdlib", "-o", str(ns_so), str(ns_c)])
-    if ns_build["exit_code"] != 0:
-        raise ValueError(f"failed to build namespace DSO: {ns_build['stderr']}")
+    build_workload_probe(ns_so, ns_c, "-shared", "-fPIC", "-nostdlib")
 
     stress_c = run_dir / "standalone_runtime_stress.c"
     stress_c.write_text(
@@ -976,11 +963,10 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     stress_bin = run_dir / "standalone_runtime_stress"
-    stress_build = run_cmd([*installed_link, "-o", str(stress_bin), "--", "-mavx2", str(stress_c), "-O2"],
-                           env=clean_env({"CC": "cc"}))
-    if stress_build["exit_code"] != 0 or not valid_probe_elf(
+    build_workload_probe(stress_bin, stress_c, "-mavx2", "-O2", runtime=inst_dir)
+    if not valid_probe_elf(
             stress_bin, "x86_64", inst_ld, dependencies=("libc.so.6",), library_dirs=(inst_dir,)):
-        raise ValueError(f"failed to link or verify standalone stress PIE: {stress_build['stderr']}")
+        raise ValueError("failed to verify standalone stress PIE")
     for fl_mode in ("strict", "hardened"):
         maps_file = run_dir / f"stress_{fl_mode}.maps"
         res = run_cmd(
@@ -1022,14 +1008,7 @@ int main(int argc, char **argv) {
     # =========================================================================
     quad_src = ROOT / "tests/conformance/fixtures/unwind/gcc_runtime.c"
     quad_obj, quad_host, quad_pie = (run_dir / name for name in ("quad.o", "quad_host", "quad_pie"))
-    for command in (
-        ["gcc", "-O2", "-fPIE", "-fno-builtin", "-c", str(quad_src), "-o", str(quad_obj)],
-        ["gcc", str(quad_obj), "-lm", "-lgcc_s", "-o", str(quad_host)],
-        [*installed_link, "-o", str(quad_pie), "--", str(quad_obj)],
-    ):
-        compiled = run_cmd(command, env=clean_env({"CC": "gcc"}), timeout=120)
-        if compiled["exit_code"] != 0:
-            raise ValueError(f"binary128 compilation or link failed: {compiled['stderr']}")
+    build_workload_pair(quad_src, quad_obj, quad_host, quad_pie, inst_dir, "-fno-builtin", libs=("-lm", "-lgcc_s"))
     if not valid_probe_elf(quad_pie, "x86_64", inst_ld, dependencies=("libc.so.6",)):
         raise ValueError("binary128 probe has incorrect ELF providers")
     required = {"__log_finite@GLIBC_2.15", "__pow_finite@GLIBC_2.15", "__sqrtf128_finite@GLIBC_2.26"}
@@ -1068,9 +1047,7 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     neg_host_bin = run_dir / "neg_host_bin"
-    neg_build = run_cmd(["cc", "-O2", str(neg_maps_c), "-o", str(neg_host_bin)])
-    if neg_build["exit_code"] != 0:
-        raise ValueError(f"failed to build host mapping control: {neg_build['stderr']}")
+    build_workload_probe(neg_host_bin, neg_maps_c, "-O2")
     neg_host_run = run_cmd([str(neg_host_bin)])
     _, neg_host_hits = runtime_mappings(neg_host_run["stdout"], inst_libc, inst_ld)
     # Also test LD_PRELOAD=/lib/x86_64-linux-gnu/libc.so.6 against our standalone probe

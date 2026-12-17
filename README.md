@@ -3455,6 +3455,8 @@ The WS8 `--check` and `--json` modes require a trusted amd64 package in `WS8_E2E
 
 With `FRANKENLIBC_DISTRIBUTION_LOADER` set, `scripts/check_distribution_packaging_contract.sh` runs the same programs in addition to its linked C probe. It queries the isolated dpkg database for the installed version and ownership of both binaries and all eight library aliases. The WS8 `--real-workloads` suite uses that installation for its linked programs, including the C++ fixtures, and independently checks a second extraction against the build hashes.
 
+The suite builds its C and C++ programs through RCH. For installed programs it sends the worker the application libraries and the installed providers for their indirect dependencies. The executable keeps the original installation paths in its interpreter and inherited RPATH. Each build directory contains the RCH log and, after verification, a `compile.json` with the input and output hashes. The POSIX CLI and binary128 comparisons each link one compiled object against both providers.
+
 The full suite also requires GNU coreutils for `echo`, `cat`, `head`, `wc` and `sort`. It prefers `/usr/bin/gnu<name>` where available and otherwise checks `/usr/bin/<name>`. It verifies each program’s GNU version banner before using the same executable for the host and packaged runs.
 
 To link a program against an extracted standalone Debian package, point `--runtime-dir` at its installed loader and library directory. For example, with the package extracted under `/opt/fl`, a SQLite application can link through the project CRT using

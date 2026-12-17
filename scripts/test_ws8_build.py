@@ -36,6 +36,7 @@ from ws8_build import (
     build_interpose,
     build_outputs,
     build_standalone_probe,
+    build_workload_probe,
     caller_receipt,
     check_build_outputs,
     check_compiler_codegen,
@@ -86,6 +87,7 @@ from ws8_build import (
     verify_pair,
     verify_standalone_build,
     worker_record,
+    workload_link_inputs,
     workload_maps,
     workload_process,
     wrong_libm_rejected,
@@ -1417,6 +1419,19 @@ class StandalonePair(unittest.TestCase):
         self.assertIn("already exists", run.stderr)
         self.assertEqual(output.read_bytes(), b"previous package")
 
+    def test_workload_rejects_mixed_link_inputs_before_dispatch(self):
+        source = self.root / "example.c"
+        source.write_text("int main(void) { return 0; }")
+        dest = self.root / "program"
+        with self.assertRaisesRegex(ValueError, "require a runtime"):
+            build_workload_probe(dest, source, libraries=[self.library])
+        for options in ({"object_only": True}, {"libs": ("-lm",)}):
+            with self.assertRaisesRegex(ValueError, "explicit provider set"):
+                build_workload_probe(dest, source, runtime=self.root, **options)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            build_workload_probe(self.library, source)
+        self.assertFalse(dest.exists())
+
     @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
                          "requires a native Linux ELF compiler")
     def test_runtime_directory_links_transitive_dsos_with_inherited_search_path(self):
@@ -1447,11 +1462,20 @@ class StandalonePair(unittest.TestCase):
             self.assertIn(f"[{name}]", needed)
         source = self.root / "application.c"
         source.write_text("extern int query(void); int main(void) { return query(); }\n")
+        inputs, link, interpreter, direct, directories = workload_link_inputs("gcc", [source.name], runtime, [consumer])
+        self.assertEqual(inputs[native], loader)
+        self.assertEqual(interpreter, loader)
+        self.assertEqual(direct, ("libconsumer.so", "libc.so.6"))
+        self.assertEqual(directories, [runtime, app])
+        for alias in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"):
+            self.assertEqual(inputs[alias].resolve(), library)
+        self.assertEqual(link.count("-Wl,-rpath-link,."), 1)
+        self.assertEqual([link[i + 2] for i, flag in enumerate(link) if flag == "-rpath"], list(map(str, directories)))
         command = [sys.executable, "-B", str(ROOT / "scripts/link_standalone.py"), "--runtime-dir", str(runtime),
                    "--library", str(consumer), "-o", str(binary), "--", str(source)]
         subprocess.run(command, env={**os.environ, "CC": "gcc"}, check=True, timeout=60)
         self.assertTrue(valid_probe_elf(binary, arch, loader, dependencies=("libconsumer.so", "libc.so.6"),
-                                        library_dirs=(runtime, app)))
+                                        library_dirs=(runtime, app), require_rpath=True))
         table = subprocess.check_output(["readelf", "-dW", binary], text=True, timeout=10)
         self.assertIn("(RPATH)", table)
         self.assertNotIn("(RUNPATH)", table)
