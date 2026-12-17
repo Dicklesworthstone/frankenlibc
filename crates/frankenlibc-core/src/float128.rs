@@ -796,10 +796,7 @@ fn round_binary_grid(
     (low128(&significand), inexact)
 }
 
-/// Round the original rational directly to the destination format. An
-/// unbounded-exponent rounding establishes overflow and tininess; a tiny
-/// value is then rounded from the ORIGINAL rational on the subnormal grid.
-/// Using the intermediate rounded significand there would double round.
+/// Find the leading binary exponent of the original rational.
 fn rational_to_binary(
     negative: bool,
     num: &BigUint,
@@ -819,6 +816,22 @@ fn rational_to_binary(
     if comparison == core::cmp::Ordering::Less {
         exponent -= 1;
     }
+    round_to_format(negative, exponent, format, rounding, |quantum, mode| {
+        round_binary_grid(num, den, quantum, mode)
+    })
+}
+
+/// Round the original magnitude to multiples of 2^quantum. Rounding with
+/// an unbounded exponent establishes overflow and tininess. For a tiny value,
+/// use the ORIGINAL magnitude again on the subnormal grid to avoid a second
+/// rounding of an already rounded significand.
+fn round_to_format(
+    negative: bool,
+    mut exponent: i64,
+    format: BinaryFormat,
+    rounding: RoundingMode,
+    round: impl Fn(i64, MagnitudeRounding) -> (u128, bool),
+) -> BinaryConversion {
     if exponent > format.bias() {
         return overflow_binary(negative, format, rounding);
     }
@@ -827,12 +840,7 @@ fn rational_to_binary(
     }
     let precision = format.precision();
     let magnitude_rounding = rounding.magnitude(negative);
-    let (mut significand, inexact) = round_binary_grid(
-        num,
-        den,
-        exponent - i64::from(precision - 1),
-        magnitude_rounding,
-    );
+    let (mut significand, inexact) = round(exponent - i64::from(precision - 1), magnitude_rounding);
     if significand >= 1u128 << precision {
         significand >>= 1;
         exponent += 1;
@@ -841,12 +849,7 @@ fn rational_to_binary(
         return overflow_binary(negative, format, rounding);
     }
     if exponent < format.min_exponent() {
-        let (significand, inexact) = round_binary_grid(
-            num,
-            den,
-            format.min_subnormal_exponent(),
-            magnitude_rounding,
-        );
+        let (significand, inexact) = round(format.min_subnormal_exponent(), magnitude_rounding);
         // A carry promotes to the smallest normal, including x87's explicit
         // integer bit. Tininess was established before restricting the grid:
         // an inexact midpoint can therefore report underflow even when its
@@ -916,25 +919,25 @@ pub fn hex_to_binary(
     if prefix == 0 {
         return exact_binary(format.sign(negative));
     }
-    let m = BigUint::from_u128(prefix | u128::from(sticky));
+    let m = prefix | u128::from(sticky);
     let shift = (omitted - frac_hex.len() as i64).saturating_mul(4);
     let e2 = binexp.saturating_add(shift);
-    let order = e2.saturating_add(m.bit_len() as i64 - 1);
-    // Bound the magnitude before constructing a denominator or shifting. The
-    // exponent alone is insufficient: a long significand can cancel a large
-    // negative exponent while leaving a perfectly ordinary result.
-    if order > format.bias() {
-        return overflow_binary(negative, format, rounding);
-    }
-    if order < format.min_subnormal_exponent() - 1 {
-        return tiny_binary(negative, format, rounding);
-    }
-    let (num, den) = if e2 >= 0 {
-        (m.shl_bits(e2 as u32), BigUint::one())
-    } else {
-        (m, BigUint::one().shl_bits((-e2) as u32))
-    };
-    rational_to_binary(negative, &num, &den, format, rounding)
+    let order = e2.saturating_add(i64::from(127 - m.leading_zeros()));
+    round_to_format(negative, order, format, rounding, |quantum, mode| {
+        // m * 2^e2 is already binary. Range checks precede this callback:
+        // left alignment fits the destination precision, and even at half
+        // the smallest subnormal we discard at most all 120 bits of m.
+        let drop = quantum - e2;
+        if drop <= 0 {
+            return (m << -drop, false);
+        }
+        let kept = m >> drop;
+        let half = 1u128 << (drop - 1);
+        let first = u8::from(m & half != 0);
+        let rest = m & (half - 1) != 0;
+        let increment = mode.increment(first, 1, rest, kept & 1 != 0);
+        (kept + u128::from(increment), first != 0 || rest)
+    })
 }
 
 /// `ecvt`-style digits for an x87 `long double`: `ndigit` significant digits,
@@ -3200,6 +3203,48 @@ mod tests {
         let above = convert(&half, exponent - 1);
         assert_eq!(above.bits, 1);
         assert_eq!(above.status, tie.status);
+    }
+
+    #[test]
+    fn hex_shifts_match_exact_division_at_format_boundaries() {
+        for format in [
+            BinaryFormat::Binary32,
+            BinaryFormat::Binary64,
+            BinaryFormat::X87,
+            BinaryFormat::Binary128,
+        ] {
+            let top = 1u128 << 127;
+            let half = 1u128 << (127 - format.precision());
+            for m in [1, 3, top + half - 1, top + half, top + half + 1, u128::MAX] {
+                let hex = format!("{m:x}");
+                for order in [
+                    format.min_subnormal_exponent() - 1,
+                    format.min_subnormal_exponent(),
+                    format.min_exponent() - 1,
+                    format.min_exponent(),
+                    0,
+                    format.bias(),
+                ] {
+                    let exp = order - i64::from(m.ilog2());
+                    let num = BigUint::from_u128(m).shl_bits(exp.max(0) as u32);
+                    let den = BigUint::one().shl_bits((-exp).max(0) as u32);
+                    for negative in [false, true] {
+                        for rounding in [
+                            RoundingMode::Nearest,
+                            RoundingMode::TowardZero,
+                            RoundingMode::Upward,
+                            RoundingMode::Downward,
+                        ] {
+                            assert_eq!(
+                                hex_to_binary(negative, hex.as_bytes(), b"", exp, format, rounding),
+                                rational_to_binary(negative, &num, &den, format, rounding),
+                                "{negative} 0x{hex}p{exp} {format:?} {rounding:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
