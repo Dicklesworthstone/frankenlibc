@@ -185,7 +185,7 @@ The repair actions are deterministic for the validated input and state. Hardened
 ## Checked Taxonomy State
 
 **Source of truth: `support_matrix.json`** for the checked taxonomy. Replacement levels are declared in `tests/conformance/replacement_levels.json`.
-`tests/conformance/reality_report.v1.json` records the support matrix at `7604f80f7` (generated `2026-12-17T06:55:23Z`).
+`tests/conformance/reality_report.v1.json` records the support matrix at `155a06e9d` (generated `2026-12-17T07:13:34Z`).
 The matrix includes conditional host-backed cancellation and identity helpers, plus installed NSS modules that use the host dynamic loader. All 4,744 classifications passed source and host-delegation checks (`status_invalid = 0`). Only 1,205 have a linked fixture. Semantic parity still requires separate testing. The semantic inventory also tracks six conditional GCC version declarations outside the matrix as unqualified.
 
 The [host dependency census](tests/conformance/host_delegation_census.v1.json) also follows calls through helpers for each build profile. For example, interposed `__nss_lookup`, `__nss_next2`, and the four database-specific `__nss_*_lookup2` functions use glibc to traverse glibc-owned action lists. Standalone builds use the native traversal in [nss_host_compat.rs](crates/frankenlibc-abi/src/nss_host_compat.rs). Use the profile graph when assessing host independence.
@@ -664,6 +664,10 @@ The shadow files providers (`_nss_files_getspnam_r`, `_nss_files_getspent_r`, `_
 For the ten mixed single-byte and double-byte IBM EBCDIC pages, resume after `E2BIG` with the same descriptor and the updated input pointer. A shift byte may already have been written for the next character. IBM-1390 and IBM-1399 can also have a combining mark waiting for output space after the last input cell. Flush with a null input and an output buffer to emit any pending mark or final shift.
 
 Shift_JISX0213 and Big5-HKSCS can consume a base character at the end of an input chunk without writing it yet. The next chunk may start with a combining mark that changes the encoded bytes. Keep the descriptor across chunks and flush at the end of the stream, including when the last input chunk was fully consumed.
+
+When decoding ISO-2022-CN-EXT, keep the output already written on `E2BIG` and retry from the returned input pointer with the same descriptor. The pointer can still precede the shift sequence for the next character. A UTF-16 or UTF-32 byte-order mark may already have been written even when no input was consumed.
+
+When encoding ISO-2022-CN-EXT, the output can end after a character-set designation or a shift. Keep those bytes and retry the unconsumed character. The descriptor remembers an emitted designation and can repeat a shift until the character fits.
 
 `iconv_open` / `iconv` / `iconv_close` are native (`Implemented`) in the ABI support matrix. Strict mode accepts UTF-7 and ISO-2022-JP. Hardened mode rejects either codec as source or destination with `EINVAL`, including aliases and names with `//IGNORE` or `//TRANSLIT`. UTF-7-IMAP, ISO-2022-JP-2 and ISO-2022-JP-3 remain available. Hardened mode also clamps input and output lengths to known buffer bounds.
 
@@ -4245,9 +4249,9 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,957 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 307,945 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 307,947 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,510 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,459 lines including generated codec tables |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,403 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |

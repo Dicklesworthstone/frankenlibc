@@ -1,11 +1,11 @@
 {
   "schema_version": "v1",
   "bead": "bd-3g4p",
-  "generated_at": "2026-12-17T06:56:56Z",
-  "source_commit": "7604f80f78efdcc6793e567fb1155a76de6c5a41",
-  "source_generated_at_utc": "2026-12-17T06:55:23Z",
-  "newest_abi_commit": "7604f80f78efdcc6793e567fb1155a76de6c5a41",
-  "newest_abi_commit_time": "2026-12-17T01:55:08-05:00",
+  "generated_at": "2026-12-17T07:15:30Z",
+  "source_commit": "155a06e9d655d98022b3f765b4c3d226bc8dfed5",
+  "source_generated_at_utc": "2026-12-17T07:13:34Z",
+  "newest_abi_commit": "155a06e9d655d98022b3f765b4c3d226bc8dfed5",
+  "newest_abi_commit_time": "2026-12-17T02:13:06-05:00",
   "summary": {
     "total_symbols": 4744,
     "status_validated": 4744,
@@ -126,10 +126,10 @@
       "stub_generator_macros": [],
       "host_census": {
         "path": "/data/projects/frankenlibc/tests/conformance/host_delegation_census.v1.json",
-        "artifact_sha256": "923491cdc27171360399d3a146247733e8962519c016b9fa231d3899d8ae51b6",
+        "artifact_sha256": "f443ad5dde8ba49cfa0e458021b079fae87c3e36b8be940c67c1c9ebd3f886f8",
         "schema_version": "host_delegation_census.v1",
         "detector_version": 28,
-        "source_tree_sha256": "12b260fbd5859c1a70567d8f52e168d9906fd0b84d10592b12b76d93c7a624c9"
+        "source_tree_sha256": "2d4e7be42e0561918bc44b325aea046afb8ac3b42ce5547434c53a506b278a0e"
       }
     },
     "summary": {
