@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-preload-failed-samples-zlvbvd",
+  "contract": {
+    "behavior": "Reject invalid sampling inputs and propagate failed preloaded warmups through both workload gates.",
+    "acceptance_sha256": "8d84a33d8ce84ae55599905e202ae51b651e9edb53ed69fcdfcbf2f9b01289f4",
+    "evidence_class": "executed_unit",
+    "claim_class": "executed_unit",
+    "not_before": "2026-12-17T19:43:26Z",
+    "behavior_paths": [
+      "scripts/check_preload_e2e_battery.sh",
+      "scripts/check_heavyweight_runtime_perf.sh"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs"
+    ],
+    "source": {
+      "commit": "f50c7cae53d06c2ebedfaee630d9affe2a85b0be",
+      "files": {
+        "scripts/check_preload_e2e_battery.sh": "46abb6310daf5adb58804b43d331f756d4e051b80d5f0a61818c5d9565107abf",
+        "scripts/check_heavyweight_runtime_perf.sh": "ee5136b878118e8908884cfa13dc0ffb8bef85ec9b6766ed63e879784df99fc4",
+        "tests/integration/test_preload_release.py": "386ad93f7e12cb8923534ca3d0e6de749fec4a78c93c134706188216bc943095",
+        "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs": "5a17999774285585d15d538bbf27774202a6a4bf6345bb1858b97f31e95ee554",
+        "scripts/rch_build_preflight.sh": "bdd6a88cb8d889b31a95aff440a60a3d89776d5d53c6c9a8fa16ba9ca064205c",
+        "scripts/ws8_build.py": "e3d55b3efbb42b9cc549e0489f50c19547a0d5b32de66fc9beb39e61d665ee4c",
+        "scripts/link_standalone.py": "7b0e5e9308d8f24bff0dd026edb4578274f2e9c7102d93332b8e80a9966f3991",
+        "scripts/audit_abi_exports.py": "c0f474baa2937ff6c03e056b3e90560bd34492224d0f5ffee7b0a84f7ccf01c0",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+      }
+    },
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": []
+    },
+    "gate": {
+      "command": [
+        "./latency-gate-tests",
+        "--include-ignored",
+        "--test-threads=1",
+        "preload_latency_"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "rustc",
+        "--edition=2024",
+        "--test",
+        "-C",
+        "debuginfo=0",
+        "-C",
+        "strip=symbols",
+        "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
+        "-o",
+        "./latency-gate-tests"
+      ],
+      "artifacts": [
+        "./latency-gate-tests"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "preload_latency_rejects_bad_counts_before_building",
+        "preload_latency_rejects_failed_warmups"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc/target/conformance/rc88-followup-m8A6dag1/capture2",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "rustc",
+      "--edition=2024",
+      "--test",
+      "-C",
+      "debuginfo=0",
+      "-C",
+      "strip=symbols",
+      "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
+      "-o",
+      "./latency-gate-tests"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-17T19:45:09.557130+00:00",
+    "finished_at": "2026-12-17T19:45:16.992448+00:00",
+    "stdout": "build.stdout",
+    "stderr": "build.stderr",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "0acce152a78116412104fd229fabb6e66c41c957b3127855a9a67ff363490012",
+    "executed_cases": null
+  },
+  "execution": {
+    "command": [
+      "./latency-gate-tests",
+      "--include-ignored",
+      "--test-threads=1",
+      "preload_latency_"
+    ],
+    "exit_code": 0,
+    "started_at": "2026-12-17T19:45:16.993981+00:00",
+    "finished_at": "2026-12-17T19:45:19.515068+00:00",
+    "stdout": "execution.stdout",
+    "stderr": "execution.stderr",
+    "stdout_sha256": "e2af3e233ecdbc7096d8a533f7a3c14ac7d5197a915f359d79831170912e9b3e",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 2
+  },
+  "artifacts": {
+    "./latency-gate-tests": "6a43743c6eaad6e77fa5467aa4a2d874616f7fac13279b44d3474e16c6c655fb"
+  },
+  "artifact_files": {
+    "./latency-gate-tests": "artifact-0"
+  },
+  "source_files": {
+    "scripts/check_preload_e2e_battery.sh": "46abb6310daf5adb58804b43d331f756d4e051b80d5f0a61818c5d9565107abf",
+    "scripts/check_heavyweight_runtime_perf.sh": "ee5136b878118e8908884cfa13dc0ffb8bef85ec9b6766ed63e879784df99fc4",
+    "tests/integration/test_preload_release.py": "386ad93f7e12cb8923534ca3d0e6de749fec4a78c93c134706188216bc943095",
+    "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs": "5a17999774285585d15d538bbf27774202a6a4bf6345bb1858b97f31e95ee554",
+    "scripts/rch_build_preflight.sh": "bdd6a88cb8d889b31a95aff440a60a3d89776d5d53c6c9a8fa16ba9ca064205c",
+    "scripts/ws8_build.py": "e3d55b3efbb42b9cc549e0489f50c19547a0d5b32de66fc9beb39e61d665ee4c",
+    "scripts/link_standalone.py": "7b0e5e9308d8f24bff0dd026edb4578274f2e9c7102d93332b8e80a9966f3991",
+    "scripts/audit_abi_exports.py": "c0f474baa2937ff6c03e056b3e90560bd34492224d0f5ffee7b0a84f7ccf01c0",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+  },
+  "executable_sha256": "6a43743c6eaad6e77fa5467aa4a2d874616f7fac13279b44d3474e16c6c655fb"
+}

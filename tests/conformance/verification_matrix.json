@@ -1,6 +1,6 @@
 {
   "matrix_version": 1,
-  "generated_utc": "2026-12-14T04:21:13Z",
+  "generated_utc": "2026-12-17T19:43:39Z",
   "description": "Verification obligations matrix for all open/in_progress critique beads. Maps each bead to required evidence types with current coverage status. Blocks bead closure when evidence is missing.",
   "schema": {
     "coverage_statuses": {
@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 291,
-    "total_entries": 291,
+    "total_critique_beads": 292,
+    "total_entries": 292,
     "by_coverage_status": {
-      "complete": 213,
+      "complete": 214,
       "partial": 17,
       "missing": 61
     },
@@ -243,8 +243,8 @@
         "missing": 16
       },
       "P1": {
-        "total": 160,
-        "complete": 137,
+        "total": 161,
+        "complete": 138,
         "partial": 6,
         "missing": 17
       },
@@ -263,20 +263,20 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 290,
-        "complete": 222,
+        "required": 291,
+        "complete": 223,
         "partial": 7,
         "missing": 61
       },
       "e2e_scripts": {
-        "required": 151,
-        "complete": 112,
+        "required": 152,
+        "complete": 113,
         "partial": 7,
         "missing": 32
       },
       "structured_logs": {
-        "required": 175,
-        "complete": 107,
+        "required": 176,
+        "complete": 108,
         "partial": 7,
         "missing": 61
       },
@@ -325,8 +325,8 @@
         "missing": 15
       },
       "e2e": {
-        "total": 105,
-        "complete": 91,
+        "total": 106,
+        "complete": 92,
         "partial": 6,
         "missing": 8
       },
@@ -13283,6 +13283,82 @@
             ]
           }
         }
+      }
+    },
+    {
+      "bead_id": "bd-preload-failed-samples-zlvbvd",
+      "title": "Reject workload errors and timeouts in preload latency gates",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "SageFox",
+      "labels": [],
+      "dependencies": [],
+      "obligations": {
+        "unit_tests": {"required": true, "scope": "Exercise both shell gates with bad counts and a single failed warmup."},
+        "e2e_scripts": {"required": true, "scope": "Check real timeouts, runtime startup failures, missing commands and budget failures."},
+        "structured_logs": {"required": true, "scope": "Record command exit codes separately from latency ratios."},
+        "perf_evidence": {"required": false, "scope": ""},
+        "conformance_fixtures": {"required": false, "scope": ""},
+        "golden_artifacts": {"required": false, "scope": ""}
+      },
+      "coverage": {
+        "unit_tests": {"status": "complete", "artifacts": "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/receipt.json"},
+        "e2e_scripts": {"status": "complete", "artifacts": "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/preload.log"},
+        "structured_logs": {"status": "complete", "artifacts": "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/timeouts.jsonl"},
+        "perf_evidence": {"status": "not_required"},
+        "conformance_fixtures": {"status": "not_required"},
+        "golden_artifacts": {"status": "not_required"}
+      },
+      "coverage_summary": {"overall": "complete", "required": 3, "complete": 3, "partial": 0, "missing": 0},
+      "row": {
+        "bead_id": "bd-preload-failed-samples-zlvbvd",
+        "stream": "e2e",
+        "status": "complete",
+        "unit_cmds": ["cargo test -p frankenlibc-harness --test ci_perf_gate_wiring_test -- preload_latency_ --include-ignored --test-threads=1"],
+        "e2e_cmds": ["python3 -B -m pytest -p no:cacheprovider -q tests/integration/test_preload_release.py"],
+        "expected_assertions": ["Each failed warmup invalidates the run even when subsequent commands succeed. A timeout cannot yield a passing zero-latency result."],
+        "log_schema_refs": ["tests/conformance/closure_evidence_schema.json"],
+        "artifact_paths": [
+          "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/receipt.json",
+          "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/preload.log",
+          "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/timeouts.jsonl"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "Tests of gate behavior with FRANKENLIBC_TEST_LIBRARY pointing at retained x86-64 ELF 740c2f381f59110a7992b937e3e795beeba5a18b7ab4b73579cb554f7f57bba5. The ordinary battery exceeded five budgets. No release or performance claim.",
+        "closure_evidence": {
+          "behavior": "Reject invalid sampling inputs and propagate failed preloaded warmups through both workload gates.",
+          "acceptance_sha256": "8d84a33d8ce84ae55599905e202ae51b651e9edb53ed69fcdfcbf2f9b01289f4",
+          "evidence_class": "executed_unit",
+          "claim_class": "executed_unit",
+          "not_before": "2026-12-17T19:43:26Z",
+          "behavior_paths": ["scripts/check_preload_e2e_battery.sh", "scripts/check_heavyweight_runtime_perf.sh"],
+          "test_paths": ["crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs"],
+          "source": {
+            "commit": "f50c7cae53d06c2ebedfaee630d9affe2a85b0be",
+            "files": {
+              "scripts/check_preload_e2e_battery.sh": "46abb6310daf5adb58804b43d331f756d4e051b80d5f0a61818c5d9565107abf",
+              "scripts/check_heavyweight_runtime_perf.sh": "ee5136b878118e8908884cfa13dc0ffb8bef85ec9b6766ed63e879784df99fc4",
+              "tests/integration/test_preload_release.py": "386ad93f7e12cb8923534ca3d0e6de749fec4a78c93c134706188216bc943095",
+              "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs": "5a17999774285585d15d538bbf27774202a6a4bf6345bb1858b97f31e95ee554",
+              "scripts/rch_build_preflight.sh": "bdd6a88cb8d889b31a95aff440a60a3d89776d5d53c6c9a8fa16ba9ca064205c",
+              "scripts/ws8_build.py": "e3d55b3efbb42b9cc549e0489f50c19547a0d5b32de66fc9beb39e61d665ee4c",
+              "scripts/link_standalone.py": "7b0e5e9308d8f24bff0dd026edb4578274f2e9c7102d93332b8e80a9966f3991",
+              "scripts/audit_abi_exports.py": "c0f474baa2937ff6c03e056b3e90560bd34492224d0f5ffee7b0a84f7ccf01c0",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+            }
+          },
+          "configuration": {"architecture": "x86_64", "mode": "strict", "profile": "test", "features": []},
+          "gate": {
+            "command": ["./latency-gate-tests", "--include-ignored", "--test-threads=1", "preload_latency_"],
+            "environment": {"FRANKENLIBC_MODE": "strict"},
+            "build_command": ["rustc", "--edition=2024", "--test", "-C", "debuginfo=0", "-C", "strip=symbols", "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs", "-o", "./latency-gate-tests"],
+            "artifacts": ["./latency-gate-tests"],
+            "result_format": "libtest",
+            "required_tests": ["preload_latency_rejects_bad_counts_before_building", "preload_latency_rejects_failed_warmups"]
+          }
+        },
+        "result_receipts": ["tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/receipt.json"]
       }
     },
     {
@@ -42294,6 +42370,7 @@
     }
   ],
   "result_receipts": {
+    "bd-preload-failed-samples-zlvbvd": "tests/conformance/closure_receipts/bd-preload-failed-samples-zlvbvd/receipt.json",
     "bd-reality-202609-lx578q.6.4": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.4/receipt.json",
     "bd-reality-202609-lx578q.6.5": "tests/conformance/closure_receipts/bd-reality-202609-lx578q.6.5/receipt.json",
     "bd-rc0923-epic-eeuy4f.47": "tests/conformance/closure_receipts/bd-rc0923-epic-eeuy4f.47/receipt.json",

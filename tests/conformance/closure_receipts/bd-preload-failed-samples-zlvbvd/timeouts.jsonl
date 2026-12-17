@@ -1,0 +1,15 @@
+{"timestamp":"2026-12-17T19:44:46Z","mode":"strict","binary":"ls","case_type":"list_root","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:46Z","mode":"strict","binary":"cat","case_type":"cat_hosts","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:46Z","mode":"strict","binary":"echo","case_type":"echo_hello","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:46Z","mode":"hardened","binary":"ls","case_type":"list_root","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:46Z","mode":"hardened","binary":"cat","case_type":"cat_hosts","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"hardened","binary":"echo","case_type":"echo_hello","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"strict","binary":"python3","case_type":"print_one","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"strict","binary":"perl","case_type":"print_one","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"hardened","binary":"python3","case_type":"print_one","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"hardened","binary":"perl","case_type":"print_one","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"strict","binary":"busybox","case_type":"uname","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"hardened","binary":"busybox","case_type":"uname","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"strict","binary":"echo","case_type":"large_arg","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"strict","binary":"cat","case_type":"pipe","status":"FAIL","latency_ns":null,"ratio_ppm":null,"message":"preload_failed","exit_code":124}
+{"timestamp":"2026-12-17T19:44:47Z","mode":"strict","binary":"nonexistent","case_type":"missing_binary","status":"EXPECTED_FAIL","latency_ns":18188938,"ratio_ppm":0,"message":"correctly_failed","exit_code":127}

@@ -1,0 +1,523 @@
+"""Linux release checks. Set FRANKENLIBC_TEST_LIBRARY to the exact interposer.
+
+Run each workload in a new process. Preloading the pytest process would also
+interpose on the observer, and loading a DSO after startup misses constructors.
+"""
+
+import ctypes as c
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[2]
+EXPORTS = ROOT / "crates/frankenlibc-abi/version_scripts/libc.map"
+MODES = ("strict", "hardened")
+BASE = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+
+
+def candidate():
+    path = Path(os.environ["FRANKENLIBC_TEST_LIBRARY"]).resolve(strict=True)
+    assert path.is_file() and not any(ch in str(path) for ch in " :$\t\n"), path
+    return str(path)
+
+
+def run_latency_gate(root, gate, **settings):
+    # Keep even a failed run away from the latest published reports.
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    reports = root / "tests/conformance"
+    reports.mkdir(parents=True)
+    for name in (f"check_{gate}.sh", "rch_build_preflight.sh", "ws8_build.py",
+                 "link_standalone.py", "audit_abi_exports.py"):
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    env = dict(BASE, FRANKENLIBC_TEST_LIBRARY=candidate(), SAMPLE_COUNT="1", WARMUP_RUNS="0")
+    result = subprocess.run(["bash", scripts / f"check_{gate}.sh"], cwd=root, env={**env, **settings},
+                            capture_output=True, text=True, timeout=60)
+    return result, reports / f"{gate}.v1.json"
+
+
+def test_latency_gates_require_samples(tmp_path):
+    for gate in ("preload_e2e_battery", "heavyweight_runtime_perf"):
+        result, summary = run_latency_gate(tmp_path / gate, gate, SAMPLE_COUNT="0")
+        assert result.returncode == 2 and "SAMPLE_COUNT" in result.stderr, result
+        assert not summary.exists()
+
+
+def test_preload_timeout_cannot_be_a_zero_latency_pass(tmp_path):
+    result, summary = run_latency_gate(tmp_path, "preload_e2e_battery", TIMEOUT_SEC="0.000001")
+    assert result.returncode == 1, result
+    report = json.loads(summary.read_bytes())
+    assert report["overall_status"] == "fail" and report["lib_path"] == candidate()
+    rows = [json.loads(line) for line in Path(report["results_jsonl"]).read_bytes().splitlines()]
+    failed = [row for row in rows if row["status"] == "FAIL"]
+    assert report["failures"] == len(failed) > 0
+    timeouts = [row for row in failed if row.get("exit_code") == 124]
+    assert {row["mode"] for row in timeouts} == set(MODES)
+    assert all(row["latency_ns"] is None and row["ratio_ppm"] is None for row in timeouts)
+    assert all(row["latency_ns"] > 0 for row in rows if row["status"] == "PASS")
+    missing = [row for row in rows if row["case_type"] == "missing_binary"]
+    assert len(missing) == 1 and missing[0]["status"] == "EXPECTED_FAIL" and missing[0]["exit_code"] == 127
+
+
+def test_heavyweight_rejects_failed_runtime(tmp_path):
+    if not shutil.which("perl", path=BASE["PATH"]):
+        import pytest
+        pytest.skip("Perl startup failure requires Perl")
+    # A real load error in the interpreter, independent of the timing budget.
+    result, summary = run_latency_gate(tmp_path, "heavyweight_runtime_perf", PERL5OPT="-MFrankenLibcAbsentModule")
+    assert result.returncode == 1, result
+    report = json.loads(summary.read_bytes())
+    assert report["overall_status"] == "fail" and report["lib_path"] == candidate()
+    perl, = [row for row in report["results"] if row["runtime"] == "perl"]
+    assert perl["status"] == "FAIL" and perl["exit_code"] != 0
+    assert perl["ratio_p999_ppm"] is None
+
+
+def test_heavyweight_records_successful_runs_over_budget(tmp_path):
+    if not shutil.which("perl", path=BASE["PATH"]):
+        import pytest
+        pytest.skip("Heavyweight latency comparison requires Perl")
+    # A limit of one part per million forces a budget miss even on a quiet
+    # worker. The first miss must not abort the loop before writing the report.
+    result, summary = run_latency_gate(tmp_path, "heavyweight_runtime_perf", WARMUP_RUNS="1",
+                                       PYTHON3_BUDGET_PPM="1", PERL_BUDGET_PPM="1")
+    assert result.returncode == 1, result
+    report = json.loads(summary.read_bytes())
+    assert report["overall_status"] == "fail"
+    assert {row["runtime"] for row in report["results"]} == {"python3", "perl"}
+    for row in report["results"]:
+        assert row["exit_code"] == 0 and row["status"] == "FAIL"
+        assert row["baseline_p999_ns"] > 0 and row["preload_p999_ns"] > 0
+        assert row["ratio_p999_ppm"] > row["budget_ppm"] == 1
+
+
+def test_preload_phase_lifecycle(tmp_path):
+    """Source the shipped phase hook, run ls, then verify the next child is clean."""
+    hook = ROOT / "scripts/gentoo/frankenlibc-ebuild-hooks.sh"
+    package = tmp_path / "package"
+    package.mkdir()
+    names = ["Manifest", "release notes.txt", "résumé.patch"]
+    for name in names:
+        (package / name).write_text(name, encoding="utf-8")
+    library = candidate()
+    for mode in MODES:
+        log = tmp_path / f"{mode}.jsonl"
+        env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,
+                   FRANKENLIBC_LOG_DIR=str(tmp_path), FRANKENLIBC_PORTAGE_LOG=str(log),
+                   CATEGORY="sys-apps", PN="coreutils", PF="coreutils-9.5")
+        # Inspect the dynamic loader's bindings in the child. ld.so can print
+        # an error and still run the utility successfully on the host library.
+        result = subprocess.run(
+            ["/bin/bash", "-ec", """
+                source "$1"
+                export EBUILD_PHASE=compile
+                pre_src_compile
+                [[ -z ${LD_PRELOAD:-} ]] || { echo "unexpected compile preload" >&2; exit 1; }
+                export EBUILD_PHASE=test
+                pre_src_test
+                LD_DEBUG=bindings /usr/bin/ls -1N -- "$2"
+                post_src_test
+                /usr/bin/env
+            """, "phase", str(hook), str(package)],
+            env=env, cwd=tmp_path, capture_output=True, timeout=15,
+        )
+        assert result.returncode == 0, (mode, result.stderr[-2048:])
+        lines = result.stdout.splitlines()
+        assert lines[:len(names)] == sorted(os.fsencode(n) for n in names), (mode, lines)
+        assert not any(line.startswith(b"LD_PRELOAD=") for line in lines[len(names):]), mode
+        assert any(b"binding file /usr/bin/ls " in line and b" to " + os.fsencode(library) + b" " in line
+                   and b"symbol `readdir" in line for line in result.stderr.splitlines()), mode
+        try:
+            events = [json.loads(row) for row in log.read_text().splitlines()]
+        except ValueError as exc:
+            raise AssertionError(f"invalid {mode} phase log {log}: {exc}") from exc
+        assert [(row["phase"], row["event"]) for row in events] == [
+            ("compile", "skip"), ("compile", "disable"), ("test", "enable"), ("test", "disable"),
+        ]
+        assert all(row["mode"] == mode for row in events)
+
+
+def test_reject_host_libc(tmp_path):
+    """Inspect an actual wrong library. A usage error is not a drift verdict."""
+    host = next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libc.so.6"))
+    command = [str(ROOT / "scripts/abi_audit.sh"), "--json-only", "--library"]
+    missing = subprocess.run([*command, str(tmp_path / host.name)], cwd=tmp_path,
+                             env=BASE, capture_output=True, timeout=15)
+    assert missing.returncode == 2 and not missing.stdout, missing.stderr
+    audit = subprocess.run([*command, str(host)], cwd=tmp_path, env=BASE,
+                           text=True, capture_output=True, timeout=30)
+    assert audit.returncode == 3, (audit.returncode, audit.stderr)
+    report_path = Path(audit.stdout.strip())
+    try:
+        report = json.loads(report_path.read_bytes())
+    except ValueError as exc:
+        raise AssertionError(f"invalid host ABI audit {report_path}: {exc}") from exc
+    assert report["library_sha256"] == hashlib.sha256(host.read_bytes()).hexdigest()
+    assert report["summary"]["errors"] == len(report["errors"]) > 0
+    assert "__frankenlibc_healing_action_count" in report["name_drift"]["missing"]
+    assert any(row["name"] == "malloc" and row["default"] and row["version"].startswith("GLIBC_")
+               for row in report["exports"])
+
+
+def run_child(work, operation, mode):
+    library = candidate()
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()), operation],
+        cwd=work, env=dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode),
+        capture_output=True, timeout=20,
+    )
+    assert result.returncode == 0, (mode, operation, result.returncode, result.stderr[-2048:])
+    assert result.stdout == f"{operation} {mode} passed\n".encode(), (result.stdout, result.stderr)
+
+
+def test_grow_allocation(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "grow", mode)
+
+
+def test_hardened_copy(tmp_path):
+    run_child(tmp_path, "clamp", "hardened")
+
+
+def test_persist_stdio(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "persist", mode)
+        assert (tmp_path / mode).read_bytes() == EXPORTS.read_bytes()
+
+
+def test_join_worker(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "join", mode)
+
+
+def test_move_record(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "move", mode)
+
+
+def test_child_environment(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "inherit", mode)
+
+
+def test_convert_record(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "convert", mode)
+
+
+def test_math_domain(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "domain", mode)
+
+
+def test_versioned_fromfp_calls(tmp_path):
+    if os.uname().machine != "x86_64":
+        import pytest
+
+        pytest.skip("the dual integer/C23 fromfp ABI is specific to x86-64")
+    for mode in MODES:
+        run_child(tmp_path, "fromfp", mode)
+
+
+# Resolve through the caller's global scope, never by opening the library
+# directly. Match kernel mapping identity even when a symbol also exists in
+# glibc. A host fallback must fail before any deliberate hardened fault.
+P, S, N, I = c.c_void_p, c.c_char_p, c.c_size_t, c.c_int
+
+
+def mapping(maps, address, size=1):
+    for line in maps:
+        bounds, perms, _, device, inode, *_ = line.split()
+        low, high = (int(value, 16) for value in bounds.split("-"))
+        if low <= address and address + size <= high:
+            major, minor = (int(value, 16) for value in device.split(":"))
+            return (os.makedev(major, minor), int(inode)), perms, line
+    raise AssertionError(f"unmapped address {address:#x}")
+
+
+def check_provider(name, address, library):
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    owner, perms, line = mapping(maps, address)
+    exe = os.stat("/proc/self/exe")
+    if owner == (exe.st_dev, exe.st_ino):
+        # A non-PIE executable may supply the canonical function address for
+        # an imported symbol. Its PLT entry is not itself the implementation.
+        # Require the exact named relocation and inspect the live slot. An
+        # unresolved slot pointing back into the executable also fails below.
+        assert "x" in perms and os.path.samefile(sys.executable, "/proc/self/exe"), (name, line)
+        relocations = subprocess.check_output(["readelf", "-rW", sys.executable],
+                                              text=True, env=BASE, timeout=5)
+        slots = []
+        for row in relocations.splitlines():
+            fields = row.split()
+            if (len(fields) >= 5 and fields[2] == "R_X86_64_JUMP_SLOT"
+                    and fields[4].split("@")[0] == name and int(fields[3], 16) == address):
+                slots.append(int(fields[0], 16))
+        assert len(slots) == 1, (name, "missing or ambiguous PLT binding", line)
+        slot_owner, slot_perms, slot_line = mapping(maps, slots[0], c.sizeof(P))
+        assert slot_owner == owner and "r" in slot_perms, (name, "invalid jump slot", slot_line)
+        target = P.from_address(slots[0]).value
+        assert target, (name, "unresolved jump slot")
+        owner, perms, line = mapping(maps, target)
+    expected = os.stat(library)
+    assert "x" in perms and owner == (expected.st_dev, expected.st_ino), (name, "wrong provider", line)
+
+
+def test_unpreloaded_host_bindings_cannot_qualify_the_candidate():
+    # This observer runs without the candidate. Exercise ordinary function
+    # addresses and, on non-PIE Python builds, canonical allocator PLT entries.
+    import pytest
+
+    library = candidate()
+    scope = c.CDLL(None)
+    exe = os.stat("/proc/self/exe")
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    for name in ("malloc", "free", "memcpy"):
+        address = c.cast(getattr(scope, name), P).value
+        with pytest.raises(AssertionError, match="wrong provider"):
+            check_provider(name, address, library)
+        if mapping(maps, address)[0] == (exe.st_dev, exe.st_ino):
+            with pytest.raises(AssertionError, match="missing or ambiguous PLT binding"):
+                check_provider("not_the_requested_symbol", address, library)
+
+
+def abi(name, returns, *arguments):
+    fn = getattr(c.CDLL(None, use_errno=True), name)
+    check_provider(name, c.cast(fn, P).value, os.environ["LD_PRELOAD"])
+    fn.argtypes, fn.restype = arguments, returns
+    return fn
+
+
+def grow():
+    data = EXPORTS.read_bytes()
+    malloc, realloc, free = abi("malloc", P, N), abi("realloc", P, P, N), abi("free", None, P)
+    copy = abi("memcpy", P, P, P, N)
+    block = malloc(4096)
+    assert block and copy(block, data, 4096) == block
+    block = realloc(block, len(data))
+    assert block and c.string_at(block, 4096) == data[:4096]
+    assert copy(block + 4096, data[4096:], len(data) - 4096) == block + 4096
+    assert c.string_at(block, len(data)) == data
+    free(block)
+
+
+def clamp():
+    assert os.environ["FRANKENLIBC_MODE"] == "hardened"
+    assert abi("__frankenlibc_is_runtime_ready", I)() == 1
+    count = abi("__frankenlibc_healing_action_count", c.c_uint64, c.c_uint)
+    copy, free = abi("memcpy", P, P, P, N), abi("free", None, P)
+    data = EXPORTS.read_bytes()[:33]
+    block = abi("malloc", P, N)(32)
+    assert block
+    # The same ClampSize action as fixture_malloc.c. This child alone makes
+    # the oversized request. Never read past the 32-byte destination.
+    before = count(1)
+    assert copy(block, data, len(data)) == block
+    assert count(1) == before + 1
+    assert c.string_at(block, 32) == data[:32]
+    free(block)
+
+
+def persist():
+    fopen, fclose = abi("fopen", P, S, S), abi("fclose", I, P)
+    write, read = abi("fwrite", N, P, N, N, P), abi("fread", N, P, N, N, P)
+    flush, eof = abi("fflush", I, P), abi("feof", I, P)
+    data = EXPORTS.read_bytes()
+    name = os.fsencode(os.environ["FRANKENLIBC_MODE"])
+    c.set_errno(0)
+    assert not fopen(name, b"rb") and c.get_errno() == errno.ENOENT
+    stream = fopen(name, b"wb")
+    assert stream and write(data, 1, len(data), stream) == len(data)
+    assert flush(stream) == 0 and fclose(stream) == 0
+    stream = fopen(name, b"rb")
+    buf = c.create_string_buffer(len(data) + 1)
+    assert stream and read(buf, 1, len(buf), stream) == len(data)
+    assert eof(stream) and buf.raw[:-1] == data
+    assert fclose(stream) == 0
+
+
+def join():
+    entry = c.CFUNCTYPE(P, P)
+    create = abi("pthread_create", I, c.POINTER(c.c_ulong), P, entry, P)
+    wait = abi("pthread_join", I, c.c_ulong, c.POINTER(P))
+
+    @entry
+    def worker(address):
+        data = c.string_at(address)
+        c.memmove(address, data.upper(), len(data))
+        return address
+
+    payload = os.fsencode(EXPORTS)
+    name = c.create_string_buffer(payload)
+    thread, result = c.c_ulong(), P()
+    assert create(c.byref(thread), None, worker, name) == 0
+    assert wait(thread, c.byref(result)) == 0
+    assert result.value == c.addressof(name) and name.value == payload.upper()
+
+
+def move():
+    search, shift = abi("memchr", P, P, I, N), abi("memmove", P, P, P, N)
+    record = EXPORTS.read_bytes()[:8192] + b"\x00\xff"
+    block = c.create_string_buffer(record, len(record) + 8)
+    start = c.addressof(block)
+    assert not search(start, 255, len(record) - 1)
+    assert search(start, 255, len(record)) == start + len(record) - 1
+    assert shift(start + 8, start, len(record)) == start + 8
+    assert block.raw == record[:8] + record
+
+
+def inherit():
+    key, value = b"PACKAGE_LABEL", b"sys-apps/coreutils build=release"
+    assert abi("setenv", I, S, S, I)(key, value, 1) == 0
+    assert abi("getenv", S, S)(key) == value
+    assert subprocess.check_output(["/usr/bin/printenv", key], timeout=5) == value + b"\n"
+    assert abi("unsetenv", I, S)(key) == 0
+    assert subprocess.run(["/usr/bin/printenv", key], timeout=5).returncode == 1
+
+
+def convert():
+    descriptor = abi("iconv_open", P, S, S)(b"UTF-16LE", b"UTF-8")
+    assert descriptor != P(-1).value
+    cursor, length = c.POINTER(P), c.POINTER(N)
+    iconv = abi("iconv", N, P, cursor, length, cursor, length)
+    text = "Montréal → 東京 📦"
+    encoded = text.encode("utf-16le")
+    raw = text.encode() + b"\xe2\x82"
+    src, dst = c.create_string_buffer(raw), c.create_string_buffer(128)
+    inp, out = P(c.addressof(src)), P(c.addressof(dst))
+    left, space = N(len(raw)), N(len(dst))
+    c.set_errno(0)
+    assert iconv(descriptor, c.byref(inp), c.byref(left), c.byref(out), c.byref(space)) == N(-1).value
+    assert c.get_errno() == errno.EINVAL and left.value == 2
+    assert inp.value == c.addressof(src) + len(raw) - 2
+    assert out.value == c.addressof(dst) + len(encoded)
+    assert space.value == len(dst) - len(encoded) and dst.raw[:len(encoded)] == encoded
+    assert abi("iconv_close", I, P)(descriptor) == 0
+
+
+def domain():
+    sqrt = abi("sqrt", c.c_double, c.c_double)
+    assert sqrt(2.0) == 2.0 ** 0.5
+    assert sqrt(float.fromhex("0x1p-1074")) == float.fromhex("0x1p-537")
+    c.set_errno(0)
+    result = sqrt(-1.0)
+    assert result != result and c.get_errno() == errno.EDOM
+
+
+def versioned_function_offsets(library, prefixes):
+    """Translate ELF symbol values to file offsets, independent of the loader."""
+    table = subprocess.check_output(["readelf", "-Wl", "--dyn-syms", library],
+                                    text=True, env=BASE, timeout=10)
+    segments = []
+    offsets = {}
+    for row in table.splitlines():
+        fields = row.split()
+        if fields[:1] == ["LOAD"] and "E" in "".join(fields[6:-1]):
+            segments.append(tuple(int(fields[i], 16) for i in (1, 2, 4)))
+        if (len(fields) != 8 or fields[3] != "FUNC" or not fields[6].isdigit()
+                or not fields[7].startswith(prefixes)):
+            continue
+        value = int(fields[1], 16)
+        matches = [offset + value - base for offset, base, size in segments if base <= value < base + size]
+        assert len(matches) == 1 and fields[7] not in offsets, row
+        offsets[fields[7]] = matches[0]
+    return offsets
+
+
+def versioned_pair(library, offsets, name, baseline, current):
+    """Match both global lookups to the exact versioned entry in the loaded ELF."""
+    scope = c.CDLL(None)
+    resolve = scope.dlvsym
+    resolve.argtypes, resolve.restype = (P, S, S), P
+    old = resolve(None, name.encode(), baseline.encode())
+    new = resolve(None, name.encode(), current.encode())
+    assert old and new and old != new, (name, old, new)
+    assert c.cast(getattr(scope, name), P).value == new, name
+    for address, symbol in ((old, name + "@" + baseline), (new, name + "@@" + current)):
+        check_provider(name, address, library)
+        # ThinLTO can import a private copy of a function into the resolver.
+        # Both pointers can be in the right DSO but point at different code.
+        _, _, line = mapping(Path("/proc/self/maps").read_text().splitlines(), address)
+        bounds, _, offset, *_ = line.split()
+        actual = int(offset, 16) + address - int(bounds.split("-")[0], 16)
+        assert offsets.get(symbol) == actual, (symbol, actual, offsets.get(symbol))
+    return old, new
+
+
+def fromfp():
+    """Exercise versioned global lookup even on hosts without a C23 libm oracle."""
+    library = os.environ["LD_PRELOAD"]
+    offsets = versioned_function_offsets(library, ("fromfp", "ufromfp"))
+    for suffix, version, scalar in (
+        ("", b"2.25", c.c_double), ("f", b"2.25", c.c_float), ("l", b"2.25", c.c_longdouble),
+        ("f128", b"2.26", None), ("f32", b"2.27", c.c_float), ("f64", b"2.27", c.c_double),
+        ("f32x", b"2.27", c.c_double), ("f64x", b"2.27", c.c_longdouble),
+    ):
+        for stem in ("fromfp", "fromfpx", "ufromfp", "ufromfpx"):
+            name = stem + suffix
+            old, new = versioned_pair(library, offsets, name, "GLIBC_" + version.decode(), "GLIBC_2.43")
+            if scalar is None:
+                # ctypes has no binary128 calling convention. The full C
+                # fixture calls these entries with the native _Float128 type.
+                continue
+            unsigned = stem.startswith("u")
+            integer = c.c_uint64 if unsigned else c.c_int64
+            args = (scalar, I, c.c_uint)
+            legacy = c.CFUNCTYPE(integer, *args)(old)
+            current = c.CFUNCTYPE(scalar, *args)(new)
+            x, expected = (7.5, 8) if unsigned else (-7.5, -8)
+            assert legacy(x, 4, 16) == expected and current(x, 4, 16) == expected, name
+            assert current(2.0 ** 100, 2, 128) == 2.0 ** 100, name
+
+
+def speeds():
+    """Use one opaque termios record across legacy B* codes and numeric baud rates."""
+    library = os.environ["LD_PRELOAD"]
+    baseline = {"x86_64": "GLIBC_2.2.5", "aarch64": "GLIBC_2.17"}[os.uname().machine]
+    names = ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed")
+    offsets = versioned_function_offsets(library, names)
+    legacy, numeric = {}, {}
+    for name in names:
+        old, new = versioned_pair(library, offsets, name, baseline, "GLIBC_2.42")
+        signature = (c.c_uint, P) if name.startswith("cfget") else (I, P, c.c_uint)
+        call = c.CFUNCTYPE(*signature, use_errno=True)
+        legacy[name], numeric[name] = call(old), call(new)
+
+    # Aligned, zeroed storage larger than struct termios on both supported targets.
+    record = (c.c_uint64 * 32)()
+
+    def rates(table):
+        return table["cfgetispeed"](record), table["cfgetospeed"](record)
+
+    assert legacy["cfsetispeed"](record, 13) == 0
+    assert legacy["cfsetospeed"](record, 0x1002) == 0
+    assert rates(legacy) == (13, 0x1002) and rates(numeric) == (9600, 115200)
+    c.set_errno(0)
+    assert legacy["cfsetspeed"](record, 9600) == -1 and c.get_errno() == errno.EINVAL
+    assert rates(legacy) == (13, 0x1002) and rates(numeric) == (9600, 115200)
+    assert numeric["cfsetispeed"](record, 115200) == 0
+    assert numeric["cfsetospeed"](record, 9600) == 0
+    assert rates(legacy) == (0x1002, 13) and rates(numeric) == (115200, 9600)
+    assert legacy["cfsetspeed"](record, 15) == 0 and rates(numeric) == (38400, 38400)
+    assert numeric["cfsetspeed"](record, 9600) == 0 and rates(legacy) == (13, 13)
+    assert legacy["cfsetspeed"](record, 0) == 0
+    assert rates(legacy) == rates(numeric) == (0, 0)
+
+
+def test_versioned_terminal_speeds(tmp_path):
+    for mode in MODES:
+        run_child(tmp_path, "speeds", mode)
+
+
+if __name__ == "__main__":
+    workload = sys.argv[1]
+    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert, domain, fromfp, speeds)}
+    operations[workload]()
+    print(workload, os.environ["FRANKENLIBC_MODE"], "passed")

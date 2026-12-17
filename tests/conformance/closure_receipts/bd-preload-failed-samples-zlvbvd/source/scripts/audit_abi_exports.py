@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""Audit source export attributes or, with --library, a release ELF.
+
+The ELF audit reads the reviewed support matrix. It never regenerates it.
+Reports distinguish declared names, actual dynamic bindings, and semantic
+review status. A successful export check alone says nothing about behavior.
+
+WHY THIS EXISTS. Thirteen libc functions were implemented in frankenlibc-abi and
+never exported from the cdylib, because the definition lacked
+`#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]`. A program loading
+FrankenLibC silently got glibc's version of each. `strchr` was among them, and it
+has a shipped SIMD campaign whose wins could not reach a program through the
+deployed object. Nothing in the suite asserted the export, which is why it
+survived (bd-6xstqa).
+
+WHAT IT CHECKS, and why it is per-NAME. A C symbol is exported if ANY definition
+of that name exports it. Two shapes in this tree make the per-definition question
+misleading:
+
+  * `glibc_internal_abi::cfgetibaud` and friends are Rust-visible forwarders
+    whose own comment says the public C symbol is exported once by `termios_abi`;
+  * the `setjmp` family has one definition per `cfg(target_arch)` /
+    `cfg(debug_assertions)` arm, and only some arms carry the attribute.
+
+Flagging a definition that a sibling already exports is noise: it was 13 of the
+first scan's 34 hits. Aggregating per name removes all 13.
+
+VALIDATED AGAINST THE OBJECT, not against itself. On 2026-08-18 the built
+`libfrankenlibc_abi.so` (sha256 05f8316f..., every row carrying `in_dynsym` as a
+positive control, via `cargo run --example abi_disasm_probe`) was compared with
+this scan's output: zero false positives and zero misses. Re-validate the same
+way after changing the parser -- an earlier attempt to handle multi-line
+attributes by bracket balance over-reached into the PREVIOUS function's
+attributes and silently dropped `nexttoward{,f,l}` and the two `_Unwind_`
+entries. For a gate, a false negative is worse than a false positive, so the
+attribute walk below stays deliberately conservative.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from dataclasses import replace
+from typing import NamedTuple
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC = ROOT / "crates" / "frankenlibc-abi" / "src"
+DEFINITION = re.compile(r'\s*pub (?:unsafe )?extern "C(?:-unwind)?" fn (\w+)\s*[(<]')
+RUST_FN = re.compile(
+    r'\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern "Rust" )?fn (\w+)\s*[(<]'
+)
+EXPORT_ATTR = re.compile(r'[\[(,]\s*(?:no_mangle\b|export_name\s*=)')
+
+# Deliberately internal: bench drivers, test hooks, x87 asm-shim helpers, and
+# native-loader internal entrypoints that are `extern "C"` for call-shape
+# reasons and must NOT appear in the deployed public C ABI surface.
+INTERNAL = {
+    "bench_malloc_orig_strict_path",
+    "bench_free_orig_strict_path",
+    "bsearch_strict_slice_for_bench",
+    "__frankenlibc_set_startup_host_delegate_for_tests",
+    # Conformance-testing-only hook (`#[cfg(feature = "conformance-testing")]`).
+    "tls_get_addr_owned_for_conformance",
+    # Internal `extern "C"` helpers called by x87 `naked_asm!` shims exporting
+    # `strtold`/`strtold_l`/`wcstold`/`wcstold_l`/`qecvt*`/`qfcvt*`/`qgcvt`.
+    "strtold_into",
+    "strtold_l_into",
+    "wcstold_into",
+    "wcstold_l_into",
+    "qecvt_x87",
+    "qecvt_r_x87",
+    "qfcvt_x87",
+    "qfcvt_r_x87",
+    "qgcvt_x87",
+    # Internal module functions bound by function pointer from the native
+    # dynamic loader / semaphore dispatch tables; public C exports (`dlinfo`,
+    # `dladdr1`, `sem_open`, `sem_close`, `sem_post`) live in `*_abi.rs`.
+    "query",
+    "address_query",
+    "open",
+    "close",
+    "post",
+}
+
+# Defined by a global_asm! trampoline AND compiled only under
+# `standalone,owned-unwind-stub` (lib.rs gates the whole owned_unwind_abi
+# module). Their absence from a default-feature object is the module not being
+# compiled, NOT a missing export -- the module doc says they are "intentionally
+# gated". I first recorded these as debt with the reasoning "exporting them
+# hijacks unwinding", which was wrong: nothing is being withheld, the code is
+# simply not in the build.
+FEATURE_GATED = {
+    "_Unwind_RaiseException",
+    "_Unwind_Resume",
+}
+
+# Known unexported implementations, tracked by bd-6xstqa. The gate fails on
+# anything NEW; these are debt, not permission.
+KNOWN_UNEXPORTED: set[str] = set()
+
+
+def exports(lines: list[str], index: int) -> bool:
+    """Whether the definition at `index` carries an export attribute.
+
+    Walks back over contiguous attribute (including multi-line rustfmt
+    `#[cfg_attr(...)]` blocks), comment, and blank lines only. Never crosses
+    `;`, `{`, or `}`, so it cannot over-reach into a previous function.
+    """
+    j = index - 1
+    in_attr = False
+    attr_buf: list[str] = []
+    while j >= 0:
+        line = lines[j].split("//", 1)[0].strip()
+        if not in_attr:
+            if not line or line.startswith("//"):
+                j -= 1
+                continue
+            if line.startswith("#["):
+                if EXPORT_ATTR.search(line):
+                    return True
+                j -= 1
+                continue
+            if line.endswith("]") and not any(tok in line for tok in (";", "{", "}")):
+                in_attr = True
+                attr_buf = [line]
+                j -= 1
+                continue
+            break
+        else:
+            if any(tok in line for tok in (";", "{", "}")):
+                break
+            attr_buf.append(line)
+            if line.startswith("#["):
+                full_attr = " ".join(reversed(attr_buf))
+                if EXPORT_ATTR.search(full_attr):
+                    return True
+                in_attr = False
+                attr_buf = []
+            j -= 1
+    return False
+
+
+# A `.global NAME` inside a global_asm! block does NOT export NAME from a
+# cdylib. Established by controlled experiment: build a cdylib whose only
+# definitions are a #[no_mangle] Rust fn and a global_asm! block declaring
+# `.global`, and the asm symbol lands in .symtab as lowercase `t` -- local --
+# and never in .dynsym, whether or not anything references it. Referencing only
+# decides survival; an unreferenced block is dropped entirely (--gc-sections at
+# section granularity).
+#
+# The working pattern for an asm-implemented C entry point is the one x86_64
+# setjmp uses (setjmp_abi.rs:260): a #[unsafe(naked)] #[unsafe(no_mangle)]
+# extern "C" fn whose body is naked_asm!. That exports by attribute.
+#
+# Blocks gated to another target_arch are skipped -- they are not compiled here,
+# so their symbols are not expected in this object.
+ASM_GLOBAL = re.compile(r'"\.global\s+([A-Za-z_][A-Za-z0-9_]*)"')
+OTHER_ARCH = re.compile(r'target_arch\s*=\s*"(?!x86_64)')
+
+
+def asm_declared_globals(path: pathlib.Path) -> list[tuple[str, int]]:
+    """Names declared `.global` in a global_asm! block compiled for x86_64."""
+    lines = path.read_text().splitlines()
+    found: list[tuple[str, int]] = []
+    inside = False
+    gated_elsewhere = False
+    for index, line in enumerate(lines):
+        if "global_asm!(" in line:
+            inside = True
+            # Look back over the attribute block for a foreign target_arch gate.
+            gated_elsewhere = any(
+                OTHER_ARCH.search(lines[back])
+                for back in range(max(0, index - 4), index)
+                if lines[back].strip().startswith("#[")
+            )
+            continue
+        if inside:
+            if line.strip() == ");":
+                inside = False
+                continue
+            if not gated_elsewhere:
+                match = ASM_GLOBAL.search(line)
+                if match:
+                    found.append((match.group(1), index + 1))
+    return found
+
+
+def scan() -> tuple[dict[str, list[tuple[str, int]]], list[str]]:
+    definitions: dict[str, list[tuple[str, int, bool]]] = defaultdict(list)
+    rust_exports = []
+    for path in sorted(SRC.rglob("*.rs")):
+        lines = path.read_text().splitlines()
+        for index, line in enumerate(lines):
+            match = DEFINITION.match(line)
+            if match:
+                # Dispatch helpers for the public sem_timedwait / sem_clockwait.
+                if path == SRC / "semaphore_wait.rs" and match[1] in {"timedwait", "clockwait"}:
+                    continue
+                definitions[match.group(1)].append(
+                    (str(path), index + 1, exports(lines, index))
+                )
+            elif (rust_fn := RUST_FN.match(line)) and exports(lines, index):
+                rust_exports.append(f"{rust_fn[1]} at {path.relative_to(SRC)}:{index + 1}")
+    return {
+        name: [(path, line) for path, line, _ in sites]
+        for name, sites in definitions.items()
+        if not any(exported for _, _, exported in sites)
+    }, rust_exports
+
+
+def check_source() -> int:
+    at_risk, rust_exports = scan()
+
+    # Names that exist ONLY as an asm `.global` are unexported for a different
+    # reason and need a different fix, so they are reported separately rather
+    # than folded into the same list.
+    asm_only: dict[str, tuple[str, int]] = {}
+    for path in sorted(SRC.rglob("*.rs")):
+        for name, line in asm_declared_globals(path):
+            if name not in FEATURE_GATED:
+                asm_only.setdefault(name, (str(path), line))
+    unexpected = {n: s for n, s in at_risk.items() if n not in INTERNAL | KNOWN_UNEXPORTED | FEATURE_GATED}
+    healed = sorted(KNOWN_UNEXPORTED - at_risk.keys())
+
+    print(
+        f"ABI_EXPORT_AUDIT names_at_risk={len(at_risk)} unexpected={len(unexpected)} "
+        f"asm_only={len(asm_only)} rust_exports={len(rust_exports)}"
+    )
+    for site in rust_exports:
+        print(f"  RUST_ABI_EXPORT {site}")
+
+    for name in sorted(unexpected):
+        for path, line in unexpected[name]:
+            rel = path.split("frankenlibc/")[-1]
+            print(f"  UNEXPORTED {name} at {rel}:{line}")
+
+    # Only a name with NO exporting definition anywhere is a problem. A symbol
+    # declared `.global` in a test-only asm block while a naked #[no_mangle] fn
+    # exports it in release is correct, not asm-only -- that is exactly the shape
+    # the nexttoward* fix produced, and flagging it would make the gate red on
+    # the very change that fixed it.
+    unexpected_asm = {
+        n: w for n, w in asm_only.items() if n in at_risk and n not in KNOWN_UNEXPORTED
+    }
+    for name in sorted(unexpected_asm):
+        path, line = unexpected_asm[name]
+        rel = path.split("frankenlibc/")[-1]
+        print(
+            f"  ASM_ONLY {name} at {rel}:{line} -- a global_asm! `.global` is "
+            f"LOCAL in a cdylib; use #[unsafe(naked)] #[unsafe(no_mangle)] instead"
+        )
+
+    if healed:
+        # Not a failure, but it must be said: a name that left the debt set
+        # should leave the list too, or the set rots into a lie.
+        print(f"  FIXED (drop from KNOWN_UNEXPORTED): {', '.join(healed)}")
+
+    if rust_exports:
+        print("FAIL: Rust-ABI helpers carry export attributes. Check the adjacent C entrypoint.")
+    if unexpected or unexpected_asm:
+        print(
+            "FAIL: implemented C-ABI functions with no exporting definition. "
+            "Add #[cfg_attr(not(debug_assertions), unsafe(no_mangle))], or add "
+            "the name to INTERNAL with a reason. See bd-6xstqa."
+        )
+        return 1
+    if rust_exports:
+        return 1
+
+    print("OK: every implemented C-ABI name has an exporting definition "
+          "(or is tracked debt).")
+    return 0
+
+
+class Export(NamedTuple):
+    name: str
+    version: str = ""
+    default: bool = False
+    kind: str = "FUNC"
+    binding: str = "GLOBAL"
+    visibility: str = "DEFAULT"
+
+    def label(self) -> str:
+        suffix = ("@@" if self.default else "@") + self.version if self.version else ""
+        return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}"
+
+
+def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set[str]]:
+    """Parse GNU readelf -hW --dyn-syms --version-info, ignoring imports."""
+    machines = {"Advanced Micro Devices X86-64": "x86_64", "AArch64": "aarch64"}
+    machine = re.search(r"^\s*Machine:\s+(.+)$", text, re.M)
+    if not (machine and machine[1] in machines and re.search(r"Class:\s+ELF64\b", text)
+            and re.search(r"Type:\s+DYN\b", text)):
+        raise ValueError("expected an x86-64 or AArch64 ELF64 shared object")
+    table = re.search(r"Symbol table '\.dynsym' contains (\d+) entries:\n[^\n]*\n", text)
+    if not table:
+        raise ValueError("no dynamic symbol table")
+    rows = text[table.end():].split("\n\n", 1)[0].splitlines()
+    if len(rows) != int(table[1]):
+        raise ValueError("incomplete dynamic symbol table")
+    result = {}
+    for index, row in enumerate(rows):
+        fields = row.split()
+        if len(fields) < 7 or fields[0] != f"{index}:":
+            raise ValueError(f"invalid dynsym row: {row}")
+        _, address, size, kind, binding, visibility, section, *names = fields
+        if section in {"UND", "ABS"} or binding == "LOCAL":
+            continue
+        name = re.fullmatch(r"(\w+)(?:(@@?)([\w.]+))?", " ".join(names))
+        if not name or not section.isdecimal():
+            raise ValueError(f"unrecognized dynamic definition: {row}")
+        key = Export(name[1], name[3] or "", name[2] == "@@", kind, binding, visibility)
+        if key in result:
+            raise ValueError(f"duplicate dynamic definition: {key.label()}")
+        result[key] = int(size, 0)
+        if addresses is not None:
+            addresses[key] = int(address, 16)
+    # A version needed from another DSO cannot satisfy a definition here.
+    definitions = text.partition("Version definition section")[2].split("Version needs section")[0]
+    nodes = set(re.findall(r"Flags:\s+none\s+Index:.*?Name:\s+(\S+)", definitions))
+    if not result:
+        raise ValueError("no defined dynamic exports")
+    return machines[machine[1]], result, nodes
+
+
+def x86_fromfp_legacy() -> dict[str, str]:
+    versions = {}
+    for family in ("fromfp", "ufromfp", "fromfpx", "ufromfpx"):
+        for suffix in ("", "f", "l", "f128", "f32", "f64", "f32x", "f64x"):
+            old = "2.25" if suffix in ("", "f", "l") else "2.26" if suffix == "f128" else "2.27"
+            versions[family + suffix] = f"GLIBC_{old}"
+    return versions
+
+
+def x86_versions() -> dict[str, list[tuple[str, bool]]]:
+    # .symver overrides the shared map for these aliases on x86-64.
+    versions = {"__isnanf128": [("GLIBC_2.26", False), ("GLIBC_2.34", True)]}
+    for name in ("environ", "_environ", "_IO_2_1_stdin_", "_IO_2_1_stdout_", "_IO_2_1_stderr_"):
+        versions[name] = [("GLIBC_2.2.5", True)]
+    for name, old in x86_fromfp_legacy().items():
+        versions[name] = [(old, False), ("GLIBC_2.43", True)]
+    return versions
+
+
+# Only this subset of the assembly exports is also listed in libc.map.
+MAPPED_COMPILER_EXPORTS = {
+    "GCC_3.0": "__udivti3 __udivmodti4",
+    "GCC_4.3.0": "__eqtf2 __getf2 __letf2 __unordtf2",
+}
+X86_COMPAT_COMPARISONS = ("__netf2", "__lttf2", "__gttf2")
+
+
+def compiler_exports(arch: str) -> set[Export]:
+    # owned_unwind_abi.rs provides these directly via assembly.
+    if arch == "x86_64":
+        result = {Export(name, node, True) for node, names in MAPPED_COMPILER_EXPORTS.items()
+                  for name in names.split()}
+        result.add(Export("__umodti3", "GCC_3.0", True))
+        for name in ("__addtf3", "__subtf3", "__multf3", "__divtf3", "__fixunstfdi",
+                     "__floatunditf", *X86_COMPAT_COMPARISONS):
+            result.add(Export(name, "GCC_4.3.0", True))
+        return result | {Export(name, "GCC_3.0") for name in X86_COMPAT_COMPARISONS}
+    # AArch64 uses single @ to avoid hidden compiler_builtins copies.
+    groups = {"GCC_3.0": "__udivti3 __udivmodti4 __umodti3 __eqtf2 __netf2 __getf2 "
+                         "__gttf2 __letf2 __lttf2 __addtf3 __subtf3 __multf3 __divtf3 __fixunstfdi "
+                         "__extendsftf2 __extenddftf2",
+              "GCC_4.2.0": "__floatunditf", "GCC_4.5.0": "__unordtf2"}
+    return {Export(name, node) for node, names in groups.items() for name in names.split()}
+
+
+def thread_db_objects() -> set[str]:
+    # Only the actual zero-valued size_t placeholders in td_const! qualify.
+    source = (SRC / "glibc_internal_abi.rs").read_text()
+    blocks = re.findall(r"^td_const!\(([^)]*)\);", source, re.M)
+    names = [name.strip() for block in blocks for name in block.split(",") if name.strip()]
+    if (len(names) != 50 or len(set(names)) != len(names)
+            or any(not re.fullmatch(r"_thread_db_\w+", name) for name in names)):
+        raise ValueError("review the changed td_const! debugger metadata declarations")
+    return set(names)
+
+
+def abi_environment(inventory: dict) -> dict:
+    """Compare runtime ABI and interpreter sites. Exclude tooling references."""
+    from generate_runtime_env_inventory import ABI_ENV_ROOTS
+
+    prefixes = tuple(root + "/" for root in ABI_ENV_ROOTS)
+    result = {}
+    for row in inventory["inventory"]:
+        key = row["env_key"]
+        sites = [site for site in row["accesses"]
+                 if site["path"].startswith(prefixes)]
+        if sites:
+            if key in result:
+                raise ValueError(f"duplicate ABI environment key {key}")
+            result[key] = {"metadata": row["metadata"], "accesses": sites}
+    return result
+
+
+def inventory_errors(matrix: dict, reality: dict, surface: dict, environment: dict,
+                     live_environment: dict, source_digest: str, map_digest: str) -> list[str]:
+    """Keep provenance failures distinct from discrepancies in the inspected ELF."""
+    errors = []
+    commit = matrix["source_commit"]
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit) or commit != reality["source_commit"]:
+        errors.append("support_matrix.json source_commit disagrees with reality_report.v1.json")
+    if matrix["generated_at_utc"] != reality["generated_at_utc"]:
+        errors.append("support_matrix.json generated_at_utc disagrees with reality_report.v1.json")
+    rows_digest = hashlib.sha256(json.dumps(matrix["symbols"], sort_keys=True).encode()).hexdigest()
+    for field, digest in (("source_tree_sha256", source_digest), ("version_script_sha256", map_digest),
+                          ("support_rows_sha256", rows_digest)):
+        if surface[field] != digest:
+            errors.append(f"stale semantic inventory {field}")
+    recorded, live = abi_environment(environment), abi_environment(live_environment)
+    for key in sorted(recorded.keys() | live.keys()):
+        if recorded.get(key) != live.get(key):
+            errors.append(f"stale ABI environment inventory for {key}")
+    for row in live_environment["unknown_or_ambiguous"]:
+        errors.append(f"undocumented ABI environment key {row['env_key']}")
+    return errors
+
+
+def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
+    from generate_host_delegation_census import (
+        CFG_PROFILES, parse_version_script, source_tree_sha256, support_matrix_row_active_for_profile,
+    )
+    from generate_runtime_env_inventory import ABI_ENV_ROOTS, build_inventory, scan_sources
+    from generate_support_matrix_maintenance import validate_matrix_rollups
+
+    profile_name = f"{mode}-release-linux-{arch}"
+    profiles = {p.name: p for p in CFG_PROFILES}
+    profile = profiles.get(profile_name)
+    if profile is None:
+        # AArch64 has only a replacement profile in the source census. Derive
+        # the interposer predicates from the same target without its features.
+        if arch != "aarch64" or mode != "interpose":
+            raise ValueError(f"unsupported profile: {profile_name}")
+        profile = replace(profiles["standalone-replace-release-linux-aarch64"],
+                          name=profile_name, features=frozenset())
+    hashes = {}
+
+    def read(path):
+        data = path.read_bytes()
+        hashes[str(path.relative_to(ROOT))] = hashlib.sha256(data).hexdigest()
+        return data.decode()
+
+    def read_json(path):
+        try:
+            data = json.loads(read(path))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{path}: {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: expected a JSON object")
+        return data
+
+    matrix = read_json(ROOT / "support_matrix.json")
+    validate_matrix_rollups(matrix)
+    conformance = ROOT / "tests" / "conformance"
+    reality = read_json(conformance / "reality_report.v1.json")
+    surface = read_json(conformance / "semantic_contract_inventory.v1.json")["export_surface"]
+    environment = read_json(conformance / "runtime_env_inventory.v1.json")
+    maps = SRC.parent / "version_scripts"
+    base_map = parse_version_script(read(maps / "libc.map"))
+    source_digest = source_tree_sha256(sorted(SRC.rglob("*.rs")), ROOT)
+    live_environment = build_inventory(scan_sources(ROOT, ABI_ENV_ROOTS))
+    issues = inventory_errors(matrix, reality, surface, environment, live_environment, source_digest,
+                              hashes[str((maps / "libc.map").relative_to(ROOT))])
+    groups = {}
+    for group in surface["groups"]:
+        for name in group["symbols"]:
+            if name in groups or group["version_nodes"] != base_map.get(name, []):
+                raise ValueError(f"duplicate or stale version declaration for {name}")
+            groups[name] = group
+    if base_map.keys() - groups.keys():
+        raise ValueError("libc.map has names outside the semantic inventory")
+    replacement = mode == "standalone-replace"
+    special = x86_versions() if arch == "x86_64" else {}
+    baseline = "GLIBC_2.17" if arch == "aarch64" else "GLIBC_2.2.5"
+    same_address = {}
+    distinct_address = {}
+    if arch == "x86_64":
+        # The old ABI returns an integer, the C23 ABI a floating-point
+        # value. Matching both symbol names at one address is not sufficient.
+        for name, old in x86_fromfp_legacy().items():
+            distinct_address[name, old] = "GLIBC_2.43"
+    if replacement:
+        # Read the reference separately from the linker. The resulting ELF
+        # must retain the default bit and every reviewed compatibility alias.
+        reference = read_json(maps / f"{arch}.json")
+        for node, names in reference["defaults"].items():
+            for name in names:
+                if name in special or base_map.get(name) != ["GLIBC_2.2.5"] or node == baseline:
+                    raise ValueError(f"conflicting {arch} assignment for {name}")
+                special[name] = [(node, True)]
+        for node, names in reference["same_address_functions"].items():
+            for name in names:
+                versions = special.setdefault(name, [(baseline, True)])
+                if (base_map.get(name) != ["GLIBC_2.2.5"] or any(ver == node for ver, _ in versions)
+                        or groups[name]["declaration_kinds"] != ["function"]):
+                    raise ValueError(f"invalid {arch} function alias for {name}")
+                same_address[name, node] = next(v for v, default in versions if default)
+                versions.append((node, False))
+        for node, names in reference["version_only_functions"].items():
+            for name in names:
+                if (name in special or base_map.get(name) != ["GLIBC_2.2.5"]
+                        or groups[name]["declaration_kinds"] != ["function"]):
+                    raise ValueError(f"invalid {arch} version-only function for {name}")
+                special[name] = [(node, False)]
+        if arch == "aarch64":
+            # The shared script also contains pre-AArch64 x86-64 version nodes.
+            for name, nodes in base_map.items():
+                if nodes[0] in {"GLIBC_2.2.5", "GLIBC_2.3", "GLIBC_2.3.2", "GLIBC_2.9", "GLIBC_2.11"}:
+                    special.setdefault(name, [("GLIBC_2.17", True)])
+            for name in ("errno", "__h_errno", "__resp", "__libc_dlerror_result"):
+                special[name] = [("GLIBC_PRIVATE", True)]
+    for name in ("cfgetispeed", "cfgetospeed", "cfsetispeed", "cfsetospeed", "cfsetspeed"):
+        if not replacement:
+            special[name] = [("GLIBC_2.42", True)]
+        if special.get(name) != [("GLIBC_2.42", True)]:
+            raise ValueError(f"expected a distinct numeric termios ABI for {name}")
+        distinct_address[name, baseline] = "GLIBC_2.42"
+        special[name].append((baseline, False))
+    if arch == "x86_64" and not replacement:
+        anchors = read(maps / "fromfp.map")
+        for versions in special.values():
+            for node, _ in versions:
+                if not re.search(rf"^{re.escape(node)}\s*\{{", anchors, re.M):
+                    raise ValueError(f"missing interposer version node {node}")
+
+    expected = {}
+    excluded = {}
+    tls = {"errno", "__h_errno", "__libc_dlerror_result", "__resp"}
+    for row in matrix["symbols"]:
+        name = row["symbol"]
+        group = groups[name]
+        # Some reviewed rows describe the fallback in prose (e.g. "Aborts").
+        # The old scanner used boolean true for its unclassified defaults.
+        if row.get("default_stub") is True or row["status"] != group["support_status"]:
+            raise ValueError(f"unreviewed or inconsistent taxonomy for {name}")
+        active = support_matrix_row_active_for_profile(row, profile)
+        if profile_name in profiles and active != (profile_name in group["profiles"]):
+            raise ValueError(f"matrix and source disagree about {name} in {profile_name}")
+        if not active:
+            excluded[name] = {"module": row["module"], "requires_features": row.get("requires_features"),
+                              "requires_target_arch": row.get("requires_target_arch")}
+            continue
+        kinds = group["declaration_kinds"]
+        if kinds == ["data"]:
+            kind = "TLS" if name in tls else "OBJECT"
+        elif kinds == ["function"] and name not in tls:
+            kind = "FUNC"
+        else:
+            raise ValueError(f"ambiguous declaration kind for {name}: {kinds}")
+        # Only the replacement linker invocation applies libc.map. Retain
+        # its declarations for comparison even for plain interposer symbols.
+        versions = special.get(name)
+        if not versions:
+            versions = [(v, True) for v in base_map.get(name, [])] if replacement else []
+        for version, default in versions or [("", False)]:
+            entry = {
+                "module": row["module"], "status": row["status"],
+                "semantic_status": group["semantic_status"], "semantic_group": group["id"],
+                "libc_map": base_map.get(name, []),
+            }
+            if (name, version) in same_address:
+                entry["alias_of"] = same_address[name, version]
+            if (name, version) in distinct_address:
+                entry["distinct_from"] = distinct_address[name, version]
+            expected[Export(name, version, default, kind)] = entry
+    # The shared libc.map contains the x86-64 compiler-runtime assignments.
+    # build.rs transforms these nodes for AArch64 at link time.
+    assembly = {name: [node] for node, names in MAPPED_COMPILER_EXPORTS.items() for name in names.split()}
+    if set(groups) - {row["symbol"] for row in matrix["symbols"]} != assembly.keys():
+        raise ValueError("review the semantic inventory names outside the matrix")
+    for name, nodes in assembly.items():
+        if base_map.get(name) != nodes:
+            raise ValueError(f"review the compiler runtime assignment of {name} in libc.map")
+    for name in thread_db_objects():
+        expected[Export(name, kind="OBJECT")] = {
+            "module": "glibc_internal_abi", "role": "thread_db_placeholder",
+            "semantic_status": "unsupported_thread_introspection",
+        }
+    if replacement:
+        for key in compiler_exports(arch):
+            expected[key] = {"module": "owned_unwind_abi", "role": "compiler_runtime",
+                             "semantic_status": "unreviewed", "libc_map": base_map.get(key.name, [])}
+            if arch == "x86_64" and key.name in X86_COMPAT_COMPARISONS and not key.default:
+                expected[key]["alias_of"] = "GCC_4.3.0"
+
+    # Environment accesses are file-level evidence. They cannot establish
+    # that an individual symbol reads the variable, or which mode was run.
+    env_files = defaultdict(set)
+    for key, item in abi_environment(live_environment).items():
+        for site in item["accesses"]:
+            env_files[site["path"]].add(key)
+    context = {
+        "profile": profile_name, "features": sorted(profile.features),
+        "matrix_source_commit": matrix["source_commit"], "abi_source_tree_sha256": source_digest,
+        "inventory_errors": issues,
+        "source_profile_available": profile_name in profiles,
+        "input_sha256": hashes, "excluded_matrix_names": excluded,
+        "abi_environment_references": {path: sorted(keys) for path, keys in env_files.items()},
+    }
+    return expected, context
+
+
+def compare(actual: dict[Export, int], nodes: set[str], expected: dict[Export, dict], *, addresses=None) -> list[str]:
+    errors = [f"unexpected {key.label()}" for key in sorted(actual.keys() - expected.keys())]
+    errors.extend(f"missing {key.label()}" for key in sorted(expected.keys() - actual.keys()))
+    for node in sorted({key.version for key in actual if key.version} - nodes):
+        errors.append(f"missing ELF version definition {node}")
+    for key in sorted(actual.keys() & expected.keys()):
+        if expected[key].get("role") == "thread_db_placeholder" and actual[key] != 8:
+            errors.append(f"wrong size for {key.name}: expected sizeof(size_t), got {actual[key]}")
+        if key.name == "__libc_single_threaded" and actual[key] != 1:
+            errors.append(f"wrong size for {key.name}: expected 1 byte, got {actual[key]}")
+        if default := expected[key].get("alias_of"):
+            target = key._replace(version=default, default=True)
+            if not addresses or key not in addresses or addresses[key] != addresses.get(target):
+                errors.append(f"wrong alias address for {key.label()}: expected {target.label()}")
+        if default := expected[key].get("distinct_from"):
+            target = key._replace(version=default, default=True)
+            if not addresses or key not in addresses or target not in addresses or addresses[key] == addresses[target]:
+                errors.append(f"missing distinct implementation for {key.label()}")
+    return errors
+
+
+def name_drift(actual: set[Export], expected: set[Export]) -> dict[str, list[str]]:
+    """Keep an ABI change such as foo -> foo@@V1 distinct from an absent function."""
+    present = {key.name for key in actual}
+    required = {key.name for key in expected}
+    changed = {key.name for key in actual ^ expected}
+    return {
+        "unexpected": sorted(present - required),
+        "missing": sorted(required - present),
+        "changed": sorted(changed & present & required),
+    }
+
+
+def non_exported_definitions(text: str, missing: list[str]) -> dict[str, list[dict]]:
+    """Diagnose missing names without treating .symtab as dynamic linkage."""
+    diagnostics = defaultdict(list)
+    if not missing:
+        return diagnostics
+    names = set(missing)
+    table = text.partition("Symbol table '.symtab' contains ")[2].split("\n\n", 1)[0]
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) != 8 or not fields[6].isdigit() or fields[7] not in names:
+            continue
+        _, _, _, kind, binding, visibility, section, name = fields
+        diagnostics[name].append({"kind": kind, "binding": binding,
+                                  "visibility": visibility, "section": section})
+    return diagnostics
+
+
+def arm_binding_errors(table: str) -> list[str]:
+    """A matching dynsym entry alone cannot establish the constructor's binding."""
+    errors = []
+    if re.search(r"R_AARCH64_\w+\s+[0-9a-fA-F]+\s+__stack_chk_guard(?:@|\s|$)", table, re.M):
+        errors.append("AArch64 stack guard can resolve to the loader's read-only word")
+    if re.search(r"\(SYMBOLIC\)|\(FLAGS\).*\bSYMBOLIC\b", table):
+        errors.append("DF_SYMBOLIC overrides AArch64 data and allocator preemption")
+    return errors
+
+
+TLS_RELOCATION = {"x86_64": "R_X86_64_TLSDESC", "aarch64": "R_AARCH64_TLSDESC"}
+ALLOCATOR_EXPORTS = {
+    "malloc", "calloc", "free", "realloc", "reallocarray", "memalign", "aligned_alloc",
+    "posix_memalign", "pvalloc", "valloc", "malloc_usable_size", "free_sized", "free_aligned_sized",
+}
+
+
+def allocator_tls_references(lines):
+    """Find symbolic references in the linked code, including tail calls and GOT operands.
+
+    The interposer also contains precompiled std code using __tls_get_addr.
+    Its import alone cannot tell us whether the allocator can reenter ld.so.
+    """
+    checked, violations = set(), set()
+    caller = None
+    header = re.compile(r"^[0-9a-fA-F]+ <(.+)>:$")
+    for line in lines:
+        if line.endswith((">:\n", ">:")):
+            caller = None
+            match = header.match(line)
+            if not match or "@plt" in match[1]:
+                continue
+            name = match[1]
+            base = name.split("@", 1)[0].split(".", 1)[0].removeprefix("__libc_")
+            if base in ALLOCATOR_EXPORTS:
+                checked.add(base)
+            elif "frankenlibc_membrane" in name:
+                checked.add("frankenlibc_membrane")
+            elif "malloc_abi" in name or "frankenlibc_core::malloc::" in name:
+                checked.add("malloc_abi")
+            else:
+                continue
+            caller = name
+        elif caller and "<__tls_get_addr" in line and re.search(r"<__tls_get_addr(?:@|\+|>)", line):
+            violations.add(caller)
+    return sorted(checked), sorted(violations)
+
+
+def release_elf_evidence(table, arch, assembly):
+    """Read GNU readelf -W program headers, dynamic tags and relocation rows."""
+    segments = defaultdict(list)
+    needed = []
+    bind_now = False
+    descriptors = 0
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[0] in {"TLS", "GNU_RELRO", "GNU_STACK"}:
+            segments[fields[0]].append(fields)
+        if len(fields) >= 2 and fields[0].startswith("0x"):
+            tag = fields[1]
+            if tag == "(NEEDED)":
+                needed.append(line.partition("(NEEDED)")[2].strip())
+            elif (tag == "(BIND_NOW)" or (tag == "(FLAGS)" and "BIND_NOW" in fields[2:])
+                  or (tag == "(FLAGS_1)" and "NOW" in fields[2:])):
+                bind_now = True
+        if (len(fields) >= 3 and fields[2] == TLS_RELOCATION[arch]
+                and re.fullmatch(r"[0-9a-fA-F]+", fields[0]) and re.fullmatch(r"[0-9a-fA-F]+", fields[1])):
+            descriptors += 1
+
+    def memsz(name):
+        return int(segments[name][0][5], 16) if len(segments[name]) == 1 else 0
+
+    stack = segments["GNU_STACK"]
+    checked, violations = allocator_tls_references(assembly)
+    return {
+        "tls_bytes": memsz("TLS"), "tls_relocation": TLS_RELOCATION[arch], "descriptor_count": descriptors,
+        "relro_bytes": memsz("GNU_RELRO"),
+        "nx_stack": len(stack) == 1 and "".join(stack[0][6:-1]) in {"R", "RW"},
+        "bind_now": bind_now, "needed": needed,
+        "allocator_symbols": checked, "allocator_tls_get_addr": violations,
+    }
+
+
+def release_elf_errors(facts, arch, profile):
+    """Require the same properties when accepting a retained build."""
+    errors = []
+    for field in ("tls_bytes", "descriptor_count", "relro_bytes"):
+        if type(facts[field]) is not int or facts[field] <= 0:
+            errors.append(f"missing or invalid release {field}")
+    if facts["tls_relocation"] != TLS_RELOCATION[arch]:
+        errors.append(f"expected {TLS_RELOCATION[arch]} relocations")
+    for field in ("nx_stack", "bind_now"):
+        if facts[field] is not True:
+            errors.append(f"release requires {field}")
+    if not isinstance(facts["needed"], list) or (profile == "standalone-replace" and facts["needed"]):
+        errors.append(f"unexpected DT_NEEDED: {facts['needed']}")
+    required = {"malloc", "free", "calloc", "realloc", "malloc_abi", "frankenlibc_membrane"}
+    if not isinstance(facts["allocator_symbols"], list) or not required.issubset(facts["allocator_symbols"]):
+        errors.append("incomplete allocator and membrane disassembly")
+    if facts["allocator_tls_get_addr"] != []:
+        errors.append(f"allocator references __tls_get_addr: {facts['allocator_tls_get_addr']}")
+    return errors
+
+
+def inspect_release_elf(library, digest, table, arch):
+    # Stream disassembly: a release library produces hundreds of MB of text.
+    tool = "objdump" if arch == os.uname().machine else f"{arch}-linux-gnu-objdump"
+    command = ["timeout", "60", tool, "-d", "-C", "--no-show-raw-insn", "--", str(library)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace",
+                          env={**os.environ, "LC_ALL": "C"}) as proc:
+        facts = release_elf_evidence(table, arch, proc.stdout)
+        if proc.wait():
+            raise ValueError(f"{tool} failed to disassemble {library}")
+    if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
+        raise ValueError("library changed during disassembly")
+    return facts
+
+
+def read_library(library: pathlib.Path) -> tuple[str, str]:
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    result = subprocess.run(
+        ["readelf", "--wide", "--file-header", "--program-headers", "--dyn-syms", "--syms",
+         "--version-info", "--dynamic", "--relocs", "--", str(library)],
+        check=True, timeout=60, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
+    )
+    if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
+        raise ValueError("library changed during inspection")
+    return digest, result.stdout
+
+
+def version_graph(text: str) -> set[tuple[str, ...]]:
+    """Keep definition flags and parents, ignoring table order and the build-specific BASE path."""
+    section = text.partition("Version definition section")[2].partition("Version needs section")[0]
+    if not section:
+        return set()
+    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
+    entries = re.split(r"\bRev:\s+\d+\s+Flags:\s+", section)[1:]
+    if not count or len(entries) != int(count[1]):
+        raise ValueError("incomplete version definition section")
+    result = set()
+    for entry in entries:
+        header = re.match(r"(\S+)\s+Index:\s+\d+\s+Cnt:\s+(\d+)\s+Name:\s+(\S+)", entry)
+        parents = re.findall(r"Parent \d+:\s+(\S+)", entry)
+        if not header or int(header[2]) != len(parents) + 1:
+            raise ValueError("invalid version definition")
+        flags, _, name = header.groups()
+        if flags != "BASE":
+            result.add((name, flags, *parents))
+    return result
+
+
+def linkage_changes(before: str, after: str) -> list[str]:
+    """Compare two real link outputs. Function lengths and virtual addresses can change freely."""
+    arch, old, _ = parse_elf(before)
+    new_arch, new, _ = parse_elf(after)
+    if arch != new_arch:
+        raise ValueError(f"cannot compare release architectures {arch} and {new_arch}")
+    changes = [f"lost {key.label()}" for key in sorted(old.keys() - new.keys())]
+    changes.extend(f"added {key.label()}" for key in sorted(new.keys() - old.keys()))
+    for key in sorted(old.keys() & new.keys()):
+        if key.kind in {"TLS", "OBJECT"} and old[key] != new[key]:
+            changes.append(f"size of {key.label()} changed from {old[key]} to {new[key]}")
+    previous, current = version_graph(before), version_graph(after)
+    changes.extend(f"lost VERDEF {' '.join(row)}" for row in sorted(previous - current))
+    changes.extend(f"added VERDEF {' '.join(row)}" for row in sorted(current - previous))
+    for tag in ("NEEDED", "SONAME"):
+        pattern = rf"\({tag}\)[^\n]*?\[([^\]]+)\]"
+        left, right = re.findall(pattern, before), re.findall(pattern, after)
+        if left != right:
+            changes.append(f"DT_{tag} changed from {left} to {right}")
+    return changes
+
+
+def audit_library(library: pathlib.Path, profile: str, json_only: bool,
+                  baseline: pathlib.Path | None = None) -> int:
+    digest, table = read_library(library)
+    addresses = {}
+    arch, actual, nodes = parse_elf(table, addresses=addresses)
+    expected, context = expected_exports(arch, profile)
+    errors = context["inventory_errors"] + compare(actual, nodes, expected, addresses=addresses)
+    facts = inspect_release_elf(library, digest, table, arch)
+    context["release_elf"] = facts
+    errors.extend(release_elf_errors(facts, arch, profile))
+    if arch == "aarch64" and profile == "standalone-replace":
+        errors.extend(arm_binding_errors(table))
+    if baseline is not None:
+        if baseline.samefile(library):
+            raise ValueError("comparison requires two different library files")
+        old_digest, reference = read_library(baseline)
+        changes = linkage_changes(reference, table)
+        context["comparison"] = {"baseline_sha256": old_digest, "changes": changes}
+        errors.extend(f"baseline: {change}" for change in changes)
+    drift = name_drift(set(actual), set(expected))
+    local = non_exported_definitions(table, drift["missing"])
+    owners = {key.name: data["module"] for key, data in expected.items()}
+    rows = [{**key._asdict(), "size": actual[key], "matched": key in expected,
+             "module": owners.get(key.name), **expected.get(key, {})} for key in sorted(actual)]
+    report = {
+        "schema_version": "abi_audit.v1", "arch": arch, **context, "library_sha256": digest,
+        "version_definitions": sorted(nodes), "exports": rows,
+        "missing": [{**key._asdict(), **expected[key]} for key in sorted(expected.keys() - actual.keys())],
+        "summary": {"entries": len(actual), "base_names": len({k.name for k in actual}),
+                    "expected_entries": len(expected), "errors": len(errors),
+                    "by_kind": dict(Counter(key.kind for key in actual))},
+        "name_drift": drift, "non_exported_definitions": local, "errors": errors,
+    }
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    output = pathlib.Path(tempfile.mkdtemp(dir=target, prefix="abi-audit-")) / "abi_audit.json"
+    with output.open("x") as handle:
+        json.dump(report, handle, sort_keys=True, indent=2)
+        handle.write("\n")
+    if json_only:
+        print(output)
+    else:
+        print(f"{context['profile']} {library} sha256={digest}")
+        if baseline is not None:
+            print(f"Compared with {baseline} sha256={old_digest}: {len(changes)} linkage changes")
+        print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
+        for category, names in drift.items():
+            if names:
+                print(f"  {len(names)} {category} base names: {', '.join(names[:8])}")
+        if local:
+            print(f"  {len(local)} missing names have definitions in .symtab only")
+        for error in errors[:20]:
+            print(f"  {error}")
+        print(f"Report: {output}")
+        print("abi_audit: FAILED" if errors else "abi_audit: PASS")
+    return 3 if errors else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--library", type=pathlib.Path, help="release shared object to inspect")
+    parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
+    parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
+                        default="interpose")
+    parser.add_argument("--json-only", action="store_true", help="print only the new report path")
+    parser.add_argument("--deterministic", action="store_true", help="reports always omit timestamps")
+    args = parser.parse_args()
+    try:
+        if args.library:
+            return audit_library(args.library.resolve(strict=True), args.profile, args.json_only, args.compare_to)
+        if args.json_only or args.deterministic or args.profile != "interpose" or args.compare_to:
+            parser.error("ELF options require --library")
+        return check_source()
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"abi_audit: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
