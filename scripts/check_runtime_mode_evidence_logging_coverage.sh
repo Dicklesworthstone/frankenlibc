@@ -27,10 +27,15 @@ fi
 mkdir -p "$(dirname "$REPORT")" "$(dirname "$LOG")"
 
 python3 - "$ROOT" "$CONTRACT" "$REPORT" "$LOG" "$MODE" <<'PY'
+import hashlib
 import json
 import pathlib
+import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 root = pathlib.Path(sys.argv[1])
@@ -53,6 +58,10 @@ REQUIRED_CAMPAIGNS = {
     "ld_preload_smoke",
     "e2e_suite",
 }
+LAUNCHER = "scripts/c_fixture_suite.sh"
+FIXTURES = ("fixture_plain", "fixture_startup", "fixture_malloc",
+            "fixture_malloc_stress", "fixture_hardened_first_heal")
+launches = []
 
 
 def load_json(path: pathlib.Path):
@@ -72,6 +81,8 @@ def now_utc() -> str:
 
 
 def finish(outcome: str, signature: str, message: str, **summary):
+    summary.update(launches=launches, launch_count=len(launches),
+                   failure_count=int(outcome != "pass"))
     report = {
         "schema_version": "runtime_mode_evidence_logging_coverage.report.v1",
         "bead": EXPECTED_BEAD,
@@ -94,6 +105,7 @@ def finish(outcome: str, signature: str, message: str, **summary):
                 if outcome == "pass"
                 else "runtime_mode_evidence_logging_coverage_failed",
                 "bead": EXPECTED_BEAD,
+                "trace_id": report["trace_id"],
                 "outcome": outcome,
                 "failure_signature": signature,
                 "contract": str(contract_path),
@@ -122,6 +134,150 @@ def as_non_empty_string(value, field: str) -> str:
     return value
 
 
+def check_dispatch(text):
+    # Bound the check to the production call chain. A matching comment,
+    # unrelated helper or old command elsewhere cannot satisfy this check.
+    def body(name):
+        matches = re.findall(rf"^{name}\(\) \{{\n(.*?)^\}}$", text, re.M | re.S)
+        require(len(matches) == 1, "fixture_dispatch", f"expected one {name} definition")
+        return matches[0]
+
+    caller = body("run_fixture")
+    require(re.search(r'^  set \+e\n  launch_fixture "\$\{mode\}" "\$\{bin\}" "\$\{case_dir\}"\n  local rc=\$\?$', caller, re.M)
+            and re.search(r'^for mode in strict hardened; do\n.*?\n  for bin in "\$\{fixture_bins\[@\]\}"; do\n    run_fixture "\$\{mode\}" "\$\{bin\}"$', text, re.M),
+            "fixture_dispatch", "suite no longer calls the witnessed launch for both modes")
+    lines = body("launch_fixture").replace("\\\n", " ").splitlines()
+    commands = [line for line in lines if line.lstrip().startswith("timeout ")]
+    require(len(commands) == 1, "fixture_dispatch", "expected one bounded timeout launch")
+    try:
+        words = shlex.split(commands[0], comments=True)
+    except ValueError as exc:
+        fail("fixture_dispatch", str(exc))
+    require(any(word.startswith("FRANKENLIBC_MODE=") for word in words),
+            "fixture_mode_missing", "missing mode on fixture launch")
+    require("FRANKENLIBC_MODE=${mode}" in words, "fixture_mode_mismatch", "wrong mode assignment")
+    require("LD_PRELOAD=${preload}" in words, "fixture_preload_mismatch", "wrong preload assignment")
+    require("${RUNNER_ARGV[@]}" in words, "fixture_runner_missing", "fixture runner dropped")
+    require(words == ["timeout", "${TIMEOUT_SECONDS}", "env", "FRANKENLIBC_MODE=${mode}",
+                      "FRANKENLIBC_LOG=${runtime_log}", "LD_PRELOAD=${preload}",
+                      "${fixture_env[@]}", "${RUNNER_ARGV[@]}", "${bin}",
+                      ">", "${case_dir}/stdout.txt", "2>", "${case_dir}/stderr.txt"],
+            "fixture_dispatch", "unexpected timeout, environment, argument or capture order")
+
+
+# Read only the fields the launcher owns. The child reads this program from
+# stdin so the command still ends in exactly one executable, with no flags.
+CHILD = r"""
+import json, os, sys
+keys = ("FRANKENLIBC_MODE", "FRANKENLIBC_LOG", "LD_PRELOAD", "FRANKENLIBC_TEST_LIBRARY",
+        "FRANKENLIBC_ALLOCATOR_PROVIDER", "FRANKENLIBC_ALLOCATOR_RECORD", "FLC_PROBE_ROUTE")
+mapped = {line.split()[-1] for line in open("/proc/self/maps") if "/" in line}
+# timeout is still waiting for us. Its argv retains the runner prefix even
+# when the runner has already exec'd the child. Exclude env assignments.
+with open(f"/proc/{os.getppid()}/cmdline", "rb") as stream:
+    args = os.fsdecode(stream.read()).rstrip("\0").split("\0")
+index = 3
+while index < len(args) and args[index].startswith(("FRANKENLIBC_", "LD_PRELOAD=")):
+    index += 1
+print(json.dumps(dict(pid=os.getpid(), argv=sys.orig_argv, launch_argv=args[index:],
+                      env={key: os.getenv(key) for key in keys},
+                      providers=[path for path in os.getenv("LD_PRELOAD", "").split(":")
+                                 if os.path.realpath(path) in mapped])))
+"""
+
+
+def probe_launches():
+    suite = root / LAUNCHER
+    check_dispatch(suite.read_text())
+    directory = pathlib.Path(tempfile.mkdtemp(prefix="fixture launch ", dir=report_path.parent)).resolve()
+    # Use real, available host libraries. Mapping them proves loader delivery,
+    # but says nothing about FrankenLibC's internal runtime mode.
+    maps = pathlib.Path("/proc/self/maps").read_text().splitlines()
+    def library(stem):
+        paths = {line.split()[-1] for line in maps if f"/{stem}.so." in line}
+        require(len(paths) == 1, "fixture_probe_setup", f"expected one mapped {stem}")
+        return paths.pop()
+
+    # shutil loads these in the checker. Neither is a normal dependency of
+    # the small child above, unlike libm and libz.
+    provider = library("libbz2")
+    digest = hashlib.sha256(pathlib.Path(provider).read_bytes()).hexdigest()
+    injector = directory / "fixture_hardened_first_heal_fork_signal_injector.so"
+    injector.symlink_to(library("liblzma"))
+    for name in FIXTURES:
+        (directory / name).symlink_to(sys.executable)
+
+    routes = {"direct": [], "prefix": ["env", "FLC_PROBE_ROUTE=prefix"]}
+    qemu = shutil.which("qemu-x86_64", path="/usr/bin:/bin")
+    if qemu and shutil.which("readelf"):
+        headers = subprocess.check_output(["readelf", "-lW", qemu], text=True, timeout=5)
+        if "INTERP" not in headers:
+            routes["qemu"] = [qemu, "-cpu", "Nehalem", "-E", "FLC_PROBE_ROUTE=qemu"]
+
+    for route, runner in routes.items():
+        for declared, inherited in (("strict", "hardened"), ("hardened", "strict")):
+            for name in FIXTURES if route == "direct" else ("fixture_startup",):
+                case = directory / route / declared / name
+                case.mkdir(parents=True)
+                binary = str(directory / name)
+                preload = [provider]
+                if name == "fixture_hardened_first_heal":
+                    preload.append("./" + injector.name)
+                allocator = name in ("fixture_malloc", "fixture_malloc_stress")
+                row = dict(campaign="c_fixture_suite", fixture=name, route=route,
+                           declared_mode=declared, inherited_mode=inherited, observed_mode=None,
+                           runtime_mode=None, runtime_evidence="host_loader_only",
+                           provider=provider, provider_sha256=digest,
+                           diagnostics=str(case), failure_code="none")
+                launches.append(row)
+                # Do not let a caller's mode, runner, Python, shell startup or
+                # loader variables supply evidence to the probe.
+                env = dict(PATH="/usr/bin:/bin", TZ="Pacific/Auckland", FRANKENLIBC_MODE=inherited,
+                           LIB_PATH=provider, BIN_DIR=".", TIMEOUT_SECONDS="5",
+                           FIXTURE_RUNNER=" ".join(runner))
+                result = subprocess.run(
+                    ["bash", "-euc", 'source "$1"; launch_fixture "$2" "$3" "$4"',
+                     "probe", str(suite), declared, binary, str(case)],
+                    cwd=directory, env=env, input=CHILD, text=True, capture_output=True, timeout=10)
+                (case / "launcher.stderr").write_text(result.stderr)
+                row["exit_code"] = result.returncode
+
+                def verify(ok, code):
+                    if not ok:
+                        row["failure_code"] = code
+                        fail(code, f"{route}/{declared}/{name} diagnostics in {case}")
+
+                verify(result.returncode == 0, "fixture_launch_failed")
+                output = case / "stdout.txt"
+                verify(output.is_file(), "fixture_child_missing")
+                raw = output.read_bytes()
+                row["child_sha256"] = hashlib.sha256(raw).hexdigest()
+                try:
+                    child = json.loads(raw)
+                except ValueError:
+                    verify(False, "fixture_child_missing")
+                verify(isinstance(child, dict) and type(child.get("pid")) is int and child["pid"] > 0
+                       and isinstance(child.get("env"), dict), "fixture_child_missing")
+                observed = child["env"]
+                row.update(pid=child["pid"], observed_mode=observed.get("FRANKENLIBC_MODE"),
+                           argv=child.get("launch_argv"), child_argv=child.get("argv"),
+                           providers=child.get("providers"))
+                verify(child.get("argv") == [binary], "fixture_binary_mismatch")
+                verify(row["observed_mode"] == declared, "fixture_mode_mismatch")
+                verify(row["argv"] == runner + [binary]
+                       and observed.get("FLC_PROBE_ROUTE") == (None if route == "direct" else route),
+                       "fixture_runner_missing")
+                verify(observed.get("FRANKENLIBC_LOG") == str(case / "runtime.jsonl"), "fixture_log_mismatch")
+                verify(observed.get("LD_PRELOAD") == ":".join(preload) and child.get("providers") == preload
+                       and not (case / "stderr.txt").read_bytes(),
+                       "fixture_preload_mismatch")
+                verify(observed.get("FRANKENLIBC_TEST_LIBRARY") == (provider if name == "fixture_startup" else None)
+                       and observed.get("FRANKENLIBC_ALLOCATOR_PROVIDER") == (provider if allocator else None)
+                       and observed.get("FRANKENLIBC_ALLOCATOR_RECORD") == (str(case / "provider.tsv") if allocator else None),
+                       "fixture_provider_mismatch")
+    return sorted(routes)
+
+
 if mode != "validate-only":
     fail("unknown_mode", f"only --validate-only is supported; got {mode}")
 
@@ -132,7 +288,10 @@ require(contract.get("generated_by_bead") == EXPECTED_BEAD, "generated_by_bead",
 require(set(contract.get("source_todo_ids", [])) == EXPECTED_TODOS, "todo_set_drift", "source TODO ids drifted", actual=contract.get("source_todo_ids"))
 require(contract.get("canonical_command") == EXPECTED_COMMAND, "canonical_command", "unexpected canonical_command", actual=contract.get("canonical_command"))
 
-for rel in contract.get("input_artifacts", []):
+inputs = contract.get("input_artifacts")
+require(isinstance(inputs, list) and inputs, "input_artifact_missing", "missing input inventory")
+for rel in inputs:
+    as_non_empty_string(rel, "input_artifact")
     require((root / rel).is_file(), "input_artifact_missing", f"input artifact missing: {rel}", artifact=rel)
 
 policy = contract.get("coverage_policy", {})
@@ -170,10 +329,14 @@ for idx, row in enumerate(rows):
 
     source_checks = row.get("source_checks")
     require(isinstance(source_checks, list) and source_checks, "source_checks_missing", f"{campaign_id}: source_checks must be non-empty", campaign_id=campaign_id)
+    if campaign_id == "c_fixture_suite":
+        require(len(source_checks) == 1 and source_checks[0].get("path") == LAUNCHER,
+                "fixture_dispatch", "fixture evidence must bind to the production suite")
     for check_idx, check in enumerate(source_checks):
         rel = as_non_empty_string(check.get("path"), f"{prefix}.source_checks[{check_idx}].path")
         path = root / rel
         require(path.is_file(), "source_path_missing", f"{campaign_id}: source path missing: {rel}", campaign_id=campaign_id, path=rel)
+        require(rel in inputs, "input_artifact_missing", f"source absent from input inventory: {rel}")
         text = path.read_text(encoding="utf-8")
         tokens = check.get("tokens")
         require(isinstance(tokens, list) and tokens, "source_tokens_missing", f"{campaign_id}: source tokens must be non-empty", campaign_id=campaign_id, path=rel)
@@ -193,8 +356,16 @@ negative_signatures = {
     for test in contract.get("negative_tests", [])
     if isinstance(test, dict)
 }
-for signature in ["startup_evidence_missing", "ambient_tz_dependency", "source_token_missing"]:
+for signature in ["startup_evidence_missing", "ambient_tz_dependency", "source_token_missing",
+                  "fixture_mode_missing", "fixture_mode_mismatch", "fixture_preload_mismatch",
+                  "fixture_runner_missing", "fixture_child_missing", "fixture_provider_mismatch",
+                  "fixture_log_mismatch"]:
     require(signature in negative_signatures, "negative_test_missing", f"missing negative test declaration for {signature}", expected_signature=signature)
+
+try:
+    routes = probe_launches()
+except (OSError, subprocess.SubprocessError) as exc:
+    fail("fixture_probe_setup", str(exc))
 
 finish(
     "pass",
@@ -202,6 +373,7 @@ finish(
     "runtime-mode evidence logging coverage validated",
     coverage_rows=len(rows),
     campaigns=sorted(campaign_ids),
+    routes=routes,
     startup_evidence_rows=summary.get("startup_evidence_row_count"),
 )
 PY

@@ -8,6 +8,34 @@
 #   0 — all fixtures pass in both modes
 #   1 — one or more fixtures failed
 #   2 — setup error (missing compiler, library, etc.)
+
+# The coverage probe sources this same launch path with a child that reports
+# its own environment. Keep suite setup and RCH admission below the guard.
+launch_fixture() {
+  local mode="$1" bin="$2" case_dir="$3"
+  local name="${bin##*/}" runtime_log="${case_dir}/runtime.jsonl"
+  local preload="${LIB_PATH}"
+  local fixture_env=() RUNNER_ARGV=()
+  # Optional static emulator, e.g. "qemu-x86_64 -cpu Nehalem". LD_PRELOAD
+  # applies to the whole command and must reach the guest (bd-rc0923-epic-eeuy4f.13).
+  read -r -a RUNNER_ARGV <<< "${FIXTURE_RUNNER}"
+  if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
+    fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
+                 "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
+  elif [[ "${name}" =~ ^fixture_(stdio|stdio_printf|math|ctype|socket|io|string|nss|startup|pthread|pthread_mutex_adversarial)$ ]]; then
+    fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
+  fi
+  if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
+    preload="${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so"
+  fi
+  timeout "${TIMEOUT_SECONDS}" \
+    env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_LOG="${runtime_log}" \
+      LD_PRELOAD="${preload}" "${fixture_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
+    > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 set -euo pipefail
 shopt -s nullglob
 
@@ -34,12 +62,7 @@ if (( $# )); then
   BUILD_DIR="$2"
   if [[ "$1" == --reuse-dir ]]; then REUSE_ONLY=1; fi
 fi
-# Optional command prefix for each fixture run, e.g. "qemu-x86_64 -cpu Nehalem"
-# to run the suite on an emulated CPU without AVX (bd-rc0923-epic-eeuy4f.13).
-# The emulator must be statically linked: LD_PRELOAD is set for the whole
-# command and has to reach the guest, not the emulator.
 FIXTURE_RUNNER="${FIXTURE_RUNNER:-}"
-read -r -a RUNNER_ARGV <<< "${FIXTURE_RUNNER}"
 
 selection=--fixtures
 if (( REUSE_ONLY )); then selection=--reuse-fixtures; fi
@@ -487,17 +510,6 @@ run_fixture() {
   name="$(basename "${bin}")"
   local case_dir="${RUN_DIR}/${mode}/${name}"
   local runtime_log="${case_dir}/runtime.jsonl"
-  local preload="${LIB_PATH}"
-  local fixture_env=()
-  if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
-    fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
-                 "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
-  elif [[ "${name}" =~ ^fixture_(stdio|stdio_printf|math|ctype|socket|io|string|nss|startup|pthread|pthread_mutex_adversarial)$ ]]; then
-    fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
-  fi
-  if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
-    preload="${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so"
-  fi
   mkdir -p "${case_dir}"
   : > "${runtime_log}"
   : > "${case_dir}/runtime_log_validation.txt"
@@ -507,10 +519,7 @@ run_fixture() {
   start_ns="$(date +%s%N)"
 
   set +e
-  timeout "${TIMEOUT_SECONDS}" \
-    env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_LOG="${runtime_log}" \
-      LD_PRELOAD="${preload}" "${fixture_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
-    > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
+  launch_fixture "${mode}" "${bin}" "${case_dir}"
   local rc=$?
   set -e
 

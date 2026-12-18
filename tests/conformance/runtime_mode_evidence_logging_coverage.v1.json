@@ -142,11 +142,11 @@
     {
       "campaign_id": "c_fixture_suite",
       "launch_surface": "scripts/c_fixture_suite.sh strict/hardened LD_PRELOAD fixture binaries",
-      "subprocess_launcher": "env FRANKENLIBC_MODE + LD_PRELOAD",
+      "subprocess_launcher": "run_fixture -> launch_fixture -> timeout env -> optional runner -> child",
       "sets_frankenlibc_mode": true,
       "logs_startup_mode": true,
-      "startup_evidence_event": "fixture_result trace row mode field",
-      "mismatch_behavior": "per-mode loop prefixes every fixture binary with FRANKENLIBC_MODE",
+      "startup_evidence_event": "fixture_result declares the mode, child reports its own environment, runtime.jsonl belongs to the full fixture suite",
+      "mismatch_behavior": "reject child mode, argv, runner, log or mapped provider mismatch",
       "evidence_trace_id_template": "{bead_id}::{run_id}::{seq}",
       "ambient_env_controls": {
         "tz_dependency": false,
@@ -156,7 +156,8 @@
         {
           "path": "scripts/c_fixture_suite.sh",
           "tokens": [
-            "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${bin}\"",
+            "launch_fixture() {",
+            "validate_runtime_log \"${runtime_log}\" \"${name}\" \"${mode}\"",
             "\"mode\":\"%s\"",
             "trace_id=\"${BEAD_ID}::${RUN_ID}::$(printf '%03d' \"${TRACE_SEQ}\")\""
           ]
@@ -229,6 +230,41 @@
       "id": "missing_source_token",
       "mutation": "Remove the source token that proves FRANKENLIBC_MODE is set before launching the subprocess.",
       "expected_failure_signature": "source_token_missing"
+    },
+    {
+      "id": "missing_fixture_mode",
+      "mutation": "Remove the mode from the real command, leaving a decoy in dead text.",
+      "expected_failure_signature": "fixture_mode_missing"
+    },
+    {
+      "id": "wrong_fixture_mode",
+      "mutation": "Force one mode for both launches.",
+      "expected_failure_signature": "fixture_mode_mismatch"
+    },
+    {
+      "id": "wrong_preload",
+      "mutation": "Drop or reorder the selected preload.",
+      "expected_failure_signature": "fixture_preload_mismatch"
+    },
+    {
+      "id": "missing_fixture_runner",
+      "mutation": "Discard the configured runner.",
+      "expected_failure_signature": "fixture_runner_missing"
+    },
+    {
+      "id": "missing_child",
+      "mutation": "Return success before running the child.",
+      "expected_failure_signature": "fixture_child_missing"
+    },
+    {
+      "id": "wrong_fixture_provider",
+      "mutation": "Drop the test library or allocator provider override.",
+      "expected_failure_signature": "fixture_provider_mismatch"
+    },
+    {
+      "id": "wrong_fixture_log",
+      "mutation": "Route child logs outside the case directory.",
+      "expected_failure_signature": "fixture_log_mismatch"
     }
   ]
 }
