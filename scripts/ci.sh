@@ -228,20 +228,29 @@ echo ""
 echo "--- cargo test --workspace --all-targets --no-fail-fast ---"
 read -r abi_sha _ < "$abi_result/library.sha256"
 abi_library="$abi_result/cargo-target/release/libfrankenlibc_abi.so"
+healing_inputs="$(FRANKENLIBC_TEST_LIBRARY="$abi_library" E2E_EXPECTED_LIBRARY_SHA256="$abi_sha" \
+    scripts/check_healing_oracle.sh --prepare)"
+read -r healing_sha probe_sha <<< "$healing_inputs"
+[[ "$healing_sha" == "$abi_sha" && "$probe_sha" =~ ^[0-9a-f]{64}$ ]]
 abi_pin="ci-artifacts/${abi_sha}.elf"
-mkdir -p "$ROOT/ci-artifacts"
-if [[ ! -e "$ROOT/$abi_pin" ]]; then
-    ln -T "$abi_library" "$ROOT/$abi_pin"
-fi
-printf '%s  %s\n' "$abi_sha" "$ROOT/$abi_pin" | sha256sum --check --strict
-# Cargo preserves inherited [env] values unless forced. Override both halves
-# so an older, internally consistent path and digest cannot win on the worker.
+probe_pin="ci-artifacts/${probe_sha}.elf"
+printf '%s  %s\n' "$abi_sha" "$ROOT/$abi_pin" "$probe_sha" "$ROOT/$probe_pin" | sha256sum --check --strict
+# Both healing test binaries need the unoptimized C probe. Force the paths
+# and hashes together so inherited worker settings cannot select an older pair.
 run_remote_cargo test --workspace --all-targets --no-fail-fast --locked \
     --config "env.FRANKENLIBC_E2E_LIB_PATH.value=\"$abi_pin\"" \
     --config env.FRANKENLIBC_E2E_LIB_PATH.relative=true \
     --config env.FRANKENLIBC_E2E_LIB_PATH.force=true \
     --config env.E2E_EXPECTED_LIBRARY_SHA256.force=true \
-    --config "env.E2E_EXPECTED_LIBRARY_SHA256.value=\"$abi_sha\""
+    --config "env.E2E_EXPECTED_LIBRARY_SHA256.value=\"$abi_sha\"" \
+    --config "env.FRANKENLIBC_HEALING_LIBRARY.value=\"$abi_pin\"" \
+    --config env.FRANKENLIBC_HEALING_LIBRARY.relative=true \
+    --config env.FRANKENLIBC_HEALING_LIBRARY.force=true \
+    --config "env.FRANKENLIBC_HEALING_PROBE.value=\"$probe_pin\"" \
+    --config env.FRANKENLIBC_HEALING_PROBE.relative=true \
+    --config env.FRANKENLIBC_HEALING_PROBE.force=true \
+    --config env.E2E_EXPECTED_HEALING_PROBE_SHA256.force=true \
+    --config "env.E2E_EXPECTED_HEALING_PROBE_SHA256.value=\"$probe_sha\""
 sha256sum --check --strict "$abi_result/library.sha256"
 echo "PASS"
 echo ""

@@ -1284,6 +1284,44 @@ def stage_fixture(name, bin_dir):
     return binary
 
 
+def prepare_healing_inputs():
+    """Publish the same release and probe for both workspace tests and the standalone gate."""
+    reuse = os.environ.get("FLC_FIXTURE_REUSE_DIR")
+    library = smoke_library(fixtures=True, existing_only=bool(reuse))
+    library_sha = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") or digest(library)
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    run = pathlib.Path(tempfile.mkdtemp(dir=target, prefix="healing-"))
+    # Keep the oracle's unoptimized, no-builtin command distinct from
+    # the suite's optimized fixture_malloc and retain the RCH input receipt.
+    source = ROOT / "tests/integration/fixture_malloc.c"
+    command = ["gcc", "-O0", "-fno-builtin", "-Wall", "-Wextra", source.name, "-ldl", "-o", "probe"]
+    directory = pathlib.Path(reuse).resolve(strict=True) if reuse else run
+    probe, log, record = prepare_fixture(directory, source, "healing_probe", command, reuse_only=bool(reuse))
+    probe_sha = record["executable_sha256"]
+    print(f"Healing probe RCH evidence: {log}", file=sys.stderr)
+    # RCH excludes target/ from the source transfer. Publish only complete
+    # files and never link directly to a reusable fixture receipt's probe.
+    inputs = ROOT / "ci-artifacts"
+    inputs.mkdir(exist_ok=True)
+    for path, sha in ((library, library_sha), (probe, probe_sha)):
+        pin = inputs / f"{sha}.elf"
+        if not pin.exists():
+            staged = run / pin.name
+            shutil.copy2(path, staged)
+            if not matches_digest(digest(staged), sha):
+                raise ValueError(f"input changed during staging: {path}")
+            try:
+                pin.hardlink_to(staged)
+            except FileExistsError:
+                pass  # A concurrent publisher must have produced the same bytes.
+        if pin.is_symlink() or not pin.is_file() or not matches_digest(digest(pin), sha):
+            raise ValueError(f"invalid healing input: {pin}")
+        if path == probe and not os.access(pin, os.X_OK):
+            raise ValueError(f"healing probe is not executable: {pin}")
+    return library_sha, probe_sha
+
+
 def check_contract_fixture(name, mode, errors, *, add_error=None):
     """Include fixture evidence in the verdict before the checker writes its report and log."""
     execution = dict(fixture=name, mode=mode, status="skipped", exit_code=None)

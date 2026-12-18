@@ -3,17 +3,62 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "${ROOT}"
-# Compilation stays on the worker. Retrieve the actual report AND subprocess
-# evidence, including failure artifacts; never substitute a synthetic log.
-if [[ "${1:-}" != "--worker" && "${1:-}" != "--verify-only" ]]; then
+unset LD_PRELOAD LD_AUDIT
+
+# CI already measured the release. A direct invocation uses the same
+# preflight and RCH-built probe before reserving a worker for the Rust tests.
+prepare_inputs() {
+  python3 -B - <<'PY'
+import subprocess
+import sys
+
+sys.path.insert(0, "scripts")
+from ws8_build import prepare_healing_inputs
+
+try:
+    print(*prepare_healing_inputs())
+except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+    print(f"Cannot prepare healing inputs: {exc}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+if [[ $# == 0 ]]; then
   command -v rch >/dev/null || { echo "FAIL: rch is required" >&2; exit 1; }
-  # This job includes cold compilation plus tests. RCH's generic five-minute
-  # job budget killed compilation in observed runs; fault timeouts stay at 10s.
+  pins="$(prepare_inputs)"
+  read -r library_sha probe_sha <<< "$pins"
   export RCH_BUILD_TIMEOUT_SEC="${RCH_BUILD_TIMEOUT_SEC:-1800}"
-  exec rch exec --job --result-dir target/conformance -- bash scripts/check_healing_oracle.sh --worker
+  exec rch exec --require-remote --job --result-dir target/conformance -- \
+    bash scripts/check_healing_oracle.sh --worker "$library_sha" "$probe_sha"
+elif [[ $# == 1 && "$1" == --prepare ]]; then
+  prepare_inputs
+  exit 0
+elif [[ $# == 3 && "$1" == --worker && "$2" =~ ^[0-9a-f]{64}$ && "$3" =~ ^[0-9a-f]{64}$ ]]; then
+  export FRANKENLIBC_HEALING_LIBRARY="$ROOT/ci-artifacts/$2.elf" E2E_EXPECTED_LIBRARY_SHA256="$2"
+  export FRANKENLIBC_HEALING_PROBE="$ROOT/ci-artifacts/$3.elf" E2E_EXPECTED_HEALING_PROBE_SHA256="$3"
+elif [[ $# != 1 || "$1" != --verify-only ]]; then
+  echo "usage: $0 [--prepare | --verify-only]" >&2
+  exit 2
 fi
+: "${FRANKENLIBC_HEALING_LIBRARY:?explicit release ABI library required}"
+: "${FRANKENLIBC_HEALING_PROBE:?explicit compiled C probe required}"
+if [[ -n "${FRANKENLIBC_E2E_LIB_PATH:-}" && ! "$FRANKENLIBC_HEALING_LIBRARY" -ef "$FRANKENLIBC_E2E_LIB_PATH" ]]; then
+  echo "FAIL: conflicting healing and E2E library pins" >&2
+  exit 2
+fi
+verify_pin() {
+  local path="$1" expected="$2" actual
+  [[ -n "$expected" ]] || return 0
+  actual="$(sha256sum -- "$path")"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "${actual%% *}" != "$expected" ]]; then
+    echo "FAIL: healing input SHA-256 mismatch: $path" >&2
+    exit 2
+  fi
+}
+verify_pin "$FRANKENLIBC_HEALING_LIBRARY" "${E2E_EXPECTED_LIBRARY_SHA256:-}"
+verify_pin "$FRANKENLIBC_HEALING_PROBE" "${E2E_EXPECTED_HEALING_PROBE_SHA256:-}"
 OUT_DIR="${FRANKENLIBC_HEALING_OUT_DIR:-${ROOT}/target/conformance}"
 BASELINE="${ROOT}/tests/conformance/healing_oracle_report.v1.json"
 CURRENT="${OUT_DIR}/healing_oracle.current.v1.json"
@@ -28,7 +73,8 @@ if [[ "${1:-}" != "--verify-only" ]]; then
 # Bind a build invocation to actual source bytes, including dirty working-tree
 # changes. A revision alone would incorrectly identify an uncommitted fix.
 {
-  sha256sum Cargo.toml Cargo.lock rust-toolchain.toml scripts/check_healing_oracle.sh tests/integration/fixture_malloc.c
+  sha256sum Cargo.toml Cargo.lock rust-toolchain.toml scripts/check_healing_oracle.sh \
+    tests/integration/fixture_malloc.c tests/integration/allocator_provider.h
   rg --files -0 crates .cargo | sort -z | xargs -0 sha256sum
 } > "${SOURCE_MANIFEST}"
 git rev-parse HEAD > "${OUT_DIR}/healing_source_revision.txt"
@@ -43,11 +89,7 @@ if [[ "${1:-}" != "--verify-only" ]]; then
 BUILD_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 # Bound compiler memory on shared workers; this does not change test coverage.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-cargo build --keep-going -p frankenlibc-abi --release --target-dir "${BUILD_DIR}"
-cargo build --keep-going -p frankenlibc-harness --bin harness --target-dir "${BUILD_DIR}"
-cc -O0 -fno-builtin -Wall -Wextra tests/integration/fixture_malloc.c -ldl -o "${OUT_DIR}/healing_probe"
-export FRANKENLIBC_HEALING_LIBRARY="${BUILD_DIR}/release/libfrankenlibc_abi.so"
-export FRANKENLIBC_HEALING_PROBE="${OUT_DIR}/healing_probe"
+cargo build --locked --keep-going -p frankenlibc-harness --bin harness --target-dir "${BUILD_DIR}"
 export FRANKENLIBC_HARNESS_BIN="${BUILD_DIR}/debug/harness"
 cargo test --no-fail-fast -p frankenlibc-harness --lib healing_oracle --target-dir "${BUILD_DIR}" \
   2>&1 | tee "${OUT_DIR}/healing_unit_tests.log"
@@ -63,8 +105,6 @@ fi
 # Verification-only still executes every C case and checks every observation.
 # It requires explicit artifacts and makes no claim that it built them.
 : "${FRANKENLIBC_HARNESS_BIN:?explicit harness binary required}"
-: "${FRANKENLIBC_HEALING_LIBRARY:?explicit release ABI library required}"
-: "${FRANKENLIBC_HEALING_PROBE:?explicit compiled C probe required}"
 
 # A compatibility-only lookup must reach the requested file. Exercise the
 # loader separately so a failure here cannot be mistaken for a failed repair.
@@ -100,6 +140,8 @@ RUN_CMD=("${FRANKENLIBC_HARNESS_BIN}" verify-membrane
 )
 
 "${RUN_CMD[@]}" --output "${CURRENT}" --log "${LOG}"
+verify_pin "$FRANKENLIBC_HEALING_LIBRARY" "${E2E_EXPECTED_LIBRARY_SHA256:-}"
+verify_pin "$FRANKENLIBC_HEALING_PROBE" "${E2E_EXPECTED_HEALING_PROBE_SHA256:-}"
 if [[ "${1:-}" != "--verify-only" ]]; then
   sha256sum --check --quiet "${SOURCE_MANIFEST}"
 fi

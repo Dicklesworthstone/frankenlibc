@@ -909,7 +909,7 @@
       "write_count": 11
     },
     {
-      "access_count": 16,
+      "access_count": 20,
       "accesses": [
         {
           "line": 823,
@@ -940,6 +940,13 @@
           "snippet": ".env_remove(\"FRANKENLIBC_E2E_LIB_PATH\")"
         },
         {
+          "line": 47,
+          "operation": "read",
+          "path": "scripts/check_healing_oracle.sh",
+          "scope": "scripts",
+          "snippet": "if [[ -n \"${FRANKENLIBC_E2E_LIB_PATH:-}\" && ! \"$FRANKENLIBC_HEALING_LIBRARY\" -ef \"$FRANKENLIBC_E2E_LIB_PATH\" ]]; then"
+        },
+        {
           "line": 35,
           "operation": "read",
           "path": "scripts/check_stdio_native.sh",
@@ -947,21 +954,21 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 240,
+          "line": 241,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "--config \"env.FRANKENLIBC_E2E_LIB_PATH.value=\\\"$abi_pin\\\"\" \\"
         },
         {
-          "line": 241,
+          "line": 242,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "--config env.FRANKENLIBC_E2E_LIB_PATH.relative=true \\"
         },
         {
-          "line": 242,
+          "line": 243,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -996,21 +1003,42 @@
           "snippet": "pin = \"FRANKENLIBC_E2E_LIB_PATH\""
         },
         {
-          "line": 360,
+          "line": 349,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": sys.executable,"
+        },
+        {
+          "line": 351,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": sys.executable,"
+        },
+        {
+          "line": 374,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "(\"FRANKENLIBC_E2E_LIB_PATH\", __file__, \"conflicting healing and E2E library pins\"),"
+        },
+        {
+          "line": 400,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_E2E_LIB_PATH=sys.executable,"
         },
         {
-          "line": 384,
+          "line": 424,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_E2E_LIB_PATH=sys.executable, E2E_EXPECTED_LIBRARY_SHA256=\"0\" * 64)"
         },
         {
-          "line": 503,
+          "line": 543,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -1036,8 +1064,8 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 2,
-      "reference_count": 10,
+      "read_count": 3,
+      "reference_count": 13,
       "write_count": 4
     },
     {
@@ -1378,14 +1406,14 @@
           "snippet": "if [[ \"$rc\" == 0 && \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 249,
+          "line": 258,
           "operation": "read",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 754,
+          "line": 763,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -5286,21 +5314,21 @@
           "snippet": "FRANKENLIBC_MODE=\"$mode\" LD_PRELOAD=\"$library\" \"$output/probe\" | tee \"$output/$mode.log\""
         },
         {
-          "line": 82,
+          "line": 122,
           "operation": "reference",
           "path": "scripts/check_healing_oracle.sh",
           "scope": "scripts",
           "snippet": "timeout --signal=KILL 10s env -u LD_AUDIT -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 86,
+          "line": 126,
           "operation": "write",
           "path": "scripts/check_healing_oracle.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" \"${FRANKENLIBC_HEALING_PROBE}\" \\"
         },
         {
-          "line": 285,
+          "line": 327,
           "operation": "write",
           "path": "scripts/check_healing_oracle.sh",
           "scope": "scripts",
@@ -7253,21 +7281,21 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1335,
+          "line": 1373,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 2192,
+          "line": 2230,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2396,
+          "line": 2434,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -10542,28 +10570,28 @@
           "snippet": "for script, args, pin in ((\"ld_preload_smoke.sh\", [\"--performance-only\"], \"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 452,
+          "line": 492,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))"
         },
         {
-          "line": 465,
+          "line": 505,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_SMOKE_LIB_PATH\": str(ambiguous)}, \"invalid smoke library path\"),"
         },
         {
-          "line": 466,
+          "line": 506,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2196,
+          "line": 2236,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10799,7 +10827,7 @@
       "write_count": 2
     },
     {
-      "access_count": 126,
+      "access_count": 128,
       "accesses": [
         {
           "line": 93,
@@ -11558,14 +11586,21 @@
           "snippet": "env -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 541,
+          "line": 231,
+          "operation": "write",
+          "path": "scripts/ci.sh",
+          "scope": "scripts",
+          "snippet": "healing_inputs=\"$(FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" \\"
+        },
+        {
+          "line": 550,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\""
         },
         {
-          "line": 698,
+          "line": 707,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -11621,28 +11656,35 @@
           "snippet": "({pin: str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 433,
+          "line": 352,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting library pins\"),"
+        },
+        {
+          "line": 473,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(self.root / \"missing-pin.so\"))"
         },
         {
-          "line": 464,
+          "line": 504,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
         },
         {
-          "line": 466,
+          "line": 506,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2196,
+          "line": 2236,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11656,7 +11698,7 @@
           "snippet": "keys = [\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"]"
         },
         {
-          "line": 1335,
+          "line": 1373,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -11697,8 +11739,8 @@
         "safety_impact": "low"
       },
       "read_count": 12,
-      "reference_count": 45,
-      "write_count": 69
+      "reference_count": 46,
+      "write_count": 70
     },
     {
       "access_count": 7,

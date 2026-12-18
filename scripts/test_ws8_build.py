@@ -341,6 +341,46 @@ class SmokeLibrary(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result)
             self.assertFalse(result.stdout)
 
+    def test_healing_preparation_requires_a_verified_release_before_dispatch(self):
+        script = "check_healing_oracle.sh"
+        shutil.copy2(ROOT / "scripts" / script, self.scripts)
+        for settings, reason in (
+            ({}, "explicit library pin"),
+            ({"FRANKENLIBC_E2E_LIB_PATH": sys.executable,
+              "E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "SHA-256 mismatch"),
+            ({"FRANKENLIBC_E2E_LIB_PATH": sys.executable,
+              "FRANKENLIBC_TEST_LIBRARY": __file__}, "conflicting library pins"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.invoke(script, "--prepare", FLC_FIXTURE_REUSE_DIR=str(self.root), **settings)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(result.stdout)
+                self.assertFalse((self.root / "ci-artifacts").exists())
+        # A worker without both digests must not fall through to a Cargo build.
+        for args in (("--worker",), ("--worker", "0" * 64, "invalid")):
+            result = self.invoke(script, *args)
+            self.assertEqual(result.returncode, 2, result)
+            self.assertIn("usage:", result.stderr)
+
+    def test_healing_gate_checks_both_pins_before_running_any_input(self):
+        script = "check_healing_oracle.sh"
+        shutil.copy2(ROOT / "scripts" / script, self.scripts)
+        out = self.root / "healing"
+        settings = dict(FRANKENLIBC_HEALING_OUT_DIR=str(out), FRANKENLIBC_HEALING_LIBRARY=sys.executable,
+                        FRANKENLIBC_HEALING_PROBE=__file__, E2E_EXPECTED_LIBRARY_SHA256=digest(Path(sys.executable)),
+                        E2E_EXPECTED_HEALING_PROBE_SHA256=digest(Path(__file__)))
+        for key, value, reason in (
+            ("FRANKENLIBC_E2E_LIB_PATH", __file__, "conflicting healing and E2E library pins"),
+            ("E2E_EXPECTED_LIBRARY_SHA256", "0" * 64, f"SHA-256 mismatch: {sys.executable}"),
+            ("E2E_EXPECTED_HEALING_PROBE_SHA256", "0" * 64, f"SHA-256 mismatch: {__file__}"),
+        ):
+            with self.subTest(key=key):
+                result = self.invoke(script, "--verify-only", **{**settings, key: value})
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(out.exists())
+
     def test_contract_checkers_propagate_mismatched_ci_digest(self):
         # A nonzero exit alone previously left passing reports on disk.
         for gate, prefix, fixture in (
