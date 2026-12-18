@@ -5696,10 +5696,13 @@ fn verify_result_from_case_execution(
             if let Some(note) = run.note.clone() {
                 notes.push(note);
             }
-            let match_kind = frankenlibc_harness::verify::expected_output_match(
-                &case.expected_output,
-                &run.impl_output,
+            let output = frankenlibc_harness::verify::OutputCheck::evaluate(
+                case, &run.impl_output, observed.printf,
             );
+            let match_kind = output.kind;
+            if let Some(message) = output.diagnostic() {
+                notes.push(message);
+            }
             if let Some(kind) = match_kind
                 && let Some(note) = frankenlibc_harness::verify::expected_output_match_note(kind)
             {
@@ -5728,7 +5731,7 @@ fn verify_result_from_case_execution(
             };
 
             let first_failing_field =
-                check.first_failure(match_kind.is_some(), host_parity != Some(false));
+                output.first_failure(check, host_parity != Some(false));
             frankenlibc_harness::verify::VerificationResult {
                 inputs: case.inputs.clone(),
                 trace_id,
@@ -5750,6 +5753,7 @@ fn verify_result_from_case_execution(
                 ),
                 host_output: host_parity.map(|_| report_host_output),
                 host_observation: observed.host_observation,
+                printf_check: output.printf,
                 host_parity,
                 diff: check.with_diagnostic(diff),
             }
@@ -5809,6 +5813,7 @@ fn verify_synthetic_failure(
         actual: actual.clone(),
         host_output: None,
         host_observation: None,
+        printf_check: None,
         host_parity: None,
         diff: Some(frankenlibc_harness::diff::render_diff(
             &case.expected_output,
@@ -7071,6 +7076,7 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())",
             actual_output: if passed { "1" } else { "2" }.to_string(),
             host_output: Some("1".to_string()),
             host_observation: None,
+            printf_check: None,
             host_parity: Some(passed),
             note: None,
             status: status.to_string(),

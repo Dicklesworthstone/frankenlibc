@@ -2399,18 +2399,23 @@ fn execution_failure(
     row: &ConformanceCaseRow,
     check: crate::verify::ErrnoCheck,
 ) -> Option<crate::verify::FailureField> {
-    use crate::verify::{FailureField, expected_output_match};
+    use crate::verify::{FailureField, OutputCheck};
 
     if row.error.is_some() || !matches!(row.status.as_str(), "pass" | "fail") {
         return Some(FailureField::Execution);
     }
-    let output_matches = expected_output_match(&case.expected_output, &row.actual_output).is_some();
-    check
-        .first_failure(output_matches, row.host_parity != Some(false))
+    let output = OutputCheck::evaluate(
+        case,
+        &row.actual_output,
+        row.printf_check.as_ref().and_then(|v| v.observed.clone()),
+    );
+    output
+        .first_failure(check, row.host_parity != Some(false))
         .or_else(|| {
             (!row.passed
                 || row.status != "pass"
                 || row.first_failing_field.is_some()
+                || row.printf_check != output.printf
                 || !host_observation_consistent(case, row, check)
                 || row.errno_check.is_some_and(|stored| stored != check))
             .then_some(FailureField::Execution)
@@ -2469,6 +2474,9 @@ fn classify_errno_edge_failure_kind(
             }
         }
         "fail" if failure == Some(FailureField::Output) => "output_mismatch".into(),
+        "fail" if failure == Some(FailureField::ReturnValue) => "return_mismatch".into(),
+        "fail" if failure == Some(FailureField::CountWrite) => "count_write_mismatch".into(),
+        "fail" if failure == Some(FailureField::Terminator) => "missing_terminator".into(),
         "fail" if failure == Some(FailureField::HostParity) => "host_parity_mismatch".into(),
         "fail" if failure == Some(FailureField::Execution) => "inconsistent_execution".into(),
         "fail"
@@ -3835,6 +3843,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t1".into(),
                 host_observation: None,
+                printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
                 symbol: "strlen".into(),
@@ -3854,6 +3863,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t2".into(),
                 host_observation: None,
+                printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
                 symbol: "strlen".into(),
@@ -3873,6 +3883,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t3".into(),
                 host_observation: None,
+                printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "math".into(),
                 symbol: "sin".into(),
@@ -3892,6 +3903,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t4".into(),
                 host_observation: None,
+                printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "pthread".into(),
                 symbol: "pthread_create".into(),

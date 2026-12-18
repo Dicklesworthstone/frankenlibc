@@ -15,12 +15,14 @@ pub struct FixtureCase {
     pub spec_section: String,
     /// Input parameters (serialized).
     pub inputs: serde_json::Value,
-    /// Expected output (serialized as string for comparison).
-    #[serde(deserialize_with = "deserialize_expected_output")]
+    /// Display form for reports and legacy scalar comparisons.
+    #[serde(skip)]
     pub expected_output: String,
-    /// Expected errno after call.
-    #[serde(default)]
+    #[serde(skip)]
     pub expected_errno: i32,
+    /// Preserve the source tags, including absent errno and explicit JSON null.
+    #[serde(flatten)]
+    pub expectations: FixtureExpectations,
     /// Whether this tests strict or hardened behavior.
     pub mode: String,
     /// Optional human-readable case note.
@@ -34,37 +36,72 @@ struct RawFixtureCase {
     function: String,
     spec_section: String,
     inputs: serde_json::Value,
-    #[serde(default, deserialize_with = "deserialize_present_value")]
-    expected_output: Option<serde_json::Value>,
-    #[serde(default)]
-    expected_output_bytes: Option<serde_json::Value>,
-    #[serde(default)]
-    expected_output_pattern: Option<serde_json::Value>,
-    #[serde(default)]
-    expected_return: Option<serde_json::Value>,
-    #[serde(default)]
-    expected_values: Option<serde_json::Value>,
-    #[serde(default)]
-    expected_n_value: Option<serde_json::Value>,
-    #[serde(default)]
-    expected_errno: i32,
+    #[serde(flatten)]
+    expectations: FixtureExpectations,
     mode: String,
     #[serde(default)]
     note: Option<String>,
 }
 
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+/// Output encodings are mutually exclusive. A return value, an errno and
+/// a count written through %n are independent of the stored bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixtureExpectations {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_output: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_output_bytes: Option<Vec<u8>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_output_pattern: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_return: Option<i32>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_values: Option<Vec<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_n_value: Option<i32>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub expected_errno: Option<i32>,
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    serde_json::Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<RawFixtureCase> for FixtureCase {
     type Error = String;
 
     fn try_from(raw: RawFixtureCase) -> Result<Self, Self::Error> {
-        let expected_output = expected_output_from_raw_case(&raw).ok_or_else(|| {
+        let e = &raw.expectations;
+        let encodings = [
+            e.expected_output.is_some(),
+            e.expected_output_bytes.is_some(),
+            e.expected_output_pattern.is_some(),
+            e.expected_values.is_some(),
+        ];
+        let buffered = matches!(raw.function.as_str(), "sprintf" | "snprintf");
+        if encodings.into_iter().filter(|v| *v).count() > 1
+            || (e.expected_values.is_some() && (buffered || e.expected_return.is_none()))
+            || (e.expected_n_value.is_some() && !buffered)
+            || (buffered && e.expected_output.as_ref().is_some_and(|v| !v.is_string()))
+        {
+            return Err(format!("{}: conflicting output contracts", raw.name));
+        }
+        if buffered {
+            let has_count = frankenlibc_fixture_exec::validate_buffer_printf(
+                &raw.function, &raw.inputs, &raw.mode,
+            ).map_err(|err| format!("{}: {err}", raw.name))?;
+            if e.expected_n_value.is_some() && !has_count {
+                return Err(format!("{}: expected_n_value requires %n", raw.name));
+            }
+            if let Some(pattern) = &e.expected_output_pattern {
+                regex::Regex::new(pattern).map_err(|err| format!("{}: {err}", raw.name))?;
+            }
+        }
+        let expected_output = e.display_output().ok_or_else(|| {
             format!(
                 "fixture case {} is missing an expected output contract",
                 raw.name
@@ -77,7 +114,8 @@ impl TryFrom<RawFixtureCase> for FixtureCase {
             spec_section: raw.spec_section,
             inputs: raw.inputs,
             expected_output,
-            expected_errno: raw.expected_errno,
+            expected_errno: e.expected_errno.unwrap_or_default(),
+            expectations: raw.expectations,
             mode: raw.mode,
             note: raw.note,
         })
@@ -335,6 +373,10 @@ impl StructuredFixtureSet {
                     "expected": scenario.expected,
                 }),
                 expected_output: String::from("structured_program_scenario"),
+                expectations: FixtureExpectations {
+                    expected_output: Some("structured_program_scenario".into()),
+                    ..Default::default()
+                },
                 expected_errno: 0,
                 mode: String::from("both"),
                 note: None,
@@ -352,6 +394,10 @@ impl StructuredFixtureSet {
                     "expected_errno": scenario.expected_errno,
                 }),
                 expected_output: normalize_expected_output_value(&scenario.expected_errno),
+                expectations: FixtureExpectations {
+                    expected_output: Some(scenario.expected_errno),
+                    ..Default::default()
+                },
                 expected_errno: 0,
                 mode: String::from("both"),
                 note: None,
@@ -377,57 +423,36 @@ pub(crate) fn normalize_expected_output_value(value: &serde_json::Value) -> Stri
     serde_json::to_string(value).unwrap_or_else(|_| String::from("null"))
 }
 
-fn expected_output_from_raw_case(raw: &RawFixtureCase) -> Option<String> {
-    if let Some(value) = &raw.expected_output {
-        return Some(normalize_expected_output_value(value));
-    }
-
-    if let (Some(expected_return), Some(expected_values)) =
-        (&raw.expected_return, &raw.expected_values)
-    {
-        return Some(format_return_and_values(expected_return, expected_values));
-    }
-
-    if let Some(value) = &raw.expected_output_bytes {
-        return Some(normalize_expected_output_value(value));
-    }
-
-    if let Some(value) = &raw.expected_output_pattern {
-        return Some(normalize_expected_output_value(value));
-    }
-
-    if let Some(value) = &raw.expected_return {
-        if raw.function == "snprintf"
-            && raw.inputs.get("size").and_then(serde_json::Value::as_u64) == Some(0)
-        {
-            return Some(String::new());
+impl FixtureExpectations {
+    fn display_output(&self) -> Option<String> {
+        if let Some(value) = &self.expected_output {
+            return Some(normalize_expected_output_value(value));
         }
-        return Some(normalize_expected_output_value(value));
+        if let Some(values) = &self.expected_values {
+            return Some(format_return_and_values(self.expected_return?, values));
+        }
+        if let Some(bytes) = &self.expected_output_bytes {
+            return serde_json::to_string(bytes).ok();
+        }
+        self.expected_output_pattern.clone().or_else(|| {
+            self.expected_return.or(self.expected_n_value).map(|v| v.to_string())
+        })
     }
-
-    raw.expected_n_value
-        .as_ref()
-        .map(normalize_expected_output_value)
 }
 
 fn format_return_and_values(
-    expected_return: &serde_json::Value,
-    expected_values: &serde_json::Value,
+    expected_return: i32,
+    expected_values: &[serde_json::Value],
 ) -> String {
     let values = expected_values
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .map(format_sequence_expected_value)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_else(|| normalize_expected_output_value(expected_values));
+        .iter()
+        .map(format_sequence_expected_value)
+        .collect::<Vec<_>>()
+        .join(",");
 
     format!(
         "{}:[{}]",
-        normalize_expected_output_value(expected_return),
+        expected_return,
         values
     )
 }

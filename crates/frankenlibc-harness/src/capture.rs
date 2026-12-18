@@ -271,8 +271,22 @@ fn recapture_fixture_set(
             continue;
         }
 
+        // A rendered host string cannot refresh byte, pattern, scan or
+        // multi-field expectations without silently losing evidence.
+        if case.expectations.expected_output.is_none()
+            || case.expectations.expected_return.is_some()
+            || case.expectations.expected_n_value.is_some()
+        {
+            stats.skipped_cases += 1;
+            stats.warnings.push(format!(
+                "{}:{} host capture skipped (typed expectations)",
+                source.family, case.name
+            ));
+            continue;
+        }
         match execute_fixture_case(&case.function, &case.inputs, "strict") {
             Ok(run) if run.observed_host_parity().is_some() => {
+                case.expectations.expected_output = Some(run.host_output.clone().into());
                 case.expected_output = run.host_output;
                 stats.refreshed_cases += 1;
             }

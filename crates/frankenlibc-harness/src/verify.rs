@@ -23,6 +23,9 @@ pub enum ErrorVerdict {
 #[serde(rename_all = "snake_case")]
 pub enum FailureField {
     Output,
+    ReturnValue,
+    CountWrite,
+    Terminator,
     Errno,
     DirectError,
     HostParity,
@@ -114,7 +117,13 @@ impl ErrnoCheck {
             "err" | "verr" | "warn" | "vwarn" => Some("errno"),
             _ => None,
         };
-        let contract = if preserves_errno(&case.function) {
+        let contract = if matches!(case.function.as_str(), "sprintf" | "snprintf") {
+            if case.expectations.expected_errno.is_some() {
+                ErrorContract::Exact
+            } else {
+                ErrorContract::Unspecified
+            }
+        } else if preserves_errno(&case.function) {
             ErrorContract::Preserved
         } else if input_key.is_some() {
             ErrorContract::Input
@@ -284,6 +293,116 @@ pub enum ExpectedOutputMatch {
     NumericTolerance,
     /// The expected output was an anchored regex contract that matched.
     Pattern,
+}
+
+/// Keep the field verdicts and the raw bytes together so a matrix reader
+/// can replay the check even if a report canonicalizes its display string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintfCheck {
+    pub expected: crate::fixtures::FixtureExpectations,
+    pub observed: Option<Box<frankenlibc_fixture_exec::PrintfObservation>>,
+    pub output_matches: Option<bool>,
+    pub return_matches: Option<bool>,
+    pub count_matches: Option<bool>,
+    pub first_byte_difference: Option<usize>,
+}
+
+pub struct OutputCheck {
+    pub kind: Option<ExpectedOutputMatch>,
+    pub printf: Option<Box<PrintfCheck>>,
+}
+
+impl OutputCheck {
+    #[must_use]
+    pub fn evaluate(
+        case: &FixtureCase,
+        actual: &str,
+        observed: Option<Box<frankenlibc_fixture_exec::PrintfObservation>>,
+    ) -> Self {
+        if !matches!(case.function.as_str(), "sprintf" | "snprintf") {
+            return Self {
+                kind: expected_output_match(&case.expected_output, actual),
+                printf: None,
+            };
+        }
+        let expected = &case.expectations;
+        let candidate = observed.as_ref().map(|o| &o.candidate);
+        let stored = candidate.and_then(|c| c.stored_bytes.as_deref());
+        let bytes = expected.expected_output_bytes.as_deref().or_else(|| {
+            expected.expected_output.as_ref()?.as_str().map(str::as_bytes)
+        });
+        let output_matches = if let Some(pattern) = &expected.expected_output_pattern {
+            Some(stored.and_then(|s| std::str::from_utf8(s).ok())
+                .is_some_and(|s| regex_contract_match(pattern, s)))
+        } else {
+            bytes.map(|b| Some(b) == stored)
+        };
+        let first_byte_difference = bytes.zip(stored).and_then(|(want, got)| {
+            want.iter().zip(got).position(|(a, b)| a != b)
+                .or_else(|| (want.len() != got.len()).then_some(want.len().min(got.len())))
+        });
+        let return_matches = expected.expected_return.map(|v| candidate.is_some_and(|c| c.return_value == v));
+        let count_matches = expected.expected_n_value.map(|v| candidate.and_then(|c| c.n_value) == Some(v));
+        let kind = match output_matches {
+            Some(false) => None,
+            Some(true) if expected.expected_output_pattern.is_some() => Some(ExpectedOutputMatch::Pattern),
+            _ => Some(ExpectedOutputMatch::Exact),
+        };
+        Self {
+            kind,
+            printf: Some(Box::new(PrintfCheck {
+                expected: expected.clone(),
+                observed,
+                output_matches,
+                return_matches,
+                count_matches,
+                first_byte_difference,
+            })),
+        }
+    }
+
+    #[must_use]
+    pub fn first_failure(&self, errno: ErrnoCheck, host_matches: bool) -> Option<FailureField> {
+        if let Some(check) = &self.printf {
+            let Some(observed) = &check.observed else {
+                return Some(FailureField::Execution);
+            };
+            if check.return_matches == Some(false) {
+                return Some(FailureField::ReturnValue);
+            }
+            if check.count_matches == Some(false) {
+                return Some(FailureField::CountWrite);
+            }
+            let c = &observed.candidate;
+            if c.return_value >= 0 && c.capacity > 0 && c.terminated != Some(true) {
+                return Some(FailureField::Terminator);
+            }
+        }
+        errno.first_failure(self.kind.is_some(), host_matches)
+    }
+
+    #[must_use]
+    pub fn diagnostic(&self) -> Option<String> {
+        let check = self.printf.as_ref()?;
+        let Some(observed) = &check.observed else {
+            return Some("missing printf observation".into());
+        };
+        let c = &observed.candidate;
+        let mut errors = Vec::new();
+        if check.return_matches == Some(false) {
+            errors.push(format!("return: expected {:?}, observed {}", check.expected.expected_return, c.return_value));
+        }
+        if check.count_matches == Some(false) {
+            errors.push(format!("%n write: expected {:?}, observed {:?}", check.expected.expected_n_value, c.n_value));
+        }
+        if c.return_value >= 0 && c.capacity > 0 && c.terminated != Some(true) {
+            errors.push("missing printf terminator".into());
+        }
+        if let Some(offset) = check.first_byte_difference {
+            errors.push(format!("first differing byte at {offset}"));
+        }
+        (!errors.is_empty()).then(|| errors.join("\n"))
+    }
 }
 
 /// Return the match class for a fixture expected-output contract.
@@ -477,6 +596,8 @@ pub struct VerificationResult {
     /// Checked versioned reference for scalar ctype and stdbit rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printf_check: Option<Box<PrintfCheck>>,
     /// Whether our implementation matched the host-glibc oracle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_parity: Option<bool>,
@@ -587,6 +708,7 @@ mod tests {
             spec_section: "GNU".into(),
             inputs: serde_json::json!({"errnum": -1}),
             expected_output: "Unknown error -1".into(),
+            expectations: Default::default(),
             expected_errno: 0,
             mode: "both".into(),
             note: None,
@@ -639,6 +761,7 @@ mod tests {
             spec_section: "POSIX".into(),
             inputs: serde_json::json!({"set_value": 0}),
             expected_output: "0".into(),
+            expectations: Default::default(),
             expected_errno: 0,
             mode: "both".into(),
             note: None,
@@ -719,6 +842,7 @@ mod tests {
             first_failing_field: None,
             host_output: Some("ok".into()),
             host_observation: None,
+            printf_check: None,
             host_parity: Some(passed),
             diff: if passed {
                 None

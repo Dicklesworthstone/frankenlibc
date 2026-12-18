@@ -138,6 +138,7 @@ fn run_one_case(
         first_failing_field: evidence.first_failing_field,
         host_output: evidence.host_output.clone(),
         host_observation: evidence.host_observation,
+        printf_check: evidence.printf_check,
         host_parity: evidence.host_parity,
         diff: evidence.diff.clone(),
     };
@@ -173,6 +174,7 @@ struct CaseEvidence {
     first_failing_field: Option<crate::verify::FailureField>,
     host_output: Option<String>,
     host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
+    printf_check: Option<Box<crate::verify::PrintfCheck>>,
     host_parity: Option<bool>,
     diff: Option<String>,
     passed: bool,
@@ -243,7 +245,11 @@ fn execute_case_with_evidence(
             if let Some(note) = run.note.clone() {
                 notes.push(note);
             }
-            let match_kind = expected_output_match(&case.expected_output, &run.impl_output);
+            let output = crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
+            let match_kind = output.kind;
+            if let Some(message) = output.diagnostic() {
+                notes.push(message);
+            }
             if let Some(kind) = match_kind
                 && let Some(note) = expected_output_match_note(kind)
             {
@@ -277,6 +283,7 @@ fn execute_case_with_evidence(
                     "errno_check": check,
                     "host_output": host_parity.map(|_| &report_host_output),
                     "host_observation": observed.host_observation,
+                    "printf_check": output.printf,
                     "host_reference": frankenlibc_fixture_exec::HostReference::from_output(&run.host_output),
                     "impl_output": &report_impl_output,
                     "host_parity": host_parity,
@@ -296,13 +303,14 @@ fn execute_case_with_evidence(
             }
 
             let first_failing_field =
-                check.first_failure(match_kind.is_some(), host_parity != Some(false));
+                output.first_failure(check, host_parity != Some(false));
             CaseEvidence {
                 actual: report_impl_output,
                 errno_check: Some(check),
                 first_failing_field,
                 host_output: host_parity.map(|_| report_host_output),
                 host_observation: observed.host_observation,
+                printf_check: output.printf,
                 host_parity,
                 diff: diff_out,
                 passed: first_failing_field.is_none(),
@@ -336,6 +344,7 @@ fn execute_case_with_evidence(
                 first_failing_field: Some(crate::verify::FailureField::Execution),
                 host_output: None,
                 host_observation: None,
+                printf_check: None,
                 host_parity: None,
                 diff: diff_out,
                 passed: false,

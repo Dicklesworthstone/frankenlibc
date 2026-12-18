@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::verify::{ExpectedOutputMatch, expected_output_match};
+use crate::verify::ExpectedOutputMatch;
 use crate::{FixtureCase, FixtureSet};
 use frankenlibc_fixture_exec::{ObservedExecution, execute_observed_fixture_case};
 
@@ -158,6 +158,8 @@ pub struct ConformanceCaseRow {
     pub host_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printf_check: Option<Box<crate::verify::PrintfCheck>>,
     pub host_parity: Option<bool>,
     pub note: Option<String>,
     pub status: String,
@@ -422,13 +424,16 @@ fn run_case_from_execution(
         CaseExecution::Completed(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
             let run = observed.run;
-            let match_kind = expected_output_match(&case.expected_output, &run.impl_output);
+            let output = crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
+            let match_kind = output.kind;
             let output_matches = match_kind.is_some();
             let host_parity = run.observed_host_parity();
             let host_matches = host_parity != Some(false);
-            let first_failing_field = check.first_failure(output_matches, host_matches);
+            let first_failing_field = output.first_failure(check, host_matches);
             let passed = first_failing_field.is_none();
-            let diff_offset = if !output_matches {
+            let diff_offset = if let Some(printf) = &output.printf {
+                printf.first_byte_difference
+            } else if !output_matches {
                 first_diff_offset(&case.expected_output, &run.impl_output)
             } else if !host_matches {
                 first_diff_offset(&run.host_output, &run.impl_output)
@@ -436,6 +441,9 @@ fn run_case_from_execution(
                 None
             };
             let mut note = append_match_notes(run.note, match_kind);
+            if let Some(message) = output.diagnostic() {
+                append_note(&mut note, &message);
+            }
             if let Some(message) = check.failure() {
                 append_note(&mut note, &message);
             }
@@ -456,6 +464,7 @@ fn run_case_from_execution(
                 first_failing_field,
                 host_output: Some(run.host_output),
                 host_observation: observed.host_observation,
+                printf_check: output.printf,
                 host_parity,
                 note,
                 status: if passed {
@@ -539,6 +548,7 @@ fn build_error_row(
         first_failing_field: Some(crate::verify::FailureField::Execution),
         host_output: None,
         host_observation: None,
+        printf_check: None,
         host_parity: None,
         note,
         status: status.to_string(),
@@ -637,6 +647,7 @@ fn append_note(note: &mut Option<String>, suffix: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::expected_output_match;
     use frankenlibc_fixture_exec::DifferentialExecution;
 
     fn unobserved(run: DifferentialExecution) -> CaseExecution {
@@ -644,6 +655,7 @@ mod tests {
             run,
             observation: None,
             host_observation: None,
+            printf: None,
         })
     }
     use crate::fixtures::FixtureSet;

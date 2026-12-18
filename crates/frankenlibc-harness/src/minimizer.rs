@@ -178,6 +178,7 @@ mod tests {
             spec_section: "test".into(),
             inputs: json!({}),
             expected_output: "ok".into(),
+            expectations: Default::default(),
             expected_errno: 0,
             mode: "strict".into(),
             note: None,

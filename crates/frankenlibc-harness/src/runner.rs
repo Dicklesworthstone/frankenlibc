@@ -52,6 +52,7 @@ impl TestRunner {
                     first_failing_field: evidence.first_failing_field,
                     host_output: evidence.host_output,
                     host_observation: evidence.host_observation,
+                    printf_check: evidence.printf_check,
                     host_parity: evidence.host_parity,
                     diff: evidence.diff,
                 }
@@ -73,6 +74,7 @@ struct RunnerCaseEvidence {
     first_failing_field: Option<crate::verify::FailureField>,
     host_output: Option<String>,
     host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
+    printf_check: Option<Box<crate::verify::PrintfCheck>>,
     host_parity: Option<bool>,
     diff: Option<String>,
     passed: bool,
@@ -97,7 +99,11 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             if let Some(note) = run.note.clone() {
                 notes.push(note);
             }
-            let match_kind = expected_output_match(&case.expected_output, &run.impl_output);
+            let output = crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
+            let match_kind = output.kind;
+            if let Some(message) = output.diagnostic() {
+                notes.push(message);
+            }
             if let Some(kind) = match_kind
                 && let Some(note) = expected_output_match_note(kind)
             {
@@ -119,7 +125,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             }
 
             let first_failing_field =
-                check.first_failure(match_kind.is_some(), host_parity != Some(false));
+                output.first_failure(check, host_parity != Some(false));
             RunnerCaseEvidence {
                 actual: report_actual_output(
                     &case.function,
@@ -129,6 +135,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 ),
                 host_output: host_parity.map(|_| report_host_output),
                 host_observation: observed.host_observation,
+                printf_check: output.printf,
                 host_parity,
                 errno_check: Some(check),
                 first_failing_field,
@@ -145,6 +152,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 first_failing_field: Some(crate::verify::FailureField::Execution),
                 host_output: None,
                 host_observation: None,
+                printf_check: None,
                 host_parity: None,
                 diff: diff_out,
                 passed: false,
