@@ -1028,6 +1028,14 @@ def fixture_compiler(probe, fallback):
                  if "]  GCC:" in line or ("]" in line and "clang version" in line)), fallback)
 
 
+def probe_environment():
+    """Keep the caller's loader settings out of both compilation and execution."""
+    env = dict(os.environ, LC_ALL="C")
+    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"):
+        env.pop(key, None)
+    return env
+
+
 def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c", object_only=False):
     """Stage a closed set of link inputs. Only the probe is a build output."""
     directory = directory.resolve(strict=True)
@@ -1038,10 +1046,8 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
         shutil.copyfile(path, build / name)
     (build / ".rchignore").write_text("/probe\n")
     log_path = directory / log_name
-    env = dict(os.environ, RCH_CANONICAL_PROJECT_ROOT=str(directory), RCH_ALIAS_PROJECT_ROOT=str(directory),
-               RCH_REQUIRE_REMOTE="1", LC_ALL="C")
-    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"):
-        env.pop(key, None)
+    env = dict(probe_environment(), RCH_CANONICAL_PROJECT_ROOT=str(directory),
+               RCH_ALIAS_PROJECT_ROOT=str(directory), RCH_REQUIRE_REMOTE="1")
     with log_path.open("xb") as log:
         rc = subprocess.run(["rch", "exec", "--require-remote", "--source-content-receipt", "--", *command],
                             cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
@@ -1264,7 +1270,7 @@ def stage_fixture(name, bin_dir):
     if not reuse and on_rch_worker():
         # A harness integration test already on a worker must not dispatch recursively.
         command[command.index("-o") + 1] = str(binary)
-        subprocess.run(command, cwd=source.parent, check=True, stdout=sys.stderr, timeout=300)
+        subprocess.run(command, cwd=source.parent, env=probe_environment(), check=True, stdout=sys.stderr, timeout=300)
     else:
         if reuse:
             directory = pathlib.Path(reuse).resolve(strict=True)
@@ -1573,11 +1579,7 @@ def run_cmd(args, cwd=None, env=None, timeout=30):
 
 
 def run_program(program, arguments, *, cwd=None, env=None, timeout=30):
-    cmd_env = os.environ.copy()
-    cmd_env.pop("LD_PRELOAD", None)
-    cmd_env.pop("LD_AUDIT", None)
-    cmd_env.pop("LD_LIBRARY_PATH", None)
-    cmd_env["LC_ALL"] = "C"
+    cmd_env = probe_environment()
     if env:
         cmd_env.update(env)
     started = time.monotonic()

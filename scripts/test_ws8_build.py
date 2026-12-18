@@ -362,8 +362,8 @@ class SmokeLibrary(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result)
                 self.assertIn("fixture library SHA-256 mismatch", result.stderr)
                 self.assertNotIn("passed with", result.stdout)
-                report = json.loads(report_path.read_bytes())
-                terminal = json.loads(log_path.read_text().splitlines()[-1])
+                report = worker_record(report_path.read_bytes(), "contract_report")
+                terminal = worker_record(log_path.read_bytes().splitlines()[-1], "contract_event")
                 for item in (report, terminal):
                     self.assertEqual(item.get("status", item.get("outcome")), "fail", item)
                 execution = report["execution"]
@@ -384,7 +384,7 @@ class SmokeLibrary(unittest.TestCase):
                              FRANKENLIBC_E2E_LIB_PATH=sys.executable, E2E_EXPECTED_LIBRARY_SHA256="0" * 64)
         self.assertEqual(result.returncode, 1, result)
         self.assertNotIn("SHA-256 mismatch", result.stderr)
-        report = json.loads(report_path.read_bytes())
+        report = worker_record(report_path.read_bytes(), "contract_report")
         self.assertEqual(report["status"], "fail")
         self.assertIn("absent.json", str(report["errors"]))
         self.assertEqual(report["execution"]["status"], "skipped")
