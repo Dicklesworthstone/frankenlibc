@@ -10,11 +10,72 @@
 > **Seventh pass:** 2026-12-12/13 ET at `2e7f46a32eadb5ba0d7e6277bcdee7546b47669e` (+26 commits since December 10, followed by VR.48–VR.87 verification follow-ups through December 13).
 > **Eighth pass:** 2026-12-14/15 ET at `1f218b48193b7dae4ad50ced0a128ab96040f71a` (+148 commits past `2e7f46a32`; full 27-gate live sweep + live ELF/`abi_audit`/healing/CVE/standalone `dash`+`sqlite3`+`python3`+uutils execution + paired same-invocation micro/macro incumbent benchmarks + deep source audits of proof inflation, mixed-build semantic receipts, UCR-33 loader failure, 66-target fuzz exclusions, monolithic `frankenlibc-abi` RCH OOM pressure, tracker queue starvation, 3 ambition rounds, and 5 plan-space bead refinement passes). All references to HEAD in earlier passes mean their respective audit commits.
 > **Ninth pass:** 2026-12-18 at `864ef74aea9d02e52f9a0e6735fdef23d8f33a83` (+191 commits). Source checks and new runs of retained executables are distinguished below.
-> **Current assessment:** 2026-12-18 at `36685a67f107436eec11d3599faa838351ea2321`. The December 18 sections form one assessment. The intervening commits since `864ef74ae` changed only this plan and the tracker. Queue counts in earlier sections describe their respective snapshots.
+> **Current assessment:** 2026-12-18 at `544a7579888e183b3d9ab5b21bf3fe6f1fe89d63`. The December 18 sections form one assessment. The intervening commits since `864ef74ae` changed only this plan and the tracker. Queue counts in earlier sections describe their respective snapshots.
 > **Security qualification planning:** 2026-11-08 (`32986af21`), executed 2026-11-11 (`VR.15` / `libarchive-confined-archive-worker-v1`), closed 2026-11-12 as honestly `not_qualified` (`14/15` pass, `S15=false`: 95% CI upper `2.1116x > 2.0x`); re-qualification and 2nd/3rd-codebase expansion tracked below.
 > **Scope:** Close the remaining gap between FrankenLibC's vision (`README.md`, `AGENTS.md`, `PROPOSED_ARCHITECTURE.md`, `PLAN_TO_PORT_GLIBC_TO_RUST.md`, `FEATURE_PARITY.md`, `DEPLOYMENT.md`) and executed reality at HEAD across all replacement levels (`L0` → `L1` → `L2` → `L3`).
 
 ---
+
+## Independent recheck · Which calls actually ran?
+
+**Hold promotion.** The previous assessment correctly found false passes but overestimated what the harness exercised. A reported mode can differ from the actual ABI mode. The null-buffer fixture passed a non-null pointer. A real host result can erase evidence of a mismatch. These findings concern the retained x86-64 harness `dcd824971c0d` and corresponding source paths inspected at `544a75798`. VR denotes `bd-reality-202609-lx578q`.
+
+Two fresh runs produced the same outcomes across 98 commands and 861 result rows each. These include repeated controls. Sixteen additional GDB runs traced the actual calls. The inputs below are private selections from `tests/conformance/fixtures/printf_conformance.json` or controlled additions in that format. Each matrix run used `--fail-on-mismatch`. The case counts describe these targeted checks only.
+
+### Requested mode versus observed mode
+
+Keep only `snprintf_exact_fit`, change its mode to `both`, and retain literal `hello`, capacity 6 and return 5. Run direct `verify` and `conformance-matrix --mode both --fail-on-mismatch`. For each runner, observe the ABI `snprintf` entry, `runtime_policy::MODE_STATE` and the strict literal shortcut. The default orchestrator expands the case to strict and hardened requests within one process. Changing the argument used for fixture policy cannot change its immutable ABI mode.
+
+| Startup environment | Reported results per direct runner | ABI state on the two calls | Strict shortcut visits |
+|---|---|---|---|
+| Unset | Both pass | 1 and 1, strict twice | 2 |
+| Strict | Both pass | 1 and 1, strict twice | 2 |
+| Hardened | Both pass | 2 and 2, hardened twice | 0 |
+
+The direct matrix also issued two passing startup events in each run. Its `in_process_mode_argument` comes from requested rows in `crates/frankenlibc-harness/src/bin/harness.rs:6270–6312`. The mode constants and strict predicate are in `crates/frankenlibc-abi/src/runtime_policy.rs:43–46,4020–4027`. In separate single-mode controls with the opposite parent environment, the isolated child of each runner executed the requested mode. Each strict child entered the shortcut once and neither hardened child did. This positive control covers four children. Child startup environment evidence alone cannot prove execution for every call.
+
+**VR.137 and VR.138** require separate mode initialization where necessary, actual readback and matching process, provider, mode and case evidence. Retain the output comparison as a distinct result even if the mode claim must be withheld. Test both runners, the feature-off path and contradictory startup records. Keep the existing immutable mode rule.
+
+### Two observations lost before the verdict
+
+**Null destination.** The original `snprintf_null_buffer` asks for a null pointer at size zero with `%d` and 12345. Compare it with the same input lacking the buffer key. Both passed in both runners. The direct traces showed non-null destinations and size zero on both the implementation and glibc calls for both inputs. In `crates/frankenlibc_conformance/src/lib.rs:7493–7540`, `execute_snprintf_case` allocates at least one byte on either side and passes the vector address. Only the separate typed caller established the null case in the earlier assessment. VR.131–134 must check the actual pointer class, return 5 and no write on the non-null control. Never pair null with positive capacity.
+
+**A host disagreement that exits zero.** Use a strict `sprintf` fixture with a literal format, no conversions and the following expectations. The adapter removes L on the implementation side. The host decoder in `crates/frankenlibc_conformance/src/lib.rs:747–778` interprets trimmed, case-insensitive output text as reference availability. The two faults combine.
+
+| Literal format and actual host output | Expected text | Result in direct and isolated verification and both matrix routes |
+|---|---|---|
+| `UNSUPPORTED_HOST_ORACLE` | `UNSUPPORTED_HOST_ORACE` | Exit 0. Implementation matched the typo. Host parity was absent even though the executor recorded a mismatch note. |
+| `UNSUPPORTED_HOST_ORACLEX` | `UNSUPPORTED_HOST_ORACEX` | Exit 1 on host parity. Appending X kept the host observation visible. |
+| `UNSUPPORTED_HOST_ORACLE` | `UNSUPPORTED_HOST_ORACLE` | Exit 1 on output. The implementation still lost L. |
+
+Independent `%s` controls made both sides return identical text. Seven real values including `SKIP`, `UB`, `UNSUPPORTED_HOST_ORACLE` and case or whitespace variants lost parity. All three X-suffixed controls retained agreement. A hardened candidate-only run separately showed the absence case. VR.73, VR.127–128 and VR.135–136 must distinguish actual strings from typed non-observations throughout the pipeline. After repairing the literal adapter, continue testing the recorded disagreement directly at the comparison boundary.
+
+### Correction to the isolation experiment
+
+The eleven-case lower bound below describes a historical model only. It assumes a shared mixed-mode process and forces two hardened iconv cases into separate children. Eleven of the 21 edges span different modes. More importantly, `execute_iconv_case` at `lib.rs:15356–15369` explicitly models denied opens when the process lacks hardened admission. In the strict process the two rows displayed errno 22 but lacked a measurement. With hardened startup both passed together in a direct process with observed return −1 and errno 22. The two cases do not require individual child processes on that evidence.
+
+We withheld both double-close rows from new execution pending definedness review. The remaining 99 cases contained 55 strict and 44 hardened rows. Each result below repeated twice.
+
+| Execution | Failed rows | What remains to prove |
+|---|---:|---|
+| One direct process, unset or strict | 10 | Eight output differences and two missing errno observations. Some labels are inconsistent with the process mode. |
+| One direct process, hardened | 8 | The two errno observations now exist. Strict labels still lack matching startup. |
+| One matching process per mode | 4 strict and 4 hardened | Every one of ten within-mode pairs separately reproduced the second output failure. All individual controls and isolated pairs passed. |
+| Two batches per mode, 51 + 4 strict and 40 + 4 hardened | 0 | All 99 rows passed. Two successful `iconv_open` returns still differed against per-case isolation after removing run-local thread IDs. |
+
+These are training cases. The split reused the observed failures. No equivalence, optimality or speed claim follows. VR.129–130 remain optional. Compare verified modes first, then handle lifetimes, checkpoints, order and previously unseen interactions. Keep the two missing-argument count fixtures out of any old full-corpus replay. Full-corpus work requires VR.131 to establish safe binding before dispatch.
+
+### Separate regression in the launch checks
+
+`scripts/check_runtime_mode_evidence_logging_coverage.sh --validate-only` exited 1 with `source_token_missing`. Its completion checker exited 1 with `source_checker_failed`. One of 27 required text occurrences across seven campaigns was absent. Commit `32032bf0a` added a runner argument after the May closures of bd-0agsk.11 and bd-0agsk.11.1. The current launcher in `scripts/c_fixture_suite.sh:484–513` still sets the mode and now includes logging, a selected preload, fixture environment and optional runner. A failed text check does not establish a missing mode assignment.
+
+VR.139–140 track this later regression separately from VR.137–138. Keep all seven campaigns, demonstrate the old and new decisions on valid and broken invocations, and require a verified child. A source comment or a mode field alone must never suffice. No existing gate was relaxed.
+
+### Execution order and remaining limits
+
+Start VR.137 and VR.139 independently alongside VR.131 for safe argument binding. VR.138 verifies the actual mode before VR.59, VR.113 and VR.134 use those results. VR.140 checks the launcher before VR.69 can accept its evidence. VR.136 now also requires the VR.73 reference tests. The release path through VR.122 includes all four additions and excludes the optional scheduler.
+
+Across this recheck, four Beads were added and 16 existing records were strengthened. No prior status changed. The 7,764 records include 84 open, 23 in progress, nine explicitly blocked, 7,644 closed and four tombstones. Sixteen tasks are ready. The tracker tools and a separate topological traversal found no cycle. Every dependency target exists. The five stale assignments and nine verification comments still flagged by tracker health are outside these changes. Neither target had an eligible build worker among 12 candidates, and the 20 GiB storage check failed. The probes do not qualify a fresh build.
 
 ## Fourth ambition round · What can a passing test distinguish?
 
