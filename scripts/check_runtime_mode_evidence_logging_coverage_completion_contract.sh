@@ -363,15 +363,15 @@ def validate_source_contract(runtime: dict[str, Any], refs: list[str]) -> dict[s
 def run_source_checker(runtime: dict[str, Any], refs: list[str]) -> tuple[Path, Path]:
     checker = resolve(str(runtime.get("source_checker_path", "")))
     refs.append(rel(checker))
-    if checker != root / "scripts/check_runtime_mode_evidence_logging_coverage.sh":
-        add_error("source_contract_drift", "expected the production coverage checker")
-        fail_report("source_checker", contract, refs)
     if not checker.exists():
         add_error("missing_source_artifact", f"source checker missing: {rel(checker)}")
         return (out_dir / "runtime_mode_evidence_logging_coverage.source.report.json", out_dir / "runtime_mode_evidence_logging_coverage.source.log.jsonl")
 
     source_report = out_dir / "runtime_mode_evidence_logging_coverage.source.report.json"
     source_log = out_dir / "runtime_mode_evidence_logging_coverage.source.log.jsonl"
+    if checker != root / "scripts/check_runtime_mode_evidence_logging_coverage.sh":
+        add_error("source_contract_drift", "expected the production coverage checker")
+        return source_report, source_log
     env = os.environ.copy()
     env["RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_REPORT"] = str(source_report)
     env["RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_LOG"] = str(source_log)

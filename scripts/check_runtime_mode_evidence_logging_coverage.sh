@@ -71,7 +71,8 @@ def load_json(path: pathlib.Path):
 
 def git_head() -> str:
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
     except subprocess.CalledProcessError:
         return "unknown"
 
@@ -210,7 +211,8 @@ def probe_launches():
     routes = {"direct": [], "prefix": ["env", "FLC_PROBE_ROUTE=prefix"]}
     qemu = shutil.which("qemu-x86_64", path="/usr/bin:/bin")
     if qemu and shutil.which("readelf"):
-        headers = subprocess.check_output(["readelf", "-lW", qemu], text=True, timeout=5)
+        headers = subprocess.check_output(["readelf", "-lW", qemu], text=True,
+                                          env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, timeout=5)
         if "INTERP" not in headers:
             routes["qemu"] = [qemu, "-cpu", "Nehalem", "-E", "FLC_PROBE_ROUTE=qemu"]
 
@@ -235,18 +237,21 @@ def probe_launches():
                 env = dict(PATH="/usr/bin:/bin", TZ="Pacific/Auckland", FRANKENLIBC_MODE=inherited,
                            LIB_PATH=provider, BIN_DIR=".", TIMEOUT_SECONDS="5",
                            FIXTURE_RUNNER=" ".join(runner))
-                result = subprocess.run(
-                    ["bash", "-euc", 'source "$1"; launch_fixture "$2" "$3" "$4"',
-                     "probe", str(suite), declared, binary, str(case)],
-                    cwd=directory, env=env, input=CHILD, text=True, capture_output=True, timeout=10)
-                (case / "launcher.stderr").write_text(result.stderr)
-                row["exit_code"] = result.returncode
-
                 def verify(ok, code):
                     if not ok:
                         row["failure_code"] = code
                         fail(code, f"{route}/{declared}/{name} diagnostics in {case}")
 
+                with (case / "launcher.stderr").open("xb") as stderr:
+                    try:
+                        result = subprocess.run(
+                            ["bash", "-euc", 'source "$1"; launch_fixture "$2" "$3" "$4"',
+                             "probe", str(suite), declared, binary, str(case)],
+                            cwd=directory, env=env, input=CHILD, text=True,
+                            stdout=subprocess.DEVNULL, stderr=stderr, timeout=10)
+                    except subprocess.TimeoutExpired:
+                        verify(False, "fixture_launch_timeout")
+                row["exit_code"] = result.returncode
                 verify(result.returncode == 0, "fixture_launch_failed")
                 output = case / "stdout.txt"
                 verify(output.is_file(), "fixture_child_missing")
@@ -293,6 +298,10 @@ require(isinstance(inputs, list) and inputs, "input_artifact_missing", "missing 
 for rel in inputs:
     as_non_empty_string(rel, "input_artifact")
     require((root / rel).is_file(), "input_artifact_missing", f"input artifact missing: {rel}", artifact=rel)
+for rel in ("docs/architecture_investigation_todo.md", "tests/conformance/architecture_todo_reconciliation.v1.json",
+            "tests/conformance/runtime_env_inventory.v1.json", "scripts/gentoo/log_parser.py",
+            "scripts/gentoo/log_validator.py"):
+    require(rel in inputs, "input_artifact_missing", f"missing validation input: {rel}", artifact=rel)
 
 policy = contract.get("coverage_policy", {})
 require(policy.get("env_key") == "FRANKENLIBC_MODE", "policy_env_key", "coverage policy must target FRANKENLIBC_MODE")
