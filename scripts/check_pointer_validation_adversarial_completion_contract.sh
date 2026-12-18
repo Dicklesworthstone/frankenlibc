@@ -191,8 +191,9 @@ def append_event(status, errors, case_ids, test_refs, validation_commands):
     log_path.write_text(json.dumps(row, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def write_json(status, errors, case_ids, test_refs, validation_commands):
+def write_json(status, errors, case_ids, test_refs, validation_commands, execution):
     report = {
+        "execution": execution,
         "schema_version": "pointer_validation_adversarial_completion_contract.report.v1",
         "completion_debt_bead": COMPLETION_DEBT_BEAD,
         "original_bead": ORIGINAL_BEAD,
@@ -375,8 +376,12 @@ missing_fields = sorted(REQUIRED_TELEMETRY_FIELDS - fields)
 if missing_fields:
     errors.append(f"telemetry_contract.required_fields missing {','.join(missing_fields)}")
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_malloc", "hardened", errors)
 status = "pass" if not errors else "fail"
-write_json(status, errors, case_ids, test_refs, validation_commands)
+write_json(status, errors, case_ids, test_refs, validation_commands, execution)
 append_event(status, errors, case_ids, test_refs, validation_commands)
 
 print(f"STATUS={status}")
@@ -387,9 +392,6 @@ for error in errors:
     print(f"ERROR: {error}")
 
 if errors:
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 print(f"pointer_validation_adversarial_completion_contract: PASS validated {len(case_ids)} cases")
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_malloc hardened

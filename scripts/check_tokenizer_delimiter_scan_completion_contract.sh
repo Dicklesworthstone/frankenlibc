@@ -60,6 +60,7 @@ REQUIRED_FIXTURE_CASES = {
 }
 REQUIRED_FIXTURE_FUNCTIONS = {"strtok", "strtok_r"}
 FAILURE_PRIORITY = [
+    "contract_fixture_failed",
     "malformed_contract",
     "missing_source_artifact",
     "missing_source_artifact_marker",
@@ -376,7 +377,13 @@ def validate_log_contract(contract: dict[str, Any]) -> None:
         add_failure("malformed_contract", f"completion log required fields missing: {sorted(missing)}")
 
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+
+
 def write_outputs(contract: dict[str, Any]) -> None:
+    execution = check_contract_fixture("fixture_string", "strict", failures, add_error=add_failure)
     ok = not failures
     append_event(
         "tokenizer_delimiter_completion.summary",
@@ -385,6 +392,7 @@ def write_outputs(contract: dict[str, Any]) -> None:
         error_count=len(failures),
     )
     report = {
+        "execution": execution,
         "schema_version": REPORT_SCHEMA,
         "bead_id": BEAD_ID,
         "original_bead": ORIGINAL_BEAD,
@@ -392,7 +400,7 @@ def write_outputs(contract: dict[str, Any]) -> None:
         "source_commit": SOURCE_COMMIT,
         "outcome": "pass" if ok else "fail",
         "failure_signature": "none" if ok else primary_signature(),
-        "missing_items_closed": sorted(REQUIRED_OBLIGATIONS),
+        "missing_items_closed": sorted(REQUIRED_OBLIGATIONS) if ok else [],
         "summary": {
             "source_count": len(contract.get("source_artifacts", {}))
             if isinstance(contract.get("source_artifacts"), dict)
@@ -417,7 +425,7 @@ def write_outputs(contract: dict[str, Any]) -> None:
         print(f"FAIL tokenizer delimiter scan completion contract errors={len(failures)}", file=sys.stderr)
         for failure in failures:
             print(f"{failure['failure_signature']}: {failure['message']}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(execution["exit_code"] or 1)
 
 
 def main() -> None:
@@ -435,6 +443,3 @@ def main() -> None:
 
 main()
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_string strict

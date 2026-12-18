@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
@@ -313,11 +314,16 @@ missing_fields = sorted(EXPECTED_TELEMETRY_FIELDS - telemetry_fields)
 if missing_fields:
     err(f"telemetry_primary.required_fields missing {missing_fields}")
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_malloc_stress", "strict", errors)
 status = "fail" if errors else "pass"
 source_commit = git_head()
 timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 artifact_refs = [rel(CONTRACT), rel(REPORT), rel(LOG)]
 report = {
+    "execution": execution,
     "schema_version": "allocator_membrane_invariant_completion_contract.report.v1",
     "status": status,
     "completion_debt_bead": COMPLETION_BEAD,
@@ -366,8 +372,5 @@ print(f"ALLOCATOR_MEMBRANE_INVARIANT_CONTRACT_ERRORS={len(errors)}")
 print(f"ALLOCATOR_MEMBRANE_INVARIANT_CONTRACT_REPORT={REPORT}")
 print(f"ALLOCATOR_MEMBRANE_INVARIANT_CONTRACT_LOG={LOG}")
 
-raise SystemExit(1 if errors else 0)
+raise SystemExit((execution["exit_code"] or 1) if errors else 0)
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_malloc_stress strict

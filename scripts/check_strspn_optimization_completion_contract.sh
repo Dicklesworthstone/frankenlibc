@@ -238,6 +238,11 @@ def validate_json_symbol_contracts(
             })
 
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+
+
 def main() -> int:
     errors: list[str] = []
     rows: list[dict[str, Any]] = []
@@ -256,8 +261,10 @@ def main() -> int:
         validate_missing_item_bindings(contract, errors)
         validate_json_symbol_contracts(contract, errors, rows)
 
+    execution = check_contract_fixture("fixture_string", "strict", errors)
     status = "fail" if errors else "pass"
     report = {
+        "execution": execution,
         "schema_version": "strspn_optimization_completion_contract.report.v1",
         "status": status,
         "source_bead": BEAD_ID,
@@ -279,7 +286,7 @@ def main() -> int:
     if errors:
         for error in errors:
             print(f"FAIL: {error}", file=sys.stderr)
-        return 1
+        return execution["exit_code"] or 1
     print("check_strspn_optimization_completion_contract: PASS")
     return 0
 
@@ -287,6 +294,3 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_string strict

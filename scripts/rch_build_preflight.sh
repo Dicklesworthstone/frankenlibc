@@ -35,17 +35,12 @@ if [[ "${1:-}" == --contract-fixture ]]; then
     [[ $# == 3 ]] || exit 2
     unset LD_PRELOAD LD_AUDIT
     exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "$2" "$3" <<'PY'
-import subprocess
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from ws8_build import run_contract_fixture
+from ws8_build import check_contract_fixture
 
-try:
-    run_contract_fixture(sys.argv[2], sys.argv[3])
-except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-    print(f"Cannot run contract fixture: {exc}", file=sys.stderr)
-    sys.exit(2)
+sys.exit(check_contract_fixture(sys.argv[2], sys.argv[3], [])["exit_code"])
 PY
 fi
 if [[ "${1:-}" == --mutex-probe ]]; then

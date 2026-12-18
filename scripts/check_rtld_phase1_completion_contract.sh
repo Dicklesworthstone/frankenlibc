@@ -418,9 +418,14 @@ elf_loader_case_count, loader_audit_row_count, conformance_ref_count = validate_
 )
 validate_telemetry(evidence, errors)
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_startup", "strict", errors)
 status = "fail" if errors else "pass"
 failure_signature = "rtld_phase1_completion_contract_failed" if errors else "none"
 report = {
+    "execution": execution,
     "schema_version": "rtld_phase1_completion_contract.report.v1",
     "timestamp": utc_now(),
     "trace_id": f"{COMPLETION_DEBT_BEAD}:rtld-phase1",
@@ -449,7 +454,7 @@ if errors:
     print(f"FAIL: RTLD phase-1 completion contract errors={len(errors)}", file=sys.stderr)
     for error in errors:
         print(f"  - {error}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "PASS: RTLD phase-1 completion contract "
@@ -458,6 +463,3 @@ print(
     f"conformance_refs={conformance_ref_count}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_startup strict

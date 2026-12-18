@@ -1278,7 +1278,27 @@ def stage_fixture(name, bin_dir):
     return binary
 
 
-def run_contract_fixture(name, mode):
+def check_contract_fixture(name, mode, errors, *, add_error=None):
+    """Include fixture evidence in the verdict before the checker writes its report and log."""
+    execution = dict(fixture=name, mode=mode, status="skipped", exit_code=None)
+    if errors:
+        return execution
+    try:
+        run_contract_fixture(name, mode, execution)
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        message = f"Cannot run contract fixture: {exc}"
+        execution.update(status="fail", exit_code=2, error=message)
+        if add_error is None:
+            errors.append(message)
+        else:
+            add_error("contract_fixture_failed", message)
+        print(message, file=sys.stderr)
+    else:
+        execution.update(status="pass", exit_code=0)
+    return execution
+
+
+def run_contract_fixture(name, mode, execution):
     """Run the contract's original C caller against the same interposer as the Rust harness."""
     rejection = {
         "fixture_malloc": "allocator: provider or mode mismatch",
@@ -1300,9 +1320,11 @@ def run_contract_fixture(name, mode):
     replay = on_rch_worker() or bool(os.environ.get("FLC_FIXTURE_REUSE_DIR"))
     library = smoke_library(existing_only=replay, fixtures=True)
     sha = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") or digest(library)
+    execution["library_sha256"] = sha
     (ROOT / "target").mkdir(exist_ok=True)
     directory = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="contract-"))
     binary = stage_fixture(name, directory)
+    execution["executable_sha256"] = digest(binary)
     provider = directory / "provider.tsv"
     settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)
     allocator = name in ("fixture_malloc", "fixture_malloc_stress")
@@ -1319,11 +1341,15 @@ def run_contract_fixture(name, mode):
     # run_cmd clears inherited LD_PRELOAD and LD_AUDIT. The same binary must
     # reject the host for the right reason before it can earn a pass.
     negative = run_cmd(args, env=settings)
+    execution["missing_preload_exit_code"] = negative["exit_code"]
     if negative["exit_code"] != 2 or rejection[name] not in negative["stderr"]:
         raise ValueError(f"{name} missing-preload control exited {negative['exit_code']}: {negative['stderr']}")
     if not matches_digest(sha, digest(library)):
         raise ValueError(f"interposer changed while staging {name}")
     result = run_cmd(args, env={**settings, "LD_PRELOAD": str(library)}, timeout=60)
+    execution["process_exit_code"] = result["exit_code"]
+    if not matches_digest(execution["executable_sha256"], digest(binary)):
+        raise ValueError(f"fixture changed while running {name}")
     if not matches_digest(sha, digest(library)):
         raise ValueError(f"interposer changed while running {name}")
     if result["exit_code"] != 0:
@@ -1333,12 +1359,14 @@ def run_contract_fixture(name, mode):
     if name == "fixture_iconv_flags":
         if result["stdout"] != host["stdout"]:
             raise ValueError(f"{name} {mode} differs from host iconv")
+        execution["host_output_matched"] = True
     else:
         spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
         (count,) = [row["tests"] for row in spec["fixtures"] if row["id"] == name]
         passed = re.findall(rf"^{name}: PASS \((\d+) tests\)", result["stdout"], re.M)
         if count <= 0 or passed != [str(count)]:
             raise ValueError(f"{name} {mode} expected {count} tests, got {result['stdout']!r}")
+        execution["tests_passed"] = count
     print(f"{name} {mode} passed with {library} sha256={sha}")
 
 

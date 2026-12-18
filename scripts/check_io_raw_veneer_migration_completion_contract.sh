@@ -432,6 +432,10 @@ validate_implementation_refs(contract)
 validate_completion_evidence(contract)
 validate_telemetry_contract(contract)
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_io", "strict", errors)
 if errors:
     append_event(FAILURE_EVENT, "fail", {"errors": errors})
 else:
@@ -442,6 +446,7 @@ else:
     )
 
 report = {
+    "execution": execution,
     "schema_version": REPORT_SCHEMA,
     "timestamp": utc_now(),
     "status": "fail" if errors else "pass",
@@ -453,7 +458,7 @@ report = {
     "io_abi_test_count": io_abi_test_count,
     "mmap_abi_test_count": mmap_abi_test_count,
     "unistd_abi_test_count": unistd_abi_test_count,
-    "missing_items_closed": sorted(REQUIRED_ITEMS),
+    "missing_items_closed": sorted(REQUIRED_ITEMS) if not errors else [],
     "events": [row["event"] for row in events],
     "errors": errors,
 }
@@ -464,7 +469,7 @@ if errors:
     print("FAIL io raw veneer migration completion contract", file=sys.stderr)
     for item in errors:
         print(f"ERROR: {item}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "PASS io raw veneer migration completion contract "
@@ -473,6 +478,3 @@ print(
     f"unistd_tests={unistd_abi_test_count} events={len(events)}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_io strict

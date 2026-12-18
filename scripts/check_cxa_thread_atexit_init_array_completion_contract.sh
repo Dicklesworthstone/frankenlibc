@@ -20,6 +20,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -326,9 +327,11 @@ required_fields = set(
     string_list(conformance.get("required_fields"), "conformance_primary.required_fields")
 )
 
+# Validate the required success event before dispatch. A failed fixture
+# replaces this candidate with a failure event before either file is written.
 emit(
-    VALIDATED_EVENT if not errors else FAILED_EVENT,
-    "pass" if not errors else "fail",
+    VALIDATED_EVENT,
+    "pass",
     artifact_refs=[
         rel(CONTRACT),
         rel(REPORT),
@@ -337,7 +340,6 @@ emit(
         str(source_artifacts.get("startup_abi_tests", "")),
         str(source_artifacts.get("unistd_abi_tests", "")),
     ],
-    failure_signature="" if not errors else "cxa_thread_atexit_init_array_completion_contract_failed",
 )
 
 present_events = {row["event"] for row in events}
@@ -350,7 +352,16 @@ for row_index, row in enumerate(events):
     if missing_fields:
         errors.append(f"telemetry row {row_index} missing fields: {missing_fields}")
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_startup", "strict", errors)
+if errors:
+    events[-1].update(event=FAILED_EVENT, trace_id=f"{COMPLETION_BEAD}::{FAILED_EVENT}",
+                      status="fail", level="error", failure_signature=FAILED_EVENT)
+
 report = {
+    "execution": execution,
     "schema_version": "cxa_thread_atexit_init_array_completion_contract.report.v1",
     "status": "fail" if errors else "pass",
     "bead": COMPLETION_BEAD,
@@ -389,10 +400,7 @@ if errors:
     print("check_cxa_thread_atexit_init_array_completion_contract: FAIL", flush=True)
     for message in errors:
         print(f"FAIL: {message}", flush=True)
-    raise SystemExit(1)
+    raise SystemExit(execution["exit_code"] or 1)
 
 print("check_cxa_thread_atexit_init_array_completion_contract: PASS")
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_startup strict

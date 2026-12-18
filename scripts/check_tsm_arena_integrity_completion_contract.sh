@@ -323,6 +323,10 @@ for row in source_rows:
         }
     )
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_malloc", "hardened", errors)
 summary_status = "pass" if not errors else "fail"
 log_rows.extend(
     [
@@ -365,6 +369,7 @@ log_rows.extend(
 )
 
 summary = {
+    "execution": execution,
     "schema_version": REPORT_SCHEMA,
     "bead": BEAD_ID,
     "completion_debt_bead": COMPLETION_DEBT_BEAD_ID,
@@ -410,8 +415,5 @@ print(f"log={rel(log_path)} rows={len(log_rows)}")
 for error in errors:
     print(f"ERROR: {error}")
 if errors:
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_malloc hardened

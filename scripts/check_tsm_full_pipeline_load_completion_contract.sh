@@ -422,6 +422,10 @@ if missing_scenario_modes:
     err(f"workload_contract.scenario_matrix missing modes {missing_scenario_modes}")
 
 source_commit = git_head()
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_malloc_stress", "hardened", errors)
 status = "fail" if errors else "pass"
 now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 artifact_refs = [
@@ -434,6 +438,7 @@ artifact_refs = [
     "crates/frankenlibc-membrane/tests/allocator_membrane_invariants_sequences_test.rs",
 ]
 report = {
+    "execution": execution,
     "schema_version": "tsm_full_pipeline_load_completion_contract.report.v1",
     "timestamp": now,
     "status": status,
@@ -491,7 +496,7 @@ for row in scenario_rows:
         }
     )
 
-terminal_mode = "strict"
+terminal_mode = execution["mode"]
 log_rows.append(
     {
         "timestamp": now,
@@ -536,7 +541,7 @@ LOG.write_text(
 if errors:
     for message in errors:
         print(f"error: {message}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "tsm full pipeline load contract validated: "
@@ -544,6 +549,3 @@ print(
     f"dimensions={len(covered_dimensions)} modes={','.join(sorted(scenario_modes))}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_malloc_stress hardened

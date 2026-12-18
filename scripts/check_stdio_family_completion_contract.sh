@@ -435,8 +435,14 @@ else:
     evidence_summary = {}
     source_summary = {}
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_stdio", "strict", errors)
 status = "fail" if errors else "pass"
+append_event("stdio_family_completion.final", status, {"execution": execution})
 report = {
+    "execution": execution,
     "schema_version": "stdio_family_completion_contract.report.v1",
     "status": status,
     "bead": EXPECTED_COMPLETION_BEAD,
@@ -444,7 +450,7 @@ report = {
     "contract": rel(CONTRACT_PATH),
     "contract_sha256": sha256_file(CONTRACT_PATH),
     "target_symbols": EXPECTED_TARGET_SYMBOLS,
-    "missing_items_closed": EXPECTED_MISSING_ITEMS,
+    "missing_items_closed": EXPECTED_MISSING_ITEMS if not errors else [],
     "source_summary": source_summary,
     "unit_bindings": evidence_summary.get("unit", []),
     "e2e_bindings": evidence_summary.get("e2e", []),
@@ -461,7 +467,7 @@ with LOG_PATH.open("w", encoding="utf-8") as handle:
 
 if errors:
     print("FAIL stdio family completion contract: " + "; ".join(errors[:8]), file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "PASS stdio family completion contract "
@@ -470,6 +476,3 @@ print(
     f"conformance={len(evidence_summary.get('conformance_tests', []))}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_stdio strict

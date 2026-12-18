@@ -497,6 +497,10 @@ summary: dict[str, Any] = {}
 if isinstance(manifest, dict) and paths:
     summary = validate_manifest(manifest, paths)
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_iconv_flags", "strict", errors)
 status = "fail" if errors else "pass"
 append_event(
     "iconv_locale_family_completion.final",
@@ -508,6 +512,7 @@ append_event(
 )
 
 report = {
+    "execution": execution,
     "schema_version": "iconv_locale_family_completion_contract.report.v1",
     "status": status,
     "bead": EXPECTED_COMPLETION_BEAD,
@@ -526,10 +531,7 @@ if errors:
     print(f"iconv/locale family completion contract failed: {REPORT_PATH}", file=sys.stderr)
     for message in errors:
         print(f"  - {message}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(f"iconv/locale family completion contract passed: {REPORT_PATH}")
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_iconv_flags strict

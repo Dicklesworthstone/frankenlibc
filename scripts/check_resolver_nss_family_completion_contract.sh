@@ -465,6 +465,10 @@ for field in REQUIRED_LOG_FIELDS:
 if len(errors) == structured_before:
     checks["structured_log"] = "pass"
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_nss", "strict", errors)
 status = "pass" if not errors else "fail"
 if errors:
     append_log(
@@ -497,6 +501,7 @@ append_log(
 )
 
 report = {
+    "execution": execution,
     "schema_version": "resolver_nss_family_completion_contract.report.v1",
     "status": status,
     "completion_debt_bead": COMPLETION_DEBT_BEAD,
@@ -525,13 +530,10 @@ if errors:
     print("FAIL: resolver/NSS family completion contract", file=sys.stderr)
     for message in errors:
         print(f"- {message}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "PASS: resolver/NSS family completion contract "
     f"symbols={len(EXPECTED_SYMBOLS)} fixture_cases={report['summary']['fixture_case_count']}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_nss strict

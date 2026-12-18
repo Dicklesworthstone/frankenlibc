@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
@@ -366,6 +367,10 @@ artifact_refs = [
     "tests/runtime_math/production_kernel_manifest.v1.json",
     "tests/conformance/math_governance.json",
 ]
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_math", "strict", errors)
 status = "fail" if errors else "pass"
 commit = source_commit()
 events = [
@@ -381,6 +386,7 @@ for row in events:
         err(f"telemetry event {row['event']} missing fields: {sorted(missing)}")
 
 report = {
+    "execution": execution,
     "schema_version": EXPECTED_REPORT_SCHEMA,
     "status": "fail" if errors else "pass",
     "source_bead": ORIGINAL_BEAD,
@@ -399,7 +405,7 @@ if errors:
     print(f"math_kernel_rebuild_completion_contract: FAIL errors={len(errors)}")
     for message in errors:
         print(f"ERROR: {message}")
-    raise SystemExit(1)
+    raise SystemExit(execution["exit_code"] or 1)
 
 print(
     "math_kernel_rebuild_completion_contract: PASS "
@@ -411,6 +417,3 @@ print(
     f"telemetry_events={item_summary['telemetry_event_count']}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_math strict

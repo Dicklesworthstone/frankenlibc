@@ -424,6 +424,10 @@ if isinstance(source_contract, dict) and "support_matrix" in paths:
 validate_source_markers(manifest, paths)
 telemetry_summary = validate_telemetry_primary(manifest, paths) if paths else {}
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_stdio", "strict", errors)
 status = "fail" if errors else "pass"
 append_event(
     "stdio_phase1_completion.completion_contract_validated",
@@ -437,13 +441,14 @@ append_event(
 
 missing_items = sorted(MISSING_ITEMS)
 report = {
+    "execution": execution,
     "schema_version": "stdio_phase1_completion_contract.report.v1",
     "status": status,
     "bead": COMPLETION_BEAD,
     "source_bead": BEAD,
     "source_commit": SOURCE_COMMIT,
     "contract": rel(CONTRACT),
-    "missing_items_closed": missing_items,
+    "missing_items_closed": missing_items if not errors else [],
     "target_symbols": sorted(TARGET_SYMBOLS),
     "unit_bindings": unit_refs,
     "e2e_bindings": e2e_summary,
@@ -460,7 +465,7 @@ LOG.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in events)
 
 if errors:
     print("FAIL stdio phase1 completion contract: " + "; ".join(errors[:8]), file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "PASS stdio phase1 completion contract "
@@ -468,6 +473,3 @@ print(
     f"events={len(events)}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_stdio strict

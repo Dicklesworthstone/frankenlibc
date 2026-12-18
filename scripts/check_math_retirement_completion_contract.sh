@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -510,6 +511,10 @@ events = [
 ]
 telemetry_summary = validate_telemetry(manifest, events)
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_math", "strict", errors)
 status = "fail" if errors else "pass"
 if status == "fail":
     events_to_write = [
@@ -532,6 +537,7 @@ summary = {
     "telemetry": telemetry_summary,
 }
 report = {
+    "execution": execution,
     "schema_version": EXPECTED_REPORT_SCHEMA,
     "manifest_id": manifest.get("manifest_id"),
     "source_bead": ORIGINAL_BEAD,
@@ -551,7 +557,7 @@ if errors:
     print(f"math_retirement_completion_contract: FAIL errors={len(errors)}")
     for message in errors:
         print(f"ERROR: {message}")
-    raise SystemExit(1)
+    raise SystemExit(execution["exit_code"] or 1)
 
 print(
     "math_retirement_completion_contract: PASS "
@@ -562,6 +568,3 @@ print(
     f"bindings={binding_summary['binding_count']}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_math strict

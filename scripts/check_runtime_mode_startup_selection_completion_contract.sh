@@ -60,8 +60,9 @@ def git_head() -> str:
         return "unknown"
 
 
-def fail(signature: str, message: str, **details):
+def fail(signature: str, message: str, *, execution=None, **details):
     report = {
+        "execution": execution,
         "schema_version": EXPECTED_REPORT_SCHEMA,
         "original_bead": EXPECTED_ORIGINAL_BEAD,
         "completion_debt_bead": EXPECTED_COMPLETION_BEAD,
@@ -89,7 +90,8 @@ def fail(signature: str, message: str, **details):
         + "\n",
         encoding="utf-8",
     )
-    raise SystemExit(f"FAIL[{signature}]: {message}")
+    print(f"FAIL[{signature}]: {message}", file=sys.stderr)
+    raise SystemExit(execution["exit_code"] if execution else 1)
 
 
 def require(condition: bool, signature: str, message: str, **details):
@@ -269,6 +271,13 @@ evidence_summary = validate_runtime_mode_evidence_contract(source_artifacts)
 declared_events = contract.get("required_gate_events")
 require(declared_events == REQUIRED_GATE_EVENTS, "gate_event_drift", "required gate events drifted", declared=declared_events)
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_startup", "strict", [])
+if execution["exit_code"]:
+    fail("contract_fixture_failed", execution["error"], execution=execution)
+
 events = [
     {
         "timestamp": now_utc(),
@@ -303,6 +312,7 @@ events = [
 ]
 
 report = {
+    "execution": execution,
     "schema_version": EXPECTED_REPORT_SCHEMA,
     "original_bead": EXPECTED_ORIGINAL_BEAD,
     "completion_debt_bead": EXPECTED_COMPLETION_BEAD,
@@ -329,8 +339,5 @@ report = {
 report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 log_path.write_text("\n".join(json.dumps(event, sort_keys=True) for event in events) + "\n", encoding="utf-8")
 PY
-
-# completion-contract-class: executes
-"$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_startup strict
 
 echo "PASS: runtime-mode startup selection completion contract validated"

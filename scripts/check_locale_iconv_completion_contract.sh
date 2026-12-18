@@ -509,9 +509,14 @@ table_checksum_count = validate_table_checksums(paths, errors, rows)
 
 validate_telemetry(evidence, errors)
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_iconv_flags", "strict", errors)
 status = "fail" if errors else "pass"
 failure_signature = "locale_iconv_completion_contract_failed" if errors else "none"
 report = {
+    "execution": execution,
     "schema_version": "locale_iconv_completion_contract.report.v1",
     "timestamp": utc_now(),
     "trace_id": f"{COMPLETION_DEBT_BEAD}:locale-iconv-completion",
@@ -540,7 +545,7 @@ if errors:
     print(f"FAIL: locale/iconv completion contract errors={len(errors)}", file=sys.stderr)
     for error in errors:
         print(f"  - {error}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 print(
     "PASS: locale/iconv completion contract "
@@ -549,6 +554,3 @@ print(
     f"table_checksums={table_checksum_count}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_iconv_flags strict

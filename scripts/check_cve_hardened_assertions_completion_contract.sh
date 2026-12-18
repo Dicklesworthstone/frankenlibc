@@ -658,6 +658,10 @@ rows = [
     ),
 ]
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_malloc", "hardened", errors)
 if errors:
     failure_rows = [
         completion_row(
@@ -674,6 +678,7 @@ if errors:
         REPORT,
         {
             "status": "fail",
+            "execution": execution,
             "bead": COMPLETION_BEAD,
             "original_bead": ORIGINAL_BEAD,
             "errors": errors,
@@ -686,7 +691,7 @@ if errors:
     write_jsonl(LOG, failure_rows)
     for message in errors:
         print(f"FAIL: {message}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 for row in rows:
     missing = REQUIRED_COMPLETION_LOG_FIELDS - set(row)
@@ -698,6 +703,7 @@ write_json(
     REPORT,
     {
         "status": "pass",
+        "execution": execution,
         "bead": COMPLETION_BEAD,
         "original_bead": ORIGINAL_BEAD,
         "source_report": rel(SOURCE_REPORT),
@@ -720,6 +726,3 @@ print(
     f"healing_actions={len(source_summary.get('healing_actions', []))}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_malloc hardened

@@ -56,6 +56,7 @@ REQUIRED_NEGATIVE_TESTS = {
     "checker_rejects_missing_conformance_binding",
 }
 FAILURE_PRIORITY = [
+    "contract_fixture_failed",
     "malformed_contract",
     "missing_source_artifact",
     "missing_unit_binding",
@@ -360,13 +361,20 @@ def validate_harness_and_completion_tests(contract: dict[str, Any], completion: 
     )
 
 
+# completion-contract-class: executes
+sys.path.insert(0, str(ROOT / "scripts"))
+from ws8_build import check_contract_fixture
+
+
 def finish(summary: dict[str, Any]) -> None:
+    execution = check_contract_fixture("fixture_stdio_printf", "strict", errors, add_error=add_error)
     status = "fail" if errors else "pass"
     if status == "pass":
         events.append(event("printf_float_precision_completion_contract_validated", "pass"))
     else:
         events.append(event("printf_float_precision_completion_contract_failed", "fail", primary_signature()))
     report = {
+        "execution": execution,
         "schema_version": REPORT_SCHEMA,
         "bead_id": BEAD_ID,
         "original_bead": ORIGINAL_BEAD,
@@ -393,7 +401,7 @@ def finish(summary: dict[str, Any]) -> None:
         f"signature={primary_signature()} errors={len(errors)} report={rel(REPORT)}",
         file=sys.stderr,
     )
-    sys.exit(1)
+    sys.exit(execution["exit_code"] or 1)
 
 
 def main() -> None:
@@ -415,6 +423,3 @@ def main() -> None:
 
 main()
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_stdio_printf strict

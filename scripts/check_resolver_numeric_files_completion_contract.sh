@@ -501,6 +501,10 @@ if isinstance(contract, dict):
     if len(errors) == telemetry_before:
         checks["telemetry_contract"] = "pass"
 
+# completion-contract-class: executes
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import check_contract_fixture
+execution = check_contract_fixture("fixture_nss", "strict", errors)
 status = "pass" if not errors else "fail"
 if errors:
     append_log(FAIL_EVENT, "fail", failure_signature_value=failure_signature())
@@ -529,6 +533,7 @@ if not errors:
     checks["structured_log"] = "pass"
 
 report = {
+    "execution": execution,
     "schema_version": "resolver_numeric_files_completion_contract.report.v1",
     "status": status,
     "completion_debt_bead": COMPLETION_DEBT_BEAD,
@@ -554,7 +559,7 @@ log_path.write_text(
 )
 
 if errors:
-    raise SystemExit(1)
+    raise SystemExit(execution["exit_code"] or 1)
 
 print(
     "PASS resolver numeric/files completion contract "
@@ -562,6 +567,3 @@ print(
     f"events={len(logs)}"
 )
 PY
-
-# completion-contract-class: executes
-exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_nss strict

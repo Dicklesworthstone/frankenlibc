@@ -342,21 +342,53 @@ class SmokeLibrary(unittest.TestCase):
             self.assertFalse(result.stdout)
 
     def test_contract_checkers_propagate_mismatched_ci_digest(self):
-        # Cover both the direct exec and the checker with a final success message.
-        for gate, outputs in (
-            ("math_kernel_rebuild", {"FRANKENLIBC_MATH_KERNEL_REBUILD_OUT_DIR": str(self.root)}),
-            ("runtime_mode_startup_selection", {
-                "FRANKENLIBC_RUNTIME_MODE_STARTUP_SELECTION_COMPLETION_REPORT": str(self.root / "report.json"),
-                "FRANKENLIBC_RUNTIME_MODE_STARTUP_SELECTION_COMPLETION_LOG": str(self.root / "events.jsonl"),
-            }),
+        # A nonzero exit alone previously left passing reports on disk.
+        for gate, prefix, fixture in (
+            ("math_kernel_rebuild", "MATH_KERNEL_REBUILD", "fixture_math"),
+            ("runtime_mode_startup_selection", "RUNTIME_MODE_STARTUP_SELECTION_COMPLETION", "fixture_startup"),
+            ("cxa_thread_atexit_init_array", "CXA_THREAD_ATEXIT_INIT_ARRAY_COMPLETION", "fixture_startup"),
+            ("io_raw_veneer_migration", "IO_RAW_VENEER_MIGRATION_COMPLETION", "fixture_io"),
+            ("stdio_phase1", "STDIO_PHASE1", "fixture_stdio"),
+            ("stdio_printf_overflow_integration", "STDIO_PRINTF_OVERFLOW_COMPLETION", "fixture_stdio_printf"),
         ):
             with self.subTest(gate=gate):
+                report_path = self.root / f"{gate}.json"
+                log_path = self.root / f"{gate}.jsonl"
+                outputs = {f"FRANKENLIBC_{prefix}_REPORT": str(report_path),
+                           f"FRANKENLIBC_{prefix}_LOG": str(log_path)}
                 result = self.invoke(ROOT / "scripts" / f"check_{gate}_completion_contract.sh",
                                      FRANKENLIBC_E2E_LIB_PATH=sys.executable,
                                      E2E_EXPECTED_LIBRARY_SHA256="0" * 64, **outputs)
                 self.assertEqual(result.returncode, 2, result)
                 self.assertIn("fixture library SHA-256 mismatch", result.stderr)
                 self.assertNotIn("passed with", result.stdout)
+                report = json.loads(report_path.read_bytes())
+                terminal = json.loads(log_path.read_text().splitlines()[-1])
+                for item in (report, terminal):
+                    self.assertEqual(item.get("status", item.get("outcome")), "fail", item)
+                execution = report["execution"]
+                self.assertEqual(execution["status"], "fail")
+                self.assertEqual(execution["exit_code"], result.returncode)
+                self.assertEqual((execution["fixture"], execution["mode"]), (fixture, "strict"))
+                self.assertIn("fixture library SHA-256 mismatch", execution["error"])
+                self.assertNotIn("executable_sha256", execution)
+                self.assertFalse(report.get("missing_items_closed"))
+                self.assertNotIn("missing required telemetry events", str(report.get("errors")))
+
+    def test_invalid_contract_skips_fixture_and_preserves_metadata_error(self):
+        report_path = self.root / "report.json"
+        result = self.invoke(ROOT / "scripts/check_math_kernel_rebuild_completion_contract.sh",
+                             FRANKENLIBC_MATH_KERNEL_REBUILD_CONTRACT=str(self.root / "absent.json"),
+                             FRANKENLIBC_MATH_KERNEL_REBUILD_OUT_DIR=str(self.root),
+                             FRANKENLIBC_MATH_KERNEL_REBUILD_REPORT=str(report_path),
+                             FRANKENLIBC_E2E_LIB_PATH=sys.executable, E2E_EXPECTED_LIBRARY_SHA256="0" * 64)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertNotIn("SHA-256 mismatch", result.stderr)
+        report = json.loads(report_path.read_bytes())
+        self.assertEqual(report["status"], "fail")
+        self.assertIn("absent.json", str(report["errors"]))
+        self.assertEqual(report["execution"]["status"], "skipped")
+        self.assertIsNone(report["execution"]["exit_code"])
 
     def test_fixture_libtest_requires_exact_cargo_output_and_retrieval(self):
         package, name, suffix = "frankenlibc-abi", "pthread_mutex_core_test", "0123456789abcdef"
