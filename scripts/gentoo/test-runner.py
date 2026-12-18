@@ -4,11 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import shlex
+import math
+import os
+import re
 import subprocess
+import sys
 import time
-from dataclasses import asdict, dataclass
+import uuid
+from collections import Counter
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List
@@ -34,57 +40,240 @@ class ModeResult:
     frankenlibc_log: str = ""
     healing_actions: int = 0
     healing_breakdown: Dict[str, int] | None = None
+    observations: list[dict] = field(default_factory=list)
+    exit_code: int | None = None
+    timed_out: bool = False
+    signal: int | None = None
+    reasons: list[str] = field(default_factory=list)
+    log_sha256: str = ""
+    phase: dict = field(default_factory=dict)
+    command: list[str] = field(default_factory=list)
+    dry_run: bool = False
+    healing_parse_errors: int = 0
 
 
-def compare_mode_results(baseline: ModeResult, instrumented: ModeResult) -> Dict[str, object]:
-    base_failed = set(baseline.failed_tests)
-    inst_failed = set(instrumented.failed_tests)
-    new_failures = sorted(inst_failed - base_failed)
-    new_passes = sorted(base_failed - inst_failed)
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
-    overhead = 0.0
-    if baseline.duration_seconds > 0:
-        overhead = ((instrumented.duration_seconds - baseline.duration_seconds) / baseline.duration_seconds) * 100.0
 
-    verdict = "PASS"
-    if new_failures:
-        verdict = "REGRESSION"
-    elif new_passes:
-        verdict = "IMPROVEMENT"
-    elif base_failed == inst_failed:
-        verdict = "NEUTRAL"
+def phase_witness(package: str, version: str, use: str, ebuild: str) -> None:
+    """Run in a fresh test-phase child. Report the actual memcpy provider."""
+    import ctypes
 
-    return {
-        "new_failures": new_failures,
-        "new_passes": new_passes,
-        "overhead_percent": round(overhead, 2),
-        "verdict": verdict,
-    }
+    address = ctypes.cast(ctypes.CDLL(None).memcpy, ctypes.c_void_p).value
+    library = Path(os.environ["FRANKENLIBC_LIB"])
+    candidate = library.stat()
+    mapped = False
+    provider = ""
+    for row in Path("/proc/self/maps").read_text().splitlines():
+        span, _, _, dev, inode, *paths = row.split(maxsplit=5)
+        major, minor = (int(value, 16) for value in dev.split(":"))
+        mapped |= (os.makedev(major, minor), int(inode)) == (candidate.st_dev, candidate.st_ino)
+        start, end = (int(value, 16) for value in span.split("-"))
+        if start <= address < end:
+            provider = paths[0]
+    print("FLC_TEST_BEGIN " + json.dumps({
+        "package": package, "version": version, "use": sorted(use.split()),
+        "ebuild_sha256": digest(Path(ebuild)), "build_sha256": digest(library),
+        "provider": provider, "provider_sha256": digest(Path(provider)), "mapped": mapped,
+        "mode": os.environ["FRANKENLIBC_MODE"], "enabled": os.environ["FRANKENLIBC_PORTAGE_ENABLE"],
+        "run_id": os.environ["FRANKENLIBC_TEST_RUN"], "image": os.environ["FRANKENLIBC_TEST_IMAGE"],
+    }, sort_keys=True))
 
 
 def parse_test_log(log_path: Path, exit_code: int, duration_seconds: float) -> ModeResult:
-    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.exists() else []
-    failed_tests = [line.strip() for line in lines if line.strip().startswith("FAIL:")]
-    passed_tests = [line.strip() for line in lines if line.strip().startswith("PASS:")]
-    skipped_tests = [line.strip() for line in lines if line.strip().startswith("SKIP:")]
+    result = ModeResult(0, 0, 0, 0, duration_seconds, [], str(log_path), exit_code=exit_code)
+    if exit_code == 124:
+        result.timed_out = True
+        result.reasons.append("timeout")
+    elif exit_code < 0 or 129 <= exit_code <= 192:
+        result.signal = -exit_code if exit_code < 0 else exit_code - 128
+        result.reasons.append(f"signal:{result.signal}")
+    elif exit_code:
+        result.reasons.append(f"exit:{exit_code}")
+    try:
+        if not log_path.is_file():
+            result.reasons.append("unreadable:missing_or_not_regular")
+            return result
+        raw = log_path.read_bytes()
+    except OSError as exc:
+        result.reasons.append(f"unreadable:{exc.errno}")
+        return result
+    result.log_sha256 = hashlib.sha256(raw).hexdigest()
+    if not raw:
+        result.reasons.append("empty")
+        return result
+    if not raw.endswith(b"\n"):
+        result.reasons.append("truncated")
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if any("\ufffd" in line for line in lines):
+        result.reasons.append("invalid_encoding")
+    # Never attribute unrelated dependency, build or post-install output to a
+    # witnessed test phase. Standalone logs still expose their observations.
+    starts = [i for i, line in enumerate(lines) if line.startswith("FLC_TEST_BEGIN ")]
+    ends = [i for i, line in enumerate(lines) if line.startswith("FLC_TEST_END ")]
+    if starts or ends:
+        if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0]:
+            result.reasons.append("incomplete_phase")
+        if starts:
+            try:
+                phase = json.loads(lines[starts[0]].split(" ", 1)[1])
+                if not isinstance(phase, dict):
+                    raise ValueError
+                result.phase = phase
+            except ValueError:
+                result.reasons.append("invalid_phase")
+            if ends and lines[ends[0]] != f"FLC_TEST_END {result.phase.get('run_id')}":
+                result.reasons.append("wrong_phase_end")
+            lines = lines[starts[0]+1:ends[0] if ends else None]
+    occurrences = Counter()
+    counts = Counter()
+    for line in lines:
+        status, sep, name = line.strip().partition(":")
+        if not sep or status not in {"PASS", "FAIL", "SKIP", "XFAIL", "XPASS", "ERROR", "UNRESOLVED"}:
+            continue
+        name = name.strip()
+        if not name or status not in {"PASS", "FAIL", "SKIP"}:
+            result.reasons.append(f"unparsed:{line.strip()}")
+            continue
+        occurrences[name] += 1
+        counts[status] += 1
+        result.observations.append({"name": name, "occurrence": occurrences[name], "status": status})
+        if status == "FAIL":
+            result.failed_tests.append(line.strip())
+    result.total_tests = len(result.observations)
+    result.passed, result.failed, result.skipped = counts["PASS"], counts["FAIL"], counts["SKIP"]
+    if not result.total_tests:
+        result.reasons.append("unrecognized")
+    elif result.total_tests == result.skipped:
+        result.reasons.append("all_skipped")
+    return result
 
-    if not passed_tests and not failed_tests and not skipped_tests:
-        # Fallback for non-standard logs.
-        if exit_code == 0:
-            passed_tests = ["PASS: implicit"]
+
+def comparison_exit(verdict: str) -> int:
+    if verdict == "REGRESSION":
+        return 1
+    return 0 if verdict in {"IMPROVEMENT", "NEUTRAL"} else 2
+
+
+def compare_mode_results(baseline: ModeResult, instrumented: ModeResult) -> Dict[str, object]:
+    reasons = []
+    records = []
+    for label, lane, enabled in (("baseline", baseline, "0"), ("instrumented", instrumented, "1")):
+        reasons.extend(f"{label}:{reason}" for reason in lane.reasons)
+        records.append({(r["name"], r["occurrence"]): r["status"] for r in lane.observations})
+        if lane.dry_run:
+            continue
+        if not lane.phase:
+            reasons.append(f"{label}:missing_phase")
+            continue
+        if lane.exit_code != 0 or lane.timed_out or lane.signal:
+            reasons.append(f"{label}:process_incomplete")
+        if (type(lane.duration_seconds) not in (int, float)
+                or not math.isfinite(lane.duration_seconds) or lane.duration_seconds <= 0):
+            reasons.append(f"{label}:invalid_duration")
+        phase = lane.phase
+        for field_name in ("package", "version", "image", "run_id", "provider", "mode"):
+            if not isinstance(phase.get(field_name), str) or not phase[field_name].strip():
+                reasons.append(f"{label}:missing_{field_name}")
+        for key in ("build_sha256", "ebuild_sha256", "provider_sha256"):
+            if not re.fullmatch("[0-9a-f]{64}", str(phase.get(key))):
+                reasons.append(f"{label}:invalid_{key}")
+        if not re.fullmatch("sha256:[0-9a-f]{64}", str(phase.get("image"))):
+            reasons.append(f"{label}:invalid_image")
+        if not isinstance(phase.get("use"), list) or not all(isinstance(v, str) for v in phase["use"]):
+            reasons.append(f"{label}:missing_use")
+        if phase.get("mode") not in ("strict", "hardened") or phase.get("enabled") != enabled:
+            reasons.append(f"{label}:wrong_mode")
+        candidate = phase.get("provider_sha256") == phase.get("build_sha256")
+        if phase.get("mapped") is not (enabled == "1") or candidate != (enabled == "1"):
+            reasons.append(f"{label}:wrong_provider")
+        if enabled == "0" and Path(str(phase.get("provider"))).name != "libc.so.6":
+            reasons.append("baseline:unexpected_libc")
+        if not lane.log_sha256 or not lane.observations:
+            reasons.append(f"{label}:missing_evidence")
+        if (not isinstance(lane.command, list) or not lane.command
+                or not all(isinstance(arg, str) for arg in lane.command)
+                or lane.command[-1] != phase.get("package")):
+            reasons.append(f"{label}:wrong_command")
+    for key in ("package", "version", "use", "image", "build_sha256", "ebuild_sha256", "mode", "run_id"):
+        if baseline.phase.get(key) != instrumented.phase.get(key):
+            reasons.append(f"mismatch:{key}")
+    base, inst = records
+    unresolved, failures, passes = [], [], []
+    for name, occurrence in sorted(base.keys() | inst.keys()):
+        key = (name, occurrence)
+        pair = (base.get(key), inst.get(key))
+        entry = {"name": name, "occurrence": occurrence, "baseline": pair[0], "instrumented": pair[1]}
+        if None in pair or ("SKIP" in pair and pair[0] != pair[1]):
+            unresolved.append(entry)
+        elif pair == ("PASS", "FAIL"):
+            failures.append(entry)
+        elif pair == ("FAIL", "PASS"):
+            passes.append(entry)
+    if unresolved:
+        reasons.append("unequal_tests")
+    overhead = None
+    if not reasons and not (baseline.dry_run or instrumented.dry_run):
+        delta = 100 * (instrumented.duration_seconds / baseline.duration_seconds - 1)
+        if math.isfinite(delta):
+            overhead = round(delta, 2)
         else:
-            failed_tests = ["FAIL: implicit"]
+            reasons.append("invalid_overhead")
+    if baseline.dry_run or instrumented.dry_run:
+        verdict = "SIMULATED"
+    elif reasons:
+        verdict = "INCOMPLETE"
+    else:
+        verdict = "REGRESSION" if failures else "IMPROVEMENT" if passes else "NEUTRAL"
+    valid = verdict not in {"SIMULATED", "INCOMPLETE"}
+    return {
+        "verdict": verdict, "reasons": reasons, "unresolved": unresolved,
+        "new_failures": [f"FAIL: {r['name']}" for r in failures] if valid else [],
+        "new_passes": [f"FAIL: {r['name']}" for r in passes] if valid else [],
+        "changes": failures + passes if valid else [],
+        "overhead_percent": overhead,
+    }
 
-    total = len(passed_tests) + len(failed_tests) + len(skipped_tests)
-    return ModeResult(
-        total_tests=total,
-        passed=len(passed_tests),
-        failed=len(failed_tests),
-        skipped=len(skipped_tests),
-        duration_seconds=round(duration_seconds, 2),
-        failed_tests=failed_tests,
-        log_file=str(log_path),
-    )
+
+def read_lane(data: dict) -> ModeResult:
+    """Reconstruct observations from the original bytes before trusting saved counts."""
+    if not isinstance(data, dict):
+        raise ValueError("expected a lane object")
+    saved = ModeResult(**data)
+    if saved.dry_run:
+        return ModeResult(0, 0, 0, 0, 0, [], "", dry_run=True, reasons=["dry_run"])
+    if saved.exit_code is None and saved.reasons == ["image_or_library_unavailable"]:
+        return ModeResult(0, 0, 0, 0, 0, [], "", reasons=saved.reasons)
+    if type(saved.exit_code) is not int:
+        raise ValueError("missing process exit")
+    parsed = parse_test_log(Path(saved.log_file), saved.exit_code, saved.duration_seconds)
+    for key in ("log_sha256", "observations", "phase", "total_tests", "passed", "failed", "skipped",
+                "failed_tests", "timed_out", "signal"):
+        if getattr(saved, key) != getattr(parsed, key):
+            parsed.reasons.append(f"inconsistent:{key}")
+    parsed.command = saved.command
+    parsed.reasons.extend(reason for reason in saved.reasons if reason not in parsed.reasons)
+    return parsed
+
+
+def collect_healing(result: ModeResult, log_files: list[Path]) -> None:
+    actions = Counter()
+    for path in log_files:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+                if not isinstance(payload, dict):
+                    raise ValueError
+                if payload.get("action"):
+                    actions[str(payload["action"])] += 1
+            except ValueError:
+                result.healing_parse_errors += 1
+    result.healing_breakdown = dict(actions)
+    result.healing_actions = sum(actions.values())
 
 
 def run_mode(
@@ -95,78 +284,47 @@ def run_mode(
     timeout_seconds: int,
     franken_mode: str,
     dry_run: bool,
+    library: Path,
+    run_id: str,
 ) -> ModeResult:
     log_file = out_dir / f"{mode}.log"
-    franken_log = out_dir / "frankenlibc.jsonl"
-
+    enabled = "0" if mode == "baseline" else "1"
     if dry_run:
-        if mode == "baseline":
-            return ModeResult(
-                total_tests=10,
-                passed=10,
-                failed=0,
-                skipped=0,
-                duration_seconds=30.0,
-                failed_tests=[],
-                log_file=str(log_file),
-            )
-        return ModeResult(
-            total_tests=10,
-            passed=10,
-            failed=0,
-            skipped=0,
-            duration_seconds=33.0,
-            failed_tests=[],
-            log_file=str(log_file),
-            frankenlibc_log=str(franken_log),
-            healing_actions=0,
-            healing_breakdown={},
-        )
-
+        return ModeResult(0, 0, 0, 0, 0, [], str(log_file), dry_run=True, reasons=["dry_run"],
+                          frankenlibc_log=str(out_dir / "frankenlibc.jsonl") if enabled == "1" else "")
+    logs = out_dir / mode
+    logs.mkdir()
+    if not library.is_file() or not image.startswith("sha256:"):
+        return ModeResult(0, 0, 0, 0, 0, [], str(log_file), reasons=["image_or_library_unavailable"])
+    installed = "/opt/frankenlibc/lib/libfrankenlibc_abi.so"
     cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "-v",
-        f"{out_dir.resolve()}:/results",
-        image,
-        "bash",
-        "-lc",
+        "docker", "run", "--pull=never", "--rm",
+        "--mount", f"type=bind,src={logs.resolve()},dst=/var/log/frankenlibc",
+        "--mount", f"type=bind,src={library.resolve()},dst={installed},readonly",
+        "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/opt/frankenlibc/test-runner.py,readonly",
+        "-e", f"FRANKENLIBC_PORTAGE_ENABLE={enabled}", "-e", f"FRANKENLIBC_MODE={franken_mode}",
+        "-e", f"FRANKENLIBC_TEST_RUN={run_id}", "-e", f"FRANKENLIBC_TEST_IMAGE={image}",
+        "-e", "FEATURES=test", "-e", "NOCOLOR=true",
+        image, "timeout", "--signal=TERM", "--kill-after=30", str(timeout_seconds),
+        "emerge", "--oneshot", "--nodeps", "--usepkg=n", "--quiet-build=n", package,
     ]
-
-    if mode == "baseline":
-        env_prefix = "FRANKENLIBC_PORTAGE_ENABLE=0"
-    else:
-        env_prefix = f"FRANKENLIBC_PORTAGE_ENABLE=1 FRANKENLIBC_MODE={shlex.quote(franken_mode)} FRANKENLIBC_LOG_FILE=/results/frankenlibc.jsonl"
-
-    emerge_cmd = f"{env_prefix} timeout --signal=TERM --kill-after=30 {int(timeout_seconds)} emerge --test {shlex.quote(package)} > /results/{mode}.log 2>&1"
-    started = time.time()
-    proc = subprocess.run(cmd + [emerge_cmd], capture_output=True, text=True)
-    duration = time.time() - started
-
-    parsed = parse_test_log(log_file, proc.returncode, duration)
+    started = time.monotonic()
+    with log_file.open("xb") as stream:
+        try:
+            code = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, check=False,
+                                  timeout=timeout_seconds + 60).returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+    parsed = parse_test_log(log_file, code, time.monotonic() - started)
+    parsed.command = cmd
+    for key, value in (("run_id", run_id), ("package", package), ("image", image),
+                       ("build_sha256", digest(library)), ("mode", franken_mode)):
+        if parsed.phase.get(key) != value:
+            parsed.reasons.append(f"unexpected:{key}")
     if mode == "instrumented":
-        parsed.frankenlibc_log = str(franken_log)
-        parsed.healing_breakdown = {}
-        if franken_log.exists():
-            try:
-                actions: Dict[str, int] = {}
-                for line in franken_log.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    payload = json.loads(line)
-                    action = payload.get("action")
-                    if not action:
-                        continue
-                    key = str(action)
-                    actions[key] = actions.get(key, 0) + 1
-                parsed.healing_breakdown = actions
-                parsed.healing_actions = sum(actions.values())
-            except Exception:
-                parsed.healing_breakdown = {}
-                parsed.healing_actions = 0
-
+        runtime_logs = sorted((logs / "portage").glob("*/*.jsonl"))
+        parsed.frankenlibc_log = str(runtime_logs[0]) if runtime_logs else ""
+        collect_healing(parsed, runtime_logs)
     return parsed
 
 
@@ -177,12 +335,16 @@ def run_package(
     timeout_seconds: int,
     franken_mode: str,
     dry_run: bool,
+    library: Path,
 ) -> Dict[str, object]:
+    run_id = uuid.uuid4().hex
     package_dir = output_root / sanitize(package)
-    package_dir.mkdir(parents=True, exist_ok=True)
-
-    baseline = run_mode(image, package, "baseline", package_dir, timeout_seconds, franken_mode, dry_run)
-    instrumented = run_mode(image, package, "instrumented", package_dir, timeout_seconds, franken_mode, dry_run)
+    attempt = package_dir / run_id
+    attempt.mkdir(parents=True)
+    baseline = run_mode(image, package, "baseline", attempt, timeout_seconds, franken_mode, dry_run, library, run_id)
+    instrumented = run_mode(image, package, "instrumented", attempt, timeout_seconds, franken_mode, dry_run, library, run_id)
+    for name, lane in (("baseline", baseline), ("instrumented", instrumented)):
+        (attempt / f"{name}.json").write_text(json.dumps(asdict(lane), indent=2) + "\n", encoding="utf-8")
     comparison = compare_mode_results(baseline, instrumented)
     telemetry = {
         "schema_version": "gentoo_test_execution_telemetry.v1",
@@ -192,6 +354,9 @@ def run_package(
         "instrumented_log": instrumented.log_file,
         "frankenlibc_log": instrumented.frankenlibc_log,
         "healing_actions": instrumented.healing_actions,
+        "healing_parse_errors": instrumented.healing_parse_errors,
+        "reasons": comparison["reasons"],
+        "unresolved": comparison["unresolved"],
         "healing_breakdown": instrumented.healing_breakdown or {},
         "new_failures": comparison["new_failures"],
         "new_passes": comparison["new_passes"],
@@ -201,7 +366,9 @@ def run_package(
 
     result = {
         "package": package,
-        "version": "",
+        "version": baseline.phase.get("version"),
+        "run_id": run_id,
+        "dry_run": dry_run,
         "baseline": asdict(baseline),
         "instrumented": asdict(instrumented),
         "comparison": comparison,
@@ -217,19 +384,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image", default="frankenlibc/gentoo-frankenlibc:latest")
     parser.add_argument("--package", action="append", default=[])
     parser.add_argument("--package-file", default="data/gentoo/build-order.txt")
-    parser.add_argument("--output", default="artifacts/gentoo-tests")
+    parser.add_argument("--output")
     parser.add_argument("--baseline-dir", default="data/gentoo/test-baselines")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
-    parser.add_argument("--frankenlibc-mode", default="hardened")
+    parser.add_argument("--frankenlibc-mode", default="hardened", choices=("strict", "hardened"))
+    parser.add_argument("--library", type=Path, default=Path("target/release/libfrankenlibc_abi.so"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--write-baseline", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.timeout_seconds <= 0 or (args.write_baseline and args.dry_run):
+        parser.error("require a positive timeout and a real execution to write baselines")
+    return args
 
 
 def main() -> int:
     args = parse_args()
-    output_root = Path(args.output).resolve()
+    default_dir = "artifacts/gentoo-tests-simulated" if args.dry_run else "artifacts/gentoo-tests"
+    output_root = Path(args.output or default_dir).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
+    if any(output_root.iterdir()):
+        previous = output_root / "summary.json"
+        try:
+            summary = json.loads(previous.read_bytes())
+        except (OSError, ValueError) as exc:
+            print(f"cannot verify previous output directory: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(summary, dict) or summary.get("dry_run") is not args.dry_run:
+            print("use a separate output directory for simulated and real runs", file=sys.stderr)
+            return 2
 
     if args.package:
         packages = args.package
@@ -237,19 +419,34 @@ def main() -> int:
         package_lines = Path(args.package_file).read_text(encoding="utf-8").splitlines()
         packages = [line.strip() for line in package_lines if line.strip() and not line.strip().startswith("#")]
 
+    if not packages or len(set(packages)) != len(packages) or any(
+        not re.fullmatch(r"[a-zA-Z0-9][\w+.-]*/[a-zA-Z0-9][\w+.-]*", pkg) for pkg in packages
+    ):
+        print("expected a nonempty selection of distinct category/package names", file=sys.stderr)
+        return 2
+    image = args.image
+    if not args.dry_run:
+        try:
+            image = subprocess.check_output(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", "--", args.image], text=True, timeout=30,
+            ).strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"image unavailable: {exc}", file=sys.stderr)
+            image = ""
     all_results = []
     for package in packages:
         result = run_package(
-            image=args.image,
+            image=image,
             package=package,
             output_root=output_root,
             timeout_seconds=args.timeout_seconds,
             franken_mode=args.frankenlibc_mode,
             dry_run=args.dry_run,
+            library=args.library,
         )
         all_results.append(result)
 
-        if args.write_baseline:
+        if args.write_baseline and result["comparison"]["verdict"] != "INCOMPLETE":
             baseline_dir = Path(args.baseline_dir).resolve()
             baseline_dir.mkdir(parents=True, exist_ok=True)
             baseline_path = baseline_dir / f"{sanitize(package)}.json"
@@ -258,6 +455,8 @@ def main() -> int:
     summary = {
         "timestamp": utc_now(),
         "package_count": len(all_results),
+        "dry_run": args.dry_run,
+        "incomplete": sum(item["comparison"]["verdict"] == "INCOMPLETE" for item in all_results),
         "regressions": sum(1 for item in all_results if item["comparison"]["verdict"] == "REGRESSION"),
         "improvements": sum(1 for item in all_results if item["comparison"]["verdict"] == "IMPROVEMENT"),
         "neutral_or_pass": sum(1 for item in all_results if item["comparison"]["verdict"] in {"PASS", "NEUTRAL"}),
@@ -271,6 +470,10 @@ def main() -> int:
                     "baseline_total_tests": item["baseline"]["total_tests"],
                     "instrumented_total_tests": item["instrumented"]["total_tests"],
                     "new_failures": item["telemetry"]["new_failures"],
+                    "new_passes": item["telemetry"]["new_passes"],
+                    "run_id": item["run_id"],
+                    "unresolved": item["comparison"]["unresolved"],
+                    "reasons": item["comparison"]["reasons"],
                     "healing_actions": item["telemetry"]["healing_actions"],
                     "frankenlibc_log": item["telemetry"]["frankenlibc_log"],
                 }
@@ -280,8 +483,13 @@ def main() -> int:
     }
     (output_root / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0
+    if args.dry_run:
+        return 0  # Successful preview only. Replaying a simulated pair never qualifies.
+    return max(comparison_exit(item["comparison"]["verdict"]) for item in all_results)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--phase-witness"]:
+        phase_witness(*sys.argv[2:])
+        raise SystemExit(0)
     raise SystemExit(main())

@@ -224,8 +224,21 @@ post_src_configure() { frankenlibc::phase_exit; }
 pre_src_compile() { frankenlibc::phase_enter; }
 post_src_compile() { frankenlibc::phase_exit; }
 
-pre_src_test() { frankenlibc::phase_enter; }
-post_src_test() { frankenlibc::phase_exit; }
+pre_src_test() {
+    frankenlibc::phase_enter
+    # Only the paired runner mounts this probe. Keep its own runtime calls
+    # out of the package's healing log and retain the actual test environment.
+    if [[ -n "${FRANKENLIBC_TEST_RUN:-}" ]]; then
+        FRANKENLIBC_LOG='' FRANKENLIBC_LOG_FILE='' python3 -I /opt/frankenlibc/test-runner.py \
+            --phase-witness "${CATEGORY}/${PN}" "${PVR}" "${USE:-}" "${EBUILD}"
+    fi
+}
+post_src_test() {
+    if [[ -n "${FRANKENLIBC_TEST_RUN:-}" ]]; then
+        printf 'FLC_TEST_END %s\n' "$FRANKENLIBC_TEST_RUN"
+    fi
+    frankenlibc::phase_exit
+}
 
 pre_pkg_test() { frankenlibc::phase_enter; }
 post_pkg_test() { frankenlibc::phase_exit; }

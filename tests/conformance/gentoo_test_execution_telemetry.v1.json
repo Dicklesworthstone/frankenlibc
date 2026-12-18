@@ -13,6 +13,8 @@
     "per_package_result_path": "artifacts/gentoo-tests/<sanitized-package>/result.json",
     "summary_path": "artifacts/gentoo-tests/summary.json",
     "required_result_fields": [
+      "dry_run",
+      "run_id",
       "package",
       "timestamp",
       "baseline",
@@ -21,6 +23,11 @@
       "telemetry"
     ],
     "required_instrumented_fields": [
+      "exit_code",
+      "observations",
+      "log_sha256",
+      "phase",
+      "dry_run",
       "total_tests",
       "passed",
       "failed",
@@ -32,7 +39,7 @@
       "healing_actions",
       "healing_breakdown"
     ],
-    "required_comparison_fields": ["new_failures", "new_passes", "overhead_percent", "verdict"],
+    "required_comparison_fields": ["new_failures", "new_passes", "overhead_percent", "verdict", "unresolved", "reasons"],
     "required_telemetry_fields": [
       "schema_version",
       "package",
@@ -48,6 +55,8 @@
       "verdict"
     ],
     "required_summary_fields": [
+      "dry_run",
+      "incomplete",
       "timestamp",
       "package_count",
       "regressions",
@@ -57,6 +66,8 @@
     ],
     "required_summary_telemetry_fields": ["schema_version", "packages"],
     "required_summary_package_fields": [
+      "unresolved",
+      "reasons",
       "package",
       "frankenlibc_mode",
       "verdict",
@@ -72,9 +83,9 @@
     "package": "sys-apps/coreutils",
     "sanitized_package": "sys-apps__coreutils",
     "expected_frankenlibc_mode": "hardened",
-    "expected_verdict": "NEUTRAL",
-    "expected_baseline_total_tests": 10,
-    "expected_instrumented_total_tests": 10,
+    "expected_verdict": "SIMULATED",
+    "expected_baseline_total_tests": 0,
+    "expected_instrumented_total_tests": 0,
     "expected_healing_actions": 0
   },
   "policy": {
