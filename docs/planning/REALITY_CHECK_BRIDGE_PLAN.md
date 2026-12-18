@@ -9,11 +9,116 @@
 > **Sixth pass:** 2026-12-10 at commit `0a607188f` (`360` commits past `a981c3c1a` spanning Waves 31–43; all `25` `[RC-202611]` beads + `VR.1` closed Nov 25–26, then `~300` Wave 31–43 commits landed with `0` bead updates; full 26-gate empirical sweep + live ELF/`dynsym`/GOT/`RLIMIT_DATA`/same-invocation `sort`/`python3`/`owned-tls-cache` benchmarks + deep code audits of `WrapsHostLibc`/stubs/TSM/runtime-math/proofs/standalone/AArch64/harness + 3 ambition rounds + 5 plan-space refinement passes).
 > **Seventh pass:** 2026-12-12/13 ET at `2e7f46a32eadb5ba0d7e6277bcdee7546b47669e` (+26 commits since December 10, followed by VR.48–VR.87 verification follow-ups through December 13).
 > **Eighth pass:** 2026-12-14/15 ET at `1f218b48193b7dae4ad50ced0a128ab96040f71a` (+148 commits past `2e7f46a32`; full 27-gate live sweep + live ELF/`abi_audit`/healing/CVE/standalone `dash`+`sqlite3`+`python3`+uutils execution + paired same-invocation micro/macro incumbent benchmarks + deep source audits of proof inflation, mixed-build semantic receipts, UCR-33 loader failure, 66-target fuzz exclusions, monolithic `frankenlibc-abi` RCH OOM pressure, tracker queue starvation, 3 ambition rounds, and 5 plan-space bead refinement passes). All references to HEAD in earlier passes mean their respective audit commits.
-> **Ninth pass, current assessment:** 2026-12-18 at `864ef74aea9d02e52f9a0e6735fdef23d8f33a83` (+191 commits). Source checks and new runs of retained executables are distinguished below.
+> **Ninth pass:** 2026-12-18 at `864ef74aea9d02e52f9a0e6735fdef23d8f33a83` (+191 commits). Source checks and new runs of retained executables are distinguished below.
+> **Current assessment:** 2026-12-18 at `f1099c169ebf82b3e6c61960b993efd6fbd2d7fd`. The two December 18 sections form one assessment. The intervening commit changed only this plan and the tracker.
 > **Security qualification planning:** 2026-11-08 (`32986af21`), executed 2026-11-11 (`VR.15` / `libarchive-confined-archive-worker-v1`), closed 2026-11-12 as honestly `not_qualified` (`14/15` pass, `S15=false`: 95% CI upper `2.1116x > 2.0x`); re-qualification and 2nd/3rd-codebase expansion tracked below.
 > **Scope:** Close the remaining gap between FrankenLibC's vision (`README.md`, `AGENTS.md`, `PROPOSED_ARCHITECTURE.md`, `PLAN_TO_PORT_GLIBC_TO_RUST.md`, `FEATURE_PARITY.md`, `DEPLOYMENT.md`) and executed reality at HEAD across all replacement levels (`L0` → `L1` → `L2` → `L3`).
 
 ---
+
+## December 18 follow-up at `f1099c169`
+
+**Hold promotion.** The interposer has useful, repeatable successes within the measurements below. Do not rely on the Portage environment switch to disable it through the supplied templates. Keep the system loader and libc. No installed production candidate was identified. VR denotes `bd-reality-202609-lx578q`.
+
+### Can every current task succeed while the product still falls short?
+
+Yes. The 92 active records at intake include the ten additions from the ninth pass. None requires an explicit zero to survive the installed Portage configuration. The task requiring real Gentoo qualification had already closed. The parent epic calls for a final audit, but its workload task does not reconcile all the independent outcomes. These omissions matter even if every scheduled build succeeds.
+
+| # | Additional testable commitment | Intake assessment and location | Change and independent decision |
+|---|---|---|---|
+| 17 | Disable preload on demand and restrict it to eligible phases (README lines 2613–2624, DEPLOYMENT lines 163–169) | PARTIAL, NO_BEAD. The hook honors zero. Both `configs/gentoo/{portage-bashrc,frankenlibc.bashrc}` set it to one at line 9. | P0 M · Respect the switch before invoking `frankenlibc::phase_enter`. Verify before, during and after a child, including the actual image entrypoint and inherited state. |
+| 18 | Decide each release tier from the real packages and regressions it covers (Gentoo package selection, `release-gates.json`, bd-2icq.17) | WRONG_APPROACH, no active owner. `scripts/gentoo/release_gate.py:213–252` promotes summary counts without package identities. Missing levels are skipped at lines 367–369. | P1 L · Reopen bd-2icq.17. Separate simulations from evidence, require the complete applicable records and derive all four metrics independently. Replay real campaigns and deliberately incomplete ones. |
+| 19 | Tell operators which of the full project's guarantees have actually been earned (port plan phases 4–5, VR parent acceptance) | PARTIAL. The twelve repository checks, a workload decision and a full implementation claim have different scopes. | P1 L · Keep the bounded VR.9 result. Add a separate, independently verified reconciliation for the full claim. A successful subset must leave every missing requirement visible. |
+
+**Would completing the intake tasks suffice for each goal?** For goals 1–3, 5–7, 9–10 and 13–16, the specified checks could settle the named, bounded decisions if executed on a matching build. They do not predict the result. For 4 and 8, the remaining surface and service tasks can still identify unimplemented behavior. For 11 and 12, a valid deferral or a measurement of no effect can complete a tracking task while the theorem or control objective remains open. Goals 17–20 lacked an active end-to-end acceptance check. Judge the final result by the evidence for each requested scope.
+
+### What the operator would actually see
+
+* With a private mount at the documented library path, both templates reset `FRANKENLIBC_PORTAGE_ENABLE=0`. After `pre_src_test`, four segments of the retained x86-64 library appeared in the child’s maps. The direct hook preserved zero and mapped none. An enabled case mapped four. Blocklisted glibc, static-libs, binary merge and compile all mapped none. The clean shell had no preload after exit. These were eight isolated Bash trials with `/bin/cat /proc/self/maps`, without running emerge or changing the host configuration.
+* `python3 scripts/gentoo/release_gate.py --level all --data-dir data/gentoo` exited 0 for 20, 20 and 100 required packages using the same five simulated packages. An empty selected directory also passed because a repository-wide fast summary won precedence. All three tracked summaries and a newer local summary say `dry_run=true`. The resulting decisions say `dry_run=false`.
+* With the global fast input hidden, an empty directory failed as it should. The tracked five-package simulated performance file passed. A one-package synthetic performance file plus a simultaneous report of 99 regressions passed all levels with zero reported regressions. A config containing an empty gates object gave exit 0 with zero decisions. The existing `tests/gentoo/test_release_gate.py` suite passed 36 tests and 12 subtests. The dry run in `scripts/check_release_gate.sh` exercises the plumbing. Its separate repository checks still fail as recorded below.
+
+### Revision 1 · Reduce each discrepancy to a falsifiable case
+
+The retained `dcd824971c0d` harness ran six unchanged packs separately, once per runner. It reported 11 failures across 101 direct observations and zero across 101 isolated observations. These account for all eleven non-glob disagreements below. Removing all other cases made nine pass. The two hardened iconv denials still lacked an observation in the direct runner. An isolated child recorded return −1 and errno 22 in each. Identical rendered text hid the difference.
+
+| Minimal input or intervention | Fresh observation | Decision and implementation target |
+|---|---|---|
+| Put the checked narrow printf and wide printf cases together in fortify wave 05. Repeat with vprintf and vwprintf in wave 06, then vscanf and wscanf in stdio wave 02. | Each wide case passes alone. Two narrow mode variants per wide case trigger 12 failures in total. | VR.112/.113 · Trace stream orientation on actual entry and exit. Contain stateful calls, preserve the normal single-process path for independent cases and compare real outputs. |
+| Pair a time_clock_wave01 environ case with ctime or ctime_r in either mode. | Eight failing pairs. Environment shape changes. | VR.112/.113 · Record presence and shape before and after each call, without dumping values. Check the effect of timezone initialization independently. |
+| Evaluate every subset of loader_edges containing strict double close. | Of 64 subsets including the singleton, exactly the 32 with hardened double close failed strict host parity. | VR.72/.73 · Make the nonportable second close an explicit policy test. Require independent defined open/use/close controls and distinct handles per case. |
+| Run either hardened iconv denial by itself and compare `errno_check` fields. | Direct gives unreviewed and unavailable. Isolated gives exact and matched. | VR.74/.75 · Trace the selected executable and observation channel through `runner.rs::execute_case`, `verify.rs::ErrnoCheck` and the isolated child. Alter only errno and require both paths to fail. |
+
+Across 86 same-pack trials with an earlier input row, 20 failed only the target. Reversing those 20 inputs left all 20 failing. Both `asupersync_orchestrator.rs:45–61` and the isolated loop in `bin/harness.rs:5576–5598` sort by function, name and mode. Exercise a reversed schedule **after** sorting. Log actual order, worker, mode and executable identity before attributing a cause. The reduced runs establish interactions in a retained tool. They do not prove a defect in a new libc build.
+
+### Revision 2 · Keep evidence from different scopes separate
+
+| Consumer | Where a plausible result overstates coverage | Acceptance test and consequence |
+|---|---|---|
+| An operator selecting eligible packages | The exclusion check passed at 6/100. One Tier 1 and two Tier 2 atoms are excluded, including glibc. A rule requiring 100 preload successes would contradict the blocklist. | Keep dispositions for all 100. Separate baseline build success, eligible instrumented tests, reviewed exclusions, alternate checks and unresolved rows. Never inject into excluded packages to make a percentage. Require a reviewed denominator for each metric or block the decision. |
+| A release engineer assessing native coverage | A fresh scratch census found 236 distinct candidates including 63 macro stubs, 88 constants, 21 errno stubs and 64 no-ops. It reports 235 with contracts and zero undocumented Implemented candidates. The 31 XDR macros have fallback contracts. | VR.102/.103, .58/.59 · Review every candidate individually. A documented rejection can satisfy a fallback contract. Native XDR needs independently checked wire bytes, decode state, error handling and cleanup. Keep valid constants with a cited specification and a direct test. |
+| A user relying on the CLI | All 68 visible commands returned usable help on the retained tool, as did the hidden matrix helper. A nonexistent command exited 2. Only 67 public names intersect the contract set. | VR.62/.63 · Test required arguments, malformed input, execution and report contents separately. Check both name sets and distinguish internal subprocesses. No credit for the 67 commands beyond the checks actually run. |
+| A reviewer evaluating controller influence | Two 512-step `regime-matrix` runs produced identical ablation reports and six matching snapshot hashes each. The 70-module report labels 14 drivers and 56 advisory modules. `kernel_snapshot.rs:624–656` runs four group interventions per regime and mode. | VR.106/.107 · Reconcile the module set by identity. Test individual and interacting decisions on matched traces. Ten routed rows had nonzero advisory action deltas. Both routing-off controls had zero. This demonstrates a group effect, with individual attribution still open. |
+
+Qualify exact tiers using the selected campaign directory. Show the real requested level, image, mode, workload and underlying file paths. Reject ambient summaries. Run the existing dry-run smoke separately and label it as simulation. The config requires two approvals, a justification, tracking and follow-up within seven days for an override. An override may change authorization only. It must leave the failed evidence visible and cannot earn a technical pass.
+
+### Revision 3 · Work backwards from the decision
+
+**20. Count a real test only when there is an observed test result.** PARTIAL, NO_BEAD at intake, P1 L. The two lanes in `docs/gentoo/test-analysis.md` depend on the disable switch and on independent sample identities. In `scripts/gentoo/test-runner.py:39–88`, an absent or empty log with process exit 0 counted as a single pass. A timeout after a pass line counted as a pass. The comparator classified pass → timeout and pass → skip as neutral, failure → missing as improvement. Its standalone counterpart in `compare-results.py` also compares failure sets. A mode with no observations can therefore appear better than the baseline.
+
+Run the producer tests in a private writable fast-results directory. Two tests initially hit the read-only checkout. With the output redirected, 71 tests and 12 subtests passed across the runner, fast validation and release suites. The resulting fresh five-package dry run was enough to make a real CLI invocation pointed at an empty directory pass all three tiers. The CLI marked its output as a real run. No Gentoo image was installed. This exercise used the actual parser and consumer on controlled inputs. It did not build a package.
+
+Apply these rules at the producer, consumer and independent replay.
+
+1. **Keep identity and outcome distinct.** Freeze eligible package and test IDs, repeated occurrences, build, mode, configuration and source before the comparison. Preserve excluded, missing, skipped, aborted, unparseable and observed outcomes separately. For each expected ID require exactly one disposition. Never infer a pass from absence. An improvement requires an observed failure followed by an observed pass on the same ID. Preserve an early pass when a process times out, and mark the run incomplete.
+2. **Measure missing evidence.** For an eligible set of size N, with P known passes and U unresolved outcomes, the pass fraction lies between P/N and (P+U)/N. N = 0 blocks. If even the upper bound misses a threshold, fail. If the threshold is attainable but records are missing, block. Require the complete records for qualification even when the lower bound clears the threshold. Compare integer products before rounding. Five known passes out of twenty certify only 25% as a lower bound. Five *simulated* results certify zero real passes.
+3. **Keep paired work equal.** Compare actual baseline and instrumented children in the same campaign. Check image, flags, input, test IDs, exclusions, provider and result equivalence first. Reject zero durations. Preserve raw durations, ordering, host and per-pair differences. Apply the existing tier statistic and limit, and show uncertainty by resampling paired packages as units. Do not treat repeated invocations of one package as independent packages. Profile a demonstrated regression before attempting an optimization.
+4. **Test sensitivity to one changed input.** Start with a complete case. Remove one observation, duplicate another so totals still match, swap the selected library, change only errno, shift an approval past expiry or contaminate one baseline. Require the exact affected decision to change and all independent decisions to stay stable. Preserve both the original decision and each counterexample. A simulation may test this logic without qualifying any build.
+
+### Execution order for the additional work
+
+| Start independently | Verify through | Time for implementation + review | What the next consumer may use |
+|---|---|---|---|
+| VR.118 · Honor Portage controls | VR.119 | 4 + 3.5 h | Actual child mappings and environment transitions in the installed template. Check the switch first because it also selects the baseline. |
+| VR.123 · Keep original process and test outcomes | VR.124 after VR.119 | 7 + 5 h | Comparable baseline and instrumented trials. Implement the parser and contrast tests while the image is unavailable. |
+| bd-2icq.17 · Reopened release consumer | VR.120 after VR.124 | 10 + 7 h | Independent tier decisions and all underlying failures. Build the counterexamples immediately. No qualified pass without real eligible trials. |
+| VR.121 · Show bounded and full decisions separately | VR.122 | 7 + 6 h | Join VR.9 to VR.59, .61, .65, .71, .119 and .120. Require explicit evidence from .6.1, .6.2, .6.3, .6.20, bd-dge0xz, bd-iconv-ledger-runtime-uum4fv, bd-fos-ucr-33-xb3 and bd-38x82.4. Parent-child grouping alone does not ensure the tests executed. |
+
+These are planning estimates, 49.5 engineer-hours across four pairs. The earliest finish along the Gentoo verification dependencies alone takes 19.5 hours of sequential work with parallel implementation and no wait. The six-hour final review also waits on other work, including the actual 24-hour soak. These estimates omit queueing, acquiring the environment, building packages and rerunning failed campaigns. Do not start a soak before freezing and verifying the installed candidate.
+
+### Proof inventory and limits of the evidence
+
+I compared the statements at port plan lines 1138–1185 and architecture lines 254–316 with the 24 binder entries. The unit here is a **source occurrence**. Two documents can describe related obligations. A topic match establishes where to look for evidence. It does not establish a proof.
+
+| Source | Candidate entries by subject | No dedicated entry |
+|---|---|---|
+| Port plan, 21 occurrences | 1–14 match PO-01 through PO-14 by topic. 16, 17, 20 and 21 correspond to PO-15, PO-16, PO-17 and PO-21. | 15 entropy, 18 topology shifts, 19 signature stability |
+| Architecture, 29 occurrences | 1–3 correspond to PO-01 through PO-03. 4–13 correspond to PO-05 through PO-14. 15, 16 and 19 correspond to PO-15, PO-16 and PO-17. | 14, 17 and 18 cover the same three themes. 20–29 add conformal validity, obstructions, canonical forms, contention tails, arithmetic compatibility, spectral convergence, descent, index constraints, localization and Clifford equivalence. |
+
+Of 50 occurrences, 16 have no dedicated row, 26 lead to deferred entries and eight lead to four entries marked discharged. The seven executed solver entries include three other statements, PO-22 through PO-24. The remaining binder-only topics are PO-18 through PO-20. Check actual domains before granting credit. For example, PO-05 covers hardened malloc, string and stdio. The architecture quantifies over all reachable abstract states. PO-12 names interaction coverage without the plan's minimum-size bound.
+
+An especially useful substitution test is **number 20**. The plan means tropical latency composition, the architecture means conformal validity and the binder means Gentoo release qualification. PO-20 is deferred. Its referenced artifact is the threshold configuration itself. Reject the config as evidence of package execution and a package campaign as a substitute for proof.
+
+As a first check for the ready VR.114 work, I tested the comparison data in scratch space. It accepted the inventory in both orders. It rejected deletion, duplication, equal-count substitution, changed wording, two incorrect topic assignments, expanded scope and unsupported proof credit. This tests consistency against the manual mapping. The independent production validator and the proofs themselves remain open.
+
+### Review outcome and handoff
+
+The assessment retains the 16 checks below and adds 17–20 above. I used the Beads branch of the workflow. The short-list alternative applies to projects without Beads. The three revisions above fed back into the same tracker. Five subsequent reviews covered the following.
+
+| Review | Result |
+|---|---|
+| 1 · Completeness | VR.9 reached 62 active prerequisites through blocking edges at intake. Explicitly connect the full review to eight additional runtime and soak owners. Keep VR.9 scoped. |
+| 2 · Scheduling | Let configuration, parser, release consumer and scope reconciliation begin in parallel. Only their independent acceptance joins wait for live inputs. Keep bounded outputs and show the untested scopes. |
+| 3 · Test quality | Add explicit unit, end-to-end, observation and failure requirements. An execution trace confirmed the isolated iconv case invokes `/proc/self/exe conformance-matrix-case --function iconv --mode hardened`. The two exits were 1 direct and 0 isolated. |
+| 4 · Integration | Attach the source-to-binder comparison and PO-20 substitution to the proof and release tasks. Preserve a blocked verdict for incomplete lifetimes and missing channels. |
+| 5 · Consistency | Recheck nine implementation and independent test pairs, including the five below. All pair edges are present. No prior dependency was lost. No further change to the reviewed tasks was needed. |
+
+**Final queue.** Seven new issues, VR.118–.124, and the reopened bd-2icq.17 bring the tracker to 7,748 rows. There are 7,644 closed, 68 open, 23 in progress, nine blocked and four tombstones. VR.122 reaches 87 active prerequisites by blocking edges. Do not equate this with percent complete. Other records include alternative performance investigations, standing warnings and downstream work. The independent final decision must check results even if an organizational epic is closed.
+
+* Both `br --no-db dep cycles` and `bv --robot-insights` found no active cycles. `bv --robot-triage` counted 32 actionable records. `br --no-db ready --limit 0` returned ten open choices, bd-2icq.17 and VR.88, .108, .110, .112, .114, .116, .118, .121 and .123. The graph plan ranks VR.88 first with six direct downstream tasks. The forecast cannot establish a delivery date.
+* Start with VR.118 for the broken operator control and VR.108 for unintended string writes. Keep VR.88 on the build path. On recheck, `sbh check --need 20G` saw 9,698,410,496 free bytes. Each RCH preflight rejected 12/12 workers, nine for build disk pressure and three for insufficient build disk. There is no fresh Cargo result, admitted release binary, installed Gentoo trial or completed soak in this assessment.
+* The ambition contract, claim control matrix and claim reconciliation passed with writable scratch outputs. The bridge import check failed. A parsed comparison of the generated and stored data found a source timestamp change from June 2 to June 3 on all 110 feature-gap rows. The ten backlog rows agree. The tracker health check still flags five stale in-progress records and nine open records with verification comments. VR.98/.99 retain these checks. No task was closed.
+* Local follow-up evidence lives in `target/conformance/reality-continuation-KQ8Yiycb`. It includes the fresh dry-run counterexample, isolated child maps, reduced case inputs and reports, solver comparison, CLI outcomes and graph diagnostics. These files are local observations. Reproduce the campaigns on an admitted candidate before promoting a release.
 
 ## Ninth pass — 2026-12-18 at `864ef74ae`
 
