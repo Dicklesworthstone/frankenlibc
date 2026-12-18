@@ -13,6 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
+import runpy
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -22,6 +26,69 @@ from typing import Any, Dict, List, Optional, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIGS_DIR = REPO_ROOT / "configs" / "gentoo"
 DATA_DIR = REPO_ROOT / "data" / "gentoo"
+RUNNER = runpy.run_path(str(Path(__file__).with_name("test-runner.py")))
+LEVELS = {"tier1": "tier1-core-infrastructure", "top20": "tier2-security-critical", "top100": "all tiers"}
+
+
+def source_commit() -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, timeout=10,
+    ).strip()
+
+
+def check_candidate(library: Path) -> None:
+    """Check a candidate without loading code from the release directory."""
+    with library.open("rb") as stream:
+        header = stream.read(18)
+    if header[:6] != b"\x7fELF\x02\x01" or header[16:18] != b"\x03\x00":
+        raise ValueError(f"{library}: expected a little-endian ELF64 shared object")
+    symbols = subprocess.check_output(
+        ["readelf", "--wide", "--dyn-syms", "--", str(library)], text=True, timeout=15,
+    )
+    defined = {parts[7].split("@")[0] for line in symbols.splitlines()
+               if len(parts := line.split()) >= 8 and parts[3:6] == ["FUNC", "GLOBAL", "DEFAULT"]
+               and parts[6] != "UND"}
+    missing = {"__frankenlibc_is_runtime_ready", "memcpy"} - defined
+    if missing:
+        raise ValueError(f"{library}: missing FrankenLibC exports {sorted(missing)}")
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key}")
+        result[key] = value
+    return result
+
+
+def read_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected an object")
+    return data
+
+
+def cohort(level: str) -> tuple[set[str], dict]:
+    tiers = read_object(CONFIGS_DIR / "package-tiers.json")["tiers"]
+    exclusion_file = read_object(CONFIGS_DIR / "exclusions.json")
+    atoms = [atom for tier in tiers for atom in tier["packages"]]
+    excluded = {entry["package"]: entry["reason"] for entry in exclusion_file["exclusions"]}
+    if len(atoms) != 100 or len(set(atoms)) != 100:
+        raise ValueError("expected 100 distinct configured packages")
+    cap = exclusion_file["policy"]["max_exclusion_rate_percent"]
+    if (len(excluded) != len(exclusion_file["exclusions"]) or not excluded.keys() <= set(atoms)
+            or not len(excluded) <= cap <= 10 or len(excluded) != exclusion_file["statistics"]["excluded_total"]):
+        raise ValueError("invalid exclusions or cap above ten percent")
+    selected = set(atoms) if level == "top100" else {
+        atom for tier in tiers if tier["id"] == LEVELS[level] for atom in tier["packages"]
+    }
+    if len(selected) != (100 if level == "top100" else 20):
+        raise ValueError(f"{level}: invalid cohort size")
+    return selected - excluded.keys(), {atom: excluded[atom] for atom in selected & excluded.keys()}
 
 
 def utc_now() -> str:
@@ -76,6 +143,10 @@ class ValidationResults:
     new_regressions: int = 0
     avg_overhead_pct: float = 0.0
     packages: List[Dict[str, Any]] = field(default_factory=list)
+    baseline_pass: int = 0
+    unresolved: int = 0
+    evidence_errors: List[str] = field(default_factory=list)
+    campaign: dict = field(default_factory=dict)
 
     @property
     def build_success_rate(self) -> float:
@@ -98,7 +169,14 @@ class ValidationResults:
             "test_pass": self.test_pass,
             "test_pass_rate_pct": self.test_pass_rate,
             "new_regressions": self.new_regressions,
-            "avg_overhead_pct": round(self.avg_overhead_pct, 1),
+            "avg_overhead_pct": self.avg_overhead_pct,
+            "baseline_pass": self.baseline_pass,
+            "unresolved": self.unresolved,
+            "test_pass_range_pct": [self.test_pass * 100 / self.test_total,
+                                    (self.test_pass + self.unresolved) * 100 / self.test_total]
+            if self.test_total else None,
+            "campaign": self.campaign,
+            "packages": self.packages,
         }
 
 
@@ -146,24 +224,36 @@ def check_release_gate(results: ValidationResults, config: GateConfig) -> GateRe
     issues: List[GateIssue] = []
     thresh = config.thresholds
 
+    for reason in results.evidence_errors:
+        issues.append(GateIssue("evidence", 0, 1, reason))
+    if results.unresolved:
+        issues.append(GateIssue("unresolved", results.unresolved, 0, "Eligible observations missing"))
+    if (any(type(n) is not int or n < 0 for n in (results.build_total, results.build_success,
+            results.test_total, results.test_pass, results.new_regressions, results.unresolved))
+            or not 0 <= results.build_success <= results.build_total
+            or results.test_pass + results.unresolved > results.test_total
+            or not math.isfinite(results.avg_overhead_pct) or results.avg_overhead_pct < -100):
+        issues.append(GateIssue("invalid_data", 0, 1, "Invalid counts or nonfinite overhead"))
+        return GateResult(config.name, config.level, False, issues)
+
     # Build success rate
     build_rate = results.build_success_rate
-    if build_rate < thresh.build_success_rate_pct:
+    if not results.build_total or results.build_success * 100 < results.build_total * thresh.build_success_rate_pct:
         issues.append(GateIssue(
             check="build_success_rate",
             actual=build_rate,
             threshold=thresh.build_success_rate_pct,
-            message=f"Build rate {build_rate:.1f}% < required {thresh.build_success_rate_pct}%",
+            message=f"Builds {results.build_success}/{results.build_total}, required {thresh.build_success_rate_pct}%",
         ))
 
     # Test pass rate
     test_rate = results.test_pass_rate
-    if test_rate < thresh.test_pass_rate_pct:
+    if not results.test_total or results.test_pass * 100 < results.test_total * thresh.test_pass_rate_pct:
         issues.append(GateIssue(
             check="test_pass_rate",
             actual=test_rate,
             threshold=thresh.test_pass_rate_pct,
-            message=f"Test rate {test_rate:.1f}% < required {thresh.test_pass_rate_pct}%",
+            message=f"Observed passes {results.test_pass}/{results.test_total}, required {thresh.test_pass_rate_pct}%",
         ))
 
     # New regressions
@@ -196,60 +286,141 @@ def check_release_gate(results: ValidationResults, config: GateConfig) -> GateRe
 def load_gate_configs(config_path: Optional[Path] = None) -> Dict[str, GateConfig]:
     """Load gate configurations from JSON."""
     path = config_path or (CONFIGS_DIR / "release-gates.json")
-    if not path.exists():
-        return {
-            "tier1": GateConfig.from_dict("tier1", {
-                "name": "Tier 1 Core Infrastructure",
-                "required_for": "all releases",
-                "package_count": 20,
-                "thresholds": {},
-            }),
-        }
-    data = json.loads(path.read_text())
-    gates = data.get("gates", {})
+    data = read_object(path)
+    gates = data.get("gates")
+    if data.get("schema_version") != "v1" or not isinstance(gates, dict) or set(gates) != LEVELS.keys():
+        raise ValueError(f"{path}: require v1 tier1, top20 and top100 gates")
+    limits = {"tier1": (100, 95, 0, 15), "top20": (95, 90, 2, 12), "top100": (90, 85, 5, 10)}
+    for level, cfg in gates.items():
+        expected = 100 if level == "top100" else 20
+        if cfg["package_count"] != expected or cfg["package_source"] != LEVELS[level]:
+            raise ValueError(f"{level}: wrong package source or count")
+        thresholds = cfg["thresholds"]
+        keys = tuple(GateThresholds.__dataclass_fields__)
+        if set(thresholds) != set(keys):
+            raise ValueError(f"{level}: incorrect threshold keys")
+        for i, key in enumerate(keys):
+            value = thresholds[key]
+            limit = limits[level][i]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or (i < 2 and not limit <= value <= 100) or (i >= 2 and not 0 <= value <= limit)
+                    or (i == 2 and type(value) is not int)):
+                raise ValueError(f"{level}: invalid or weakened {key}")
     return {level: GateConfig.from_dict(level, cfg) for level, cfg in gates.items()}
 
 
-def load_validation_results(data_dir: Path, level: str) -> ValidationResults:
-    """Load validation results from data directory for a given level."""
-    # Try fast-validate summary first
-    fast_dir = REPO_ROOT / "artifacts" / "gentoo-builds" / "fast-validate"
-    if fast_dir.exists():
-        runs = sorted(fast_dir.iterdir(), reverse=True)
-        if runs:
-            summary = runs[0] / "summary.json"
-            if summary.exists():
-                data = json.loads(summary.read_text())
-                return ValidationResults(
-                    build_total=data.get("total_packages", 0),
-                    build_success=data.get("passed", 0),
-                    test_total=data.get("total_packages", 0),
-                    test_pass=data.get("passed", 0),
-                    new_regressions=0,
-                    avg_overhead_pct=data.get("avg_overhead_percent", 0),
-                )
+def index_packages(rows: list, expected: set[str]) -> dict:
+    indexed = {row["package"]: row for row in rows}
+    if len(indexed) != len(rows):
+        raise ValueError("duplicate package")
+    if indexed.keys() != expected:
+        raise ValueError(f"wrong cohort, missing {sorted(expected - indexed.keys())}, "
+                         f"unexpected {sorted(indexed.keys() - expected)}")
+    run_ids = {row["run_id"] for row in rows}
+    if len(run_ids) != len(rows) or not all(re.fullmatch("[0-9a-f]{32}", key) for key in run_ids):
+        raise ValueError("invalid or duplicate package run ID")
+    return indexed
 
-    # Try perf benchmark results
-    perf_path = data_dir / "perf-results" / "perf_benchmark_results.v1.json"
-    if perf_path.exists():
-        data = json.loads(perf_path.read_text())
-        return ValidationResults(
-            build_total=data.get("total_packages", 0),
-            build_success=data.get("successful", 0),
-            test_total=data.get("total_packages", 0),
-            test_pass=data.get("successful", 0),
-            new_regressions=data.get("failed", 0),
-            avg_overhead_pct=data.get("avg_build_overhead_percent", 0),
-        )
 
-    # Regression report for new regressions count
-    reg_path = data_dir / "regression_report.v1.json"
-    new_regressions = 0
-    if reg_path.exists():
-        reg = json.loads(reg_path.read_text())
-        new_regressions = reg.get("total_regressions", 0)
+def load_validation_results(data_dir: Path, level: str, library: Path,
+                            selection: set[str]) -> ValidationResults:
+    """Replay the requested campaign. Fast summaries never establish executed tests."""
+    data_dir = data_dir.resolve()
+    eligible, exclusions = cohort(level)
+    result = ValidationResults(build_total=len(eligible))
+    for package, reason in sorted(exclusions.items()):
+        result.packages.append({"package": package, "status": "excluded", "reason": reason})
+    summary = read_object(data_dir / "summary.json")
+    if summary.get("dry_run") is not False:
+        raise ValueError("missing real campaign or simulated summary")
+    campaign = summary["campaign"]
+    if (not re.fullmatch("[0-9a-f]{32}", campaign["id"]) or campaign["source"] != source_commit()
+            or campaign["mode"] not in ("strict", "hardened")
+            or not re.fullmatch("sha256:[0-9a-f]{64}", campaign["image"])):
+        raise ValueError("invalid or stale campaign identity")
+    if campaign["build_sha256"] != RUNNER["digest"](library):
+        raise ValueError("campaign library changed")
+    result.campaign = campaign
+    if summary["package_count"] != len(selection):
+        raise ValueError("wrong campaign size")
+    rows = index_packages(summary["telemetry"]["packages"], selection)
+    perf = read_object(data_dir / "perf-results" / "perf_benchmark_results.v1.json")
+    regression = read_object(data_dir / "regression_report.v1.json")
+    for report in (perf, regression):
+        if (report["schema_version"] != "v1" or report["campaign"] != campaign
+                or report["dry_run"] is not False or report["total_packages"] != len(selection)):
+            raise ValueError("inconsistent regression or performance evidence")
+    timings = index_packages(perf["packages"], selection)
+    reported = regression["regressions"]
+    if (len(reported) != regression["total_regressions"]
+            or any(r["package"] not in selection or r["run_id"] != rows[r["package"]]["run_id"] for r in reported)):
+        raise ValueError("inconsistent regression count or run")
 
-    return ValidationResults(new_regressions=new_regressions)
+    overheads = []
+    for package in sorted(eligible):
+        row = rows[package]
+        run_id = row["run_id"]
+        directory = data_dir / RUNNER["sanitize"](package)
+        entry = {"package": package, "run_id": run_id, "status": "incomplete"}
+        result.packages.append(entry)
+        try:
+            trial = read_object(directory / "result.json")
+            if (trial["campaign"] != campaign or trial["run_id"] != run_id or trial["package"] != package
+                    or trial["dry_run"] is not False):
+                raise ValueError("wrong trial identity")
+            lanes = []
+            for name in ("baseline", "instrumented"):
+                saved = trial[name]
+                path = directory / run_id / f"{name}.log"
+                if path.resolve() != path or Path(saved["log_file"]) != path or saved["dry_run"] is not False:
+                    raise ValueError(f"wrong {name} log or simulation")
+                lane = RUNNER["read_lane"](saved)
+                phase = lane.phase
+                if (phase.get("package") != package or phase.get("run_id") != run_id
+                        or any(phase.get(k) != campaign[k] for k in ("mode", "image", "build_sha256"))):
+                    raise ValueError(f"{name} phase does not match campaign")
+                lanes.append(lane)
+            base, inst = lanes
+            comparison = RUNNER["compare_mode_results"](base, inst)
+            entry.update(logs=[base.log_file, inst.log_file], digests=[base.log_sha256, inst.log_sha256],
+                         version=base.phase["version"], providers=[base.phase["provider"], inst.phase["provider"]],
+                         unresolved=comparison["unresolved"], reasons=comparison["reasons"])
+            # Freeze eligibility on baseline executions before considering losses.
+            eligible_tests = base.passed + base.failed
+            result.test_total += eligible_tests
+            result.baseline_pass += base.passed
+            observed = {(r["name"], r["occurrence"]): r["status"] for r in inst.observations}
+            for test in base.observations:
+                if test["status"] == "SKIP":
+                    continue
+                status = observed.get((test["name"], test["occurrence"]))
+                result.test_pass += int(status == "PASS")
+                result.unresolved += int(status not in ("PASS", "FAIL"))
+            if (comparison != trial["comparison"] or row["verdict"] != comparison["verdict"]
+                    or row["unresolved"] != comparison["unresolved"]
+                    or comparison["verdict"] in {"SIMULATED", "INCOMPLETE"}):
+                raise ValueError(f"incomplete or inconsistent test results {comparison['reasons']}")
+            timing = timings[package]
+            if (timing["run_id"] != run_id or timing["dry_run"] is not False
+                    or timing["build_time_baseline_s"] != base.duration_seconds
+                    or timing["build_time_instrumented_s"] != inst.duration_seconds):
+                raise ValueError("inconsistent performance pair")
+            failures = [(r["name"], r["occurrence"]) for r in comparison["changes"] if r["instrumented"] == "FAIL"]
+            if sorted(failures) != sorted((r["test"], r["occurrence"]) for r in reported if r["package"] == package):
+                raise ValueError("regression IDs disagree with executed tests")
+            result.new_regressions += len(failures)
+            result.build_success += 1
+            overheads.append(100 * (inst.duration_seconds - base.duration_seconds) / base.duration_seconds)
+            entry.update(status=comparison["verdict"], baseline_pass=base.passed, test_pass=inst.passed,
+                         tests=eligible_tests, skipped=base.skipped, overhead_pct=overheads[-1])
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            entry["error"] = str(exc)
+            result.evidence_errors.append(f"{package}: {exc}")
+    if overheads:
+        result.avg_overhead_pct = math.fsum(overheads) / len(overheads)
+    else:
+        result.evidence_errors.append("no paired durations")
+    return result
 
 
 def generate_dry_run_results(level: str) -> ValidationResults:
@@ -300,12 +471,14 @@ class ReleaseReport:
     blocking_gates: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
+        blocked = self.release_blocked or not self.gates or any(not gate.passed for gate in self.gates)
         return {
             "schema_version": "v1",
             "bead": "bd-2icq.17",
             "timestamp": self.timestamp or utc_now(),
             "dry_run": self.dry_run,
-            "release_blocked": self.release_blocked,
+            "release_blocked": self.dry_run or blocked,
+            "qualification": "BLOCKED" if blocked else "SIMULATED" if self.dry_run else "PASS",
             "blocking_gates": self.blocking_gates,
             "gate_count": len(self.gates),
             "gates_passed": sum(1 for g in self.gates if g.passed),
@@ -314,7 +487,7 @@ class ReleaseReport:
         }
 
     def to_markdown(self) -> str:
-        status = "BLOCKED" if self.release_blocked else "PASS"
+        status = self.to_dict()["qualification"]
         lines = [
             "# FrankenLibC Release Qualification Report",
             "",
@@ -332,7 +505,7 @@ class ReleaseReport:
             lines.append("")
 
         for gate in self.gates:
-            icon = "PASS" if gate.passed else "FAIL"
+            icon = "SIMULATED" if self.dry_run else "PASS" if gate.passed else "FAIL"
             lines.append(f"## {icon} {gate.gate_name} ({gate.gate_level})")
             lines.append("")
             if gate.results:
@@ -358,22 +531,40 @@ def run_gate_check(
     data_dir: Path,
     dry_run: bool = False,
     config_path: Optional[Path] = None,
+    library: Path = REPO_ROOT / "target/release/libfrankenlibc_abi.so",
 ) -> ReleaseReport:
     """Run release gate checks for specified levels."""
-    gate_configs = load_gate_configs(config_path)
     report = ReleaseReport(timestamp=utc_now(), dry_run=dry_run)
+    if not levels or len(set(levels)) != len(levels):
+        raise ValueError("expected distinct release levels")
+    invalid = (OSError, KeyError, ValueError, TypeError, OverflowError, subprocess.SubprocessError)
+    try:
+        gate_configs = load_gate_configs(config_path)
+        selection = set().union(*(cohort(level)[0] for level in levels))
+    except invalid as exc:
+        report.release_blocked = True
+        for level in levels:
+            report.gates.append(GateResult(level, level, False, [GateIssue("config", 0, 1, str(exc))]))
+            report.blocking_gates.append(level)
+        return report
 
+    candidate_error = None
+    if not dry_run:
+        try:
+            check_candidate(library)
+        except invalid as exc:
+            candidate_error = str(exc)
     for level in levels:
-        config = gate_configs.get(level)
-        if not config:
-            continue
-
-        if dry_run:
-            results = generate_dry_run_results(level)
-        else:
-            results = load_validation_results(data_dir, level)
-
-        gate_result = check_release_gate(results, config)
+        config = gate_configs[level]
+        try:
+            results = (generate_dry_run_results(level) if dry_run
+                       else load_validation_results(data_dir, level, library, selection))
+            gate_result = check_release_gate(results, config)
+        except invalid as exc:
+            gate_result = GateResult(config.name, level, False, [GateIssue("evidence", 0, 1, f"{data_dir}: {exc}")])
+        if candidate_error:
+            gate_result.issues.append(GateIssue("candidate", 0, 1, candidate_error))
+            gate_result.passed = False
         report.gates.append(gate_result)
 
         if not gate_result.passed:
@@ -388,6 +579,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--level", default="all",
                         choices=["tier1", "top20", "top100", "all"])
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--library", type=Path, default=REPO_ROOT / "target/release/libfrankenlibc_abi.so")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--format", choices=["json", "markdown", "both", "terminal"],
@@ -401,17 +593,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         levels = [args.level]
 
     report = run_gate_check(levels, args.data_dir, dry_run=args.dry_run,
-                            config_path=args.config)
+                            config_path=args.config, library=args.library)
 
     # Terminal output
-    if args.format in ("terminal", "both"):
+    if args.format in ("terminal", "markdown", "both"):
         print(report.to_markdown())
 
     # JSON output
     if args.format in ("json", "both") or args.output:
         json_path = args.output or (args.data_dir / "release_gate_report.v1.json")
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
+        json_path.write_text(json.dumps(report.to_dict(), indent=2, allow_nan=False) + "\n")
         print(f"\nJSON report written to {json_path}")
 
     # Markdown output
@@ -422,11 +614,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Summary
     print(f"\n=== Release Gate Summary ===")
-    status = "BLOCKED" if report.release_blocked else "PASS"
+    status = report.to_dict()["qualification"]
     print(f"Overall: {status}")
     for g in report.gates:
-        icon = "+" if g.passed else "!"
-        print(f"  [{icon}] {g.gate_name}: {'PASS' if g.passed else 'FAIL'}")
+        outcome = "SIMULATED" if args.dry_run and g.passed else "PASS" if g.passed else "FAIL"
+        print(f"  {g.gate_name}: {outcome}")
         for issue in g.issues:
             print(f"      - {issue.message}")
 

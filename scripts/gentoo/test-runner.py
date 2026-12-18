@@ -336,6 +336,7 @@ def run_package(
     franken_mode: str,
     dry_run: bool,
     library: Path,
+    campaign: dict,
 ) -> Dict[str, object]:
     run_id = uuid.uuid4().hex
     package_dir = output_root / sanitize(package)
@@ -365,6 +366,7 @@ def run_package(
     }
 
     result = {
+        "campaign": campaign,
         "package": package,
         "version": baseline.phase.get("version"),
         "run_id": run_id,
@@ -379,6 +381,27 @@ def run_package(
     return result
 
 
+def write_campaign_reports(root: Path, campaign: dict, results: list[dict]) -> None:
+    """Keep the original timing pairs and individual regression IDs for replay."""
+    header = {"schema_version": "v1", "campaign": campaign, "dry_run": False, "total_packages": len(results)}
+    timings, regressions = [], []
+    for row in results:
+        identity = {"package": row["package"], "run_id": row["run_id"]}
+        timings.append({
+            **identity, "dry_run": False,
+            "build_time_baseline_s": row["baseline"]["duration_seconds"],
+            "build_time_instrumented_s": row["instrumented"]["duration_seconds"],
+        })
+        regressions.extend({**identity, "test": change["name"], "occurrence": change["occurrence"]}
+                           for change in row["comparison"]["changes"] if change["instrumented"] == "FAIL")
+    perf = root / "perf-results" / "perf_benchmark_results.v1.json"
+    perf.parent.mkdir(exist_ok=True)
+    perf.write_text(json.dumps({**header, "packages": timings}, indent=2) + "\n")
+    (root / "regression_report.v1.json").write_text(json.dumps({
+        **header, "regressions": regressions, "total_regressions": len(regressions),
+    }, indent=2) + "\n")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Gentoo package test baseline vs FrankenLibC instrumented.")
     parser.add_argument("--image", default="frankenlibc/gentoo-frankenlibc:latest")
@@ -390,10 +413,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frankenlibc-mode", default="hardened", choices=("strict", "hardened"))
     parser.add_argument("--library", type=Path, default=Path("target/release/libfrankenlibc_abi.so"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--release", action="store_true", help="Capture a fresh release campaign in an empty directory")
     parser.add_argument("--write-baseline", action="store_true")
     args = parser.parse_args()
-    if args.timeout_seconds <= 0 or (args.write_baseline and args.dry_run):
-        parser.error("require a positive timeout and a real execution to write baselines")
+    if args.timeout_seconds <= 0 or ((args.write_baseline or args.release) and args.dry_run):
+        parser.error("require a positive timeout and real execution for release or baseline capture")
     return args
 
 
@@ -403,13 +427,16 @@ def main() -> int:
     output_root = Path(args.output or default_dir).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     if any(output_root.iterdir()):
+        if args.release:
+            print("release capture requires a fresh directory", file=sys.stderr)
+            return 2
         previous = output_root / "summary.json"
         try:
             summary = json.loads(previous.read_bytes())
         except (OSError, ValueError) as exc:
             print(f"cannot verify previous output directory: {exc}", file=sys.stderr)
             return 2
-        if not isinstance(summary, dict) or summary.get("dry_run") is not args.dry_run:
+        if not isinstance(summary, dict) or summary.get("campaign") or summary.get("dry_run") is not args.dry_run:
             print("use a separate output directory for simulated and real runs", file=sys.stderr)
             return 2
 
@@ -419,7 +446,7 @@ def main() -> int:
         package_lines = Path(args.package_file).read_text(encoding="utf-8").splitlines()
         packages = [line.strip() for line in package_lines if line.strip() and not line.strip().startswith("#")]
 
-    if not packages or len(set(packages)) != len(packages) or any(
+    if not packages or len({sanitize(package) for package in packages}) != len(packages) or any(
         not re.fullmatch(r"[a-zA-Z0-9][\w+.-]*/[a-zA-Z0-9][\w+.-]*", pkg) for pkg in packages
     ):
         print("expected a nonempty selection of distinct category/package names", file=sys.stderr)
@@ -433,6 +460,16 @@ def main() -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"image unavailable: {exc}", file=sys.stderr)
             image = ""
+    campaign = {}
+    if args.release:
+        campaign = {
+            "id": uuid.uuid4().hex,
+            "source": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10,
+                                              cwd=Path(__file__).resolve().parents[2]).strip(),
+            "image": image,
+            "build_sha256": digest(args.library) if args.library.is_file() else "",
+            "mode": args.frankenlibc_mode,
+        }
     all_results = []
     for package in packages:
         result = run_package(
@@ -443,6 +480,7 @@ def main() -> int:
             franken_mode=args.frankenlibc_mode,
             dry_run=args.dry_run,
             library=args.library,
+            campaign=campaign,
         )
         all_results.append(result)
 
@@ -453,6 +491,7 @@ def main() -> int:
             baseline_path.write_text(json.dumps(result["baseline"], indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     summary = {
+        "campaign": campaign,
         "timestamp": utc_now(),
         "package_count": len(all_results),
         "dry_run": args.dry_run,
@@ -481,6 +520,8 @@ def main() -> int:
             ],
         },
     }
+    if args.release:
+        write_campaign_reports(output_root, campaign, all_results)
     (output_root / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2, sort_keys=True))
     if args.dry_run:

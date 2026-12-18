@@ -12,16 +12,17 @@ Validates:
 from __future__ import annotations
 
 import json
+import importlib.util
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from dataclasses import asdict
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE_SCRIPT = REPO_ROOT / "scripts" / "gentoo" / "release_gate.py"
-
-import importlib.util
 
 spec = importlib.util.spec_from_file_location("release_gate", str(GATE_SCRIPT))
 rg_mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
@@ -259,6 +260,29 @@ class TestCheckReleaseGate(unittest.TestCase):
         gate = check_release_gate(results, self._make_config())
         self.assertTrue(gate.passed)
 
+    def test_rounding_cannot_cross_threshold(self):
+        for level, config in load_gate_configs().items():
+            thresholds = config.thresholds
+            with self.subTest(level=level):
+                counts = ValidationResults(10000, 100 * thresholds.build_success_rate_pct,
+                                           10000, 100 * thresholds.test_pass_rate_pct,
+                                           thresholds.max_new_regressions, thresholds.max_overhead_pct)
+                self.assertTrue(check_release_gate(counts, config).passed)
+                counts.test_pass -= 1
+                counts.build_success -= 1
+                counts.new_regressions += 1
+                counts.avg_overhead_pct += 0.001
+                self.assertEqual(len(check_release_gate(counts, config).issues), 4)
+
+    def test_unknowns_and_invalid_counts(self):
+        for overhead in (float("inf"), float("nan"), -101):
+            self.assertFalse(check_release_gate(
+                ValidationResults(20, 20, 20, 20, 0, overhead), self._make_config()).passed)
+        for result in (ValidationResults(), ValidationResults(20, 21, 20, 20),
+                       ValidationResults(20, 20, 20, 21), ValidationResults(20, 20, 20, 20, -1),
+                       ValidationResults(20, 20, 100, 99, unresolved=1)):
+            self.assertFalse(check_release_gate(result, self._make_config()).passed)
+
     def test_gate_result_to_dict(self) -> None:
         results = ValidationResults(build_total=10, build_success=10,
                                     test_total=10, test_pass=10)
@@ -309,8 +333,22 @@ class TestLoadGateConfigs(unittest.TestCase):
         self.assertEqual(t1.thresholds.max_new_regressions, 0)
 
     def test_missing_file(self) -> None:
-        configs = load_gate_configs(Path("/nonexistent/config.json"))
-        self.assertIn("tier1", configs)
+        with self.assertRaises(FileNotFoundError):
+            load_gate_configs(Path("/nonexistent/config.json"))
+
+    def test_weak_or_incomplete_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gates.json"
+            for key, value in (("test_pass_rate_pct", 94), ("max_new_regressions", 1),
+                               ("max_overhead_pct", float("nan")), ("build_success_rate_pct", True)):
+                data = rg_mod.read_object(rg_mod.CONFIGS_DIR / "release-gates.json")
+                data["gates"]["tier1"]["thresholds"][key] = value
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, key):
+                    load_gate_configs(path)
+            path.write_text('{"gates": {}, "gates": {}}')
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                load_gate_configs(path)
 
 
 class TestReleaseReport(unittest.TestCase):
@@ -368,6 +406,127 @@ class TestRunGateCheck(unittest.TestCase):
         self.assertEqual(report.gates[0].gate_level, "tier1")
 
 
+class TestCampaignReplay(unittest.TestCase):
+    """Synthetic parser controls only. Never publish these as a live campaign."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.library = self.root / "control-input"
+        self.library.write_bytes(b"synthetic release control")
+        self.campaign = {"id": "1"*32, "image": "sha256:" + "2"*64, "mode": "hardened",
+                         "source": rg_mod.source_commit(), "build_sha256": rg_mod.RUNNER["digest"](self.library)}
+
+    def prepare(self, level="tier1"):
+        expected, _ = rg_mod.cohort(level)
+        rows, results = [], []
+        for i, atom in enumerate(sorted(expected)):
+            run_id = f"{i:032x}"
+            directory = self.root / rg_mod.RUNNER["sanitize"](atom)
+            attempt = directory / run_id
+            attempt.mkdir(parents=True)
+            trial = {"campaign": self.campaign, "package": atom, "run_id": run_id, "dry_run": False}
+            lanes = []
+            for label in ("baseline", "instrumented"):
+                active = label == "instrumented"
+                phase = {"run_id": run_id, "package": atom, "version": "unit-1", "use": ["test"],
+                         "enabled": str(int(active)), "mode": "hardened", "image": self.campaign["image"],
+                         "mapped": active, "provider": "candidate.so" if active else "libc.so.6",
+                         "provider_sha256": self.campaign["build_sha256"] if active else "3"*64,
+                         "build_sha256": self.campaign["build_sha256"], "ebuild_sha256": "4"*64}
+                path = attempt / f"{label}.log"
+                path.write_text("FLC_TEST_BEGIN " + json.dumps(phase) +
+                                "\nPASS: first\nPASS: second\nSKIP: optional\nFLC_TEST_END " + run_id + "\n")
+                lane = rg_mod.RUNNER["parse_test_log"](path, 0, 115 if active else 100)
+                lane.command = ["emerge", atom]
+                trial[label] = asdict(lane)
+                lanes.append(lane)
+            trial["comparison"] = rg_mod.RUNNER["compare_mode_results"](*lanes)
+            (directory / "result.json").write_text(json.dumps(trial))
+            results.append(trial)
+            rows.append({"package": atom, "run_id": run_id, "verdict": "NEUTRAL", "unresolved": []})
+        self.summary = {"campaign": self.campaign, "dry_run": False, "package_count": len(expected),
+                        "telemetry": {"packages": rows}}
+        (self.root / "summary.json").write_text(json.dumps(self.summary))
+        rg_mod.RUNNER["write_campaign_reports"](self.root, self.campaign, results)
+        return results
+
+    def check_cli(self, level, code, *extra):
+        output = self.root / "report.json"
+        proc = subprocess.run([sys.executable, GATE_SCRIPT, "--level", level, "--data-dir", self.root,
+                               "--library", self.library, "--output", output, *extra],
+                              text=True, capture_output=True, timeout=30, check=False)
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        report = rg_mod.read_object(output)
+        self.assertEqual(report["release_blocked"], code != 0)
+        self.assertIn(f"Overall: {report['qualification']}", proc.stdout)
+        return report["gates"]
+
+    def test_empty_and_zero_config(self):
+        config = self.root / "empty.json"
+        config.write_text('{"schema_version":"v1","gates":{}}')
+        for args in ([], ["--config", config]):
+            gates = self.check_cli("all", 1, *args)
+            self.assertEqual([g["gate_level"] for g in gates], ["tier1", "top20", "top100"])
+            self.assertTrue(all(g["issues"] and not g["passed"] for g in gates))
+
+    def test_all_levels_distinct_and_thresholds(self):
+        self.prepare("top100")
+        gates = self.check_cli("all", 1)
+        self.assertTrue(all(any(i["check"] == "candidate" for i in g["issues"]) for g in gates))
+        # 15% overhead meets only tier1. Reject the two tighter budgets independently.
+        self.assertEqual([i["check"] for i in gates[0]["issues"]], ["candidate"])
+        self.assertEqual([g["results"]["build_total"] for g in gates], [19, 18, 94])
+        self.assertEqual([len(g["results"]["packages"]) for g in gates], [20, 20, 100])
+        self.assertEqual([g["results"]["test_total"] for g in gates], [38, 36, 188])
+        self.assertEqual([g["issues"][0]["check"] for g in gates[1:]], ["overhead", "overhead"])
+
+    def test_omitted_observation_retains_denominator(self):
+        results = self.prepare()
+        self.assertEqual([i["check"] for i in self.check_cli("tier1", 1)[0]["issues"]], ["candidate"])
+        lane = results[0]["instrumented"]
+        log = Path(lane["log_file"])
+        log.write_text(log.read_text().replace("PASS: second\n", ""))
+        gate = self.check_cli("tier1", 1)[0]
+        self.assertEqual(gate["results"]["test_total"], 38)
+        self.assertEqual(gate["results"]["test_pass"], 37)
+        self.assertEqual(gate["results"]["unresolved"], 1)
+        self.assertEqual(gate["results"]["test_pass_range_pct"], [3700/38, 100])
+        missing = [row for row in gate["results"]["packages"] if row["status"] == "incomplete"]
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0]["unresolved"][0]["name"], "second")
+
+    def test_no_swapped_or_stale_inputs(self):
+        self.prepare()
+        for key, value in (("dry_run", True), ("package_count", 5)):
+            (self.root / "summary.json").write_text(json.dumps({**self.summary, key: value}))
+            self.check_cli("tier1", 1)
+        rows = self.summary["telemetry"]["packages"]
+        saved = rows[0]["package"]
+        for wrong in ("sys-libs/glibc", "net-misc/curl", rows[1]["package"]):
+            rows[0]["package"] = wrong
+            (self.root / "summary.json").write_text(json.dumps(self.summary))
+            self.check_cli("tier1", 1)
+        rows[0]["package"] = saved
+        (self.root / "summary.json").write_text(json.dumps(self.summary))
+        self.library.write_bytes(b"changed")
+        self.assertIn("library changed", self.check_cli("tier1", 1)[0]["issues"][0]["message"])
+
+    def test_inconsistent_regression_or_perf_input(self):
+        self.prepare()
+        reg = self.root / "regression_report.v1.json"
+        report = rg_mod.read_object(reg)
+        reg.write_text(json.dumps({**report, "total_regressions": 99}))
+        self.assertIn("regression count", self.check_cli("tier1", 1)[0]["issues"][0]["message"])
+        reg.write_text(json.dumps(report))
+        perf = self.root / "perf-results/perf_benchmark_results.v1.json"
+        data = rg_mod.read_object(perf)
+        data["packages"][0]["dry_run"] = True
+        perf.write_text(json.dumps(data))
+        self.assertIn("performance pair", self.check_cli("tier1", 1)[0]["issues"][0]["message"])
+
+
 class TestCLI(unittest.TestCase):
     def test_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -383,6 +542,8 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(data["schema_version"], "v1")
             self.assertEqual(data["bead"], "bd-2icq.17")
             self.assertTrue(data["dry_run"])
+            self.assertTrue(data["release_blocked"])
+            self.assertEqual(data["qualification"], "SIMULATED")
             self.assertIn("gates", data)
             self.assertEqual(len(data["gates"]), 3)
 
@@ -409,9 +570,6 @@ class TestCLI(unittest.TestCase):
         self.assertIn("Release Qualification", result.stdout)
         self.assertIn("Release Gate Summary", result.stdout)
 
-
-# Need Any import for type hints in _make_config
-from typing import Any
 
 DATA_DIR = REPO_ROOT / "data" / "gentoo"
 

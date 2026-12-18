@@ -9,6 +9,7 @@
 # 5. Python unit tests pass
 # 6. FEATURE_PARITY claims are backed by execution or an open bug
 # 7. Every required repository check succeeds, including both ABI profiles
+# 8. The selected Gentoo campaign qualifies against the actual candidate
 #
 # Exit 0 on PASS, 1 on FAIL.
 
@@ -111,6 +112,8 @@ if not isinstance(data.get('gates'), list):
     print('missing gates'); sys.exit(1)
 if 'release_blocked' not in data:
     print('missing release_blocked'); sys.exit(1)
+if data['release_blocked'] is not True or data.get('qualification') != 'SIMULATED':
+    print('dry run cannot authorize release'); sys.exit(1)
 " || fail "JSON schema validation failed"
 echo "PASS: JSON output schema valid"
 
@@ -197,7 +200,13 @@ if violations:
 print("PASS: FEATURE_PARITY.md execution-receipt check (0 unexecuted candidate disclaimers)")
 PY
 
-check_repository_release "$ROOT" || fail "repository release requirements did not pass"
+failed=0
+check_repository_release "$ROOT" || failed=1
+python3 "$SCRIPT" --level all \
+  --data-dir "${FLC_GENTOO_RELEASE_DATA:-$ROOT/artifacts/gentoo-tests}" \
+  --library "${FLC_GENTOO_RELEASE_LIBRARY:-$ROOT/target/release/libfrankenlibc_abi.so}" \
+  --output "${FLC_GENTOO_RELEASE_REPORT:-$TMPDIR/qualification.json}" || failed=1
+(( failed == 0 )) || fail "repository or Gentoo release requirements did not pass"
 
 echo ""
 echo "PASS: Release Qualification gate (bd-2icq.17 + bd-reality-202609-lx578q.22) all checks passed"

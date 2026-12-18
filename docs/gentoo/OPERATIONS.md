@@ -44,6 +44,32 @@ python3 scripts/gentoo/build-runner.py --config configs/gentoo/build-config.toml
 python3 scripts/gentoo/test-runner.py --package-file data/gentoo/build-order.txt
 ```
 
+## Qualify a Gentoo campaign
+
+Use the prepared image described in [test analysis](test-analysis.md).
+Select the complete package set before running the tests. The default
+release check requires all three levels. The six configured exclusions
+remain visible in the report and receive no credit for executed tests.
+
+```bash
+export FLC_GENTOO_RELEASE_DATA="$(mktemp -d)"
+export FLC_GENTOO_RELEASE_LIBRARY="$PWD/target/release/libfrankenlibc_abi.so"
+python3 scripts/gentoo/test-runner.py --release \
+  --library "$FLC_GENTOO_RELEASE_LIBRARY" --output "$FLC_GENTOO_RELEASE_DATA" \
+  --package-file <(jq -r --slurpfile omit configs/gentoo/exclusions.json \
+    '([.tiers[].packages[]] - [$omit[0].exclusions[].package])[]' configs/gentoo/package-tiers.json)
+python3 scripts/gentoo/release_gate.py --level all \
+  --data-dir "$FLC_GENTOO_RELEASE_DATA" --library "$FLC_GENTOO_RELEASE_LIBRARY" \
+  --output "$FLC_GENTOO_RELEASE_DATA/qualification.json"
+```
+
+Keep the directory intact. The gate checks the running checkout's commit,
+library hash, campaign ID, image, mode, test logs, paired timings and
+regression identities together. The full local `scripts/check_release_gate.sh`
+uses the same two environment variables and runs the repository checks.
+Missing or inconsistent records block release. Simulations only exercise
+the reporting path. The technical gate has no override switch.
+
 ## Publish report
 
 ```bash
