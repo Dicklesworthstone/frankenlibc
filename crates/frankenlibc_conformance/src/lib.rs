@@ -583,6 +583,37 @@ impl ObservedExecution {
         inputs: &serde_json::Value,
         mode: &str,
     ) -> Result<(), String> {
+        if matches!(function, "snprintf" | "sprintf") {
+            let plan = BufferPrintf::parse(function, inputs, mode)?;
+            let observed = self.printf.as_ref().ok_or("missing printf effects")?;
+            let host_required = mode_is_strict(mode) && !plan.mapped_long_double;
+            let candidate = &observed.candidate;
+            let valid = |effects: &PrintfEffects| {
+                let length = usize::try_from(effects.return_value)
+                    .ok()
+                    .filter(|_| !plan.null_buffer)
+                    .map(|n| n.min(plan.capacity.saturating_sub(1)));
+                effects.capacity == plan.capacity
+                    && effects.null_buffer == plan.null_buffer
+                    && effects.stored_bytes.as_ref().map(Vec::len) == length
+                    && effects.terminated.is_some() == (length.is_some() && plan.capacity > 0)
+                    && (plan.count || effects.n_value.is_none())
+            };
+            if !valid(candidate)
+                || observed.bounded_sprintf != (function == "sprintf")
+                || observed.mapped_long_double != plan.mapped_long_double
+                || self.observation.and_then(|e| e.return_value)
+                    != Some(candidate.return_value.into())
+                || observed.host.is_some() != host_required
+                || observed.host.as_ref().is_some_and(|host| !valid(host))
+                || self.run.host_parity != (observed.host.as_ref() == Some(candidate))
+                || (!host_required && self.run.observed_host_parity().is_some())
+            {
+                return Err("inconsistent printf effects".into());
+            }
+        } else if self.printf.is_some() {
+            return Err(format!("unexpected printf effects for {function}"));
+        }
         if !HostObservation::required_for(function) {
             return if self.host_observation.is_none() {
                 Ok(())
@@ -6580,76 +6611,6 @@ fn promote_args_by_format(fmt: &str, args: &mut [PrintfArg]) {
     }
 }
 
-fn printf_format_needs_long_double(fmt: &str) -> bool {
-    let bytes = fmt.as_bytes();
-    let mut pos = 0;
-
-    while pos < bytes.len() {
-        if bytes[pos] != b'%' {
-            pos += 1;
-            continue;
-        }
-        pos += 1;
-        if pos >= bytes.len() {
-            break;
-        }
-        if bytes[pos] == b'%' {
-            pos += 1;
-            continue;
-        }
-        while pos < bytes.len() && matches!(bytes[pos], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
-            pos += 1;
-        }
-        if pos < bytes.len() && bytes[pos] == b'*' {
-            pos += 1;
-        } else {
-            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                pos += 1;
-            }
-        }
-        if pos < bytes.len() && bytes[pos] == b'.' {
-            pos += 1;
-            if pos < bytes.len() && bytes[pos] == b'*' {
-                pos += 1;
-            } else {
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-            }
-        }
-
-        let long_double = if pos < bytes.len() && bytes[pos] == b'L' {
-            pos += 1;
-            true
-        } else {
-            if pos < bytes.len() {
-                match bytes[pos] {
-                    b'h' | b'l' => {
-                        let marker = bytes[pos];
-                        pos += 1;
-                        if pos < bytes.len() && bytes[pos] == marker {
-                            pos += 1;
-                        }
-                    }
-                    b'j' | b'z' | b't' | b'q' => pos += 1,
-                    _ => {}
-                }
-            }
-            false
-        };
-        if pos >= bytes.len() {
-            break;
-        }
-        let conv = bytes[pos];
-        pos += 1;
-        if long_double && matches!(conv, b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G') {
-            return true;
-        }
-    }
-
-    false
-}
-
 fn unsupported_host_oracle(impl_output: String, note: &'static str) -> DifferentialExecution {
     DifferentialExecution {
         host_output: String::from(HOST_ORACLE_UNSUPPORTED),
@@ -6836,8 +6797,14 @@ enum PrintfType {
 impl PrintfType {
     fn argument(self, value: &serde_json::Value) -> Result<PrintfArg, String> {
         let arg = match self {
-            Self::Int => value.as_i64().and_then(|v| i32::try_from(v).ok()).map(PrintfArg::Int),
-            Self::UInt => value.as_u64().and_then(|v| u32::try_from(v).ok()).map(PrintfArg::UInt),
+            Self::Int => value
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .map(PrintfArg::Int),
+            Self::UInt => value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .map(PrintfArg::UInt),
             Self::Long => value.as_i64().map(PrintfArg::Long),
             Self::Ulong => value.as_u64().map(PrintfArg::Ulong),
             Self::Double => match value.as_str() {
@@ -6845,13 +6812,16 @@ impl PrintfType {
                 Some("-inf") => Some(f64::NEG_INFINITY),
                 Some("nan") => Some(f64::NAN),
                 _ => value.as_f64(),
-            }.map(PrintfArg::Double),
-            Self::Pointer => value.as_str()
+            }
+            .map(PrintfArg::Double),
+            Self::Pointer => value
+                .as_str()
                 .and_then(|s| s.strip_prefix("0x"))
                 .and_then(|s| usize::from_str_radix(s, 16).ok())
                 .map(|address| PrintfArg::Pointer(std::ptr::without_provenance(address))),
             Self::Str if value.is_null() => Some(PrintfArg::NullPtr),
-            Self::Str => value.as_str()
+            Self::Str => value
+                .as_str()
                 .filter(|s| s.len() <= PRINTF_LIMIT)
                 .and_then(|s| CString::new(s).ok())
                 .map(PrintfArg::Str),
@@ -6862,7 +6832,9 @@ impl PrintfType {
 
 impl BufferPrintf {
     fn parse(function: &str, inputs: &serde_json::Value, mode: &str) -> Result<Self, String> {
-        use frankenlibc_core::stdio::printf::{LengthMod as L, Precision, Width, parse_format_spec};
+        use frankenlibc_core::stdio::printf::{
+            LengthMod as L, Precision, Width, parse_format_spec,
+        };
         let capacity = match function {
             "snprintf" => parse_usize(inputs, "size")?,
             "sprintf" if inputs.get("size").is_none() => 4096,
@@ -6886,7 +6858,10 @@ impl BufferPrintf {
         let mut next = 0;
         let mut positional = None;
         let mut bind = |position: Option<usize>, ty, dimension| -> Result<(), String> {
-            if positional.replace(position.is_some()).is_some_and(|p| p != position.is_some()) {
+            if positional
+                .replace(position.is_some())
+                .is_some_and(|p| p != position.is_some())
+            {
                 return Err("mixed positional and sequential printf arguments".into());
             }
             let index = if let Some(position) = position {
@@ -6899,7 +6874,11 @@ impl BufferPrintf {
             if slot.replace(ty).is_some_and(|old| old != ty) {
                 return Err("conflicting types for printf position".into());
             }
-            if dimension && values[index].as_i64().is_none_or(|v| v.unsigned_abs() > PRINTF_LIMIT as u64) {
+            if dimension
+                && values[index]
+                    .as_i64()
+                    .is_none_or(|v| v.unsigned_abs() > PRINTF_LIMIT as u64)
+            {
                 return Err("invalid printf width or precision".into());
             }
             Ok(())
@@ -6918,10 +6897,12 @@ impl BufferPrintf {
                 continue;
             }
             directives += 1;
-            let (spec, used) = parse_format_spec(suffix.as_bytes()).ok_or("invalid printf directive")?;
+            let (spec, used) =
+                parse_format_spec(suffix.as_bytes()).ok_or("invalid printf directive")?;
             let directive = suffix.get(..used).ok_or("non-ASCII printf directive")?;
             rest = &suffix[used..];
-            if directives > 64 || directive.contains('w')
+            if directives > 64
+                || directive.contains('w')
                 || matches!(spec.width, Width::Fixed(v) if v > PRINTF_LIMIT)
                 || matches!(spec.precision, Precision::Fixed(v) if v > PRINTF_LIMIT)
             {
@@ -6934,8 +6915,13 @@ impl BufferPrintf {
                 bind(spec.precision.position(), PrintfType::Int, true)?;
             }
             let ty = match (spec.conversion, spec.length) {
-                (b'n', _) if directive == "n" && !count && mode_is_hardened(mode.trim())
-                    && inputs.get("args").is_some() && values.is_empty() => {
+                (b'n', _)
+                    if directive == "n"
+                        && !count
+                        && mode_is_hardened(mode.trim())
+                        && inputs.get("args").is_some()
+                        && values.is_empty() =>
+                {
                     count = true;
                     normalized.push('n');
                     continue;
@@ -6946,7 +6932,10 @@ impl BufferPrintf {
                 (b'u' | b'o' | b'x' | b'X', L::L | L::Ll | L::J | L::T | L::Z) => PrintfType::Ulong,
                 (b's', L::None) => PrintfType::Str,
                 (b'p', L::None) => PrintfType::Pointer,
-                (b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A', L::None | L::L | L::BigL) => PrintfType::Double,
+                (
+                    b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A',
+                    L::None | L::L | L::BigL,
+                ) => PrintfType::Double,
                 _ => return Err(format!("unsupported printf directive %{directive}")),
             };
             bind(spec.value_position, ty, false)?;
@@ -6961,12 +6950,18 @@ impl BufferPrintf {
             }
         }
         normalized.push_str(rest);
-        let args = types.into_iter().zip(values)
+        let args = types
+            .into_iter()
+            .zip(values)
             .map(|(ty, v)| ty.ok_or("unused printf argument")?.argument(v))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             format: CString::new(normalized).map_err(|_| "NUL in printf format")?,
-            args, capacity, null_buffer, count, mapped_long_double,
+            args,
+            capacity,
+            null_buffer,
+            count,
+            mapped_long_double,
         })
     }
 }
@@ -6982,7 +6977,9 @@ fn run_impl_snprintf(
         // capacity. %p formats an address without dereferencing it.
         [PrintfArg::UInt(v)] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *v) },
         // SAFETY: the single argument is used exclusively by %p.
-        [PrintfArg::Pointer(v)] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *v) },
+        [PrintfArg::Pointer(v)] => unsafe {
+            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *v)
+        },
         [] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt) },
         [PrintfArg::Int(a0)] => unsafe {
             frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0)
@@ -7723,7 +7720,7 @@ impl BufferPrintf {
                 // SAFETY: the parsed plan has exactly one plain %n and no
                 // other arguments. Its pointer is aligned, initialized and
                 // disjoint from the format and the bounded destination.
-                unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, &mut counts[1] as *mut c_int) }
+                unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, &raw mut counts[1]) }
             } else {
                 run_impl_snprintf(dst, size, fmt, &self.args)?
             };
@@ -7738,13 +7735,17 @@ impl BufferPrintf {
             });
             rc
         };
-        if counts[0] != i32::MIN || counts[2] != i32::MAX
-            || buffer[0] != GUARD || buffer[size + 1] != GUARD
+        if counts[0] != i32::MIN
+            || counts[2] != i32::MAX
+            || buffer[0] != GUARD
+            || buffer[size + 1] != GUARD
         {
             return Err("printf wrote outside declared storage".into());
         }
-        let data = &buffer[1..=size];
-        let length = usize::try_from(rc).ok().filter(|_| !self.null_buffer)
+        let data = &buffer[1..size + 1];
+        let length = usize::try_from(rc)
+            .ok()
+            .filter(|_| !self.null_buffer)
             .map(|n| n.min(size.saturating_sub(1)));
         let effects = PrintfEffects {
             capacity: size,
@@ -7776,22 +7777,36 @@ fn execute_buffer_printf(
     let plan = BufferPrintf::parse(function, inputs, mode)?;
     let (candidate, impl_output) = plan.call(false)?;
     let (host, run) = if strict && plan.mapped_long_double {
-        (None, unsupported_host_oracle(
-            impl_output,
-            "strict sprintf host oracle unavailable for long double varargs",
-        ))
+        (
+            None,
+            unsupported_host_oracle(
+                impl_output,
+                "strict sprintf host oracle unavailable for long double varargs",
+            ),
+        )
     } else if strict {
         let (host, host_output) = plan.call(true)?;
         let host_parity = host == candidate;
         let note = (!host_parity).then(|| format!("strict {function} host parity mismatch"));
-        (Some(host), DifferentialExecution { host_output, impl_output, host_parity, note })
+        (
+            Some(host),
+            DifferentialExecution {
+                host_output,
+                impl_output,
+                host_parity,
+                note,
+            },
+        )
     } else {
-        (None, DifferentialExecution {
-            host_output: String::from("SKIP"),
-            impl_output,
-            host_parity: false,
-            note: None,
-        })
+        (
+            None,
+            DifferentialExecution {
+                host_output: String::from("SKIP"),
+                impl_output,
+                host_parity: false,
+                note: None,
+            },
+        )
     };
     *observation = Some(Box::new(PrintfObservation {
         candidate,
@@ -34890,6 +34905,86 @@ mod tests {
             execute_fixture_case("snprintf", &inputs, "strict").expect("snprintf should execute");
         assert_eq!(result.impl_output, "hell");
         assert!(result.host_parity);
+    }
+
+    #[test]
+    fn printf_effects_preserve_count_storage_and_transport() {
+        for (inputs, rc, bytes, terminated) in [
+            (
+                serde_json::json!({"format":"hello", "size":3}),
+                5,
+                Some(b"he".to_vec()),
+                Some(true),
+            ),
+            (
+                serde_json::json!({"format":"a%cb", "args":[0], "size":4}),
+                3,
+                Some(vec![97, 0, 98]),
+                Some(true),
+            ),
+            (
+                serde_json::json!({"format":"hello", "size":0}),
+                5,
+                Some(vec![]),
+                None,
+            ),
+            (
+                serde_json::json!({"format":"hello", "size":0, "buffer":null}),
+                5,
+                None,
+                None,
+            ),
+        ] {
+            let run = execute_observed_fixture_case("snprintf", &inputs, "strict").unwrap();
+            let wire = serde_json::to_string(&run).unwrap();
+            let mut decoded: ObservedExecution = serde_json::from_str(&wire).unwrap();
+            let validate =
+                |r: &ObservedExecution| r.validate_host_observation("snprintf", &inputs, "strict");
+            validate(&decoded).unwrap();
+            let observed = decoded.printf.as_mut().unwrap();
+            assert_eq!(observed.host.as_ref(), Some(&observed.candidate));
+            let c = &mut observed.candidate;
+            assert_eq!(c.return_value, rc);
+            assert_eq!(c.null_buffer, bytes.is_none());
+            assert_eq!(c.stored_bytes, bytes);
+            assert_eq!(c.terminated, terminated);
+            assert_eq!(c.n_value, None);
+            c.return_value += 1;
+            assert!(validate(&decoded).is_err());
+            decoded.printf = None;
+            assert!(validate(&decoded).is_err());
+        }
+    }
+
+    #[test]
+    fn printf_effects_validate_before_dispatch() {
+        for inputs in [
+            serde_json::json!({"size":1}),
+            serde_json::json!({"format":"hello"}),
+            serde_json::json!({"format":"hello", "size":1, "buffer":null}),
+            serde_json::json!({"format":"%d", "size":4}),
+            serde_json::json!({"format":"%s", "size":4, "args":[123]}),
+            serde_json::json!({"format":"%d", "size":4, "args":[4294967296u64]}),
+            serde_json::json!({"format":"%*d", "size":4, "args":[5]}),
+            serde_json::json!({"format":"%1$s%1$d", "size":4, "args":[5]}),
+            serde_json::json!({"format":"%n", "size":4}),
+            serde_json::json!({"format":"%n", "size":4, "args":[0]}),
+            serde_json::json!({"format":"%hn", "size":4, "args":[]}),
+            serde_json::json!({"format":"%n%n", "size":4, "args":[]}),
+            serde_json::json!({"format":"hello", "size":65537}),
+        ] {
+            assert!(validate_buffer_printf("snprintf", &inputs, "hardened").is_err());
+        }
+        let inputs = serde_json::json!({"format":"%n", "args":[]});
+        assert!(validate_buffer_printf("sprintf", &inputs, "strict").is_err());
+        for (format, expected) in [("%n", 0), ("hello%n", 5), ("a%%b%n!", 3)] {
+            let inputs = serde_json::json!({"format":format, "args":[]});
+            let run = execute_observed_fixture_case("sprintf", &inputs, "hardened").unwrap();
+            assert_eq!(run.run.observed_host_parity(), None);
+            let observed = run.printf.unwrap();
+            assert!(observed.host.is_none());
+            assert_eq!(observed.candidate.n_value, Some(expected));
+        }
     }
 
     #[test]

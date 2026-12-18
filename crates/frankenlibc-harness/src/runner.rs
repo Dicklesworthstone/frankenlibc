@@ -99,7 +99,8 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
             if let Some(note) = run.note.clone() {
                 notes.push(note);
             }
-            let output = crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
+            let output =
+                crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
             let match_kind = output.kind;
             if let Some(message) = output.diagnostic() {
                 notes.push(message);
@@ -124,8 +125,7 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 diff_out = Some(notes.join("\n"));
             }
 
-            let first_failing_field =
-                output.first_failure(check, host_parity != Some(false));
+            let first_failing_field = output.first_failure(check, host_parity != Some(false));
             RunnerCaseEvidence {
                 actual: report_actual_output(
                     &case.function,

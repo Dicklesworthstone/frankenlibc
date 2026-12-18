@@ -329,23 +329,38 @@ impl OutputCheck {
         let candidate = observed.as_ref().map(|o| &o.candidate);
         let stored = candidate.and_then(|c| c.stored_bytes.as_deref());
         let bytes = expected.expected_output_bytes.as_deref().or_else(|| {
-            expected.expected_output.as_ref()?.as_str().map(str::as_bytes)
+            expected
+                .expected_output
+                .as_ref()?
+                .as_str()
+                .map(str::as_bytes)
         });
         let output_matches = if let Some(pattern) = &expected.expected_output_pattern {
-            Some(stored.and_then(|s| std::str::from_utf8(s).ok())
-                .is_some_and(|s| regex_contract_match(pattern, s)))
+            Some(
+                stored
+                    .and_then(|s| std::str::from_utf8(s).ok())
+                    .is_some_and(|s| regex_contract_match(pattern, s)),
+            )
         } else {
             bytes.map(|b| Some(b) == stored)
         };
         let first_byte_difference = bytes.zip(stored).and_then(|(want, got)| {
-            want.iter().zip(got).position(|(a, b)| a != b)
+            want.iter()
+                .zip(got)
+                .position(|(a, b)| a != b)
                 .or_else(|| (want.len() != got.len()).then_some(want.len().min(got.len())))
         });
-        let return_matches = expected.expected_return.map(|v| candidate.is_some_and(|c| c.return_value == v));
-        let count_matches = expected.expected_n_value.map(|v| candidate.and_then(|c| c.n_value) == Some(v));
+        let return_matches = expected
+            .expected_return
+            .map(|v| candidate.is_some_and(|c| c.return_value == v));
+        let count_matches = expected
+            .expected_n_value
+            .map(|v| candidate.and_then(|c| c.n_value) == Some(v));
         let kind = match output_matches {
             Some(false) => None,
-            Some(true) if expected.expected_output_pattern.is_some() => Some(ExpectedOutputMatch::Pattern),
+            Some(true) if expected.expected_output_pattern.is_some() => {
+                Some(ExpectedOutputMatch::Pattern)
+            }
             _ => Some(ExpectedOutputMatch::Exact),
         };
         Self {
@@ -390,10 +405,16 @@ impl OutputCheck {
         let c = &observed.candidate;
         let mut errors = Vec::new();
         if check.return_matches == Some(false) {
-            errors.push(format!("return: expected {:?}, observed {}", check.expected.expected_return, c.return_value));
+            errors.push(format!(
+                "return: expected {:?}, observed {}",
+                check.expected.expected_return, c.return_value
+            ));
         }
         if check.count_matches == Some(false) {
-            errors.push(format!("%n write: expected {:?}, observed {:?}", check.expected.expected_n_value, c.n_value));
+            errors.push(format!(
+                "%n write: expected {:?}, observed {:?}",
+                check.expected.expected_n_value, c.n_value
+            ));
         }
         if c.return_value >= 0 && c.capacity > 0 && c.terminated != Some(true) {
             errors.push("missing printf terminator".into());
@@ -699,6 +720,98 @@ impl VerificationSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printf_effects_compare_bytes_and_terminators_independently() {
+        let mut source = serde_json::json!({
+            "name":"nul", "function":"snprintf", "mode":"strict", "spec_section":"C",
+            "inputs":{"format":"a%cb", "args":[0], "size":4},
+            "expected_return":3, "expected_output_bytes":[97,0,98]
+        });
+        let case: FixtureCase = serde_json::from_value(source.clone()).unwrap();
+        let run = frankenlibc_fixture_exec::execute_observed_fixture_case(
+            "snprintf",
+            &case.inputs,
+            "strict",
+        )
+        .unwrap();
+        let errno = ErrnoCheck::evaluate(&case, run.observation);
+        assert_eq!(errno.verdict, ErrorVerdict::Unspecified);
+        let mut observed = run.printf.unwrap();
+        let check = |case, raw| OutputCheck::evaluate(case, &run.run.impl_output, Some(raw));
+        assert_eq!(
+            check(&case, observed.clone()).first_failure(errno, true),
+            None
+        );
+        observed.candidate.terminated = Some(false);
+        assert_eq!(
+            check(&case, observed.clone()).first_failure(errno, true),
+            Some(FailureField::Terminator)
+        );
+        observed.candidate.terminated = Some(true);
+        observed.candidate.stored_bytes.as_mut().unwrap()[1] = 42;
+        let mismatch = check(&case, observed);
+        assert_eq!(
+            mismatch.first_failure(errno, true),
+            Some(FailureField::Output)
+        );
+        assert_eq!(mismatch.printf.unwrap().first_byte_difference, Some(1));
+        source["expected_errno"] = 1.into();
+        let case: FixtureCase = serde_json::from_value(source).unwrap();
+        let error = ErrnoCheck::evaluate(&case, run.observation);
+        assert_eq!(error.verdict, ErrorVerdict::Mismatch);
+        assert_eq!(error.first_failure(true, true), Some(FailureField::Errno));
+    }
+
+    #[test]
+    fn printf_effects_do_not_infer_writes_or_outputs_from_display() {
+        use frankenlibc_fixture_exec::{PrintfEffects, PrintfObservation};
+        let case: FixtureCase = serde_json::from_value(serde_json::json!({
+            "name":"count", "function":"sprintf", "mode":"hardened", "spec_section":"C",
+            "inputs":{"format":"%n", "args":[]}, "expected_n_value":0, "expected_output":""
+        }))
+        .unwrap();
+        let errno = ErrnoCheck::evaluate(&case, None);
+        let mut raw = Box::new(PrintfObservation {
+            host: None,
+            bounded_sprintf: true,
+            mapped_long_double: false,
+            candidate: PrintfEffects {
+                capacity: 4096,
+                null_buffer: false,
+                return_value: 0,
+                stored_bytes: Some(vec![]),
+                terminated: Some(true),
+                n_value: None,
+            },
+        });
+        let output = OutputCheck::evaluate(&case, "", Some(raw.clone()));
+        assert_eq!(
+            output.first_failure(errno, true),
+            Some(FailureField::CountWrite)
+        );
+        let missing = OutputCheck::evaluate(&case, "", None);
+        assert_eq!(
+            missing.first_failure(errno, true),
+            Some(FailureField::Execution)
+        );
+        raw.candidate.return_value = -1;
+        raw.candidate.stored_bytes = None;
+        raw.candidate.terminated = None;
+        let mut error: FixtureCase = serde_json::from_value(serde_json::json!({
+            "name":"error", "function":"sprintf", "mode":"hardened", "spec_section":"C",
+            "inputs":{"format":"%d", "args":[1]}, "expected_return":-1
+        }))
+        .unwrap();
+        let output = OutputCheck::evaluate(&error, "printf error -1", Some(raw.clone()));
+        assert_eq!(output.first_failure(errno, true), None);
+        error.expectations.expected_output = Some("".into());
+        let output = OutputCheck::evaluate(&error, "", Some(raw));
+        assert_eq!(
+            output.first_failure(errno, true),
+            Some(FailureField::Output)
+        );
+    }
 
     #[test]
     fn preservation_requires_the_preset_and_a_live_result_even_for_zero() {

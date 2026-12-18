@@ -5697,7 +5697,9 @@ fn verify_result_from_case_execution(
                 notes.push(note);
             }
             let output = frankenlibc_harness::verify::OutputCheck::evaluate(
-                case, &run.impl_output, observed.printf,
+                case,
+                &run.impl_output,
+                observed.printf,
             );
             let match_kind = output.kind;
             if let Some(message) = output.diagnostic() {
@@ -5730,8 +5732,7 @@ fn verify_result_from_case_execution(
                 Some(notes.join("\n"))
             };
 
-            let first_failing_field =
-                output.first_failure(check, host_parity != Some(false));
+            let first_failing_field = output.first_failure(check, host_parity != Some(false));
             frankenlibc_harness::verify::VerificationResult {
                 inputs: case.inputs.clone(),
                 trace_id,

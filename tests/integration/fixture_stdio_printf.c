@@ -126,6 +126,34 @@ static int call_vswprintf(wchar_t *buf, size_t size, const wchar_t *fmt, ...) {
     return rc;
 }
 
+/* The public ABI is independent of the Rust fixture adapter, which uses
+ * snprintf for both families. Both formats are read-only and emit at most
+ * five bytes before the terminator. */
+static int check_printf_count_writes(int bounded) {
+    static const char *const formats[] = {"%n", "hello%n"};
+    for (int i = 0; i < 2; ++i) {
+        int counts[3] = {INT_MIN, -1, INT_MAX};
+        char out[8];
+        memset(out, 0x5a, sizeof(out));
+        errno = 0;
+        int rc = bounded
+            ? direct_snprintf(out + 1, 6, formats[i], &counts[1])
+            : direct_sprintf(out + 1, formats[i], &counts[1]);
+        int saved_errno = errno;
+        int want = i ? 5 : 0;
+        if (rc != want || saved_errno != 0 || counts[1] != want ||
+            counts[0] != INT_MIN || counts[2] != INT_MAX ||
+            out[0] != 0x5a || out[7] != 0x5a ||
+            memcmp(out + 1, i ? "hello" : "", (size_t)want + 1) != 0) {
+            fprintf(stderr, "FAIL: %s case=%d rc=%d errno=%d count=%d guards=%d,%d\n",
+                    bounded ? "snprintf" : "sprintf", i, rc, saved_errno,
+                    counts[1], counts[0], counts[2]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int test_snprintf_contracts(void) {
     char buf[5] = {0};
     int rc = CONTRACT_CALL(snprintf, buf, sizeof(buf), "abcdef");
@@ -143,7 +171,7 @@ static int test_snprintf_contracts(void) {
         fprintf(stderr, "FAIL: snprintf(NULL,0,...) expected 5 got %d\n", rc);
         return 1;
     }
-    return 0;
+    return direct_snprintf ? check_printf_count_writes(1) : 0;
 }
 
 static int test_sprintf_contracts(void) {
@@ -157,7 +185,7 @@ static int test_sprintf_contracts(void) {
         fprintf(stderr, "FAIL: sprintf output mismatch got '%s'\n", buf);
         return 1;
     }
-    return 0;
+    return direct_sprintf ? check_printf_count_writes(0) : 0;
 }
 
 static int test_vsnprintf_contracts(void) {

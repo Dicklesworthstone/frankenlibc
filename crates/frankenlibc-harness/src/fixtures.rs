@@ -47,19 +47,47 @@ struct RawFixtureCase {
 /// a count written through %n are independent of the stored bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixtureExpectations {
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_output: Option<serde_json::Value>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_output_bytes: Option<Vec<u8>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_output_pattern: Option<String>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_return: Option<i32>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_values: Option<Vec<serde_json::Value>>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_n_value: Option<i32>,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected_errno: Option<i32>,
 }
 
@@ -92,13 +120,22 @@ impl TryFrom<RawFixtureCase> for FixtureCase {
         }
         if buffered {
             let has_count = frankenlibc_fixture_exec::validate_buffer_printf(
-                &raw.function, &raw.inputs, &raw.mode,
-            ).map_err(|err| format!("{}: {err}", raw.name))?;
+                &raw.function,
+                &raw.inputs,
+                &raw.mode,
+            )
+            .map_err(|err| format!("{}: {err}", raw.name))?;
             if e.expected_n_value.is_some() && !has_count {
                 return Err(format!("{}: expected_n_value requires %n", raw.name));
             }
             if let Some(pattern) = &e.expected_output_pattern {
+                if !pattern.starts_with('^') || !pattern.ends_with('$') {
+                    return Err(format!("{}: unanchored printf output pattern", raw.name));
+                }
                 regex::Regex::new(pattern).map_err(|err| format!("{}: {err}", raw.name))?;
+            }
+            if raw.inputs.get("buffer").is_some() && encodings.into_iter().any(|v| v) {
+                return Err(format!("{}: null buffer cannot have output", raw.name));
             }
         }
         let expected_output = e.display_output().ok_or_else(|| {
@@ -435,26 +472,21 @@ impl FixtureExpectations {
             return serde_json::to_string(bytes).ok();
         }
         self.expected_output_pattern.clone().or_else(|| {
-            self.expected_return.or(self.expected_n_value).map(|v| v.to_string())
+            self.expected_return
+                .or(self.expected_n_value)
+                .map(|v| v.to_string())
         })
     }
 }
 
-fn format_return_and_values(
-    expected_return: i32,
-    expected_values: &[serde_json::Value],
-) -> String {
+fn format_return_and_values(expected_return: i32, expected_values: &[serde_json::Value]) -> String {
     let values = expected_values
         .iter()
         .map(format_sequence_expected_value)
         .collect::<Vec<_>>()
         .join(",");
 
-    format!(
-        "{}:[{}]",
-        expected_return,
-        values
-    )
+    format!("{expected_return}:[{values}]")
 }
 
 fn format_sequence_expected_value(value: &serde_json::Value) -> String {
@@ -776,6 +808,10 @@ mod tests {
         .expect("fixture should deserialize");
 
         assert_eq!(fixture.cases[0].expected_output, "2:[42,\"ok\"]");
+        let serialized = serde_json::to_value(&fixture.cases[0]).unwrap();
+        assert_eq!(serialized["expected_return"], 2);
+        assert_eq!(serialized["expected_values"], serde_json::json!([42, "ok"]));
+        assert!(serialized.get("expected_output").is_none());
     }
 
     #[test]
@@ -917,6 +953,35 @@ mod tests {
         assert_eq!(fixture.cases[0].mode, "strict");
         assert_eq!(fixture.cases[1].mode, "hardened");
         assert_eq!(fixture.cases[2].mode, "both");
+    }
+
+    #[test]
+    fn printf_effects_reject_contradictory_or_missing_fields() {
+        let source = serde_json::json!({
+            "name":"probe", "function":"snprintf", "mode":"strict", "spec_section":"C",
+            "inputs":{"format":"hello", "size":3}, "expected_return":5, "expected_output":"he"
+        });
+        for (key, value) in [
+            ("expected_output_bytes", serde_json::json!([104, 101])),
+            ("expected_output_pattern", serde_json::json!("^he$")),
+            ("expected_n_value", serde_json::json!(0)),
+            ("expected_values", serde_json::json!([])),
+            ("expected_return", serde_json::json!(null)),
+            ("expected_return", serde_json::json!(1.5)),
+            ("expected_output", serde_json::json!(null)),
+            ("inputs", serde_json::json!({"format":"hello"})),
+            ("inputs", serde_json::json!({"format":"%d","size":3})),
+            (
+                "inputs",
+                serde_json::json!({"format":"hello","size":0,"buffer":null}),
+            ),
+        ] {
+            let mut bad = source.clone();
+            bad[key] = value;
+            assert!(serde_json::from_value::<FixtureCase>(bad).is_err(), "{key}");
+        }
+        let case: FixtureCase = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(serde_json::to_value(case).unwrap(), source);
     }
 
     #[test]

@@ -424,7 +424,8 @@ fn run_case_from_execution(
         CaseExecution::Completed(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
             let run = observed.run;
-            let output = crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
+            let output =
+                crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
             let match_kind = output.kind;
             let output_matches = match_kind.is_some();
             let host_parity = run.observed_host_parity();

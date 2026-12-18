@@ -5,6 +5,9 @@
 //! Run: cargo test -p frankenlibc-harness --test printf_conformance_conformance_test
 
 use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_harness::conformance_matrix::{MatrixMode, build_conformance_matrix};
+use frankenlibc_harness::verify::{ErrorVerdict, FailureField};
+use frankenlibc_harness::{FixtureSet, TestRunner};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,6 +61,8 @@ struct FixtureCase {
     #[serde(default)]
     expected_return: Option<i32>,
     #[serde(default)]
+    expected_n_value: Option<i32>,
+    #[serde(default)]
     expected_errno: i32,
     mode: String,
     #[serde(default)]
@@ -70,6 +75,148 @@ fn load_fixture(name: &str) -> Result<FixtureFile, String> {
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     serde_json::from_str(&content)
         .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))
+}
+
+fn printf_effect_cases(wrong: bool) -> FixtureSet {
+    let mut source: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/fixtures/printf_conformance.json"
+    ))
+    .unwrap();
+    let cases = source["cases"].as_array_mut().unwrap();
+    cases.retain(|c| c.get("expected_return").is_some() || c.get("expected_n_value").is_some());
+    assert_eq!(cases.len(), 11);
+    if wrong {
+        for case in cases {
+            let key = if case["function"] == "snprintf" {
+                "expected_return"
+            } else {
+                "expected_n_value"
+            };
+            case[key] = (case[key].as_i64().unwrap() + 1).into();
+        }
+    }
+    let set = FixtureSet::from_json(&source.to_string()).unwrap();
+    let serialized = set.to_json().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(source["cases"], saved["cases"]);
+    FixtureSet::from_json(&serialized).unwrap()
+}
+
+#[test]
+fn printf_effects_are_independent_in_runner_and_matrix() {
+    for wrong in [false, true] {
+        let set = printf_effect_cases(wrong);
+        let matrix =
+            build_conformance_matrix(std::slice::from_ref(&set), MatrixMode::Both, "probe");
+        assert_eq!(matrix.cases.len(), 11);
+        for (mode, count, field) in [
+            ("strict", 9, FailureField::ReturnValue),
+            ("hardened", 2, FailureField::CountWrite),
+        ] {
+            let rows = TestRunner::new("probe", mode).run(&set);
+            assert_eq!(rows.len(), count);
+            for row in rows {
+                let other = matrix
+                    .cases
+                    .iter()
+                    .find(|r| r.trace_id == row.trace_id)
+                    .unwrap();
+                assert_eq!(row.passed, !wrong, "{row:?}");
+                assert_eq!(row.first_failing_field, wrong.then_some(field));
+                assert_eq!(row.errno_check.unwrap().verdict, ErrorVerdict::Matched);
+                assert_eq!(other.passed, row.passed);
+                assert_eq!(other.first_failing_field, row.first_failing_field);
+                assert_eq!(other.printf_check, row.printf_check);
+                let check = row.printf_check.unwrap();
+                let effects = check.observed.unwrap();
+                assert_eq!(effects.host.is_some(), mode == "strict");
+                assert_eq!(row.host_parity, (mode == "strict").then_some(true));
+                assert_eq!(
+                    check.output_matches,
+                    (!effects.candidate.null_buffer).then_some(true)
+                );
+                assert_eq!(check.return_matches, (mode == "strict").then_some(!wrong));
+                assert_eq!(check.count_matches, (mode == "hardened").then_some(!wrong));
+            }
+        }
+    }
+}
+
+#[test]
+fn printf_effects_verify_cli_direct_and_isolated() -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("printf-effects-{}-{run}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let mut digest = Sha256::new();
+    let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_harness"))?;
+    let mut buf = [0; 8192];
+    loop {
+        let n = binary.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    let build: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for wrong in [false, true] {
+        let fixtures = root.join(format!("cases-{wrong}"));
+        std::fs::create_dir(&fixtures)?;
+        std::fs::write(
+            fixtures.join("printf.json"),
+            printf_effect_cases(wrong).to_json()?,
+        )?;
+        for route in ["direct", "isolate"] {
+            let report = root.join(format!("{route}-{wrong}.md"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+            command
+                .arg("verify")
+                .arg("--fixture")
+                .arg(&fixtures)
+                .arg("--report")
+                .arg(&report);
+            if route == "isolate" {
+                command.arg("--isolate");
+            }
+            let output = command.output()?;
+            assert_eq!(output.status.success(), !wrong, "{output:?}");
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report.with_extension("json"))?)?;
+            let summary = &report["summary"];
+            assert_eq!(summary["total"], 11);
+            assert_eq!(summary["failed"], if wrong { 11 } else { 0 });
+            let rows = summary["results"].as_array().unwrap();
+            assert_eq!(rows.len(), 11);
+            for row in rows {
+                let check = &row["printf_check"];
+                let (verdict, failure) = if row["symbol"] == "snprintf" {
+                    ("return_matches", "return_value")
+                } else {
+                    ("count_matches", "count_write")
+                };
+                assert_eq!(check[verdict], !wrong, "{row}");
+                assert_eq!(
+                    row["first_failing_field"].as_str(),
+                    wrong.then_some(failure)
+                );
+                eprintln!(
+                    "build={build} route={route} id={} mode={} effects={} errno={} first={}",
+                    row["case_name"],
+                    row["mode"],
+                    check,
+                    row["errno_check"],
+                    row["first_failing_field"]
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -332,13 +479,19 @@ fn printf_conformance_fixture_cases_match_execute_fixture_case() -> Result<(), S
                 "fixture expected_output mismatch for {} ({mode})",
                 case.name
             );
-            assert!(
-                result.host_parity || result.host_output == "UB",
-                "defined host behavior diverged for {} ({mode}): host={}, impl={}",
-                case.name,
-                result.host_output,
-                result.impl_output
-            );
+            if case.expected_n_value.is_some() {
+                assert_eq!(*mode, "hardened");
+                assert_eq!(result.host_output, "SKIP");
+                assert!(!result.host_parity);
+            } else {
+                assert!(
+                    result.host_parity || result.host_output == "UB",
+                    "defined host behavior diverged for {} ({mode}): host={}, impl={}",
+                    case.name,
+                    result.host_output,
+                    result.impl_output
+                );
+            }
             executed += 1;
         }
     }
@@ -362,6 +515,7 @@ struct DifferentialExecution {
     host_output: String,
     impl_output: String,
     host_parity: bool,
+    printf: Option<frankenlibc_fixture_exec::PrintfObservation>,
 }
 
 fn execute_case_via_harness(
@@ -527,13 +681,22 @@ fn printf_conformance_fixture_executes_with_host_parity_via_harness_matrix() -> 
                         case.name
                     )
                 })?;
-            assert!(
-                result.host_parity || result.host_output == "UB",
-                "printf_conformance case {} ({mode}) lost host parity via harness: host_output={}, impl_output={}",
-                case.name,
-                result.host_output,
-                result.impl_output
-            );
+            if let Some(expected) = case.expected_n_value {
+                assert_eq!(*mode, "hardened");
+                assert_eq!(result.host_output, "SKIP");
+                assert!(!result.host_parity);
+                let effects = result.printf.as_ref().expect("child must transport %n");
+                assert!(effects.host.is_none());
+                assert_eq!(effects.candidate.n_value, Some(expected));
+            } else {
+                assert!(
+                    result.host_parity || result.host_output == "UB",
+                    "printf_conformance case {} ({mode}) lost host parity via harness: host_output={}, impl_output={}",
+                    case.name,
+                    result.host_output,
+                    result.impl_output
+                );
+            }
             assert_eq!(
                 result.impl_output, expected_output,
                 "printf_conformance case {} ({mode}) mismatched fixture output via harness",
