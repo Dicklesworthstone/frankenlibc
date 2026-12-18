@@ -5,11 +5,11 @@
 #
 # Then ensure the hook script is installed where FLC_HOOK_SCRIPT points.
 
-# Master enable switch for Portage hook logic.
-export FRANKENLIBC_PORTAGE_ENABLE=1
+# Default only when unset. An explicit zero or empty setting must survive.
+export FRANKENLIBC_PORTAGE_ENABLE="${FRANKENLIBC_PORTAGE_ENABLE-1}"
 
 # FrankenLibC ABI library path used for LD_PRELOAD.
-export FRANKENLIBC_LIB="/opt/frankenlibc/lib/libfrankenlibc_abi.so"
+export FRANKENLIBC_LIB="${FRANKENLIBC_LIB-/opt/frankenlibc/lib/libfrankenlibc_abi.so}"
 
 # Runtime mode for interposed calls.
 export FRANKENLIBC_MODE="${FRANKENLIBC_MODE:-hardened}"

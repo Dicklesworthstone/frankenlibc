@@ -9,14 +9,14 @@
 # - explicit package/phase controls,
 # - deterministic per-phase logging with structured JSONL events.
 
-if [[ "${FRANKENLIBC_HOOKS_LOADED:-0}" == "1" ]]; then
+if [[ "${FRANKENLIBC_HOOKS_LOADED:-0}" == "1" ]] && declare -F frankenlibc::phase_enter >/dev/null; then
     # Sourced shell path: return quietly; direct execution path: exit.
     if (return 0 2>/dev/null); then
         return 0
     fi
     exit 0
 fi
-export FRANKENLIBC_HOOKS_LOADED=1
+FRANKENLIBC_HOOKS_LOADED=1
 
 frankenlibc::atom() {
     if [[ -n "${CATEGORY:-}" && -n "${PF:-}" ]]; then
@@ -53,13 +53,14 @@ frankenlibc::event_name() {
 frankenlibc::log() {
     local message="$*"
     local log_file="${FRANKENLIBC_PORTAGE_LOG:-/var/log/frankenlibc/portage/hooks.jsonl}"
-    local ts event atom
+    local ts event atom effective=0
     ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     event="$(frankenlibc::event_name "${message}")"
     atom="$(frankenlibc::atom)"
+    if [[ "${event}" == enable ]]; then effective=1; fi
 
     mkdir -p "$(dirname "${log_file}")" 2>/dev/null || true
-    printf '{"timestamp":"%s","event":"%s","atom":"%s","category":"%s","pn":"%s","pf":"%s","phase":"%s","pid":%s,"mode":"%s","ld_preload":"%s","log_file":"%s","message":"%s"}\n' \
+    printf '{"timestamp":"%s","event":"%s","atom":"%s","category":"%s","pn":"%s","pf":"%s","phase":"%s","pid":%s,"mode":"%s","requested":"%s","effective":%s,"ld_preload":"%s","log_file":"%s","message":"%s"}\n' \
         "$(frankenlibc::json_escape "${ts}")" \
         "$(frankenlibc::json_escape "${event}")" \
         "$(frankenlibc::json_escape "${atom}")" \
@@ -69,6 +70,8 @@ frankenlibc::log() {
         "$(frankenlibc::json_escape "${EBUILD_PHASE:-unknown}")" \
         "${BASHPID:-$$}" \
         "$(frankenlibc::json_escape "${FRANKENLIBC_MODE:-unknown}")" \
+        "$(frankenlibc::json_escape "${FRANKENLIBC_PORTAGE_ENABLE-unset}")" \
+        "${effective}" \
         "$(frankenlibc::json_escape "${LD_PRELOAD:-}")" \
         "$(frankenlibc::json_escape "${FRANKENLIBC_LOG_FILE:-${FRANKENLIBC_LOG:-}}")" \
         "$(frankenlibc::json_escape "${message}")" \
@@ -113,8 +116,9 @@ frankenlibc::package_blocked() {
 }
 
 frankenlibc::should_enable() {
-    if [[ "${FRANKENLIBC_PORTAGE_ENABLE:-1}" != "1" ]]; then
-        frankenlibc::log "disabled: FRANKENLIBC_PORTAGE_ENABLE=${FRANKENLIBC_PORTAGE_ENABLE:-0}"
+    local lib="${FRANKENLIBC_LIB-/opt/frankenlibc/lib/libfrankenlibc_abi.so}"
+    if [[ "${FRANKENLIBC_PORTAGE_ENABLE-1}" != "1" ]]; then
+        frankenlibc::log "disabled: FRANKENLIBC_PORTAGE_ENABLE=${FRANKENLIBC_PORTAGE_ENABLE}"
         return 1
     fi
     if ! frankenlibc::phase_allowed "${EBUILD_PHASE:-unknown}"; then
@@ -133,22 +137,22 @@ frankenlibc::should_enable() {
         frankenlibc::log "skip: static-libs USE flag detected"
         return 1
     fi
-    if [[ -z "${FRANKENLIBC_LIB:-}" ]]; then
-        export FRANKENLIBC_LIB="/opt/frankenlibc/lib/libfrankenlibc_abi.so"
-    fi
-    if [[ ! -r "${FRANKENLIBC_LIB}" ]]; then
-        frankenlibc::log "skip: FRANKENLIBC_LIB unreadable (${FRANKENLIBC_LIB})"
+    if [[ ! -f "${lib}" || ! -r "${lib}" || ! -s "${lib}" || "${lib}" == *[[:space:]:]* ]]; then
+        frankenlibc::log "skip: invalid or unreadable FRANKENLIBC_LIB (${lib})"
         return 1
     fi
     return 0
 }
 
 frankenlibc::enable() {
-    local lib="${FRANKENLIBC_LIB}"
+    # A repeated pre-hook replaces the prior phase, never its saved baseline.
+    frankenlibc::disable
+    frankenlibc::should_enable || return 0
+    local lib="${FRANKENLIBC_LIB-/opt/frankenlibc/lib/libfrankenlibc_abi.so}"
     local mode="${FRANKENLIBC_MODE:-hardened}"
     local base_dir="${FRANKENLIBC_LOG_DIR:-/var/log/frankenlibc/portage}"
     local phase="${EBUILD_PHASE:-unknown}"
-    local next_ld_preload
+    local next_ld_preload name
     local atom
     atom="$(frankenlibc::atom)"
     local safe_atom="${atom//\//__}"
@@ -156,8 +160,19 @@ frankenlibc::enable() {
 
     mkdir -p "${log_dir}" 2>/dev/null || true
 
+    # Restore even empty or unexported caller values. Only this shell owns
+    # the snapshot, never a new Bash inheriting FRANKENLIBC_PHASE_ACTIVE.
+    declare -ga _flc_phase_vars=(LD_PRELOAD FRANKENLIBC_MODE FRANKENLIBC_LOG FRANKENLIBC_LOG_FILE
+        FRANKENLIBC_PHASE_ACTIVE FRANKENLIBC_PACKAGE FRANKENLIBC_PHASE)
+    declare -gA _flc_before=() _flc_exported=()
+    for name in "${_flc_phase_vars[@]}"; do
+        if [[ -v "$name" ]]; then
+            _flc_before[$name]="${!name}"
+            _flc_exported[$name]="${!name@a}"
+        fi
+    done
     if [[ -n "${LD_PRELOAD:-}" ]]; then
-        if [[ ":${LD_PRELOAD}:" != *":${lib}:"* ]]; then
+        if [[ ":${LD_PRELOAD// /:}:" != *":${lib}:"* ]]; then
             next_ld_preload="${lib}:${LD_PRELOAD}"
         else
             next_ld_preload="${LD_PRELOAD}"
@@ -178,38 +193,28 @@ frankenlibc::enable() {
 }
 
 frankenlibc::disable() {
-    local lib="${FRANKENLIBC_LIB:-}"
-    if [[ -n "${lib}" && -n "${LD_PRELOAD:-}" ]]; then
-        local current=":${LD_PRELOAD}:"
-        current="${current//:${lib}:/:}"
-        current="${current#:}"
-        current="${current%:}"
-        if [[ -n "${current}" ]]; then
-            export LD_PRELOAD="${current}"
+    declare -p _flc_before >/dev/null 2>&1 || return 0
+    local name
+    for name in "${_flc_phase_vars[@]}"; do
+        if [[ -v "_flc_before[$name]" ]]; then
+            printf -v "$name" '%s' "${_flc_before[$name]}"
+            if [[ "${_flc_exported[$name]}" != *x* ]]; then
+                export -n "${name?}"
+            fi
         else
-            unset LD_PRELOAD
+            unset "$name"
         fi
-    fi
-    unset FRANKENLIBC_LOG
-    unset FRANKENLIBC_LOG_FILE
-    unset FRANKENLIBC_PHASE_ACTIVE
-    unset FRANKENLIBC_PACKAGE
-    unset FRANKENLIBC_PHASE
+    done
+    unset _flc_before _flc_exported _flc_phase_vars
     frankenlibc::log "disabled"
 }
 
 frankenlibc::phase_enter() {
-    if frankenlibc::should_enable; then
-        frankenlibc::enable
-    else
-        frankenlibc::disable
-    fi
+    frankenlibc::enable
 }
 
 frankenlibc::phase_exit() {
-    if [[ "${FRANKENLIBC_PHASE_ACTIVE:-0}" == "1" ]]; then
-        frankenlibc::disable
-    fi
+    frankenlibc::disable
 }
 
 # Portage phase hooks (pre/post) invoked when sourced from /etc/portage/bashrc.
