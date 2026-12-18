@@ -95,7 +95,11 @@ fn run_checker(root: &Path, contract: &Path, out_dir: &Path) -> TestResult<Outpu
         .arg(contract)
         .arg(out_dir)
         .current_dir(root)
-        .env("TMPDIR", "/data/tmp")
+        .env_remove("FRANKENLIBC_RUNTIME_MODE_EVIDENCE_COMPLETION_CONTRACT")
+        .env_remove("FRANKENLIBC_RUNTIME_MODE_EVIDENCE_COMPLETION_OUT_DIR")
+        .env_remove("FRANKENLIBC_RUNTIME_MODE_EVIDENCE_COMPLETION_REPORT")
+        .env_remove("FRANKENLIBC_RUNTIME_MODE_EVIDENCE_COMPLETION_LOG")
+        .env("TMPDIR", out_dir)
         .output()?)
 }
 
@@ -251,6 +255,19 @@ fn checker_validates_runtime_mode_evidence_completion_contract() -> TestResult {
         read_json(&out_dir.join("runtime_mode_evidence_logging_coverage.source.report.json"))?;
     assert_eq!(source_report["outcome"].as_str(), Some("pass"));
     assert_eq!(source_report["summary"]["coverage_rows"].as_u64(), Some(7));
+    let launches = source_report["summary"]["launches"]
+        .as_array()
+        .ok_or("missing child observations")?;
+    assert!(launches.len() >= 12);
+    assert_eq!(source_report["summary"]["launch_count"], launches.len());
+    for launch in launches {
+        let path = Path::new(launch["diagnostics"].as_str().ok_or("case directory")?);
+        let child = read_json(&path.join("stdout.txt"))?;
+        assert_eq!(child["pid"], launch["pid"]);
+        assert_eq!(child["env"]["FRANKENLIBC_MODE"], launch["declared_mode"]);
+        assert_eq!(child["launch_argv"], launch["argv"]);
+        assert_eq!(child["providers"], launch["providers"]);
+    }
 
     let rows = read_jsonl(&log_path(&out_dir))?;
     let events: BTreeSet<String> = rows
@@ -261,6 +278,22 @@ fn checker_validates_runtime_mode_evidence_completion_contract() -> TestResult {
     for event in REQUIRED_EVENTS {
         assert!(events.contains(*event), "missing event {event}");
     }
+    Ok(())
+}
+
+#[test]
+fn checker_rejects_missing_launch_evidence() -> TestResult {
+    let root = workspace_root()?;
+    let out_dir = unique_output_dir(&root, "missing-launch-evidence")?;
+    let contract = mutated_contract(&root, &out_dir, "missing-route", |manifest| {
+        manifest["runtime_mode_evidence_contract"]["expected_source_report"]["required_launch_routes"] =
+            serde_json::json!(["direct"]);
+        Ok(())
+    })?;
+    let output = run_checker(&root, &contract, &out_dir)?;
+    assert_checker_failed(&output);
+    let report = read_json(&report_path(&out_dir))?;
+    assert!(failure_signatures(&report).contains("telemetry_output_drift"));
     Ok(())
 }
 

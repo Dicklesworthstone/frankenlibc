@@ -31,36 +31,126 @@ fn unique_dir(prefix: &str) -> TestResult<PathBuf> {
     Ok(dir)
 }
 
-fn run_gate_with_contract(contract: Option<&Path>) -> TestResult<Output> {
-    let root = workspace_root()?;
+fn run_gate(root: &Path, out_dir: &Path, contract: Option<&Path>) -> TestResult<Output> {
     let mut command =
         Command::new(root.join("scripts/check_runtime_mode_evidence_logging_coverage.sh"));
-    command.arg("--validate-only").current_dir(&root);
+    command
+        .arg("--validate-only")
+        .current_dir(root)
+        .env_remove("RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_CONTRACT")
+        .env(
+            "RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_REPORT",
+            out_dir.join("report.json"),
+        )
+        .env(
+            "RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_LOG",
+            out_dir.join("log.jsonl"),
+        );
     if let Some(contract) = contract {
-        let out_dir = unique_dir("gate-override")?;
-        command
-            .env("RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_CONTRACT", contract)
-            .env(
-                "RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_REPORT",
-                out_dir.join("report.json"),
-            )
-            .env(
-                "RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_LOG",
-                out_dir.join("log.jsonl"),
-            );
+        command.env("RUNTIME_MODE_EVIDENCE_LOGGING_COVERAGE_CONTRACT", contract);
     }
     Ok(command.output()?)
 }
 
 #[test]
 fn runtime_mode_coverage_gate_passes_current_contract() -> TestResult {
-    let output = run_gate_with_contract(None)?;
+    let dir = unique_dir("positive")?;
+    let output = run_gate(&workspace_root()?, &dir, None)?;
     assert!(
         output.status.success(),
         "coverage gate should pass\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let report: Value = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
+    let rows = report["summary"]["launches"].as_array().ok_or("launches")?;
+    for mode in ["strict", "hardened"] {
+        for route in ["direct", "prefix"] {
+            assert!(rows.iter().any(|row| {
+                row["route"] == route
+                    && row["fixture"] == "fixture_startup"
+                    && row["declared_mode"] == mode
+                    && row["inherited_mode"] != mode
+                    && row["observed_mode"] == mode
+                    && row["runtime_mode"].is_null()
+                    && row["runtime_evidence"] == "host_loader_only"
+                    && row["pid"].as_u64().is_some_and(|pid| pid > 0)
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn runtime_mode_coverage_rejects_broken_launchers() -> TestResult {
+    let root = workspace_root()?;
+    let suite = std::fs::read_to_string(root.join("scripts/c_fixture_suite.sh"))?;
+    // Change only disposable test inputs. Each mutant gets fresh outputs and
+    // the same real checker, contracts and non-fixture campaigns.
+    let mode = r#"FRANKENLIBC_MODE="${mode}""#;
+    let timeout = "  timeout ";
+    for (needle, replacement, signature) in [
+        (mode, "", "fixture_mode_missing"),
+        (mode, "FRANKENLIBC_MODE=strict", "fixture_mode_mismatch"),
+        (
+            r#"LD_PRELOAD="${preload}""#,
+            "LD_PRELOAD=",
+            "fixture_preload_mismatch",
+        ),
+        (r#""${RUNNER_ARGV[@]}""#, "", "fixture_runner_missing"),
+        (timeout, "  return 0\n  timeout ", "fixture_child_missing"),
+        (
+            timeout,
+            "  mode=strict\n  timeout ",
+            "fixture_mode_mismatch",
+        ),
+        (
+            timeout,
+            "  RUNNER_ARGV=()\n  timeout ",
+            "fixture_runner_missing",
+        ),
+        (
+            timeout,
+            "  fixture_env=()\n  timeout ",
+            "fixture_provider_mismatch",
+        ),
+        (
+            timeout,
+            "  runtime_log=/dev/null\n  timeout ",
+            "fixture_log_mismatch",
+        ),
+        (
+            "${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so",
+            "${BIN_DIR}/${name}_fork_signal_injector.so:${LIB_PATH}",
+            "fixture_preload_mismatch",
+        ),
+    ] {
+        let dir = unique_dir(signature)?;
+        std::fs::create_dir(dir.join("scripts"))?;
+        for path in [
+            "crates",
+            "tests",
+            "docs",
+            "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+            "scripts/check_standalone_link_run_smoke.sh",
+            "scripts/ld_preload_smoke.sh",
+            "scripts/e2e_suite.sh",
+            "scripts/gentoo",
+        ] {
+            std::os::unix::fs::symlink(root.join(path), dir.join(path))?;
+        }
+        assert!(suite.contains(needle), "missing mutation site {needle}");
+        let mut mutant = suite.replacen(needle, replacement, 1);
+        // A complete obsolete launch in dead text fooled the old token gate.
+        mutant.push_str(
+            "\n# env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"${bin}\"\n",
+        );
+        std::fs::write(dir.join("scripts/c_fixture_suite.sh"), mutant)?;
+        let output = run_gate(&dir, &dir, None)?;
+        assert!(!output.status.success(), "accepted {signature}");
+        let report: Value = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
+        assert_eq!(report["failure_signature"], signature, "{report}");
+    }
     Ok(())
 }
 
@@ -84,7 +174,7 @@ fn runtime_mode_coverage_gate_fails_when_startup_evidence_is_removed() -> TestRe
         serde_json::to_string_pretty(&contract)? + "\n",
     )?;
 
-    let output = run_gate_with_contract(Some(&contract_path))?;
+    let output = run_gate(&root, &dir, Some(&contract_path))?;
     assert!(
         !output.status.success(),
         "mutated contract should fail\nstdout:\n{}\nstderr:\n{}",

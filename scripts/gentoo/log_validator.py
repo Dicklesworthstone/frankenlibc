@@ -120,9 +120,21 @@ class LogValidator:
 
         return issues
 
-    def validate(self, entries: Iterable[LogEntry]) -> List[ValidationIssue]:
+    def validate(
+        self, entries: Iterable[LogEntry], *, expected_mode: Optional[str] = None
+    ) -> List[ValidationIssue]:
         issues: List[ValidationIssue] = []
         for entry in entries:
+            if expected_mode is not None and entry.runtime_mode != expected_mode:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"runtime mode mismatch for pid {entry.pid}: "
+                        f"expected {expected_mode}, observed {entry.runtime_mode}",
+                        entry.source_line,
+                        entry.call,
+                    )
+                )
             issues.extend(self.validate_entry(entry))
         return issues
 

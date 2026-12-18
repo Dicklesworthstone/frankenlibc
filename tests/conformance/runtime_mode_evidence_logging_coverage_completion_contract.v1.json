@@ -40,6 +40,16 @@
       "role": "candidate replay environment override for FRANKENLIBC_MODE"
     },
     {
+      "id": "c_fixture_launcher",
+      "path": "scripts/c_fixture_suite.sh",
+      "role": "production timeout, environment overrides, selected preload and optional runner"
+    },
+    {
+      "id": "runtime_log_validator",
+      "path": "scripts/gentoo/log_validator.py",
+      "role": "compare every runtime record with the requested fixture mode"
+    },
+    {
       "id": "completion_checker",
       "path": "scripts/check_runtime_mode_evidence_logging_coverage_completion_contract.sh",
       "role": "bd-0agsk.11.1 completion checker"
@@ -60,7 +70,8 @@
           "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "crates/frankenlibc-harness/src/bin/harness.rs",
           "crates/frankenlibc-harness/src/kernel_regression_report.rs",
-          "crates/frankenlibc-harness/src/shadow_run.rs"
+          "crates/frankenlibc-harness/src/shadow_run.rs",
+          "scripts/c_fixture_suite.sh"
         ],
         "test_refs": [
           "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
@@ -74,12 +85,15 @@
         ],
         "required_negative_tests": [
           "runtime_mode_coverage_gate_fails_when_startup_evidence_is_removed",
+          "runtime_mode_coverage_rejects_broken_launchers",
+          "checker_rejects_missing_launch_evidence",
           "checker_rejects_missing_telemetry_binding",
           "checker_rejects_source_summary_drift",
           "checker_rejects_missing_source_test_binding"
         ],
         "required_commands": [
           "bash scripts/check_runtime_mode_evidence_logging_coverage.sh --validate-only",
+          "python3 -B tests/gentoo/test_log_parser.py",
           "bash scripts/check_runtime_mode_evidence_logging_coverage_completion_contract.sh",
           "rch exec -- env CARGO_TARGET_DIR=<target> cargo test -p frankenlibc-harness --test runtime_mode_evidence_logging_coverage_test -- --nocapture",
           "rch exec -- env CARGO_TARGET_DIR=<target> cargo test -p frankenlibc-harness --test runtime_mode_evidence_logging_coverage_completion_contract_test -- --nocapture"
@@ -148,6 +162,7 @@
     "required_source_tests": [
       "runtime_mode_coverage_gate_passes_current_contract",
       "runtime_mode_coverage_gate_fails_when_startup_evidence_is_removed",
+      "runtime_mode_coverage_rejects_broken_launchers",
       "isolated_conformance_child_overrides_ambient_mode_and_logs_startup"
     ],
     "required_source_test_terms": [
@@ -155,13 +170,19 @@
       "conformance.runtime_mode_startup",
       "runtime_mode_startup_mismatch",
       "ambient_tz_dependency",
-      "startup_evidence_missing"
+      "startup_evidence_missing",
+      "fixture_child_missing",
+      "fixture_mode_mismatch",
+      "fixture_preload_mismatch",
+      "fixture_runner_missing"
     ],
     "expected_source_report": {
       "schema_version": "runtime_mode_evidence_logging_coverage.report.v1",
       "bead": "bd-0agsk.11",
       "outcome": "pass",
       "failure_signature": "none",
+      "required_launch_routes": ["direct", "prefix"],
+      "runtime_evidence": "host_loader_only",
       "coverage_rows": 7,
       "startup_evidence_rows": 7
     },
@@ -169,7 +190,14 @@
     "required_failure_signatures": [
       "startup_evidence_missing",
       "ambient_tz_dependency",
-      "source_token_missing"
+      "source_token_missing",
+      "fixture_mode_missing",
+      "fixture_mode_mismatch",
+      "fixture_preload_mismatch",
+      "fixture_runner_missing",
+      "fixture_child_missing",
+      "fixture_provider_mismatch",
+      "fixture_log_mismatch"
     ]
   },
   "completion_output_contract": {

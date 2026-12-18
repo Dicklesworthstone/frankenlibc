@@ -10,7 +10,7 @@
 #   2 — setup error (missing compiler, library, etc.)
 
 # The coverage probe sources this same launch path with a child that reports
-# its own environment. Keep suite setup and RCH admission below the guard.
+# its own environment. Sourcing must never run setup or request a build.
 launch_fixture() {
   local mode="$1" bin="$2" case_dir="$3"
   local name="${bin##*/}" runtime_log="${case_dir}/runtime.jsonl"
@@ -34,11 +34,7 @@ launch_fixture() {
     > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
 }
 
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
-
-set -euo pipefail
-shopt -s nullglob
-
+init_fixture_suite() {
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE_DIR="${ROOT}/tests/integration"
 OUT_ROOT="${ROOT}/target/c_fixture_suite"
@@ -71,6 +67,7 @@ LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library "${selectio
 mkdir -p "${OUT_ROOT}"
 mkdir "${RUN_DIR}" "${BIN_DIR}"
 : > "${TRACE_FILE}"
+}
 
 now_iso_utc() {
   date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
@@ -107,6 +104,7 @@ emit_trace() {
     "${artifact_refs_json}" >> "${TRACE_FILE}"
 }
 
+prepare_fixtures() {
 echo "=== C Fixture Suite (bd-3jh) ==="
 echo "run_dir=${RUN_DIR}"
 echo "fixture_builds=${BUILD_DIR}"
@@ -259,6 +257,7 @@ sha256sum --quiet -c "${RUN_DIR}/inputs.sha256"
 passes=0
 fails=0
 total=0
+}
 
 validate_runtime_log() {
   local log_path="$1"
@@ -300,7 +299,7 @@ from log_validator import LogValidator  # noqa: E402
 entries = list(LogParser(strict=True).parse_file(log_path))
 if not entries:
     raise SystemExit("runtime log is empty")
-issues = LogValidator().validate(entries)
+issues = LogValidator().validate(entries, expected_mode=mode)
 if issues:
     rendered = "; ".join(f"line {issue.line}: {issue.message}" for issue in issues)
     raise SystemExit(f"runtime log validation failed: {rendered}")
@@ -311,7 +310,7 @@ if fixture_name == "fixture_hardened_first_heal":
     if not before_path.is_file():
         raise SystemExit("runtime log fork probe is missing the pre-fork inode")
     before_entries = list(LogParser(strict=True).parse_file(before_path))
-    before_issues = LogValidator().validate(before_entries)
+    before_issues = LogValidator().validate(before_entries, expected_mode=mode)
     if before_issues:
         rendered = "; ".join(
             f"line {issue.line}: {issue.message}" for issue in before_issues
@@ -566,6 +565,13 @@ run_fixture() {
     emit_trace "error" "fixture_result" "${mode}" "${name}" "nonzero_exit" "fail" "${rc}" "${elapsed_ns}" "${refs_json}"
   fi
 }
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+set -euo pipefail
+shopt -s nullglob
+init_fixture_suite "$@"
+prepare_fixtures
 
 for mode in strict hardened; do
   echo "--- Mode: ${mode} ---"

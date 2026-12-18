@@ -12,6 +12,7 @@ SOURCE_COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || printf 'unknown'
 mkdir -p "${OUT_DIR}" "$(dirname "${REPORT}")" "$(dirname "${LOG}")"
 
 python3 - "${ROOT}" "${CONTRACT}" "${OUT_DIR}" "${REPORT}" "${LOG}" "${SOURCE_COMMIT}" <<'PY'
+import hashlib
 import json
 import os
 import subprocess
@@ -35,6 +36,7 @@ REQUIRED_SPEC_ITEMS = {"tests.conformance.primary", "telemetry.primary"}
 REQUIRED_SOURCE_TESTS = {
     "runtime_mode_coverage_gate_passes_current_contract",
     "runtime_mode_coverage_gate_fails_when_startup_evidence_is_removed",
+    "runtime_mode_coverage_rejects_broken_launchers",
     "isolated_conformance_child_overrides_ambient_mode_and_logs_startup",
 }
 FAILURE_PRIORITY = [
@@ -361,6 +363,9 @@ def validate_source_contract(runtime: dict[str, Any], refs: list[str]) -> dict[s
 def run_source_checker(runtime: dict[str, Any], refs: list[str]) -> tuple[Path, Path]:
     checker = resolve(str(runtime.get("source_checker_path", "")))
     refs.append(rel(checker))
+    if checker != root / "scripts/check_runtime_mode_evidence_logging_coverage.sh":
+        add_error("source_contract_drift", "expected the production coverage checker")
+        fail_report("source_checker", contract, refs)
     if not checker.exists():
         add_error("missing_source_artifact", f"source checker missing: {rel(checker)}")
         return (out_dir / "runtime_mode_evidence_logging_coverage.source.report.json", out_dir / "runtime_mode_evidence_logging_coverage.source.log.jsonl")
@@ -398,6 +403,45 @@ def run_source_checker(runtime: dict[str, Any], refs: list[str]) -> tuple[Path, 
     return (source_report, source_log)
 
 
+def validate_launches(summary, expected, refs):
+    routes = summary.get("routes")
+    if (expected.get("required_launch_routes") != ["direct", "prefix"]
+            or expected.get("runtime_evidence") != "host_loader_only"
+            or routes not in (["direct", "prefix"], ["direct", "prefix", "qemu"])):
+        add_error("telemetry_output_drift", "missing launch routes or wrong evidence scope")
+        return
+    direct = ("fixture_plain", "fixture_startup", "fixture_malloc",
+              "fixture_malloc_stress", "fixture_hardened_first_heal")
+    pending = {(route, mode, fixture) for route in routes for mode in ("strict", "hardened")
+               for fixture in (direct if route == "direct" else ("fixture_startup",))}
+    launches = summary.get("launches")
+    if (not isinstance(launches, list) or len(launches) != len(pending)
+            or summary.get("launch_count") != len(pending) or summary.get("failure_count") != 0):
+        add_error("telemetry_output_drift", "incomplete launch observations")
+        return
+    for row in launches:
+        try:
+            mode = row["declared_mode"]
+            pending.remove((row["route"], mode, row["fixture"]))
+            path = Path(row["diagnostics"]) / "stdout.txt"
+            if not path.resolve().is_relative_to(out_dir):
+                raise ValueError("child observation outside output directory")
+            raw = path.read_bytes()
+            child = json.loads(raw)
+            if (row["campaign"] != "c_fixture_suite" or row["failure_code"] != "none"
+                    or row["exit_code"] != 0 or row["runtime_mode"] is not None
+                    or row["runtime_evidence"] != expected["runtime_evidence"]
+                    or row["observed_mode"] != mode or row["inherited_mode"] == mode
+                    or row["child_sha256"] != hashlib.sha256(raw).hexdigest()
+                    or child["env"]["FRANKENLIBC_MODE"] != mode or child["pid"] != row["pid"]
+                    or child["launch_argv"] != row["argv"] or child["providers"] != row["providers"]):
+                raise ValueError("child evidence mismatch")
+            refs.append(rel(path))
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            add_error("telemetry_output_drift", f"invalid launch observation: {exc}")
+            return
+
+
 def validate_telemetry(runtime: dict[str, Any], source_report: Path, source_log: Path, refs: list[str]) -> None:
     report = load_json(source_report, "source checker report")
     rows = load_jsonl(source_log, "source checker log")
@@ -416,9 +460,12 @@ def validate_telemetry(runtime: dict[str, Any], source_report: Path, source_log:
             add_error("telemetry_output_drift", "source report coverage_rows drifted")
         if summary.get("startup_evidence_rows") != expected_report.get("startup_evidence_rows"):
             add_error("telemetry_output_drift", "source report startup_evidence_rows drifted")
+        validate_launches(summary, expected_report, refs)
 
     expected_event = runtime.get("expected_source_log_event")
-    if not any(row.get("event") == expected_event and row.get("outcome") == "pass" for row in rows):
+    if not any(row.get("event") == expected_event and row.get("outcome") == "pass"
+               and row.get("trace_id") == report.get("trace_id") and row.get("summary") == summary
+               for row in rows):
         add_error("telemetry_output_drift", f"source log missing pass event {expected_event}")
 
     if not errors:

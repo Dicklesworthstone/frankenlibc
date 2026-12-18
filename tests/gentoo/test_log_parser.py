@@ -119,6 +119,20 @@ class LogParserTests(unittest.TestCase):
         self.assertEqual(entries[0].raw["address"], "0x1234")
         self.assertTrue(all(entry.timestamp is None for entry in entries))
         self.assertEqual(self.log_validator.LogValidator().validate(entries), [])
+        validator = self.log_validator.LogValidator()
+        self.assertEqual(validator.validate(entries, expected_mode="hardened"), [])
+        mismatches = validator.validate(entries, expected_mode="strict")
+        self.assertEqual([issue.line for issue in mismatches], [1, 2, 3])
+        for issue in mismatches:
+            self.assertEqual(issue.severity, "error")
+            self.assertIn("expected strict, observed hardened", issue.message)
+
+        # A matching repair and denial must not excuse a stale exit summary.
+        for observed in ("strict", "off"):
+            summary = parser.parse_line(json.dumps(dict(rows[-1], runtime_mode=observed)), 3)
+            mixed = validator.validate([*entries[:2], summary], expected_mode="hardened")
+            self.assertEqual([issue.line for issue in mixed], [3])
+            self.assertIn(f"pid 12345: expected hardened, observed {observed}", mixed[0].message)
 
         stats = self.log_stats.LogStats()
         stats.extend(entries)

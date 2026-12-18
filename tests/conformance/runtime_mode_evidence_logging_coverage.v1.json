@@ -13,6 +13,8 @@
     "crates/frankenlibc-harness/src/shadow_run.rs",
     "scripts/check_standalone_link_run_smoke.sh",
     "scripts/c_fixture_suite.sh",
+    "scripts/gentoo/log_parser.py",
+    "scripts/gentoo/log_validator.py",
     "scripts/e2e_suite.sh",
     "scripts/ld_preload_smoke.sh"
   ],
@@ -158,6 +160,8 @@
           "tokens": [
             "launch_fixture() {",
             "validate_runtime_log \"${runtime_log}\" \"${name}\" \"${mode}\"",
+            "LogValidator().validate(entries, expected_mode=mode)",
+            "LogValidator().validate(before_entries, expected_mode=mode)",
             "\"mode\":\"%s\"",
             "trace_id=\"${BEAD_ID}::${RUN_ID}::$(printf '%03d' \"${TRACE_SEQ}\")\""
           ]
