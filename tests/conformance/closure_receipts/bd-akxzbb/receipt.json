@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-akxzbb",
+  "contract": {
+    "behavior": "Exercise hardened segment and arena allocations in the integrity, vectored file I/O and vmsplice bounds matrices. Each parent requires its isolated child cases to pass.",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "evidence_class": "executed_unit",
+    "claim_class": "executed_unit",
+    "source": {
+      "commit": "219f946a88a6f9f342f746b4cc4c121d25d1cc18",
+      "files": {
+        "Cargo.toml": "dbf726b5a907f888998a27cb0bbf39e969702406245da70b1740c61957aa1b51",
+        "Cargo.lock": "b9e354faf8fb25d1e1a51d7d69e5791724c5cfa3ce55cc50e973c055628bcf27",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+        ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+        "crates/frankenlibc-abi/Cargo.toml": "2334acc1f64083819b8b82720125cff4cee340bfe5f7e1ba75ff90586c886f8e",
+        "crates/frankenlibc-abi/src/malloc_abi.rs": "db8e29d99e454870f5c3c4a99004be9f39ae841cb7daab6852d29c9da6398645",
+        "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs": "605a7397d7bff7b8dd454e4e5d5194bd952520ef57a3135d0f54dc9210195d1d",
+        "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs": "033a086a295af6ec97d0914d6983309ee5484ce6550a3f186cbad5638a5add3c",
+        "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs": "8404d355682a6c9badb3d478d879916bd18582cf4cf1c8d4305cb586afdc4cf5"
+      }
+    },
+    "behavior_paths": [
+      "crates/frankenlibc-abi/src/malloc_abi.rs",
+      "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
+      "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs",
+      "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs"
+    ],
+    "test_paths": [
+      "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
+      "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs",
+      "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs"
+    ],
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": [
+        "default"
+      ]
+    },
+    "not_before": "2026-12-17T23:38:25Z",
+    "gate": {
+      "command": [
+        "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39",
+        "--exact",
+        "integrity_bounds_matrix",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-j",
+        "1",
+        "-Zchecksum-freshness",
+        "--config",
+        "build.fingerprint=\"content\"",
+        "--config",
+        "profile.test.debug=0",
+        "--config",
+        "profile.test.incremental=false",
+        "--config",
+        "profile.test.strip=\"symbols\"",
+        "--config",
+        "env.FRANKENLIBC_MODE=\"strict\"",
+        "-p",
+        "frankenlibc-abi",
+        "--test",
+        "hardened_integrity_bounds_test",
+        "--test",
+        "vectored_io_bounds_test",
+        "--test",
+        "vmsplice_bounds_test",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "artifacts": [
+        "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39",
+        "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/a4808331a616b1e2/out/vectored_io_bounds_test-a4808331a616b1e2",
+        "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/1cb93d4292932de5/out/vmsplice_bounds_test-1cb93d4292932de5"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "integrity_bounds_matrix"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "-j",
+      "1",
+      "-Zchecksum-freshness",
+      "--config",
+      "build.fingerprint=\"content\"",
+      "--config",
+      "profile.test.debug=0",
+      "--config",
+      "profile.test.incremental=false",
+      "--config",
+      "profile.test.strip=\"symbols\"",
+      "--config",
+      "env.FRANKENLIBC_MODE=\"strict\"",
+      "-p",
+      "frankenlibc-abi",
+      "--test",
+      "hardened_integrity_bounds_test",
+      "--test",
+      "vectored_io_bounds_test",
+      "--test",
+      "vmsplice_bounds_test",
+      "--no-run",
+      "--message-format=json"
+    ],
+    "started_at": "2026-12-17T23:54:41.390416736+00:00",
+    "finished_at": "2026-12-17T23:56:57.433079226+00:00",
+    "exit_code": 0,
+    "stdout": "build.stdout",
+    "stdout_sha256": "ea8f107539059a2ce016871f45bbddfeb14e33d7bef14cdbfc166c7574520f65",
+    "stderr": "build.stderr",
+    "stderr_sha256": "f59a1be469d46245674075cb0e68bc0bbe1fe9f943ab5be5b0eff87688a831a0"
+  },
+  "execution": {
+    "command": [
+      "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39",
+      "--exact",
+      "integrity_bounds_matrix",
+      "--test-threads=1"
+    ],
+    "started_at": "2026-12-17T23:57:16.770765961+00:00",
+    "finished_at": "2026-12-17T23:57:17.164614084+00:00",
+    "exit_code": 0,
+    "stdout": "execution.stdout",
+    "stdout_sha256": "3e1d37b2dad49995337c165174910dae32a0604eab7bde13e8dfcf3fe4d60fd1",
+    "stderr": "execution.stderr",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39": "04e068bf063e2920fd849dfd4c7461c2b9a100fc07e4f6c8bf8f272a77813bdf",
+    "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/a4808331a616b1e2/out/vectored_io_bounds_test-a4808331a616b1e2": "dcb4095853129a015add0738f4ad834cedfce4c6b57bca971090f86694e21be0",
+    "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/1cb93d4292932de5/out/vmsplice_bounds_test-1cb93d4292932de5": "bffa60f0e78e916294280e48b6ea5809d288c5f959c849149b60c621d35642ef"
+  },
+  "artifact_files": {
+    "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39": "artifact-0",
+    "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/a4808331a616b1e2/out/vectored_io_bounds_test-a4808331a616b1e2": "artifact-1",
+    "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/1cb93d4292932de5/out/vmsplice_bounds_test-1cb93d4292932de5": "artifact-2"
+  },
+  "source_files": {
+    "Cargo.toml": "dbf726b5a907f888998a27cb0bbf39e969702406245da70b1740c61957aa1b51",
+    "Cargo.lock": "b9e354faf8fb25d1e1a51d7d69e5791724c5cfa3ce55cc50e973c055628bcf27",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+    ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+    "crates/frankenlibc-abi/Cargo.toml": "2334acc1f64083819b8b82720125cff4cee340bfe5f7e1ba75ff90586c886f8e",
+    "crates/frankenlibc-abi/src/malloc_abi.rs": "db8e29d99e454870f5c3c4a99004be9f39ae841cb7daab6852d29c9da6398645",
+    "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs": "605a7397d7bff7b8dd454e4e5d5194bd952520ef57a3135d0f54dc9210195d1d",
+    "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs": "033a086a295af6ec97d0914d6983309ee5484ce6550a3f186cbad5638a5add3c",
+    "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs": "8404d355682a6c9badb3d478d879916bd18582cf4cf1c8d4305cb586afdc4cf5"
+  },
+  "executable_sha256": "04e068bf063e2920fd849dfd4c7461c2b9a100fc07e4f6c8bf8f272a77813bdf",
+  "additional_executions": [
+    {
+      "command": [
+        "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/a4808331a616b1e2/out/vectored_io_bounds_test-a4808331a616b1e2",
+        "--exact",
+        "vectored_io_bounds_matrix",
+        "--test-threads=1"
+      ],
+      "started_at": "2026-12-17T23:57:17.206795466+00:00",
+      "finished_at": "2026-12-17T23:57:18.255324336+00:00",
+      "exit_code": 0,
+      "stdout": "run1.stdout",
+      "stdout_sha256": "a6f3985e62275a3d619a45f2195b6edd4739521ac92a1f05b0e9067885ffd553",
+      "stderr": "run1.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "executed_cases": 1
+    },
+    {
+      "command": [
+        "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/1cb93d4292932de5/out/vmsplice_bounds_test-1cb93d4292932de5",
+        "--exact",
+        "vmsplice_bounds_matrix",
+        "--test-threads=1"
+      ],
+      "started_at": "2026-12-17T23:57:18.291248622+00:00",
+      "finished_at": "2026-12-17T23:57:18.796610429+00:00",
+      "exit_code": 0,
+      "stdout": "run2.stdout",
+      "stdout_sha256": "dc62fa6c637eadd219ed62b1cdd6551999f4e7548c064bc7b20977cd1f1968f5",
+      "stderr": "run2.stderr",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "executed_cases": 1
+    }
+  ],
+  "rch": {
+    "source_content_receipt": "rch.json",
+    "sha256": "eefdd346319858c47fa85940f9b64ec950308cbb13edd3001975f74aabda6635",
+    "worker_id": "ovh-a",
+    "build_id": "30154070756951145",
+    "notes": "RCH built the three named targets together. Cargo JSON and compiler diagnostics were separated from the combined transport log. The downloaded executables ran locally at their exact Cargo-reported paths after byte comparison. All three SHA-256 digests matched before and after execution."
+  }
+}

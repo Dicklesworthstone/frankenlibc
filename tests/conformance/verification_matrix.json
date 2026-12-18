@@ -1,6 +1,6 @@
 {
   "matrix_version": 1,
-  "generated_utc": "2026-12-17T20:02:47Z",
+  "generated_utc": "2026-12-17T23:57:57Z",
   "description": "Verification obligations matrix for all open/in_progress critique beads. Maps each bead to required evidence types with current coverage status. Blocks bead closure when evidence is missing.",
   "schema": {
     "coverage_statuses": {
@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 293,
-    "total_entries": 293,
+    "total_critique_beads": 294,
+    "total_entries": 294,
     "by_coverage_status": {
-      "complete": 215,
+      "complete": 216,
       "partial": 17,
       "missing": 61
     },
@@ -243,8 +243,8 @@
         "missing": 16
       },
       "P1": {
-        "total": 162,
-        "complete": 139,
+        "total": 163,
+        "complete": 140,
         "partial": 6,
         "missing": 17
       },
@@ -263,8 +263,8 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 292,
-        "complete": 224,
+        "required": 293,
+        "complete": 225,
         "partial": 7,
         "missing": 61
       },
@@ -301,8 +301,8 @@
     },
     "by_stream": {
       "abi": {
-        "total": 37,
-        "complete": 35,
+        "total": 38,
+        "complete": 36,
         "partial": 2,
         "missing": 0
       },
@@ -10403,6 +10403,186 @@
           "missing_fixtures"
         ],
         "notes": "Auto-backfilled row for bd-ahjd; refine commands/artifacts as implementation evidence lands."
+      }
+    },
+    {
+      "bead_id": "bd-akxzbb",
+      "title": "Restore hardened segment and arena coverage in integrity and vectored I/O tests",
+      "priority": 1,
+      "status": "closed",
+      "assignee": "SageFox",
+      "labels": [],
+      "dependencies": [],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Exercise the guarded segment and arena backings in all three bounds matrices."
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-akxzbb/receipt.json"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-akxzbb",
+        "stream": "abi",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --locked -p frankenlibc-abi --test hardened_integrity_bounds_test -- --test-threads=1",
+          "cargo test --locked -p frankenlibc-abi --test vectored_io_bounds_test -- --test-threads=1",
+          "cargo test --locked -p frankenlibc-abi --test vmsplice_bounds_test -- --test-threads=1"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "Verify the allocation backing explicitly. Require intact canaries, correct byte counts, unchanged offsets on rejection and bounded writes for valid, damaged and quarantined buffers."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "tests/conformance/closure_receipts/bd-akxzbb/receipt.json",
+          "tests/conformance/closure_receipts/bd-akxzbb/run1.stdout",
+          "tests/conformance/closure_receipts/bd-akxzbb/run2.stdout",
+          "tests/conformance/closure_receipts/bd-akxzbb/rch.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "The primary libtest result covers the integrity matrix. The same Cargo build produced both other test executables. The receipt includes their separate commands, results and stream hashes in additional_executions. Each matrix sets the mode in its isolated child processes.",
+        "closure_evidence": {
+          "behavior": "Exercise hardened segment and arena allocations in the integrity, vectored file I/O and vmsplice bounds matrices. Each parent requires its isolated child cases to pass.",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "evidence_class": "executed_unit",
+          "claim_class": "executed_unit",
+          "source": {
+            "commit": "219f946a88a6f9f342f746b4cc4c121d25d1cc18",
+            "files": {
+              "Cargo.toml": "dbf726b5a907f888998a27cb0bbf39e969702406245da70b1740c61957aa1b51",
+              "Cargo.lock": "b9e354faf8fb25d1e1a51d7d69e5791724c5cfa3ce55cc50e973c055628bcf27",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "crates/frankenlibc-abi/Cargo.toml": "2334acc1f64083819b8b82720125cff4cee340bfe5f7e1ba75ff90586c886f8e",
+              "crates/frankenlibc-abi/src/malloc_abi.rs": "db8e29d99e454870f5c3c4a99004be9f39ae841cb7daab6852d29c9da6398645",
+              "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs": "605a7397d7bff7b8dd454e4e5d5194bd952520ef57a3135d0f54dc9210195d1d",
+              "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs": "033a086a295af6ec97d0914d6983309ee5484ce6550a3f186cbad5638a5add3c",
+              "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs": "8404d355682a6c9badb3d478d879916bd18582cf4cf1c8d4305cb586afdc4cf5"
+            }
+          },
+          "behavior_paths": [
+            "crates/frankenlibc-abi/src/malloc_abi.rs",
+            "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
+            "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs",
+            "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs"
+          ],
+          "test_paths": [
+            "crates/frankenlibc-abi/tests/hardened_integrity_bounds_test.rs",
+            "crates/frankenlibc-abi/tests/vectored_io_bounds_test.rs",
+            "crates/frankenlibc-abi/tests/vmsplice_bounds_test.rs"
+          ],
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-17T23:38:25Z",
+          "gate": {
+            "command": [
+              "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39",
+              "--exact",
+              "integrity_bounds_matrix",
+              "--test-threads=1"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "--locked",
+              "-j",
+              "1",
+              "-Zchecksum-freshness",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.debug=0",
+              "--config",
+              "profile.test.incremental=false",
+              "--config",
+              "profile.test.strip=\"symbols\"",
+              "--config",
+              "env.FRANKENLIBC_MODE=\"strict\"",
+              "-p",
+              "frankenlibc-abi",
+              "--test",
+              "hardened_integrity_bounds_test",
+              "--test",
+              "vectored_io_bounds_test",
+              "--test",
+              "vmsplice_bounds_test",
+              "--no-run",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/7a37f0bf554e7e39/out/hardened_integrity_bounds_test-7a37f0bf554e7e39",
+              "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/a4808331a616b1e2/out/vectored_io_bounds_test-a4808331a616b1e2",
+              "/data/tmp/rch/abi60c/.rch-target-ovh-a-pool-fbf850fbd9c4b5928ef00e96fe9f6ea9/debug/build/frankenlibc-abi/1cb93d4292932de5/out/vmsplice_bounds_test-1cb93d4292932de5"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "integrity_bounds_matrix"
+            ]
+          }
+        },
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-akxzbb/receipt.json"
+        ]
       }
     },
     {
