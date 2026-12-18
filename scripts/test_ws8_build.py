@@ -317,6 +317,47 @@ class SmokeLibrary(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result)
                 self.assertEqual(result.stdout, "")
 
+    def test_contract_fixture_rejects_bad_pins_before_building_or_staging(self):
+        cached = self.root / "target/release" / INTERPOSE_LIB
+        cached.parent.mkdir(parents=True)
+        cached.symlink_to(sys.executable)
+        pin = "FRANKENLIBC_E2E_LIB_PATH"
+        for settings, reason in (
+            ({pin: str(self.root / "missing-ci.so")}, "missing-ci.so"),
+            ({pin: str(cached), "FRANKENLIBC_TEST_LIBRARY": __file__}, "conflicting"),
+            ({pin: str(cached), "E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "SHA-256 mismatch"),
+            ({"E2E_EXPECTED_LIBRARY_SHA256": digest(cached)}, "explicit library pin"),
+            ({"FLC_FIXTURE_REUSE_DIR": str(self.root)}, "explicit library pin"),
+        ):
+            with self.subTest(settings=settings):
+                result = self.invoke("rch_build_preflight.sh", "--contract-fixture", "fixture_nss",
+                                     "hardened", **settings)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(list((self.root / "target").iterdir()), [cached.parent])
+        for args in (("fixture_malloc", "host"), ("fixture_unlisted", "strict"),
+                     ("fixture_io",), ("fixture_string", "strict", "extra")):
+            result = self.invoke("rch_build_preflight.sh", "--contract-fixture", *args)
+            self.assertEqual(result.returncode, 2, result)
+            self.assertFalse(result.stdout)
+
+    def test_contract_checkers_propagate_mismatched_ci_digest(self):
+        # Cover both the direct exec and the checker with a final success message.
+        for gate, outputs in (
+            ("math_kernel_rebuild", {"FRANKENLIBC_MATH_KERNEL_REBUILD_OUT_DIR": str(self.root)}),
+            ("runtime_mode_startup_selection", {
+                "FRANKENLIBC_RUNTIME_MODE_STARTUP_SELECTION_COMPLETION_REPORT": str(self.root / "report.json"),
+                "FRANKENLIBC_RUNTIME_MODE_STARTUP_SELECTION_COMPLETION_LOG": str(self.root / "events.jsonl"),
+            }),
+        ):
+            with self.subTest(gate=gate):
+                result = self.invoke(ROOT / "scripts" / f"check_{gate}_completion_contract.sh",
+                                     FRANKENLIBC_E2E_LIB_PATH=sys.executable,
+                                     E2E_EXPECTED_LIBRARY_SHA256="0" * 64, **outputs)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("fixture library SHA-256 mismatch", result.stderr)
+                self.assertNotIn("passed with", result.stdout)
+
     def test_fixture_libtest_requires_exact_cargo_output_and_retrieval(self):
         package, name, suffix = "frankenlibc-abi", "pthread_mutex_core_test", "0123456789abcdef"
         finished = '{"reason":"build-finished","success":true}'
@@ -407,6 +448,10 @@ class SmokeLibrary(unittest.TestCase):
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_preload_runner_refuses_ambient_release(self):
         self.assert_blocked_build("ld_preload_smoke.sh", "--performance-only")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_setjmp_sweep_refuses_ambient_release(self):
+        self.assert_blocked_build("check_setjmp_native.sh", "--jsonl")
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_thread_stress_refuses_ambient_release(self):
@@ -675,8 +720,10 @@ class MeasuredInterpose(unittest.TestCase):
             command = [compiler, *row["compile_flags"], source.name, "-o", "probe", *row["link_flags"]]
             self.assertEqual(next(fixture_commands(source, row)), (row["id"], command))
         self.assertIn("allocator_provider.h", sources["fixture_malloc_stress"])
-        for name in ("fixture_pthread", "fixture_pthread_mutex_adversarial", "fixture_ctype", "fixture_socket"):
+        for name in ("fixture_pthread", "fixture_pthread_mutex_adversarial", "fixture_ctype", "fixture_socket",
+                     "fixture_io", "fixture_string", "fixture_nss", "fixture_startup"):
             self.assertIn("fixture_provider.h", sources[name])
+        self.assertIn("fixture_provider.h", fixture_inputs(ROOT / "tests/integration/fixture_iconv_flags.c"))
         self.assertIn("ws8_maps.hpp", sources["fixture_cxx_runtime"])
         first = ROOT / "tests/integration/fixture_hardened_first_heal.c"
         main, injector = fixture_commands(first, None)

@@ -21,7 +21,7 @@
     "scorecard": "passes/2026-05-10T03-16-16Z/beads/bd-yf86e/scorecard.md",
     "next_audit_score_threshold": 800,
     "implementation_refs": [
-      "crates/frankenlibc-abi/src/startup_abi.rs:934",
+      "crates/frankenlibc-abi/src/startup_abi.rs:1592",
       "crates/frankenlibc-abi/src/startup_abi.rs:937",
       "crates/frankenlibc-abi/src/startup_abi.rs:941",
       "crates/frankenlibc-abi/src/startup_abi.rs:943",
@@ -32,7 +32,7 @@
       "crates/frankenlibc-abi/src/startup_abi.rs:1012",
       "crates/frankenlibc-abi/src/startup_abi.rs:1017",
       "crates/frankenlibc-abi/src/startup_abi.rs:1022",
-      "crates/frankenlibc-abi/tests/startup_abi_test.rs:214",
+      "crates/frankenlibc-abi/tests/startup_abi_test.rs:226",
       "crates/frankenlibc-abi/tests/unistd_abi_test.rs:8578",
       "scripts/check_setjmp_native.sh:28",
       "scripts/check_setjmp_native.sh:34",
@@ -89,11 +89,14 @@
         "id": "sweep-regression-gate-builds-current-abi-before-smoke",
         "source": "setjmp_native_gate",
         "must_contain": [
-          "env CARGO_TARGET_DIR=\"${BUILD_TARGET_DIR}\" cargo build -p frankenlibc-abi --release",
-          "Always overwrite LIB with the freshly-built BUILD_LIB",
-          "regression source for bd-yf86e during sweep validation"
+          "selection=--fixtures",
+          "LIB=\"$(\"$DRIVER\" --smoke-library \"$selection\")\"",
+          "checksum=\"$(sha256sum -- \"$LIB\")\"",
+          "FAIL: _setjmp resolved to ",
+          "LD_PRELOAD=\"$LIB\" FRANKENLIBC_MODE=\"$mode\"",
+          "sha256sum --check --strict --quiet <<< \"$checksum\""
         ],
-        "must_not_contain": []
+        "must_not_contain": ["target/release/libfrankenlibc_abi.so", "selection=--existing-only"]
       }
     ],
     "conformance_primary": {

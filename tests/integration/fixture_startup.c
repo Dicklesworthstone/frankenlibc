@@ -146,6 +146,7 @@ int main(int argc, char **argv, char **envp) {
 
 #else
 
+#include "fixture_provider.h"
 #include <dlfcn.h>
 #include <stdint.h>
 #include <sys/auxv.h>
@@ -214,11 +215,6 @@ static int test_startup_happy_path(void) {
     /* phase-0 auxv-style key/value pairs: AT_SECURE=1, AT_NULL terminator */
     unsigned long auxv[] = {23UL, 1UL, 0UL, 0UL};
 
-    if (!__frankenlibc_startup_phase0) {
-        fprintf(stderr, "FAIL: __frankenlibc_startup_phase0 not resolved (check LD_PRELOAD)\n");
-        return 1;
-    }
-
     int rc = __frankenlibc_startup_phase0(fake_main, 2, argv_env, hook_init, hook_fini,
                                        hook_rtld_fini, (void *)auxv);
     if (rc != 37) {
@@ -234,10 +230,6 @@ static int test_startup_happy_path(void) {
         return 2;
     }
 
-    if (!__frankenlibc_startup_snapshot) {
-        fprintf(stderr, "FAIL: __frankenlibc_startup_snapshot not resolved\n");
-        return 3;
-    }
     startup_snapshot_t snap = {0};
     errno = 0;
     int snap_rc = __frankenlibc_startup_snapshot(&snap);
@@ -328,6 +320,14 @@ int main(int argc, char **argv, char **envp) {
         return check_exec_vectors(argc, argv, envp, 1);
     if (argc > 1 && !strcmp(argv[1], "--check-host-exec-vectors"))
         return check_exec_vectors(argc, argv, envp, 0);
+    /* Both tests call the weak phase-0 hook. A missing preload must stop
+     * before the null-main case can call an unresolved function. */
+    if (!__frankenlibc_startup_phase0 || !__frankenlibc_startup_snapshot) {
+        fprintf(stderr, "FAIL: missing startup hooks (check LD_PRELOAD)\n");
+        return 2;
+    }
+    REQUIRE_PROVIDER(__frankenlibc_startup_phase0);
+    REQUIRE_PROVIDER(__frankenlibc_startup_snapshot);
     int fails = 0;
 
     fails += test_startup_happy_path();

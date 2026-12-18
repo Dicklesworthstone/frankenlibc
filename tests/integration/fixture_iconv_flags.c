@@ -5,6 +5,7 @@
  * characters, which glibc drops when the target cannot encode them. The
  * preload smoke corpus requires byte parity with host glibc.
  */
+#include "fixture_provider.h"
 #include <iconv.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,7 +35,15 @@ static void tags(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* The smoke corpus also runs this executable against the host. */
+    if (argc != 1) {
+        if (argc != 2 || strcmp(argv[1], "--verify-provider") != 0 ||
+            !getenv("FRANKENLIBC_TEST_LIBRARY")) return 2;
+        REQUIRE_PROVIDER(iconv_open);
+        REQUIRE_PROVIDER(iconv);
+        REQUIRE_PROVIDER(iconv_close);
+    }
     tags();
     const char *tos[] = {"ASCII", "ASCII//TRANSLIT", "ASCII//IGNORE", "ASCII//TRANSLIT//IGNORE", "ASCII//TRANSLIT,IGNORE", "ascii//translit", "ISO-8859-1//TRANSLIT", "ISO-8859-1//IGNORE", "UTF-8//IGNORE", "ASCII//BOGUS"};
     const char unconv[] = "a\xe2\x82\xac" "b\xc3\xa9" "c";      /* euro, e-acute */

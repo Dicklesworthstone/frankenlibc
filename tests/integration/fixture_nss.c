@@ -4,6 +4,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "fixture_provider.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -2430,6 +2431,12 @@ int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--hosts-enumeration-provider") == 0)
         return test_hosts_enumeration_provider(argv[2], (unsigned int)strtoul(argv[3], NULL, 10));
     if (argc != 1) return 2;
+    REQUIRE_PROVIDER(getpwnam);
+    REQUIRE_PROVIDER(getpwuid);
+    REQUIRE_PROVIDER(getgrnam);
+    REQUIRE_PROVIDER(getgrgid);
+    REQUIRE_PROVIDER(getaddrinfo);
+    REQUIRE_PROVIDER(freeaddrinfo);
     int fails = 0;
 
     fails += test_getpwnam_root();

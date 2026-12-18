@@ -66,13 +66,19 @@
       "version": "v1",
       "family": "printf_conformance",
       "minimum_case_count": 50,
-      "current_case_count": 186,
+      "current_case_count": 192,
       "required_case_names": [
         "sprintf_f_precision",
         "sprintf_f_precision_zero",
         "sprintf_e_precision",
         "sprintf_star_precision",
-        "sprintf_e_width_precision"
+        "sprintf_e_width_precision",
+        "gnu_register_printf_specifier_custom_j",
+        "gnu_register_printf_modifier_custom_q",
+        "gnu_register_printf_type_custom_v",
+        "gnu_register_printf_function_custom_k",
+        "gnu_printf_size_binary_and_si_units",
+        "gnu_printf_size_info_argtypes"
       ]
     },
     "required_harness_tests": [

@@ -909,7 +909,7 @@
       "write_count": 11
     },
     {
-      "access_count": 12,
+      "access_count": 14,
       "accesses": [
         {
           "line": 823,
@@ -982,7 +982,21 @@
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 426,
+          "line": 324,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "pin = \"FRANKENLIBC_E2E_LIB_PATH\""
+        },
+        {
+          "line": 355,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_E2E_LIB_PATH=sys.executable,"
+        },
+        {
+          "line": 471,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -1009,8 +1023,8 @@
         "safety_impact": "low"
       },
       "read_count": 2,
-      "reference_count": 8,
-      "write_count": 2
+      "reference_count": 9,
+      "write_count": 3
     },
     {
       "access_count": 38,
@@ -2959,7 +2973,7 @@
       "write_count": 11
     },
     {
-      "access_count": 689,
+      "access_count": 667,
       "accesses": [
         {
           "line": 196,
@@ -5055,13 +5069,6 @@
           "snippet": "\"FRANKENLIBC_MODE\","
         },
         {
-          "line": 387,
-          "operation": "write",
-          "path": "scripts/check_allocator_membrane_invariant_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
           "line": 397,
           "operation": "write",
           "path": "scripts/check_baseline_isa.sh",
@@ -5109,20 +5116,6 @@
           "path": "scripts/check_crt_tls_atexit_direct_link_run_proof_fixtures.sh",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = runtime_mode"
-        },
-        {
-          "line": 739,
-          "operation": "write",
-          "path": "scripts/check_cve_hardened_assertions_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 412,
-          "operation": "write",
-          "path": "scripts/check_cxa_thread_atexit_init_array_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
           "line": 662,
@@ -5319,41 +5312,6 @@
           "path": "scripts/check_htm_fast_path.sh",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
-        },
-        {
-          "line": 549,
-          "operation": "write",
-          "path": "scripts/check_iconv_locale_family_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 474,
-          "operation": "write",
-          "path": "scripts/check_io_raw_veneer_migration_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 568,
-          "operation": "write",
-          "path": "scripts/check_locale_iconv_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 430,
-          "operation": "write",
-          "path": "scripts/check_math_kernel_rebuild_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 581,
-          "operation": "write",
-          "path": "scripts/check_math_retirement_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
           "line": 218,
@@ -5643,13 +5601,6 @@
           "snippet": "manifest_output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD=\"${LIB_PATH}\" timeout 5 sh -c 'cat /proc/self/maps > /dev/null 2>&1; exit 0' 2>&1)"
         },
         {
-          "line": 409,
-          "operation": "write",
-          "path": "scripts/check_pointer_validation_adversarial_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
           "line": 51,
           "operation": "reference",
           "path": "scripts/check_posix_timers.py",
@@ -5690,20 +5641,6 @@
           "path": "scripts/check_preload_e2e_battery.sh",
           "scope": "scripts",
           "snippet": "timeout 5 env FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" /nonexistent_binary 2>/dev/null || rc=$?"
-        },
-        {
-          "line": 434,
-          "operation": "write",
-          "path": "scripts/check_printf_float_precision_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 456,
-          "operation": "write",
-          "path": "scripts/check_printf_fuzz_family_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
           "line": 51,
@@ -5944,27 +5881,6 @@
           "snippet": "env[\"FRANKENLIBC_MODE\"] = case[\"runtime_mode\"]"
         },
         {
-          "line": 551,
-          "operation": "write",
-          "path": "scripts/check_resolver_nss_family_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 446,
-          "operation": "write",
-          "path": "scripts/check_resolver_nss_hardening_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 581,
-          "operation": "write",
-          "path": "scripts/check_resolver_numeric_files_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
           "line": 503,
           "operation": "read",
           "path": "scripts/check_rpc_auth_des.py",
@@ -6075,13 +5991,6 @@
           "path": "scripts/check_rpc_xdr_record.py",
           "scope": "scripts",
           "snippet": "candidate_env = dict(env, LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode,"
-        },
-        {
-          "line": 477,
-          "operation": "write",
-          "path": "scripts/check_rtld_phase1_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
           "line": 163,
@@ -6364,13 +6273,6 @@
           "snippet": "require(policy.get(\"env_key\") == \"FRANKENLIBC_MODE\", \"evidence_env_key\", \"runtime evidence contract env key drifted\")"
         },
         {
-          "line": 348,
-          "operation": "write",
-          "path": "scripts/check_runtime_mode_startup_selection_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
           "line": 108,
           "operation": "reference",
           "path": "scripts/check_runtime_ready_arm_e2e.sh",
@@ -6467,13 +6369,6 @@
           "path": "scripts/check_startup_thread_exit.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode,"
-        },
-        {
-          "line": 489,
-          "operation": "write",
-          "path": "scripts/check_stdio_family_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
           "line": 85,
@@ -6630,20 +6525,6 @@
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 487,
-          "operation": "write",
-          "path": "scripts/check_stdio_phase1_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 414,
-          "operation": "write",
-          "path": "scripts/check_stdio_printf_overflow_integration_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
           "line": 31,
           "operation": "reference",
           "path": "scripts/check_stdio_read_cancellation.sh",
@@ -6754,34 +6635,6 @@
           "path": "scripts/check_strict_observation_e2e.sh",
           "scope": "scripts",
           "snippet": "python_output=$(FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" python3 -c \"print(2+2)\" 2>&1)"
-        },
-        {
-          "line": 306,
-          "operation": "write",
-          "path": "scripts/check_strspn_optimization_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 454,
-          "operation": "write",
-          "path": "scripts/check_tokenizer_delimiter_scan_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=strict \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 431,
-          "operation": "write",
-          "path": "scripts/check_tsm_arena_integrity_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
-        },
-        {
-          "line": 563,
-          "operation": "write",
-          "path": "scripts/check_tsm_full_pipeline_load_completion_contract.sh",
-          "scope": "scripts",
-          "snippet": "LD_PRELOAD=\"$ABI_SO\" FRANKENLIBC_MODE=hardened \"$EXEC_TMP_BIN\" >/dev/null"
         },
         {
           "line": 362,
@@ -7288,21 +7141,21 @@
           "snippet": "[[ -n \"${mode_env}\" ]] && env_cmd+=(FRANKENLIBC_MODE=\"${mode_env}\")"
         },
         {
-          "line": 45,
+          "line": 62,
           "operation": "reference",
           "path": "scripts/rch_build_preflight.sh",
           "scope": "scripts",
           "snippet": "timeout 60 env -u LD_PRELOAD -u LD_AUDIT -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 50,
+          "line": 67,
           "operation": "write",
           "path": "scripts/rch_build_preflight.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=strict \"$binary\" \"${args[@]}\" > \"$run/strict.txt\""
         },
         {
-          "line": 90,
+          "line": 107,
           "operation": "write",
           "path": "scripts/rch_build_preflight.sh",
           "scope": "scripts",
@@ -7386,14 +7239,21 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 2097,
+          "line": 1307,
+          "operation": "write",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
+        },
+        {
+          "line": 2162,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2301,
+          "line": 2366,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -7805,7 +7665,7 @@
       },
       "read_count": 57,
       "reference_count": 221,
-      "write_count": 416
+      "write_count": 394
     },
     {
       "access_count": 3,
@@ -10668,28 +10528,28 @@
           "snippet": "for script, args, pin in ((\"ld_preload_smoke.sh\", [\"--performance-only\"], \"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 379,
+          "line": 420,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))"
         },
         {
-          "line": 392,
+          "line": 433,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_SMOKE_LIB_PATH\": str(ambiguous)}, \"invalid smoke library path\"),"
         },
         {
-          "line": 393,
+          "line": 434,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2117,
+          "line": 2164,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10925,7 +10785,7 @@
       "write_count": 2
     },
     {
-      "access_count": 124,
+      "access_count": 126,
       "accesses": [
         {
           "line": 93,
@@ -11698,14 +11558,14 @@
           "snippet": "E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" \\"
         },
         {
-          "line": 45,
+          "line": 62,
           "operation": "reference",
           "path": "scripts/rch_build_preflight.sh",
           "scope": "scripts",
           "snippet": "timeout 60 env -u LD_PRELOAD -u LD_AUDIT -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 49,
+          "line": 66,
           "operation": "write",
           "path": "scripts/rch_build_preflight.sh",
           "scope": "scripts",
@@ -11740,28 +11600,35 @@
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 360,
+          "line": 327,
+          "operation": "reference",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "({pin: str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
+        },
+        {
+          "line": 401,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(self.root / \"missing-pin.so\"))"
         },
         {
-          "line": 391,
+          "line": 432,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
         },
         {
-          "line": 393,
+          "line": 434,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2117,
+          "line": 2164,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11773,6 +11640,13 @@
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "keys = [\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"]"
+        },
+        {
+          "line": 1307,
+          "operation": "write",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
           "line": 1,
@@ -11809,8 +11683,8 @@
         "safety_impact": "low"
       },
       "read_count": 12,
-      "reference_count": 44,
-      "write_count": 68
+      "reference_count": 45,
+      "write_count": 69
     },
     {
       "access_count": 7,

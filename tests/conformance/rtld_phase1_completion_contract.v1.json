@@ -35,7 +35,7 @@
       "crates/frankenlibc-core/src/elf/loader.rs:63",
       "crates/frankenlibc-core/src/elf/loader.rs:86",
       "crates/frankenlibc-core/src/elf/loader.rs:396",
-      "crates/frankenlibc-core/src/elf/loader.rs:440",
+      "crates/frankenlibc-core/src/elf/loader.rs:1420",
       "tests/conformance/fixtures/elf_loader.json:24",
       "tests/conformance/fixtures/elf_loader.json:32",
       "tests/conformance/fixtures/elf_loader.json:40",

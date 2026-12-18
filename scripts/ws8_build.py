@@ -1249,7 +1249,8 @@ def stage_fixture(name, bin_dir):
         source, command = native
         output = name
     else:
-        if name in ("fixture_pthread_robust", "fixture_setjmp_edges", "fixture_setjmp_nested"):
+        if name in ("fixture_pthread_robust", "fixture_setjmp_edges", "fixture_setjmp_nested",
+                    "fixture_iconv_flags"):
             # These native checks have their own drivers outside the suite catalog.
             fixture = None
             source = ROOT / "tests/integration" / f"{name}.c"
@@ -1275,6 +1276,70 @@ def stage_fixture(name, bin_dir):
         if not matches_digest(digest(binary), record["executable_sha256"]):
             raise ValueError(f"fixture changed while staging: {name}")
     return binary
+
+
+def run_contract_fixture(name, mode):
+    """Run the contract's original C caller against the same interposer as the Rust harness."""
+    rejection = {
+        "fixture_malloc": "allocator: provider or mode mismatch",
+        "fixture_malloc_stress": "allocator: provider or mode mismatch",
+        "fixture_math": "FAIL: wrong provider for sin",
+        "fixture_startup": "FAIL: missing startup hooks",
+        "fixture_io": "FAIL: open resolved to ",
+        "fixture_string": "FAIL: memcpy resolved to ",
+        "fixture_nss": "FAIL: getpwnam resolved to ",
+        "fixture_stdio": "FAIL: wrong stdio provider for fscanf",
+        "fixture_stdio_printf": "FAIL: wrong provider for snprintf",
+        "fixture_iconv_flags": "FAIL: iconv_open resolved to ",
+    }
+    if mode not in ("strict", "hardened") or name not in rejection:
+        raise ValueError(f"unknown contract fixture or mode: {name} {mode}")
+
+    # CI transfers one ELF outside target/. A worker or fixture replay must
+    # never dispatch a second release build or use an ambient target/release.
+    replay = on_rch_worker() or bool(os.environ.get("FLC_FIXTURE_REUSE_DIR"))
+    library = smoke_library(existing_only=replay, fixtures=True)
+    sha = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") or digest(library)
+    (ROOT / "target").mkdir(exist_ok=True)
+    directory = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="contract-"))
+    binary = stage_fixture(name, directory)
+    provider = directory / "provider.tsv"
+    settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)
+    allocator = name in ("fixture_malloc", "fixture_malloc_stress")
+    if allocator:
+        settings.update(FRANKENLIBC_ALLOCATOR_PROVIDER=str(library), FRANKENLIBC_ALLOCATOR_RECORD=str(provider))
+
+    args = [str(binary)]
+    if name == "fixture_iconv_flags":
+        # This fixture prints observations and exits zero even on conversion errors.
+        host = run_cmd(args)
+        if host["exit_code"] != 0 or not host["stdout"]:
+            raise ValueError(f"host iconv run failed: {host['stderr']}")
+        args.append("--verify-provider")
+    # run_cmd clears inherited LD_PRELOAD and LD_AUDIT. The same binary must
+    # reject the host for the right reason before it can earn a pass.
+    negative = run_cmd(args, env=settings)
+    if negative["exit_code"] != 2 or rejection[name] not in negative["stderr"]:
+        raise ValueError(f"{name} missing-preload control exited {negative['exit_code']}: {negative['stderr']}")
+    if not matches_digest(sha, digest(library)):
+        raise ValueError(f"interposer changed while staging {name}")
+    result = run_cmd(args, env={**settings, "LD_PRELOAD": str(library)}, timeout=60)
+    if not matches_digest(sha, digest(library)):
+        raise ValueError(f"interposer changed while running {name}")
+    if result["exit_code"] != 0:
+        raise ValueError(f"{name} {mode} exited {result['exit_code']}: {result['stderr']}")
+    if allocator and provider.read_text() != f"{mode}\t{library}\n":
+        raise ValueError(f"{name} {mode} allocator provider mismatch")
+    if name == "fixture_iconv_flags":
+        if result["stdout"] != host["stdout"]:
+            raise ValueError(f"{name} {mode} differs from host iconv")
+    else:
+        spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
+        (count,) = [row["tests"] for row in spec["fixtures"] if row["id"] == name]
+        passed = re.findall(rf"^{name}: PASS \((\d+) tests\)", result["stdout"], re.M)
+        if count <= 0 or passed != [str(count)]:
+            raise ValueError(f"{name} {mode} expected {count} tests, got {result['stdout']!r}")
+    print(f"{name} {mode} passed with {library} sha256={sha}")
 
 
 def check_abi_inventory(inventory, library_sha, arch, profile):

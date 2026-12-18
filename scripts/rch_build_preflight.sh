@@ -31,6 +31,23 @@ sys.exit(run_abi_compiler(sys.argv[5:], sys.argv[3], out / INTERPOSE_LIB, int(sy
     fi
     exec "$@"
 fi
+if [[ "${1:-}" == --contract-fixture ]]; then
+    [[ $# == 3 ]] || exit 2
+    unset LD_PRELOAD LD_AUDIT
+    exec python3 -B - "$(dirname "${BASH_SOURCE[0]}")" "$2" "$3" <<'PY'
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ws8_build import run_contract_fixture
+
+try:
+    run_contract_fixture(sys.argv[2], sys.argv[3])
+except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+    print(f"Cannot run contract fixture: {exc}", file=sys.stderr)
+    sys.exit(2)
+PY
+fi
 if [[ "${1:-}" == --mutex-probe ]]; then
     [[ $# == 2 && "$2" =~ ^fixture_pthread(_robust|_mutex_adversarial)?$ ]] || exit 2
     root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"

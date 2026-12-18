@@ -2,6 +2,7 @@
  * Part of frankenlibc C fixture suite (bd-3jh).
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
+#include "fixture_provider.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -212,6 +213,18 @@ static int test_fd_errno_contracts(void) {
 }
 
 int main(void) {
+    REQUIRE_PROVIDER(open);
+    REQUIRE_PROVIDER(read);
+    REQUIRE_PROVIDER(write);
+    REQUIRE_PROVIDER(close);
+    REQUIRE_PROVIDER(pread);
+    REQUIRE_PROVIDER(pwrite);
+    REQUIRE_PROVIDER(readv);
+    REQUIRE_PROVIDER(writev);
+    REQUIRE_PROVIDER(lseek);
+    REQUIRE_PROVIDER(ftruncate);
+    REQUIRE_PROVIDER(fsync);
+    REQUIRE_PROVIDER(dup2);
     int fails = 0;
     fails += test_open_read_close();
     fails += test_write_to_devnull();

@@ -2,6 +2,7 @@
  * Part of frankenlibc C fixture suite (bd-3jh).
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
+#include "fixture_provider.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -284,6 +285,15 @@ static int test_strcmp(void) {
 }
 
 int main(void) {
+    REQUIRE_PROVIDER(memcpy);
+    REQUIRE_PROVIDER(memmove);
+    REQUIRE_PROVIDER(memcmp);
+    REQUIRE_PROVIDER(strspn);
+    REQUIRE_PROVIDER(strcspn);
+    REQUIRE_PROVIDER(strpbrk);
+    REQUIRE_PROVIDER(strtok);
+    REQUIRE_PROVIDER(strtok_r);
+    REQUIRE_PROVIDER(strsep);
     int fails = 0;
     fails += test_memcpy();
     fails += test_memmove_nonoverlap();

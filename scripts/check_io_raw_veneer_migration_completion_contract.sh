@@ -235,6 +235,24 @@ def validate_sources(contract: dict[str, Any]) -> None:
                 error(f"{artifact_id} contains forbidden migration route {needle!r}")
     if seen != REQUIRED_SOURCE_IDS:
         error(f"source_artifacts must be exactly {sorted(REQUIRED_SOURCE_IDS)}, got {sorted(seen)}")
+    # The vector calls now cross the pthread cancellation window. Check both
+    # ends of that handoff, including the actual raw syscall in each match arm.
+    stops = read_text("crates/frankenlibc-abi/src/pthread_abi.rs", "vector cancellation points")
+    poll = read_text("crates/frankenlibc-abi/src/pthread_cancel_poll.rs", "vector syscalls")
+    for api, operation, variant, guard in (
+        ("readv", "Receive", "ReadVector", " if additional_flags == 0"),
+        ("writev", "Send", "WriteVector", ""),
+    ):
+        body = stops.partition(f"unsafe fn cancellation_point_{api}(")[2].partition("\n}")[0]
+        vector = f"{variant} {{ fd, vectors, count }}"
+        require(f"cancellation_{operation.lower()}_window(" in body
+                and f"cancel_poll::{operation}::{vector}" in body,
+                f"{api} missing vector cancellation handoff")
+        arm = f"Self::{vector}{guard} => unsafe {{"
+        require(f"{arm} syscall::sys_{api}(fd, vectors.cast(), count) }}" in " ".join(poll.split()),
+                f"missing raw {api} syscall in {variant}")
+    require("libc::syscall(" not in stops and "libc::syscall(" not in poll,
+            "vector cancellation delegates must not call libc::syscall")
     source_count = len(seen)
     append_event(
         "io_raw_veneer_migration.source_artifacts_validated",
@@ -457,18 +475,4 @@ print(
 PY
 
 # completion-contract-class: executes
-ABI_SO="$ROOT/target/release/libfrankenlibc_abi.so"
-if [[ ! -f "$ABI_SO" ]] && [[ -n "${CARGO_TARGET_DIR:-}" ]] && [[ -f "$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="$CARGO_TARGET_DIR/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]] && [[ -f "/data/tmp/cargo-target/release/libfrankenlibc_abi.so" ]]; then
-  ABI_SO="/data/tmp/cargo-target/release/libfrankenlibc_abi.so"
-fi
-if [[ ! -f "$ABI_SO" ]]; then
-  echo "FAIL: libfrankenlibc_abi.so not found; executing completion contract requires deployed ABI" >&2
-  exit 1
-fi
-EXEC_TMP_BIN="$(mktemp)"
-trap 'rm -f "$EXEC_TMP_BIN"' EXIT
-gcc -O2 "$ROOT/tests/integration/fixture_io.c" -o "$EXEC_TMP_BIN" -lpthread -lm
-LD_PRELOAD="$ABI_SO" FRANKENLIBC_MODE=strict "$EXEC_TMP_BIN" >/dev/null
+exec "$ROOT/scripts/rch_build_preflight.sh" --contract-fixture fixture_io strict

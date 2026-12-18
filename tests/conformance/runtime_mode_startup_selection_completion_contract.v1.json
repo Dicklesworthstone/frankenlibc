@@ -39,10 +39,16 @@
       "const KEY_EQ: &[u8] = b\"FRANKENLIBC_MODE=\";",
       "\"hardened\" | \"repair\" | \"tsm\" | \"full\" => SafetyLevel::Hardened",
       "\"strict\" | \"default\" | \"abi\" => SafetyLevel::Strict",
-      "fn load_thread_local_mode_cache() -> Option<SafetyLevel>",
+      "fn load_thread_local_mode_and_tick_switch() -> Option<SafetyLevel>",
+      "if let Some(resolved) = load_thread_local_mode_and_tick_switch()",
+      "check_mode_switch_attempt_slow(resolved);",
       "fn store_thread_local_mode_cache(level: SafetyLevel)",
       "fn clear_thread_local_mode_cache()",
-      "static MODE_THREAD_LOCAL_CACHE: Cell<u8> = const { Cell::new(MODE_UNRESOLVED) };",
+      "mode_cache: Cell<u8>",
+      "mode_cache: Cell::new(MODE_UNRESOLVED)",
+      "let cached = tls.mode_cache.get();",
+      "mode_cache: MODE_UNRESOLVED",
+      "let cached = state.mode_cache;",
       "runtime_mode_switch_attempt",
       "mode->cache->immutable"
     ],
@@ -138,32 +144,32 @@
   "implementation_refs": [
     {
       "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
-      "line": 78,
+      "line": 103,
       "claim": "MODE_STATE is the process-global immutable runtime-mode cache."
     },
     {
       "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
-      "line": 140,
+      "line": 237,
       "claim": "parse_mode_from_environ resolves FRANKENLIBC_MODE at startup using strict/hardened semantics."
     },
     {
       "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
-      "line": 638,
-      "claim": "load_thread_local_mode_cache provides the fast path after startup selection."
+      "line": 1304,
+      "claim": "load_thread_local_mode_and_tick_switch reads the cached mode and advances switch detection on both TLS paths."
     },
     {
       "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
-      "line": 662,
+      "line": 1388,
       "claim": "mode() resolves once, stores the selected mode globally and in TLS, and preserves process immutability."
     },
     {
       "path": "crates/frankenlibc-harness/src/bin/harness.rs",
-      "line": 1881,
+      "line": 5958,
       "claim": "Isolated subprocess conformance rows set FRANKENLIBC_MODE before launch."
     },
     {
       "path": "crates/frankenlibc-harness/src/bin/harness.rs",
-      "line": 2246,
+      "line": 6285,
       "claim": "Harness logs conformance.runtime_mode_startup evidence with mismatch and ambient-environment metadata."
     }
   ],

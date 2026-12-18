@@ -55,7 +55,9 @@
       ],
       "required_markers": [
         "fixture_stdio_printf: PASS",
-        "snprintf(NULL, 0, \"xyz=%d\", 9)",
+        "CONTRACT_CALL(snprintf, NULL, 0, \"xyz=%d\", 9)",
+        "snprintf(NULL,0,...) expected 5 got %d",
+        "PRINTF_CONTRACTS(CHECK_BINDING)",
         "call_vsnprintf(NULL, 0, \"x=%d\", 7)",
         "vasprintf-%u:%s"
       ]

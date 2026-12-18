@@ -49,9 +49,11 @@
         "pub unsafe extern \"C-unwind\" fn pwrite",
         "syscall::sys_pwrite64",
         "pub unsafe extern \"C-unwind\" fn readv",
-        "syscall::sys_readv",
+        "readv_cp(fd, iov, iovcnt)",
+        "crate::pthread_abi::cancellation_point_readv(fd, iov, iovcnt)",
         "pub unsafe extern \"C-unwind\" fn writev",
-        "syscall::sys_writev",
+        "writev_cp(fd, iov, iovcnt)",
+        "crate::pthread_abi::cancellation_point_writev(fd, iov, iovcnt)",
         "syscall::sys_sendfile",
         "syscall::sys_copy_file_range",
         "syscall::sys_memfd_create"

@@ -54,7 +54,9 @@
       "pub const CANARY_SIZE: usize = 8;",
       "pub fn compute(base_addr: usize, size: u64, generation: u64) -> Self",
       "pub fn verify(&self, base_addr: usize) -> bool",
-      "pub fn canary(&self) -> Canary",
+      "pub fn canary(&self, base_addr: usize) -> Canary",
+      "self.canary_for(base_addr)",
+      "Canary::derive(base_addr, self.size, self.generation, self.hash)",
       "pub fn verify(&self, bytes: &[u8; CANARY_SIZE]) -> bool"
     ],
     "implementation_refs": [

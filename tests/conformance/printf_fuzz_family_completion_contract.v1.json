@@ -54,9 +54,9 @@
       "kind": "fuzz_target",
       "path": "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs",
       "required_line_refs": [
-        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:222",
+        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:218",
         "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:234",
-        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:548"
+        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:550"
       ],
       "required_needles": [
         "fuzz_asprintf_matches_snprintf",
@@ -94,7 +94,7 @@
         "crates/frankenlibc-fuzz/fuzz_targets/fuzz_asprintf.rs:75",
         "crates/frankenlibc-fuzz/fuzz_targets/fuzz_asprintf.rs:81"
       ],
-      "required_needles": ["sanitize_format", "asprintf", "libc::strlen", "libc::free"]
+      "required_needles": ["sanitize_format", "asprintf", "libc::strlen", "use frankenlibc_abi::malloc_abi::free as abi_free;", "abi_free(p as *mut libc::c_void)"]
     },
     {
       "artifact_id": "nightly_runner",
@@ -199,9 +199,9 @@
         "fuzz_percent_n_abi"
       ],
       "evidence_line_refs": [
-        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:222",
+        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:218",
         "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:234",
-        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:548"
+        "crates/frankenlibc-fuzz/fuzz_targets/fuzz_printf.rs:550"
       ],
       "corpus": {
         "path": "crates/frankenlibc-fuzz/corpus/fuzz_printf",
@@ -241,7 +241,7 @@
     {
       "target": "fuzz_asprintf",
       "source": "crates/frankenlibc-fuzz/fuzz_targets/fuzz_asprintf.rs",
-      "required_source_needles": ["sanitize_format", "asprintf", "libc::strlen", "libc::free"],
+      "required_source_needles": ["sanitize_format", "asprintf", "libc::strlen", "use frankenlibc_abi::malloc_abi::free as abi_free;", "abi_free(p as *mut libc::c_void)"],
       "evidence_line_refs": [
         "crates/frankenlibc-fuzz/fuzz_targets/fuzz_asprintf.rs:29",
         "crates/frankenlibc-fuzz/fuzz_targets/fuzz_asprintf.rs:58",
