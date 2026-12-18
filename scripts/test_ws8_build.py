@@ -105,6 +105,55 @@ def release_elf():
                 allocator_tls_get_addr=[])
 
 
+class PrintfRoutes(unittest.TestCase):
+    """Parser controls only. The live comparison is check_stdio_native.sh --printf-routes."""
+
+    def setUp(self):
+        self.rows = []
+        samples = [
+            ("HELLO", "none", b"HELLO"), ("L%%L", "none", b"L%L"),
+            ("%.2f", "double", b"1.25"), ("%.18Lf", "long-double", b"1.000000000000000001"),
+            ("A%cB", "int", b"A\0B"), ("HELLO%n", "int*", b"HELLO"),
+        ]
+        for symbol in ("sprintf", "snprintf"):
+            cases = samples if symbol == "sprintf" else samples + [("%d", "int", b"12345")] * 4
+            for i, (fmt, arg, value) in enumerate(cases):
+                cap = [64] * 6 + [0, 0, 6, 3]
+                dst = "null" if i == 6 else "live"
+                output = value[:cap[i] - 1] + b"\0" if cap[i] else b""
+                data = (b"Z" + output).ljust(66, b"Z")
+                self.rows.append([symbol, i, fmt, arg, cap[i], dst, len(value),
+                                  0, 5 if i == 5 else -1, data.hex()])
+
+    def parse(self, rows):
+        return ws8_build.printf_route_rows(
+            b"".join(("\t".join(map(str, row)) + "\n").encode() for row in rows))
+
+    def test_require_complete_distinct_calls(self):
+        self.assertEqual(len(self.parse(self.rows)), 16)
+        for rows in ([], self.rows[:-1], self.rows + self.rows[:1]):
+            with self.assertRaises(ValueError):
+                self.parse(rows)
+
+    def test_reject_substitutions_even_if_counts_and_writes_match(self):
+        for index, field, value in [(0, 0, "snprintf"), (0, 2, "HEO"), (3, 3, "double"),
+                                    (12, 5, "live"), (13, 5, "null"), (12, 4, 1),
+                                    (13, 6, 0), (1, 7, 1), (5, 8, -1), (14, 4, 5)]:
+            with self.subTest(index=index, field=field), self.assertRaises(ValueError):
+                rows = [r.copy() for r in self.rows]
+                rows[index][field] = value
+                self.parse(rows)
+
+    def test_reject_changed_bytes_and_sentinels(self):
+        for index, offset in [(0, 0), (0, 2), (4, 2), (4, 4), (5, 65), (13, 1), (15, 4)]:
+            with self.subTest(index=index, offset=offset), self.assertRaises(ValueError):
+                rows = [r.copy() for r in self.rows]
+                data = bytearray.fromhex(rows[index][-1])
+                data[offset] ^= 1
+                rows[index][-1] = data.hex()
+                self.parse(rows)
+
+
 class ReleasePreflight(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")

@@ -423,12 +423,12 @@ fn run_case_from_execution(
     match execution.checked(case, active_mode) {
         CaseExecution::Completed(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let host_parity = observed.symbol_host_parity();
             let run = observed.run;
             let output =
                 crate::verify::OutputCheck::evaluate(case, &run.impl_output, observed.printf);
             let match_kind = output.kind;
             let output_matches = match_kind.is_some();
-            let host_parity = run.observed_host_parity();
             let host_matches = host_parity != Some(false);
             let first_failing_field = output.first_failure(check, host_matches);
             let passed = first_failing_field.is_none();
@@ -463,7 +463,7 @@ fn run_case_from_execution(
                 actual_output: run.impl_output.clone(),
                 errno_check: Some(check),
                 first_failing_field,
-                host_output: Some(run.host_output),
+                host_output: (case.function != "sprintf").then_some(run.host_output),
                 host_observation: observed.host_observation,
                 printf_check: output.printf,
                 host_parity,

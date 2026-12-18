@@ -2428,6 +2428,17 @@ fn host_observation_consistent(
     check: crate::verify::ErrnoCheck,
 ) -> bool {
     use frankenlibc_fixture_exec::HostObservation;
+    if matches!(case.function.as_str(), "sprintf" | "snprintf") {
+        let Some(observed) = row.printf_check.as_ref().and_then(|v| v.observed.as_ref()) else {
+            return false;
+        };
+        return row.host_observation.is_none()
+            && observed
+                .validate_route(&case.function, &case.inputs, &row.mode)
+                .is_ok()
+            && row.host_parity == observed.symbol_parity()
+            && (!observed.bounded_sprintf || row.host_output.is_none());
+    }
     if !HostObservation::required_for(&case.function) {
         return row.host_observation.is_none();
     }

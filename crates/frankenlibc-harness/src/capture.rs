@@ -271,6 +271,17 @@ fn recapture_fixture_set(
             continue;
         }
 
+        // The adapter bounds both calls with snprintf. Its comparison is
+        // useful for verification but cannot supply an sprintf reference.
+        if case.function == "sprintf" {
+            stats.skipped_cases += 1;
+            stats.warnings.push(format!(
+                "{}:{} host capture skipped (bounded snprintf adapter for sprintf)",
+                source.family, case.name
+            ));
+            continue;
+        }
+
         // A rendered host string cannot refresh byte, pattern, scan or
         // multi-field expectations without silently losing evidence.
         if case.expectations.expected_output.is_none()
@@ -364,6 +375,29 @@ mod tests {
         assert_eq!(recaptured.cases[0].expected_output, "[65, 66, 67, 68]");
         assert_eq!(recaptured.captured_at, metadata.captured_at);
         assert_eq!(recaptured.capture_host, Some(metadata.capture_host));
+        Ok(())
+    }
+
+    #[test]
+    fn printf_effects_capture_requires_the_requested_symbol() -> Result<(), serde_json::Error> {
+        let fixture = FixtureSet::from_json(
+            r#"{
+                "version":"v1", "family":"printf", "captured_at":"2026-02-13T00:00:00Z",
+                "cases":[
+                    {"name":"adapter","function":"sprintf","spec_section":"C","mode":"both",
+                     "inputs":{"format":"HELLO","args":[]},"expected_output":"keep"},
+                    {"name":"bounded","function":"snprintf","spec_section":"C","mode":"strict",
+                     "inputs":{"format":"HELLO","args":[],"size":6},"expected_output":"stale"}
+                ]
+            }"#,
+        )?;
+        let (captured, stats) = recapture_fixture_set(&fixture, &test_metadata());
+        assert_eq!(stats.refreshed_cases, 1);
+        assert_eq!(stats.skipped_cases, 1);
+        assert_eq!(stats.failed_cases, 0);
+        assert!(stats.warnings[0].contains("bounded snprintf adapter for sprintf"));
+        assert_eq!(captured.cases[0].expected_output, "keep");
+        assert_eq!(captured.cases[1].expected_output, "HELLO");
         Ok(())
     }
 

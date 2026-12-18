@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 [--all|--gnu-printf|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
+  echo "usage: $0 [--all|--gnu-printf|--printf-routes|--globals-only|--read-errors|--write-errors|--popen|--fmemopen|--cookie-lines|--internal-lines|--locks|--flush-all|--exit-flush|--input-flush]" >&2
   exit 2
 }
 (( $# <= 1 )) || usage
@@ -16,6 +16,7 @@ case "$option" in
   '') (( $# == 0 )) || usage ;;
   --all) error_options=(--read-errors --write-errors --popen --fmemopen --cookie-lines --internal-lines --locks --flush-all) ;;
   --gnu-printf) GNU_ONLY=1; BEAD_ID="bd-rc0923-epic-eeuy4f.34" ;;
+  --printf-routes) GNU_ONLY=1; BEAD_ID="bd-reality-202609-lx578q.133" ;;
   --globals-only) GLOBALS_ONLY=1; BEAD_ID="bd-reality-202609-lx578q.6.2.1" ;;
   --input-flush|--exit-flush) BEAD_ID="bd-reality-202609-lx578q.6.2" ;;
   --read-errors|--write-errors|--popen|--cookie-lines|--locks|--flush-all)
@@ -355,6 +356,18 @@ fi
 
 if [[ "${GLOBALS_ONLY}" -eq 0 ]]; then
   stage_stdio_fixture fixture_stdio_printf.bin
+  python3 -B - "$ROOT" "$BIN_DIR" "$LIB" <<'PY'
+import sys
+from pathlib import Path
+root, output, library = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import verify_printf_routes
+
+verify_printf_routes(output / "fixture_stdio_printf.bin", library, output)
+PY
+  verify_inputs
+  echo "printf-routes: 16 host calls compared in strict and hardened modes, evidence in $BIN_DIR" | tee -a "$TEST_LOG"
+  if [[ "$option" == --printf-routes ]]; then exit 0; fi
   stage_stdio_fixture fixture_callback_unwind.bin
 fi
 if [[ "${GNU_ONLY}" -eq 0 ]]; then

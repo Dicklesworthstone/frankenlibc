@@ -514,6 +514,23 @@ pub struct PrintfObservation {
     /// The sprintf fixture adapter calls bounded snprintf.
     pub bounded_sprintf: bool,
     pub mapped_long_double: bool,
+    pub route: PrintfRoute,
+}
+
+/// This evidence describes a call in the fixture executable. Exported DSO
+/// calls have separate provider and version checks in the C fixture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintfRoute {
+    pub requested_symbol: String,
+    pub executed_symbol: String,
+    pub candidate_provider: String,
+    pub target_arch: String,
+    pub executable: std::path::PathBuf,
+    pub argument_types: Vec<String>,
+    pub executed_format: String,
+    pub host_library: Option<String>,
+    pub host_version: Option<String>,
+    pub truncated: bool,
 }
 
 /// A versioned scalar libc call. The wire values must carry both signed
@@ -576,6 +593,16 @@ impl HostObservation {
 }
 
 impl ObservedExecution {
+    /// Only same-entrypoint comparisons count towards symbol coverage.
+    /// The bounded adapter's independent comparison still gates its result.
+    #[must_use]
+    pub fn symbol_host_parity(&self) -> Option<bool> {
+        match self.printf.as_deref() {
+            Some(observed) => observed.symbol_parity(),
+            None => self.run.observed_host_parity(),
+        }
+    }
+
     /// Validate the child's result before accepting its comparison bit.
     pub fn validate_host_observation(
         &self,
@@ -584,30 +611,12 @@ impl ObservedExecution {
         mode: &str,
     ) -> Result<(), String> {
         if matches!(function, "snprintf" | "sprintf") {
-            let plan = BufferPrintf::parse(function, inputs, mode)?;
             let observed = self.printf.as_ref().ok_or("missing printf effects")?;
-            let host_required = mode_is_strict(mode) && !plan.mapped_long_double;
             let candidate = &observed.candidate;
-            let valid = |effects: &PrintfEffects| {
-                let length = usize::try_from(effects.return_value)
-                    .ok()
-                    .filter(|_| !plan.null_buffer)
-                    .map(|n| n.min(plan.capacity.saturating_sub(1)));
-                effects.capacity == plan.capacity
-                    && effects.null_buffer == plan.null_buffer
-                    && effects.stored_bytes.as_ref().map(Vec::len) == length
-                    && effects.terminated.is_some() == (length.is_some() && plan.capacity > 0)
-                    && (plan.count || effects.n_value.is_none())
-            };
-            if !valid(candidate)
-                || observed.bounded_sprintf != (function == "sprintf")
-                || observed.mapped_long_double != plan.mapped_long_double
-                || self.observation.and_then(|e| e.return_value)
-                    != Some(candidate.return_value.into())
-                || observed.host.is_some() != host_required
-                || observed.host.as_ref().is_some_and(|host| !valid(host))
+            observed.validate_route(function, inputs, mode)?;
+            if self.observation.and_then(|e| e.return_value) != Some(candidate.return_value.into())
                 || self.run.host_parity != (observed.host.as_ref() == Some(candidate))
-                || (!host_required && self.run.observed_host_parity().is_some())
+                || (observed.host.is_none() && self.run.observed_host_parity().is_some())
             {
                 return Err("inconsistent printf effects".into());
             }
@@ -6773,6 +6782,59 @@ struct BufferPrintf {
     mapped_long_double: bool,
 }
 
+type RenderSnprintf = unsafe extern "C-unwind" fn(*mut c_char, usize, *const c_char, ...) -> c_int;
+
+struct PrintfOracle {
+    render: RenderSnprintf,
+    library: String,
+    version: &'static str,
+}
+
+impl PrintfObservation {
+    /// Replay the transport checks before treating an adapter comparison as
+    /// evidence. Neither a matching display nor a claimed parity bit suffices.
+    pub fn validate_route(
+        &self,
+        function: &str,
+        inputs: &serde_json::Value,
+        mode: &str,
+    ) -> Result<(), String> {
+        let plan = BufferPrintf::parse(function, inputs, mode)?;
+        let oracle = plan.oracle(mode)?;
+        let valid = |effects: &PrintfEffects| {
+            let length = usize::try_from(effects.return_value)
+                .ok()
+                .filter(|_| !plan.null_buffer)
+                .map(|n| n.min(plan.capacity.saturating_sub(1)));
+            effects.capacity == plan.capacity
+                && effects.null_buffer == plan.null_buffer
+                && effects.stored_bytes.as_ref().map(Vec::len) == length
+                && effects.terminated.is_some() == (length.is_some() && plan.capacity > 0)
+                && (plan.count || effects.n_value.is_none())
+        };
+        if !valid(&self.candidate)
+            || self.bounded_sprintf != (function == "sprintf")
+            || self.mapped_long_double != plan.mapped_long_double
+            || self.host.is_some() != oracle.is_some()
+            || self.host.as_ref().is_some_and(|host| !valid(host))
+            || self.route != plan.route(function, &self.candidate, oracle.as_ref())?
+        {
+            return Err("inconsistent printf route or effects".into());
+        }
+        Ok(())
+    }
+
+    /// A positive bounded-adapter comparison cannot qualify sprintf.
+    #[must_use]
+    pub fn symbol_parity(&self) -> Option<bool> {
+        let host = self.host.as_ref()?;
+        (!self.bounded_sprintf
+            && !self.mapped_long_double
+            && self.route.requested_symbol == self.route.executed_symbol)
+            .then_some(host == &self.candidate)
+    }
+}
+
 /// Check the exact same call plan at load time and at the FFI boundary.
 /// A bare %n gets its own int, never a fixture-supplied pointer.
 pub fn validate_buffer_printf(
@@ -6831,6 +6893,66 @@ impl PrintfType {
 }
 
 impl BufferPrintf {
+    fn oracle(&self, mode: &str) -> Result<Option<PrintfOracle>, String> {
+        if !mode_is_strict(mode) || self.mapped_long_double {
+            return Ok(None);
+        }
+        let version = match std::env::consts::ARCH {
+            "x86_64" => c"GLIBC_2.2.5",
+            "aarch64" => c"GLIBC_2.17",
+            arch => return Err(format!("no versioned snprintf oracle on {arch}")),
+        };
+        let (address, library) =
+            versioned_libc_symbol("snprintf", version)?.ok_or("missing versioned host snprintf")?;
+        // SAFETY: the live, versioned libc definition was checked by dladdr.
+        // The C-unwind ABI used by the candidate also permits a non-unwinding
+        // C callee with the same fixed arguments and variadic tail.
+        let render = unsafe { std::mem::transmute::<*mut c_void, RenderSnprintf>(address) };
+        Ok(Some(PrintfOracle {
+            render,
+            library,
+            version: version.to_str().map_err(|e| e.to_string())?,
+        }))
+    }
+
+    fn route(
+        &self,
+        function: &str,
+        effects: &PrintfEffects,
+        oracle: Option<&PrintfOracle>,
+    ) -> Result<PrintfRoute, String> {
+        let mut argument_types: Vec<String> = self
+            .args
+            .iter()
+            .map(|arg| match arg {
+                PrintfArg::Int(_) => "int",
+                PrintfArg::UInt(_) => "unsigned int",
+                PrintfArg::Pointer(_) => "void *",
+                PrintfArg::Long(_) => "i64",
+                PrintfArg::Ulong(_) => "u64",
+                PrintfArg::Double(_) => "double",
+                PrintfArg::Str(_) => "const char *",
+                PrintfArg::NullPtr => "null char *",
+            })
+            .map(str::to_owned)
+            .collect();
+        if self.count {
+            argument_types.push("int *".into());
+        }
+        Ok(PrintfRoute {
+            requested_symbol: function.into(),
+            executed_symbol: "snprintf".into(),
+            candidate_provider: "frankenlibc_abi::stdio_abi::snprintf".into(),
+            target_arch: std::env::consts::ARCH.into(),
+            executable: std::env::current_exe().map_err(|e| e.to_string())?,
+            argument_types,
+            executed_format: self.format.to_str().map_err(|e| e.to_string())?.into(),
+            host_library: oracle.map(|o| o.library.clone()),
+            host_version: oracle.map(|o| o.version.to_owned()),
+            truncated: effects.return_value > 0 && effects.return_value as usize >= self.capacity,
+        })
+    }
+
     fn parse(function: &str, inputs: &serde_json::Value, mode: &str) -> Result<Self, String> {
         use frankenlibc_core::stdio::printf::{
             LengthMod as L, Precision, Width, parse_format_spec,
@@ -6966,154 +7088,46 @@ impl BufferPrintf {
     }
 }
 
-fn run_impl_snprintf(
+// A single typed dispatcher prevents the two providers' C argument lists
+// from drifting. %n is a separate, candidate-only call with owned storage.
+#[inline(never)]
+fn run_buffer_snprintf(
+    render: RenderSnprintf,
     dst: *mut c_char,
-    size: usize,
-    fmt: *const c_char,
-    args: &[PrintfArg],
+    plan: &BufferPrintf,
 ) -> Result<c_int, String> {
-    let rc = match args {
-        // SAFETY: BufferPrintf validates the format, argument types and
-        // capacity. %p formats an address without dereferencing it.
-        [PrintfArg::UInt(v)] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *v) },
-        // SAFETY: the single argument is used exclusively by %p.
-        [PrintfArg::Pointer(v)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *v)
-        },
-        [] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt) },
-        [PrintfArg::Int(a0)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0)
-        },
-        [PrintfArg::Long(a0)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0)
-        },
-        [PrintfArg::Ulong(a0)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0)
-        },
-        [PrintfArg::Double(a0)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0)
-        },
-        [PrintfArg::Str(a0)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, a0.as_ptr())
-        },
-        [PrintfArg::NullPtr] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, std::ptr::null::<c_char>())
-        },
-        [PrintfArg::Int(a0), PrintfArg::Int(a1)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, *a1)
-        },
-        [PrintfArg::Int(a0), PrintfArg::Str(a1)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, a1.as_ptr())
-        },
-        [PrintfArg::Str(a0), PrintfArg::Int(a1)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, a0.as_ptr(), *a1)
-        },
-        [PrintfArg::Str(a0), PrintfArg::Str(a1)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, a0.as_ptr(), a1.as_ptr())
-        },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Int(a1),
-            PrintfArg::Double(a2),
-        ] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, *a1, *a2) },
-        [PrintfArg::Int(a0), PrintfArg::Int(a1), PrintfArg::Int(a2)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, *a1, *a2)
-        },
-        [PrintfArg::Int(a0), PrintfArg::Int(a1), PrintfArg::Str(a2)] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, *a1, a2.as_ptr())
-        },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Str(a1),
-            PrintfArg::Double(a2),
-        ] => unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, a1.as_ptr(), *a2) },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Int(a1),
-            PrintfArg::Str(a2),
-            PrintfArg::Double(a3),
-        ] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, *a1, a2.as_ptr(), *a3)
-        },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Int(a1),
-            PrintfArg::Int(a2),
-            PrintfArg::Int(a3),
-            PrintfArg::Int(a4),
-        ] => unsafe {
-            frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, *a0, *a1, *a2, *a3, *a4)
-        },
-        _ => {
-            return Err(format!("unsupported snprintf arg combination: {:?}", args));
-        }
-    };
-    Ok(rc)
-}
-
-fn run_host_snprintf(
-    dst: *mut c_char,
-    size: usize,
-    fmt: *const c_char,
-    args: &[PrintfArg],
-) -> Result<c_int, String> {
-    let rc = match args {
-        // SAFETY: the same validated plan is used for both calls.
-        [PrintfArg::UInt(v)] => unsafe { libc::snprintf(dst, size, fmt, *v) },
-        // SAFETY: %p does not dereference its argument.
-        [PrintfArg::Pointer(v)] => unsafe { libc::snprintf(dst, size, fmt, *v) },
-        [] => unsafe { libc::snprintf(dst, size, fmt) },
-        [PrintfArg::Int(a0)] => unsafe { libc::snprintf(dst, size, fmt, *a0) },
-        [PrintfArg::Long(a0)] => unsafe { libc::snprintf(dst, size, fmt, *a0) },
-        [PrintfArg::Ulong(a0)] => unsafe { libc::snprintf(dst, size, fmt, *a0) },
-        [PrintfArg::Double(a0)] => unsafe { libc::snprintf(dst, size, fmt, *a0) },
-        [PrintfArg::Str(a0)] => unsafe { libc::snprintf(dst, size, fmt, a0.as_ptr()) },
-        [PrintfArg::NullPtr] => unsafe {
-            libc::snprintf(dst, size, fmt, std::ptr::null::<c_char>())
-        },
-        [PrintfArg::Int(a0), PrintfArg::Int(a1)] => unsafe {
-            libc::snprintf(dst, size, fmt, *a0, *a1)
-        },
-        [PrintfArg::Int(a0), PrintfArg::Str(a1)] => unsafe {
-            libc::snprintf(dst, size, fmt, *a0, a1.as_ptr())
-        },
-        [PrintfArg::Str(a0), PrintfArg::Int(a1)] => unsafe {
-            libc::snprintf(dst, size, fmt, a0.as_ptr(), *a1)
-        },
-        [PrintfArg::Str(a0), PrintfArg::Str(a1)] => unsafe {
-            libc::snprintf(dst, size, fmt, a0.as_ptr(), a1.as_ptr())
-        },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Int(a1),
-            PrintfArg::Double(a2),
-        ] => unsafe { libc::snprintf(dst, size, fmt, *a0, *a1, *a2) },
-        [PrintfArg::Int(a0), PrintfArg::Int(a1), PrintfArg::Int(a2)] => unsafe {
-            libc::snprintf(dst, size, fmt, *a0, *a1, *a2)
-        },
-        [PrintfArg::Int(a0), PrintfArg::Int(a1), PrintfArg::Str(a2)] => unsafe {
-            libc::snprintf(dst, size, fmt, *a0, *a1, a2.as_ptr())
-        },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Str(a1),
-            PrintfArg::Double(a2),
-        ] => unsafe { libc::snprintf(dst, size, fmt, *a0, a1.as_ptr(), *a2) },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Int(a1),
-            PrintfArg::Str(a2),
-            PrintfArg::Double(a3),
-        ] => unsafe { libc::snprintf(dst, size, fmt, *a0, *a1, a2.as_ptr(), *a3) },
-        [
-            PrintfArg::Int(a0),
-            PrintfArg::Int(a1),
-            PrintfArg::Int(a2),
-            PrintfArg::Int(a3),
-            PrintfArg::Int(a4),
-        ] => unsafe { libc::snprintf(dst, size, fmt, *a0, *a1, *a2, *a3, *a4) },
-        _ => {
-            return Err(format!("unsupported snprintf arg combination: {:?}", args));
+    if dst.is_null() != plan.null_buffer || (dst.is_null() && plan.capacity != 0) {
+        return Err("snprintf destination mismatch".into());
+    }
+    use PrintfArg::*;
+    let size = plan.capacity;
+    let fmt = plan.format.as_ptr();
+    let args = plan.args.as_slice();
+    // SAFETY: the parser validated every typed variadic argument, the
+    // destination is guarded for size bytes and %p never dereferences its
+    // argument. Strings live in the plan until the selected call returns.
+    let rc = unsafe {
+        match args {
+            [] => render(dst, size, fmt),
+            [UInt(v)] => render(dst, size, fmt, *v),
+            [Pointer(v)] => render(dst, size, fmt, *v),
+            [Int(v)] => render(dst, size, fmt, *v),
+            [Long(v)] => render(dst, size, fmt, *v),
+            [Ulong(v)] => render(dst, size, fmt, *v),
+            [Double(v)] => render(dst, size, fmt, *v),
+            [Str(v)] => render(dst, size, fmt, v.as_ptr()),
+            [NullPtr] => render(dst, size, fmt, std::ptr::null::<c_char>()),
+            [Int(a), Int(b)] => render(dst, size, fmt, *a, *b),
+            [Int(a), Str(b)] => render(dst, size, fmt, *a, b.as_ptr()),
+            [Str(a), Int(b)] => render(dst, size, fmt, a.as_ptr(), *b),
+            [Str(a), Str(b)] => render(dst, size, fmt, a.as_ptr(), b.as_ptr()),
+            [Int(a), Int(b), Double(c)] => render(dst, size, fmt, *a, *b, *c),
+            [Int(a), Int(b), Int(c)] => render(dst, size, fmt, *a, *b, *c),
+            [Int(a), Int(b), Str(c)] => render(dst, size, fmt, *a, *b, c.as_ptr()),
+            [Int(a), Str(b), Double(c)] => render(dst, size, fmt, *a, b.as_ptr(), *c),
+            [Int(a), Int(b), Str(c), Double(d)] => render(dst, size, fmt, *a, *b, c.as_ptr(), *d),
+            [Int(a), Int(b), Int(c), Int(d), Int(e)] => render(dst, size, fmt, *a, *b, *c, *d, *e),
+            _ => return Err(format!("unsupported snprintf arg combination: {args:?}")),
         }
     };
     Ok(rc)
@@ -7696,7 +7710,7 @@ fn execute_fprintf_case(
 }
 
 impl BufferPrintf {
-    fn call(&self, host: bool) -> Result<(PrintfEffects, String), String> {
+    fn call(&self, oracle: Option<&PrintfOracle>) -> Result<(PrintfEffects, String), String> {
         let size = self.capacity;
         // A nonzero fill makes missing terminators observable. Both guards
         // remain addressable even for a non-null zero-capacity destination.
@@ -7709,12 +7723,13 @@ impl BufferPrintf {
         };
         let fmt = self.format.as_ptr();
         let mut counts: [c_int; 3] = [i32::MIN, -1, i32::MAX];
-        let rc = if host {
+        let rc = if let Some(host) = oracle {
             if self.count {
                 return Err("no host call for hardened %n".into());
             }
-            run_host_snprintf(dst, size, fmt, &self.args)?
+            run_buffer_snprintf(host.render, dst, self)?
         } else {
+            let _ = frankenlibc_abi::stdio_abi::take_snprintf_entry();
             reset_abi_errno();
             let rc = if self.count {
                 // SAFETY: the parsed plan has exactly one plain %n and no
@@ -7722,9 +7737,12 @@ impl BufferPrintf {
                 // disjoint from the format and the bounded destination.
                 unsafe { frankenlibc_abi::stdio_abi::snprintf(dst, size, fmt, &raw mut counts[1]) }
             } else {
-                run_impl_snprintf(dst, size, fmt, &self.args)?
+                run_buffer_snprintf(frankenlibc_abi::stdio_abi::snprintf, dst, self)?
             };
             let after = read_abi_errno();
+            if frankenlibc_abi::stdio_abi::take_snprintf_entry() != Some((self.null_buffer, size)) {
+                return Err("snprintf ABI destination or capacity mismatch".into());
+            }
             record_error(ErrorObservation {
                 provider: ErrorProvider::FrankenlibcAbi,
                 channel: ErrorChannel::Errno,
@@ -7747,6 +7765,12 @@ impl BufferPrintf {
             .ok()
             .filter(|_| !self.null_buffer)
             .map(|n| n.min(size.saturating_sub(1)));
+        if let Some(n) = length
+            && size > 0
+            && data[n + 1..].iter().any(|&b| b != GUARD)
+        {
+            return Err("snprintf touched storage past the terminator".into());
+        }
         let effects = PrintfEffects {
             capacity: size,
             null_buffer: self.null_buffer,
@@ -7775,19 +7799,27 @@ fn execute_buffer_printf(
         return Err(format!("unsupported mode: {mode}"));
     }
     let plan = BufferPrintf::parse(function, inputs, mode)?;
-    let (candidate, impl_output) = plan.call(false)?;
+    let oracle = plan.oracle(mode)?;
+    let (candidate, impl_output) = plan.call(None)?;
+    let route = plan.route(function, &candidate, oracle.as_ref())?;
     let (host, run) = if strict && plan.mapped_long_double {
         (
             None,
             unsupported_host_oracle(
                 impl_output,
-                "strict sprintf host oracle unavailable for long double varargs",
+                "long double mapped to double in bounded snprintf, no host oracle",
             ),
         )
-    } else if strict {
-        let (host, host_output) = plan.call(true)?;
+    } else if let Some(oracle) = oracle.as_ref() {
+        let (host, host_output) = plan.call(Some(oracle))?;
         let host_parity = host == candidate;
-        let note = (!host_parity).then(|| format!("strict {function} host parity mismatch"));
+        let note = if function == "sprintf" {
+            Some(format!(
+                "bounded snprintf adapter for sprintf, adapter parity={host_parity}"
+            ))
+        } else {
+            (!host_parity).then(|| format!("strict {function} host parity mismatch"))
+        };
         (
             Some(host),
             DifferentialExecution {
@@ -7813,6 +7845,7 @@ fn execute_buffer_printf(
         host,
         bounded_sprintf: function == "sprintf",
         mapped_long_double: plan.mapped_long_double,
+        route,
     }));
     Ok(run)
 }
@@ -34953,6 +34986,73 @@ mod tests {
             assert!(validate(&decoded).is_err());
             decoded.printf = None;
             assert!(validate(&decoded).is_err());
+        }
+    }
+
+    #[test]
+    fn printf_effects_distinguish_adapter_and_real_symbol() {
+        for (format, args, rendered, actual_format, mapped) in [
+            ("HELLO", serde_json::json!([]), "HELLO", "HELLO", false),
+            ("L%%L", serde_json::json!([]), "L%L", "L%%L", false),
+            ("%.2f", serde_json::json!([1.25]), "1.25", "%.2f", false),
+            (
+                "L%.2LfL",
+                serde_json::json!([1.25]),
+                "L1.25L",
+                "L%.2fL",
+                true,
+            ),
+        ] {
+            let inputs = serde_json::json!({"format":format,"args":args});
+            let run = execute_observed_fixture_case("sprintf", &inputs, "strict").unwrap();
+            run.validate_host_observation("sprintf", &inputs, "strict")
+                .unwrap();
+            assert_eq!(run.run.impl_output, rendered);
+            let mut observed = run.printf.unwrap();
+            assert_eq!(observed.route.requested_symbol, "sprintf");
+            assert_eq!(observed.route.executed_symbol, "snprintf");
+            assert_eq!(observed.route.executed_format, actual_format);
+            assert_eq!(observed.symbol_parity(), None);
+            assert_eq!(observed.host.is_some(), !mapped);
+            assert_eq!(observed.mapped_long_double, mapped);
+            assert!(!observed.route.truncated);
+            observed.route.executed_symbol = "sprintf".into();
+            assert!(
+                observed
+                    .validate_route("sprintf", &inputs, "strict")
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn printf_effects_reject_substituted_zero_capacity_destination() {
+        let live = serde_json::json!({"format":"%d", "args":[12345], "size":0});
+        let mut null = live.clone();
+        null["buffer"] = serde_json::Value::Null;
+        for (inputs, other) in [(&live, &null), (&null, &live)] {
+            let run = execute_observed_fixture_case("snprintf", inputs, "strict").unwrap();
+            run.validate_host_observation("snprintf", inputs, "strict")
+                .unwrap();
+            assert!(
+                run.validate_host_observation("snprintf", other, "strict")
+                    .is_err()
+            );
+            let mut observed = run.printf.unwrap();
+            assert_eq!(observed.candidate.return_value, 5);
+            assert_eq!(
+                observed.candidate.null_buffer,
+                inputs.get("buffer").is_some()
+            );
+            assert_eq!(observed.symbol_parity(), Some(true));
+            assert_eq!(observed.route.argument_types, ["int"]);
+            assert!(observed.route.truncated);
+            observed.route.host_library = Some("unrelated.so".into());
+            assert!(
+                observed
+                    .validate_route("snprintf", inputs, "strict")
+                    .is_err()
+            );
         }
     }
 

@@ -143,6 +143,67 @@ fn printf_effects_are_independent_in_runner_and_matrix() {
 }
 
 #[test]
+fn printf_effects_separate_bounded_comparisons_from_symbol_coverage() {
+    use frankenlibc_harness::verify::OutputCheck;
+    let set = printf_route_cases("HELLO");
+    let rows = TestRunner::new("probe", "strict").run(&set);
+    let matrix = build_conformance_matrix(std::slice::from_ref(&set), MatrixMode::Both, "probe");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(matrix.cases.len(), 4);
+    for row in &rows {
+        let other = matrix
+            .cases
+            .iter()
+            .find(|r| r.trace_id == row.trace_id)
+            .unwrap();
+        assert!(row.passed && other.passed, "{row:?}");
+        let adapter = row.symbol == "sprintf";
+        assert_eq!(row.host_parity, (!adapter).then_some(true));
+        assert_eq!(row.observed_host_parity(), row.host_parity);
+        assert_eq!(other.host_parity, row.host_parity);
+        assert_eq!(other.printf_check, row.printf_check);
+        let check = row.printf_check.as_ref().unwrap();
+        assert_eq!(check.adapter_parity, adapter.then_some(true));
+        assert!(check.requested_format_sha256.is_some());
+        assert_eq!(check.executed_format_sha256, check.requested_format_sha256);
+        let observed = check.observed.as_ref().unwrap();
+        assert_eq!(observed.route.requested_symbol, row.symbol);
+        assert_eq!(observed.route.executed_symbol, "snprintf");
+        assert_eq!(
+            observed.candidate.null_buffer,
+            row.inputs.get("buffer").is_some()
+        );
+    }
+    let case = &set.cases[0];
+    let row = rows.iter().find(|r| r.inputs["format"] == "HELLO").unwrap();
+    let mut observation = row.printf_check.as_ref().unwrap().observed.clone().unwrap();
+    observation.host.as_mut().unwrap().stored_bytes = Some(b"HXLLO".to_vec());
+    let mismatch = OutputCheck::evaluate(case, "HELLO", Some(observation));
+    assert_eq!(
+        mismatch.first_failure(row.errno_check.unwrap(), true),
+        Some(FailureField::HostParity)
+    );
+}
+
+fn printf_route_cases(literal: &str) -> FixtureSet {
+    let mut source: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/fixtures/printf_conformance.json"
+    ))
+    .unwrap();
+    source["cases"] = serde_json::json!([
+        {"name":"literal","function":"sprintf","mode":"strict","spec_section":"C",
+         "inputs":{"format":"HELLO","args":[]},"expected_output":literal},
+        {"name":"escaped","function":"sprintf","mode":"strict","spec_section":"C",
+         "inputs":{"format":"L%%L","args":[]},"expected_output":"L%L"},
+        {"name":"null","function":"snprintf","mode":"strict","spec_section":"C",
+         "inputs":{"format":"%d","args":[12345],"size":0,"buffer":null},"expected_return":5},
+        {"name":"live","function":"snprintf","mode":"strict","spec_section":"C",
+         "inputs":{"format":"%d","args":[12345],"size":0},"expected_return":5,"expected_output":""}
+    ]);
+    FixtureSet::from_json(&source.to_string()).unwrap()
+}
+
+#[test]
 fn printf_effects_verify_cli_direct_and_isolated() -> Result<(), Box<dyn std::error::Error>> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -165,6 +226,50 @@ fn printf_effects_verify_cli_direct_and_isolated() -> Result<(), Box<dyn std::er
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    for literal in ["HELLO", "HEO"] {
+        let fixtures = root.join(literal);
+        std::fs::create_dir(&fixtures)?;
+        std::fs::write(
+            fixtures.join("routes.json"),
+            printf_route_cases(literal).to_json()?,
+        )?;
+        for route in ["direct", "isolate"] {
+            let report = root.join(format!("{route}-{literal}.md"));
+            let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+            command
+                .arg("verify")
+                .arg("--fixture")
+                .arg(&fixtures)
+                .arg("--report")
+                .arg(&report);
+            if route == "isolate" {
+                command.arg("--isolate");
+            }
+            let output = command.output()?;
+            assert_eq!(output.status.success(), literal == "HELLO", "{output:?}");
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report.with_extension("json"))?)?;
+            let rows = report["summary"]["results"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                let adapter = row["symbol"] == "sprintf";
+                let check = &row["printf_check"];
+                assert_eq!(check["harness_sha256"], build);
+                assert_eq!(check["adapter_parity"].as_bool(), adapter.then_some(true));
+                assert_eq!(row["host_parity"].as_bool(), (!adapter).then_some(true));
+                let effects = &check["observed"];
+                assert_eq!(effects["route"]["executed_symbol"], "snprintf");
+                assert_eq!(effects["route"]["requested_symbol"], row["symbol"]);
+                let wrong = literal == "HEO" && effects["route"]["executed_format"] == "HELLO";
+                assert_eq!(row["passed"], !wrong);
+                assert_eq!(
+                    row["first_failing_field"].as_str(),
+                    wrong.then_some("output")
+                );
+                eprintln!("build={build} route={route} literal={literal} effects={check}");
+            }
+        }
+    }
     for wrong in [false, true] {
         let fixtures = root.join(format!("cases-{wrong}"));
         std::fs::create_dir(&fixtures)?;

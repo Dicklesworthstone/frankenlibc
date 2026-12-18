@@ -15656,6 +15656,19 @@ pub(crate) fn write_all_fd_for_caller(fd: c_int, data: &[u8], caller: usize) -> 
     true
 }
 
+// A zero-sized call returns the same count for null and live destinations.
+// Only the conformance build records the arguments seen at the actual entry.
+#[cfg(feature = "conformance-testing")]
+thread_local! {
+    static SNPRINTF_ENTRY: core::cell::Cell<Option<(bool, usize)>> = const { core::cell::Cell::new(None) };
+}
+
+/// Clear the previous call before dispatch and consume this thread's observation afterwards.
+#[cfg(feature = "conformance-testing")]
+pub fn take_snprintf_entry() -> Option<(bool, usize)> {
+    SNPRINTF_ENTRY.take()
+}
+
 /// POSIX `snprintf` — format at most `size` bytes into `str`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C-unwind" fn snprintf(
@@ -15664,6 +15677,8 @@ pub unsafe extern "C-unwind" fn snprintf(
     format: *const c_char,
     mut args: ...
 ) -> c_int {
+    #[cfg(feature = "conformance-testing")]
+    SNPRINTF_ENTRY.set(Some((str_buf.is_null(), size)));
     if format.is_null() {
         return -1;
     }

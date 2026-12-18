@@ -232,9 +232,9 @@ fn execute_case_with_evidence(
     match execution {
         Ok(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let host_parity = observed.symbol_host_parity();
             let run = observed.run;
             let mut notes = Vec::new();
-            let host_parity = run.observed_host_parity();
             if host_parity == Some(false) {
                 notes.push(format!(
                     "{exec_mode} host parity mismatch: host={}, impl={}",
@@ -285,7 +285,11 @@ fn execute_case_with_evidence(
                     "host_output": host_parity.map(|_| &report_host_output),
                     "host_observation": observed.host_observation,
                     "printf_check": output.printf,
-                    "host_reference": frankenlibc_fixture_exec::HostReference::from_output(&run.host_output),
+                    "host_reference": if case.function == "sprintf" {
+                        frankenlibc_fixture_exec::HostReference::CandidateOnly
+                    } else {
+                        frankenlibc_fixture_exec::HostReference::from_output(&run.host_output)
+                    },
                     "impl_output": &report_impl_output,
                     "host_parity": host_parity,
                     "note": &run.note,

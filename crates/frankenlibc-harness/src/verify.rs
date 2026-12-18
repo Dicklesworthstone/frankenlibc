@@ -301,6 +301,10 @@ pub enum ExpectedOutputMatch {
 pub struct PrintfCheck {
     pub expected: crate::fixtures::FixtureExpectations,
     pub observed: Option<Box<frankenlibc_fixture_exec::PrintfObservation>>,
+    pub harness_sha256: Option<String>,
+    pub requested_format_sha256: Option<String>,
+    pub executed_format_sha256: Option<String>,
+    pub adapter_parity: Option<bool>,
     pub output_matches: Option<bool>,
     pub return_matches: Option<bool>,
     pub count_matches: Option<bool>,
@@ -310,6 +314,36 @@ pub struct PrintfCheck {
 pub struct OutputCheck {
     pub kind: Option<ExpectedOutputMatch>,
     pub printf: Option<Box<PrintfCheck>>,
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+// Hash the running harness once. A child executes the same harness path,
+// which is checked separately in PrintfObservation::validate_route.
+fn harness_sha256() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut file = std::fs::File::open("/proc/self/exe").ok()?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let n = file.read(&mut buffer).ok()?;
+            if n == 0 {
+                return Some(hex_digest(&hash.finalize()));
+            }
+            hash.update(&buffer[..n]);
+        }
+    })
+    .clone()
 }
 
 impl OutputCheck {
@@ -326,6 +360,18 @@ impl OutputCheck {
             };
         }
         let expected = &case.expectations;
+        let format_digest = |fmt: &str| {
+            use sha2::{Digest, Sha256};
+            hex_digest(&Sha256::digest(fmt.as_bytes()))
+        };
+        let requested_format_sha256 = case.inputs["format"].as_str().map(format_digest);
+        let executed_format_sha256 = observed
+            .as_ref()
+            .map(|o| format_digest(&o.route.executed_format));
+        let adapter_parity = observed
+            .as_ref()
+            .filter(|o| o.bounded_sprintf)
+            .and_then(|o| o.host.as_ref().map(|host| host == &o.candidate));
         let candidate = observed.as_ref().map(|o| &o.candidate);
         let stored = candidate.and_then(|c| c.stored_bytes.as_deref());
         let bytes = expected.expected_output_bytes.as_deref().or_else(|| {
@@ -368,6 +414,10 @@ impl OutputCheck {
             printf: Some(Box::new(PrintfCheck {
                 expected: expected.clone(),
                 observed,
+                harness_sha256: harness_sha256(),
+                requested_format_sha256,
+                executed_format_sha256,
+                adapter_parity,
                 output_matches,
                 return_matches,
                 count_matches,
@@ -392,6 +442,9 @@ impl OutputCheck {
             if c.return_value >= 0 && c.capacity > 0 && c.terminated != Some(true) {
                 return Some(FailureField::Terminator);
             }
+            if check.adapter_parity == Some(false) {
+                return errno.first_failure(self.kind.is_some(), false);
+            }
         }
         errno.first_failure(self.kind.is_some(), host_matches)
     }
@@ -404,6 +457,9 @@ impl OutputCheck {
         };
         let c = &observed.candidate;
         let mut errors = Vec::new();
+        if check.adapter_parity == Some(false) {
+            errors.push("bounded snprintf adapter differs from host".into());
+        }
         if check.return_matches == Some(false) {
             errors.push(format!(
                 "return: expected {:?}, observed {}",
@@ -632,6 +688,21 @@ impl VerificationResult {
     pub fn observed_host_parity(&self) -> Option<bool> {
         use frankenlibc_fixture_exec::{HostObservation, HostReference};
         let output = self.host_output.as_deref()?;
+        if matches!(self.symbol.as_str(), "sprintf" | "snprintf") {
+            let check = self.printf_check.as_ref()?;
+            if check.harness_sha256.as_ref()? != &harness_sha256()?
+                || self.host_observation.is_some()
+            {
+                return None;
+            }
+            let observed = check.observed.as_ref()?;
+            observed
+                .validate_route(&self.symbol, &self.inputs, &self.mode)
+                .ok()?;
+            return self
+                .host_parity
+                .filter(|bit| Some(*bit) == observed.symbol_parity());
+        }
         if HostObservation::required_for(&self.symbol) {
             let verified = HostObservation::replay(
                 &self.symbol,
@@ -765,26 +836,21 @@ mod tests {
 
     #[test]
     fn printf_effects_do_not_infer_writes_or_outputs_from_display() {
-        use frankenlibc_fixture_exec::{PrintfEffects, PrintfObservation};
         let case: FixtureCase = serde_json::from_value(serde_json::json!({
             "name":"count", "function":"sprintf", "mode":"hardened", "spec_section":"C",
             "inputs":{"format":"%n", "args":[]}, "expected_n_value":0, "expected_output":""
         }))
         .unwrap();
         let errno = ErrnoCheck::evaluate(&case, None);
-        let mut raw = Box::new(PrintfObservation {
-            host: None,
-            bounded_sprintf: true,
-            mapped_long_double: false,
-            candidate: PrintfEffects {
-                capacity: 4096,
-                null_buffer: false,
-                return_value: 0,
-                stored_bytes: Some(vec![]),
-                terminated: Some(true),
-                n_value: None,
-            },
-        });
+        let mut raw = frankenlibc_fixture_exec::execute_observed_fixture_case(
+            "sprintf",
+            &case.inputs,
+            "hardened",
+        )
+        .unwrap()
+        .printf
+        .unwrap();
+        raw.candidate.n_value = None;
         let output = OutputCheck::evaluate(&case, "", Some(raw.clone()));
         assert_eq!(
             output.first_failure(errno, true),

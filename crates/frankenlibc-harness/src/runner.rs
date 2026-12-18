@@ -86,9 +86,9 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
     match execution {
         Ok(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
+            let host_parity = observed.symbol_host_parity();
             let run = observed.run;
             let mut notes = Vec::new();
-            let host_parity = run.observed_host_parity();
             if host_parity == Some(false) {
                 notes.push(format!(
                     "{active_mode} host parity mismatch: host={}, impl={}",

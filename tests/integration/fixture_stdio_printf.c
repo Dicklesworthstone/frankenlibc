@@ -461,6 +461,113 @@ static int check_gnu_provider(const char *name) {
     return 0;
 }
 
+/* Observe the argument actually passed by the case dispatcher. Zero-size
+ * calls have identical return values and writes for both pointer classes. */
+static __attribute__((noinline)) int route_decimal(char *dst, size_t cap,
+                                                  const char *fmt, int *is_null) {
+    *is_null = dst == NULL;
+    if (!dst && cap) return -1;
+    return direct_snprintf(dst, cap, fmt, 12345);
+}
+
+/* These are deliberately closed, typed calls. Never forward a fixture's
+ * format or arguments to sprintf. The longest output is 20 bytes (a unit
+ * digit, decimal point and 18 fractional digits) plus its terminator. */
+static int printf_routes(void) {
+    const char *version;
+#if defined(__x86_64__)
+    version = "GLIBC_2.2.5";
+#elif defined(__aarch64__)
+    version = "GLIBC_2.17";
+#else
+    fputs("unsupported printf route target\n", stderr);
+    return 77;
+#endif
+    if (!setlocale(LC_ALL, "C") || LDBL_MANT_DIG < 61) return 77;
+    direct_sprintf = &sprintf;
+    direct_snprintf = &snprintf;
+    const int candidate = getenv("FRANKENLIBC_TEST_LIBRARY") != NULL;
+    enum { LITERAL, ESCAPED, DOUBLE, EXTENDED, INTERIOR, COUNT, NULL_ZERO,
+           LIVE_ZERO, EXACT, TRUNCATED };
+    static const struct {
+        const char *fmt, *types, *expected;
+        size_t length;
+    } cases[] = {
+        [LITERAL] = {"HELLO", "none", "HELLO", 5},
+        [ESCAPED] = {"L%%L", "none", "L%L", 3},
+        [DOUBLE] = {"%.2f", "double", "1.25", 4},
+        [EXTENDED] = {"%.18Lf", "long-double", "1.000000000000000001", 20},
+        [INTERIOR] = {"A%cB", "int", "A\0B", 3},
+        [COUNT] = {"HELLO%n", "int*", "HELLO", 5},
+        [NULL_ZERO] = {"%d", "int", "12345", 5},
+        [LIVE_ZERO] = {"%d", "int", "12345", 5},
+        [EXACT] = {"%d", "int", "12345", 5},
+        [TRUNCATED] = {"%d", "int", "12345", 5},
+    };
+    int failures = 0;
+    for (int bounded = 0; bounded <= 1; ++bounded) {
+        const char *name = bounded ? "snprintf" : "sprintf";
+        void *entry = bounded ? (void *)direct_snprintf : (void *)direct_sprintf;
+        if (check_gnu_provider(name) || dlsym(RTLD_DEFAULT, name) != entry ||
+            (!candidate && dlvsym(RTLD_DEFAULT, name, version) != entry)) {
+            fprintf(stderr, "FAIL: wrong provider or version for %s\n", name);
+            return 2;
+        }
+        for (int i = LITERAL; i <= (bounded ? TRUNCATED : COUNT); ++i) {
+            char out[66], expected[sizeof out];
+            memset(out, 0x5a, sizeof out);
+            memset(expected, 0x5a, sizeof expected);
+            char *dst = i == NULL_ZERO ? NULL : out + 1;
+            size_t cap = (i == NULL_ZERO || i == LIVE_ZERO) ? 0 :
+                         i == EXACT ? 6 : i == TRUNCATED ? 3 : sizeof out - 2;
+            const char *fmt = cases[i].fmt;
+            size_t length = cases[i].length;
+            if (length > sizeof out - 3) return 2;
+            if (cap) {
+                size_t n = length < cap ? length : cap - 1;
+                memcpy(expected + 1, cases[i].expected, n);
+                expected[1 + n] = '\0';
+            }
+            int counts[] = {INT_MIN, -1, INT_MAX};
+            int is_null = dst == NULL;
+            int rc;
+            errno = 0;
+#define TYPED_CALL(value) (bounded ? direct_snprintf(dst, cap, fmt, (value)) \
+                                   : direct_sprintf(dst, fmt, (value)))
+            switch (i) {
+                case LITERAL: case ESCAPED:
+                    rc = bounded ? direct_snprintf(dst, cap, fmt) : direct_sprintf(dst, fmt);
+                    break;
+                case DOUBLE: rc = TYPED_CALL(1.25); break;
+                /* This low bit would be lost if the argument passed through double. */
+                case EXTENDED: rc = TYPED_CALL(0x1.000000000000001p+0L); break;
+                case INTERIOR: rc = TYPED_CALL(0); break;
+                case COUNT: rc = TYPED_CALL(&counts[1]); break;
+                default: rc = route_decimal(dst, cap, fmt, &is_null); break;
+            }
+#undef TYPED_CALL
+            int saved_errno = errno;
+            size_t offset = 0;
+            while (offset < sizeof out && out[offset] == expected[offset]) ++offset;
+            /* Keep all bytes including the leading guard and untouched suffix. */
+            printf("%s\t%d\t%s\t%s\t%zu\t%s\t%d\t%d\t%d\t", name, i, fmt,
+                   cases[i].types, cap, is_null ? "null" : "live", rc, saved_errno, counts[1]);
+            for (size_t j = 0; j < sizeof out; ++j) printf("%02x", (unsigned)(unsigned char)out[j]);
+            putchar('\n');
+            if (is_null != (i == NULL_ZERO) || offset != sizeof out || rc != (int)length || saved_errno ||
+                counts[0] != INT_MIN || counts[2] != INT_MAX ||
+                counts[1] != (i == COUNT ? 5 : -1)) {
+                fprintf(stderr, "FAIL: %s case=%d type=%s first_storage_difference=%zd "
+                        "rc=%d errno=%d count=%d\n", name, i, cases[i].types,
+                        offset == sizeof out ? (ssize_t)-1 : (ssize_t)offset,
+                        rc, saved_errno, counts[1]);
+                ++failures;
+            }
+        }
+    }
+    return failures != 0;
+}
+
 static int gnu_types(void) {
     if (check_gnu_provider("parse_printf_format") ||
         check_gnu_provider("printf_size_info")) return 1;
@@ -2235,6 +2342,7 @@ static int printf_contracts(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--printf-routes") == 0) return printf_routes();
     if (argc == 2 && strcmp(argv[1], "--many-printf-args") == 0) {
         int rc = many_printf_arguments();
         if (!rc) puts("many-printf-args: PASS (18 frontends)");

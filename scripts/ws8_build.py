@@ -1122,6 +1122,112 @@ def fixture_commands(source, spec):
         ]
 
 
+def printf_route_rows(data):
+    """Validate the typed probe independently, including both size-zero calls."""
+    formats = (("HELLO", "none", b"HELLO"), ("L%%L", "none", b"L%L"),
+               ("%.2f", "double", b"1.25"), ("%.18Lf", "long-double", b"1.000000000000000001"),
+               ("A%cB", "int", b"A\0B"), ("HELLO%n", "int*", b"HELLO"),
+               *(("%d", "int", b"12345"),) * 4)
+    expected = {(name, i) for name, count in (("sprintf", 6), ("snprintf", 10)) for i in range(count)}
+    rows = {}
+    for line in data.decode("ascii").splitlines():
+        name, index, fmt, arg, cap, dst, rc, err, count, storage = line.split("\t")
+        i = int(index)
+        key = name, i
+        if key not in expected or key in rows:
+            raise ValueError(f"duplicate or unknown printf call {key}")
+        wanted = formats[i][2]
+        if (fmt, arg) != formats[i][:2] or int(cap) != (64 if i < 6 else (0, 0, 6, 3)[i - 6]):
+            raise ValueError(f"printf format, type or bound mismatch {key}")
+        if dst != ("null" if i == 6 else "live"):
+            raise ValueError(f"printf destination mismatch {key}")
+        raw = bytes.fromhex(storage)
+        if len(raw) != 66 or int(rc) != len(wanted) or int(err) or int(count) != (5 if i == 5 else -1):
+            raise ValueError(f"printf count, errno or storage mismatch {key}")
+        n = min(int(rc), max(0, int(cap) - 1))
+        end = 1 + n + bool(int(cap))
+        if (raw[0] != 0x5a or raw[1:1 + n] != wanted[:n] or raw[end:] != b"Z" * (66 - end)
+                or (int(cap) and raw[1 + n] != 0)
+                or (name == "sprintf" and int(rc) >= int(cap))):
+            raise ValueError(f"printf output, terminator, bound or sentinel mismatch {key}")
+        rows[key] = dict(symbol=name, case=i, format_sha256=hashlib.sha256(fmt.encode()).hexdigest(),
+                         argument=arg, destination=dst, capacity=int(cap), result=int(rc), errno=int(err),
+                         count=int(count), storage=storage)
+    if expected != rows.keys():
+        raise ValueError(f"missing printf calls: {sorted(expected - rows.keys())}")
+    return rows
+
+
+def verify_printf_routes(binary, library, output):
+    """Pair actual public-symbol calls in separate live processes, never the Rust adapter."""
+    env = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
+    linked = subprocess.check_output(["ldd", binary], text=True, env=env, timeout=10)
+    host = pathlib.Path(next(line.split()[2] for line in linked.splitlines()
+                            if line.strip().startswith("libc.so.6 => "))).resolve(strict=True)
+    if host.samefile(library):
+        raise ValueError("candidate is the host libc")
+    hashes = {path: digest(path) for path in (binary, host, library)}
+    versions = {}
+    for provider in (host, library):
+        arch, symbols, _ = parse_elf(inspect(["readelf"], "-hW", "--dyn-syms", provider))
+        version = {"x86_64": "GLIBC_2.2.5", "aarch64": "GLIBC_2.17"}[arch]
+        for name in ("sprintf", "snprintf"):
+            found = [s.version for s in symbols if s.name == name and s.kind == "FUNC"
+                     and s.visibility == "DEFAULT" and (s.default or not s.version)]
+            if found != [version] and not (provider == library and found == [""]):
+                raise ValueError(f"{provider}: unexpected {name} versions: {found}")
+            versions[provider, name] = found[0] or "unversioned"
+
+    def run(label, settings):
+        result = subprocess.run([binary, "--printf-routes"], env={**env, **settings},
+                                capture_output=True, timeout=30)
+        for stream in ("stdout", "stderr"):
+            with (output / f"printf-routes.{label}.{stream}").open("xb") as log:
+                log.write(getattr(result, stream))
+        return result
+
+    wrong = run("no-preload", {"FRANKENLIBC_TEST_LIBRARY": str(library)})
+    if wrong.returncode != 2 or b"wrong provider" not in wrong.stderr:
+        raise ValueError("printf route provider control failed")
+    reference = run("host", {})
+    if reference.returncode or reference.stderr:
+        raise ValueError(f"host printf route failed, see {output}")
+    oracle = printf_route_rows(reference.stdout)
+    failed = []
+    with (output / "printf-routes.jsonl").open("x") as log:
+        for mode in ("strict", "hardened"):
+            result = run(mode, dict(LD_PRELOAD=str(library), FRANKENLIBC_TEST_LIBRARY=str(library),
+                                    FRANKENLIBC_MODE=mode))
+            if result.returncode or result.stderr:
+                failed.append(f"{mode} process exit {result.returncode} or unexpected diagnostics")
+            try:
+                actual = printf_route_rows(result.stdout)
+            except ValueError as exc:
+                failed.append(f"{mode} {exc}")
+                print(json.dumps(dict(requested_mode=mode, error=str(exc), exit_code=result.returncode,
+                                      provider_sha256=hashes[library], evidence=str(output))), file=log)
+                continue
+            for key, want in oracle.items():
+                got = actual[key]
+                mismatch = next((i for i, (a, b) in enumerate(zip(bytes.fromhex(want["storage"]),
+                                                                    bytes.fromhex(got["storage"])))
+                                 if a != b), None)
+                if got != want:
+                    failed.append(f"{mode} {key}")
+                row = dict(requested_mode=mode, target=arch, binary_sha256=hashes[binary],
+                           host=str(host), host_sha256=hashes[host], host_version=versions[host, key[0]],
+                           provider=str(library), provider_sha256=hashes[library],
+                           provider_version=versions[library, key[0]], expected=want, observed=got,
+                           first_storage_difference=mismatch, exit_code=result.returncode,
+                           matched=want == got and not result.returncode and not result.stderr,
+                           evidence=str(output))
+                print(json.dumps(row, sort_keys=True), file=log)
+    if any(not matches_digest(digest(path), value) for path, value in hashes.items()):
+        raise ValueError("printf route inputs changed during execution")
+    if failed:
+        raise ValueError(f"printf route mismatch {failed}, see {output}")
+
+
 def stdio_fixtures():
     """Keep the native stdio variants distinct from the ordinary suite builds."""
     strict = ["-std=c11", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror"]
