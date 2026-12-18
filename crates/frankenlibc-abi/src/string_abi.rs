@@ -13,7 +13,10 @@ use std::sync::{
 };
 
 use frankenlibc_membrane::check_oracle::CheckStage;
-use frankenlibc_membrane::heal::{HealingAction, RepairLogContext, global_healing_policy};
+use frankenlibc_membrane::heal::{
+    ActionPolicy, HealingAction, HealingActionKind, HealingPolicy, RepairLogContext,
+    global_healing_policy,
+};
 use frankenlibc_membrane::runtime_math::clifford::{
     SimdIsa, SimdStringOperation, certify_simd_string_operation,
 };
@@ -8227,6 +8230,47 @@ unsafe fn strncmp_validating(s1: *const c_char, s2: *const c_char, n: usize) -> 
 // strcpy
 // ---------------------------------------------------------------------------
 
+/// Commit a scanned, non-overlapping string copy. The caller has established
+/// the readable prefix and checked the destination for this exact span.
+/// A denied repair has no terminator store, even with one byte of capacity.
+#[inline]
+unsafe fn write_bounded_c_string(
+    policy: &HealingPolicy,
+    symbol: &'static str,
+    dst: *mut c_char,
+    src: *const c_char,
+    src_len: usize,
+    terminated: bool,
+    capacity: Option<usize>,
+) -> (usize, bool) {
+    let payload = capacity.map_or(src_len, |cap| src_len.min(cap.saturating_sub(1)));
+    let short_dst = capacity.is_some_and(|cap| cap <= src_len);
+    let adverse = short_dst || !terminated;
+    if adverse {
+        let action = HealingAction::TruncateWithNull {
+            requested: src_len.saturating_add(1),
+            truncated: payload,
+        };
+        let address = if short_dst {
+            dst as usize
+        } else {
+            src as usize
+        };
+        if !policy.record_string_write(symbol, action, address) || capacity == Some(0) {
+            return (0, true);
+        }
+    }
+    // SAFETY: the checked destination holds the prefix plus one NUL.
+    // With no known bound, the caller's ordinary C contract applies.
+    unsafe {
+        if payload > 0 {
+            raw_memcpy_bytes(dst.cast(), src.cast(), payload);
+        }
+        *dst.add(payload) = 0;
+    }
+    (payload.saturating_add(1), adverse)
+}
+
 /// Shared validating/hardened single-scan core for `strcpy`/`stpcpy`.
 /// Kept cold/out-of-line so deployed strict `strcpy`/`stpcpy` stay frameless.
 #[cold]
@@ -8264,6 +8308,13 @@ unsafe fn strcpy_core_validating(
                 let copy_len = src_len.min(max_payload);
                 if copy_len < src_len || !src_terminated {
                     record_signal_handler_heal();
+                    if !matches!(
+                        global_healing_policy()
+                            .published_action_policy(HealingActionKind::TruncateWithNull),
+                        Some(ActionPolicy::Heal | ActionPolicy::Escalate)
+                    ) {
+                        return Some(dst);
+                    }
                 }
                 unsafe {
                     if copy_len > 0 {
@@ -8304,49 +8355,15 @@ unsafe fn strcpy_core_validating(
             } else {
                 None
             };
-            if repair {
-                match dst_bound {
-                    Some(0) => {
-                        record_truncation(symbol, requested, 0, dst as usize);
-                        (0, true)
-                    }
-                    Some(limit) => {
-                        let max_payload = limit.saturating_sub(1);
-                        let copy_payload = src_len.min(max_payload);
-                        if copy_payload > 0 {
-                            raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_payload);
-                        }
-                        *dst.add(copy_payload) = 0;
-                        let truncated = !src_terminated || copy_payload < src_len;
-                        if truncated {
-                            let address = if copy_payload < src_len {
-                                dst as usize
-                            } else {
-                                src as usize
-                            };
-                            record_truncation(symbol, requested, copy_payload, address);
-                        }
-                        (copy_payload.saturating_add(1), truncated)
-                    }
-                    None => {
-                        if src_len > 0 {
-                            raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), src_len);
-                        }
-                        *dst.add(src_len) = 0;
-                        let truncated = !src_terminated;
-                        if truncated {
-                            record_truncation(symbol, requested, src_len, src as usize);
-                        }
-                        (src_len.saturating_add(1), truncated)
-                    }
-                }
-            } else {
-                if src_len > 0 {
-                    raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), src_len);
-                }
-                *dst.add(src_len) = 0;
-                (src_len.saturating_add(1), false)
-            }
+            write_bounded_c_string(
+                global_healing_policy(),
+                symbol,
+                dst,
+                src,
+                src_len,
+                !repair || src_terminated,
+                dst_bound,
+            )
         };
         if adverse {
             runtime_policy::observe(
@@ -8394,54 +8411,15 @@ unsafe fn strcpy_core_validating(
         } else {
             None
         };
-        if repair {
-            match dst_bound {
-                Some(0) => {
-                    record_truncation(symbol, requested, 0, dst as usize);
-                    (0, true)
-                }
-                Some(limit) => {
-                    let max_payload = limit.saturating_sub(1);
-                    let copy_payload = src_len.min(max_payload);
-                    if copy_payload > 0 {
-                        raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_payload);
-                    }
-                    *dst.add(copy_payload) = 0;
-                    let truncated = !src_terminated || copy_payload < src_len;
-                    if truncated {
-                        let address = if copy_payload < src_len {
-                            dst as usize
-                        } else {
-                            src as usize
-                        };
-                        record_truncation(symbol, requested, copy_payload, address);
-                    }
-                    (copy_payload.saturating_add(1), truncated)
-                }
-                None => {
-                    if src_len > 0 {
-                        raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), src_len);
-                    }
-                    *dst.add(src_len) = 0;
-                    let truncated = !src_terminated;
-                    if truncated {
-                        record_truncation(symbol, requested, src_len, src as usize);
-                    }
-                    (src_len.saturating_add(1), truncated)
-                }
-            }
-        } else {
-            // Common (non-repair) path: reuse the single source-length scan from
-            // above (src_bound is None here, so the outer scan already computed the
-            // exact length — re-scanning was redundant), then copy the payload with
-            // the wide block memcpy and append the terminator. Byte-identical to the
-            // byte-at-a-time fused loop for any NUL-terminated source.
-            if src_len > 0 {
-                raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), src_len);
-            }
-            *dst.add(src_len) = 0;
-            (src_len.saturating_add(1), false)
-        }
+        write_bounded_c_string(
+            global_healing_policy(),
+            symbol,
+            dst,
+            src,
+            src_len,
+            !repair || src_terminated,
+            dst_bound,
+        )
     };
 
     runtime_policy::observe(
@@ -8527,6 +8505,56 @@ pub unsafe extern "C" fn stpcpy(dst: *mut c_char, src: *const c_char) -> *mut c_
 // strncpy
 // ---------------------------------------------------------------------------
 
+/// The caller checks both spans for this non-overlapping copy. Even with
+/// zero payload, padding is a write and requires the same authorization.
+#[inline]
+unsafe fn write_bounded_fixed_string(
+    policy: &HealingPolicy,
+    symbol: &'static str,
+    dst: *mut c_char,
+    src: *const c_char,
+    requested: usize,
+    dst_len: usize,
+    src_len: usize,
+) -> (usize, bool) {
+    let short_dst = dst_len < requested;
+    if short_dst {
+        let action = HealingAction::ClampSize {
+            requested,
+            clamped: dst_len,
+        };
+        if !policy.record_string_write(symbol, action, dst as usize) || dst_len == 0 {
+            return (0, true);
+        }
+    }
+    // SAFETY: for an unknown source extent, src_len is a cap, not a promise
+    // that bytes past the NUL are readable (gnulib guard-page test).
+    let (end, terminated) = unsafe { scan_c_string_nul_or_bound(src, src_len) };
+    // A short but terminated string is valid and must still be padded.
+    let short_src = src_len < requested && !terminated;
+    if short_src {
+        let action = HealingAction::ClampSize {
+            requested,
+            clamped: src_len,
+        };
+        if !policy.record_string_write(symbol, action, src as usize) {
+            return (0, true);
+        }
+    }
+    let copied = end.min(dst_len);
+    // SAFETY: the source scan established the readable prefix. The checked
+    // destination includes both this prefix and the rest of the padding.
+    unsafe {
+        if copied > 0 {
+            raw_memcpy_bytes(dst.cast(), src.cast(), copied);
+        }
+        if copied < dst_len {
+            raw_memset_bytes(dst.add(copied).cast(), 0, dst_len - copied);
+        }
+    }
+    (copied, short_dst || short_src)
+}
+
 /// Shared validating/hardened single-scan core for `strncpy`/`stpncpy`.
 /// Kept cold/out-of-line so deployed strict `strncpy`/`stpncpy` stay frameless.
 #[cold]
@@ -8553,6 +8581,17 @@ unsafe fn strncpy_core_validating(
     let Some(_membrane_guard) = enter_string_membrane_guard() else {
         let safe_dst = signal_clamp_len_one(dst as usize, n);
         let safe_src = signal_clamp_len_one(src as usize, safe_dst);
+        if safe_src < n
+            && !matches!(
+                global_healing_policy().published_action_policy(HealingActionKind::ClampSize),
+                Some(ActionPolicy::Heal | ActionPolicy::Escalate)
+            )
+        {
+            // SAFETY: only inspect the source prefix inside its signal-safe bound.
+            if safe_dst < n || !unsafe { scan_c_string_nul_or_bound(src, safe_src) }.1 {
+                return Some(0);
+            }
+        }
         let copy_len = unsafe {
             let copy_len = if safe_src > 0 {
                 fused_strncpy_prefix(dst.cast::<u8>(), src.cast::<u8>(), safe_src)
@@ -8583,69 +8622,27 @@ unsafe fn strncpy_core_validating(
         )
     {
         let repair = mode.heals_enabled();
-        let mut adverse = false;
-
         let safe_dst_len = if repair {
-            match recheck_write_boundary(dst as usize, n, dst_rem) {
-                Some(b) if b < n => {
-                    adverse = true;
-                    global_healing_policy().record(
-                        "string_memory",
-                        symbol,
-                        &HealingAction::ClampSize {
-                            requested: n,
-                            clamped: b,
-                        },
-                        RepairLogContext::new(0, Some(dst as usize)),
-                    );
-                    b
-                }
-                _ => n,
-            }
+            recheck_write_boundary(dst as usize, n, dst_rem).map_or(n, |b| b.min(n))
         } else {
             n
         };
-
         let safe_src_len = if repair {
-            match src_rem {
-                Some(b) if b < n && !unsafe { scan_c_string(src, Some(b)) }.1 => {
-                    adverse = true;
-                    global_healing_policy().record(
-                        "string_memory",
-                        symbol,
-                        &HealingAction::ClampSize {
-                            requested: n,
-                            clamped: b,
-                        },
-                        RepairLogContext::new(0, Some(src as usize)),
-                    );
-                    b
-                }
-                Some(b) if b < n => b,
-                _ => n,
-            }
+            src_rem.map_or(n, |b| b.min(n))
         } else {
             n
         };
-
-        if safe_dst_len == 0 {
-            runtime_policy::observe(
-                ApiFamily::StringMemory,
-                ValidationProfile::Fast,
-                runtime_policy::scaled_cost(8, n),
-                true,
-            );
-            return Some(0);
-        }
-
-        let copy_len = unsafe {
-            let k = scan_c_string_nul_or_bound(src, safe_src_len).0;
-            let copy_len = k.min(safe_dst_len);
-            raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_len);
-            if copy_len < safe_dst_len {
-                raw_memset_bytes(dst.add(copy_len).cast::<u8>(), 0, safe_dst_len - copy_len);
-            }
-            copy_len
+        // SAFETY: each span is capped by n and the applicable bounds above.
+        let (copy_len, adverse) = unsafe {
+            write_bounded_fixed_string(
+                global_healing_policy(),
+                symbol,
+                dst,
+                src,
+                n,
+                safe_dst_len,
+                safe_src_len,
+            )
         };
         if adverse {
             runtime_policy::observe(
@@ -8687,90 +8684,27 @@ unsafe fn strncpy_core_validating(
     }
 
     let repair = repair_enabled(mode.heals_enabled(), decision.action);
-    let mut adverse = false;
-
     let safe_dst_len = if repair {
-        match recheck_write_boundary(dst as usize, n, dst_rem) {
-            Some(b) if b < n => {
-                adverse = true;
-                global_healing_policy().record(
-                    "string_memory",
-                    symbol,
-                    &HealingAction::ClampSize {
-                        requested: n,
-                        clamped: b,
-                    },
-                    RepairLogContext::new(0, Some(dst as usize)),
-                );
-                b
-            }
-            _ => n,
-        }
+        recheck_write_boundary(dst as usize, n, dst_rem).map_or(n, |b| b.min(n))
     } else {
         n
     };
-
     let safe_src_len = if repair {
-        match src_rem {
-            // strncpy stops reading at the NUL: a source shorter than `n` that
-            // is terminated inside its allocation is the ordinary case (Python's
-            // `strncpy(janname, tm->tm_zone, 9)`), not an over-read to repair.
-            Some(b) if b < n && !unsafe { scan_c_string(src, Some(b)) }.1 => {
-                adverse = true;
-                global_healing_policy().record(
-                    "string_memory",
-                    symbol,
-                    &HealingAction::ClampSize {
-                        requested: n,
-                        clamped: b,
-                    },
-                    RepairLogContext::new(0, Some(src as usize)),
-                );
-                b
-            }
-            Some(b) if b < n => b,
-            _ => n,
-        }
+        src_rem.map_or(n, |b| b.min(n))
     } else {
         n
     };
-
-    if safe_dst_len == 0 {
-        record_string_stage_outcome(
-            &ordering,
-            aligned,
-            recent_page,
-            Some(stage_index(&ordering, CheckStage::Bounds)),
-        );
-        runtime_policy::observe(
-            ApiFamily::StringMemory,
-            decision.profile,
-            runtime_policy::scaled_cost(8, n),
-            true,
-        );
-        return Some(0);
-    }
-
-    // SAFETY: bounded by safe_dst_len and safe_src_len.
-    // SWAR scan for the NUL, then a wide block copy of the prefix and a wide NUL
-    // pad of the remainder — composing the proven scan_c_string / raw_memcpy_bytes
-    // / raw_memset_bytes primitives instead of the byte-at-a-time copy+pad loop.
-    // `k` is the source NUL index (or safe_src_len if none within bound); the copy
-    // is clamped to safe_dst_len, and everything after it is NUL-filled — exactly
-    // what the scalar loop produced.
-    let copy_len = unsafe {
-        // `safe_src_len` is `n` whenever the source's extent is unknown: a cap,
-        // not a promise of readable bytes. `scan_c_string` loads whole windows
-        // under its bound and faulted on a string ending just before an
-        // unmapped page (gnulib test-strncpy, hardened); this scanner reads
-        // only up to the NUL or the bound.
-        let k = scan_c_string_nul_or_bound(src, safe_src_len).0;
-        let copy_len = k.min(safe_dst_len);
-        raw_memcpy_bytes(dst.cast::<u8>(), src.cast::<u8>(), copy_len);
-        if copy_len < safe_dst_len {
-            raw_memset_bytes(dst.add(copy_len).cast::<u8>(), 0, safe_dst_len - copy_len);
-        }
-        copy_len
+    // SAFETY: each span is capped by n and the applicable bounds above.
+    let (copy_len, adverse) = unsafe {
+        write_bounded_fixed_string(
+            global_healing_policy(),
+            symbol,
+            dst,
+            src,
+            n,
+            safe_dst_len,
+            safe_src_len,
+        )
     };
     runtime_policy::observe(
         ApiFamily::StringMemory,
@@ -18160,6 +18094,104 @@ pub fn strlen_gate_old_for_bench() -> bool {
 #[inline(never)]
 pub fn strlen_gate_new_for_bench() -> bool {
     runtime_policy::bootstrap_passthrough_active() || runtime_policy::strict_passthrough_active()
+}
+
+#[cfg(test)]
+mod string_write_policy_tests {
+    use super::*;
+
+    #[test]
+    fn truncation_decision_precedes_payload_and_terminator() {
+        let policy = HealingPolicy::new();
+        let source = b"abc\0";
+        for disposition in [
+            ActionPolicy::Heal,
+            ActionPolicy::Escalate,
+            ActionPolicy::Deny,
+            ActionPolicy::LogOnly,
+        ] {
+            policy.set_action_policy(HealingActionKind::TruncateWithNull, disposition);
+            let allow = matches!(disposition, ActionPolicy::Heal | ActionPolicy::Escalate);
+            for symbol in ["strcpy", "stpcpy"] {
+                for (capacity, terminated) in
+                    [(0, true), (1, true), (3, true), (4, true), (4, false)]
+                {
+                    let mut dst = [0x55_u8; 6];
+                    // SAFETY: disjoint arrays, three readable source bytes,
+                    // destination guard bytes bracket four writable bytes.
+                    let (written, adverse) = unsafe {
+                        write_bounded_c_string(
+                            &policy,
+                            symbol,
+                            dst.as_mut_ptr().add(1).cast(),
+                            source.as_ptr().cast(),
+                            3,
+                            terminated,
+                            Some(capacity),
+                        )
+                    };
+                    assert_eq!(adverse, capacity < 4 || !terminated);
+                    let mut expected = [0x55_u8; 6];
+                    if capacity == 0 || (adverse && !allow) {
+                        assert_eq!(written, 0);
+                    } else {
+                        assert_eq!(written, capacity);
+                        expected[1..capacity].copy_from_slice(&source[..capacity - 1]);
+                        expected[capacity] = 0;
+                    }
+                    assert_eq!(dst, expected, "{symbol} {capacity} {disposition:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn denied_fixed_copy_skips_padding_but_valid_short_strings_keep_it() {
+        let policy = HealingPolicy::new();
+        for symbol in ["strncpy", "stpncpy"] {
+            for disposition in [
+                ActionPolicy::Heal,
+                ActionPolicy::Escalate,
+                ActionPolicy::Deny,
+                ActionPolicy::LogOnly,
+            ] {
+                policy.set_action_policy(HealingActionKind::ClampSize, disposition);
+                let allow = matches!(disposition, ActionPolicy::Heal | ActionPolicy::Escalate);
+                for (dst_len, src_len, adverse) in
+                    [(0, 3, true), (2, 3, true), (4, 1, true), (4, 3, false)]
+                {
+                    let mut dst = [0x55_u8; 6];
+                    let source = b"ab\0";
+                    // SAFETY: both bounds are inside distinct live arrays.
+                    let result = unsafe {
+                        write_bounded_fixed_string(
+                            &policy,
+                            symbol,
+                            dst.as_mut_ptr().add(1).cast(),
+                            source.as_ptr().cast(),
+                            4,
+                            dst_len,
+                            src_len,
+                        )
+                    };
+                    let mut expected = [0x55_u8; 6];
+                    let copied = if allow || !adverse {
+                        let k = 2.min(dst_len).min(src_len);
+                        expected[1..1 + k].copy_from_slice(&source[..k]);
+                        expected[1 + k..1 + dst_len].fill(0);
+                        k
+                    } else {
+                        0
+                    };
+                    assert_eq!(result, (copied, adverse));
+                    assert_eq!(
+                        dst, expected,
+                        "{symbol} {dst_len} {src_len} {disposition:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

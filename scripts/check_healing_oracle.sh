@@ -162,6 +162,7 @@ import hashlib
 import json
 import os
 import platform
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -354,10 +355,76 @@ def digest(path):
             digest.update(chunk)
     return digest.hexdigest()
 
+# Defaults alone missed string copies that logged a denial after writing.
+# Use a fresh process for every disposition, with no inherited mode or log.
+policy_cases = []
+for case_id, action, code in (
+    ("buffer-overflow-strcpy", "TruncateWithNull", 2),
+    ("buffer-overflow-strncpy", "ClampSize", 1),
+    ("bounds-exceeded-memcpy", "ClampSize", 1),
+    ("bounds-exceeded-memmove", "ClampSize", 1),
+):
+    symbol = case_id.rsplit("-", 1)[1]
+    controls = [("deny", "deny"), ("heal", "heal"), ("escalate", "escalate")]
+    if symbol in ("strcpy", "strncpy"):
+        controls.extend([("log_only", "log_only"), ("deny,UnknownKind=deny", "heal")])
+    for spec, expected_policy in controls:
+        policy_log = Path(report_path).parent / f"policy-{run_id}-{len(policy_cases)}.jsonl"
+        env = {
+            "FRANKENLIBC_HEALING_RUN_ID": run_id, "FRANKENLIBC_MODE": "hardened",
+            "FRANKENLIBC_LOG": str(policy_log), "LD_PRELOAD": library,
+            "FRANKENLIBC_HEALING_ACTION_POLICY": f"{action}={spec}",
+        }
+        cmd = [probe, "--healing-case", case_id, library]
+        item = {"case_id": case_id, "policy": env["FRANKENLIBC_HEALING_ACTION_POLICY"],
+                "command": cmd, "log": str(policy_log), "passed": False}
+        policy_cases.append(item)
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, timeout=10, check=False)
+            item.update(exit_code=proc.returncode, stderr=proc.stderr.decode(errors="replace"))
+            if proc.returncode:
+                raise ValueError(f"probe exited {proc.returncode}")
+            observation = json.loads(proc.stdout)
+            item["observation"] = observation
+            item["log_sha256"] = digest(policy_log)
+            policy_records = [json.loads(line) for line in policy_log.read_bytes().splitlines()]
+            repairs = [r for r in policy_records if r.get("symbol") == symbol and r.get("event") == "repair"]
+            if len(repairs) != 1:
+                raise ValueError(f"expected one repair record, got {len(repairs)}")
+            repair = repairs[0]
+            blocked = expected_policy in ("deny", "log_only")
+            expected_prefix = 0 if blocked else 7 if code == 2 else 8
+            expected_nul = 7 if not blocked and code == 2 else -1
+            outcome = {"deny": "deny", "log_only": "observe"}.get(expected_policy, "repair")
+            if (observation["case_id"] != case_id or observation["run_id"] != run_id
+                    or observation["mode"] != "hardened" or observation["action"] != code
+                    or observation["counter_after"] - observation["counter_before"] != 1
+                    or observation["errno"] != 0 or observation["value"] != 1
+                    or len(observation["guard_before"]) != 8
+                    or observation["guard_after"] != observation["guard_before"]):
+                raise ValueError("case, counter, return, errno or guard mismatch")
+            if (repair["runtime_mode"] != "hardened" or repair["healing_action"] != action
+                    or repair["action_policy"] != expected_policy or repair["outcome"] != outcome):
+                raise ValueError("policy record mismatch")
+            if (observation["prefix"], observation["nul"]) != (expected_prefix, expected_nul):
+                raise ValueError(f"observed prefix/NUL {observation['prefix']}/{observation['nul']}, "
+                                 f"expected {expected_prefix}/{expected_nul}")
+            if repair["details"]["truncated" if code == 2 else "clamped"] != expected_prefix:
+                raise ValueError("recorded byte count differs from observed effect")
+            item["passed"] = True
+        except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
+            item["error"] = str(exc)
+            evidence_errors.append(f"{case_id} {spec}: {exc}")
+
+if len(policy_cases) != 16 or any(digest(path) != hashes[key] for key, path in
+                                  (("library_sha256", library), ("probe_sha256", probe))):
+    evidence_errors.append("incomplete policy matrix or changed library/probe")
+
 report = {
     "schema_version": "v1",
     "bead": "bd-l93x.4",
     "run_id": run_id,
+    "policy_cases": policy_cases,
     "cfree_lookup": {
         "version": version,
         "host": host,
@@ -382,6 +449,8 @@ report = {
         "case_evidence_matches": "pass" if not evidence_errors else "fail",
     },
     "counts": {
+        "policy_cases": len(policy_cases),
+        "policy_passed": sum(case["passed"] for case in policy_cases),
         "baseline_case_count": len(baseline_cases),
         "current_case_count": len(current_cases),
         "regression_count": len(regressions),
@@ -415,6 +484,8 @@ gate_log = {
     "case_count": len(rows),
     "pass_count": computed["passed"],
     "fail_count": computed["failed"],
+    "policy_case_count": len(policy_cases),
+    "policy_fail_count": sum(not case["passed"] for case in policy_cases),
 }
 with open(gate_log_path, "w", encoding="utf-8") as f:
     f.write(json.dumps(gate_log, sort_keys=True) + "\n")
@@ -463,7 +534,7 @@ if any(not row.get("observation") or row.get("exit_code") != 0 for row in rows):
 
 print(
     "PASS: healing oracle gate "
-    f"(cases={len(rows)}, pass={computed['passed']}, fail={computed['failed']})"
+    f"(cases={len(rows)}, pass={computed['passed']}, fail={computed['failed']}, policy={len(policy_cases)})"
 )
 PY
 

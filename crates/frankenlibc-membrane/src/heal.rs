@@ -516,7 +516,8 @@ pub struct HealingPolicy {
     healing_logging: AtomicU8,
     /// Lock-free per-action policy slots (0 = unset/default Heal, 1..=4 = [`ActionPolicy`]).
     action_policies: [AtomicU8; HealingActionKind::COUNT],
-    /// Whether `FRANKENLIBC_HEALING_ACTION_POLICY` has been lazily parsed (0 = no, 1 = yes).
+    /// Environment policy publication. 0 = unopened, 1 = loading, 2 = ready.
+    /// Signal handlers must never mistake an in-progress load for default heal.
     action_policies_env_loaded: AtomicU8,
     /// Monotone decision id for healing evidence rows.
     healing_log_decision_seq: AtomicU64,
@@ -608,7 +609,7 @@ impl HealingPolicy {
                 self.action_policies[idx].store(p as u8, Ordering::Release);
             }
         }
-        self.action_policies_env_loaded.store(1, Ordering::Release);
+        self.action_policies_env_loaded.store(2, Ordering::Release);
         Ok(applied)
     }
 
@@ -628,8 +629,11 @@ impl HealingPolicy {
         if self
             .action_policies_env_loaded
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-            && let Ok(spec) = std::env::var("FRANKENLIBC_HEALING_ACTION_POLICY")
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(spec) = std::env::var("FRANKENLIBC_HEALING_ACTION_POLICY")
             && let Ok((staged, _)) = Self::parse_action_policy_spec(&spec)
         {
             // Only populate unset slots (0) so programmatic overrides via
@@ -645,6 +649,16 @@ impl HealingPolicy {
                 }
             }
         }
+        self.action_policies_env_loaded.store(2, Ordering::Release);
+    }
+
+    /// Read only published policy. No allocation, locks, TLS or environment
+    /// access. An unset slot means Heal only after initialization completes.
+    #[must_use]
+    pub fn published_action_policy(&self, kind: HealingActionKind) -> Option<ActionPolicy> {
+        let ready = self.action_policies_env_loaded.load(Ordering::Acquire) == 2;
+        let raw = self.action_policies[kind.index()].load(Ordering::Acquire);
+        ActionPolicy::from_u8(raw).or_else(|| (ready && raw == 0).then_some(ActionPolicy::Heal))
     }
 
     /// Query the active disposition for a [`HealingActionKind`].
@@ -786,7 +800,46 @@ impl HealingPolicy {
         context: RepairLogContext,
     ) {
         self.record_counters(action);
-        self.emit_healing_log(api_family, symbol, action, context, false);
+        self.emit_healing_log(api_family, symbol, action, context, false, None);
+    }
+
+    /// Decide a bounded string repair before any payload, padding or NUL
+    /// store. Counters track attempts. Use one disposition for both the
+    /// decision and its log even if another thread changes the policy.
+    #[must_use]
+    pub fn record_string_write(
+        &self,
+        symbol: &'static str,
+        mut action: HealingAction,
+        address: usize,
+    ) -> bool {
+        let kind = match action {
+            HealingAction::ClampSize { .. } => HealingActionKind::ClampSize,
+            HealingAction::TruncateWithNull { .. } => HealingActionKind::TruncateWithNull,
+            _ => return false,
+        };
+        self.ensure_action_policy_env_loaded();
+        let policy = self
+            .published_action_policy(kind)
+            .unwrap_or(ActionPolicy::Deny);
+        let allowed = matches!(policy, ActionPolicy::Heal | ActionPolicy::Escalate);
+        if !allowed {
+            match &mut action {
+                HealingAction::ClampSize { clamped, .. } => *clamped = 0,
+                HealingAction::TruncateWithNull { truncated, .. } => *truncated = 0,
+                _ => return false,
+            }
+        }
+        self.record_counters(&action);
+        self.emit_healing_log(
+            "string_memory",
+            symbol,
+            &action,
+            RepairLogContext::new(0, Some(address)),
+            false,
+            Some(policy),
+        );
+        allowed
     }
 
     /// Record integrity rejection while allocation/validation state is borrowed.
@@ -801,7 +854,7 @@ impl HealingPolicy {
         context: RepairLogContext,
     ) {
         self.record_counters(action);
-        self.emit_healing_log(api_family, symbol, action, context, true);
+        self.emit_healing_log(api_family, symbol, action, context, true, None);
     }
 
     fn record_counters(&self, action: &HealingAction) {
@@ -898,6 +951,7 @@ impl HealingPolicy {
         action: &HealingAction,
         context: RepairLogContext,
         allocation_free: bool,
+        selected_policy: Option<ActionPolicy>,
     ) {
         if !action.is_heal() {
             return;
@@ -948,7 +1002,9 @@ impl HealingPolicy {
         );
         let event_seq = next_runtime_log_sequence();
         let runtime_mode = runtime_mode_label();
-        let action_policy = if signal_safe_path {
+        let action_policy = if let Some(selected) = selected_policy {
+            selected
+        } else if signal_safe_path {
             action
                 .kind()
                 .and_then(|k| {
@@ -1447,6 +1503,33 @@ mod tests {
             action,
             RepairLogContext::new(0, None),
         );
+    }
+
+    #[test]
+    fn string_write_policy_waits_for_publication_without_spinning() {
+        let policy = HealingPolicy::new();
+        let kind = HealingActionKind::ClampSize;
+        assert_eq!(policy.published_action_policy(kind), None);
+        policy
+            .action_policies_env_loaded
+            .store(1, Ordering::Release);
+        let action = HealingAction::ClampSize {
+            requested: 9,
+            clamped: 8,
+        };
+        assert!(!policy.record_string_write("strncpy", action, 1));
+        assert_eq!(policy.published_action_policy(kind), None);
+        policy
+            .action_policies_env_loaded
+            .store(2, Ordering::Release);
+        assert_eq!(
+            policy.published_action_policy(kind),
+            Some(ActionPolicy::Heal)
+        );
+        assert!(policy.record_string_write("strncpy", action, 1));
+        policy.set_action_policy(kind, ActionPolicy::Deny);
+        assert!(!policy.record_string_write("strncpy", action, 1));
+        assert_eq!(policy.size_clamps.load(Ordering::Relaxed), 3);
     }
 
     /// The FRANKENLIBC_LOG sink appends whole newline-terminated lines and
