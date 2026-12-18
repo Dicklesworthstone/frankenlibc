@@ -1,0 +1,25 @@
+{
+  "command": [
+    "gcc",
+    "-std=c11",
+    "-O2",
+    "-fno-builtin",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "fixture_stdio.c",
+    "-o",
+    "probe",
+    "-pthread",
+    "-ldl"
+  ],
+  "compiler": "GCC: (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "worker_id": "vmi1167313",
+  "build_id": "30154070756951155",
+  "input_sha256": {
+    "fixture_stdio.c": "dd369e38145c3527ca20745a2cd8a4d7ed7549f467689d30990e4009caf04083"
+  },
+  "source_sha256": "dd369e38145c3527ca20745a2cd8a4d7ed7549f467689d30990e4009caf04083",
+  "log_sha256": "072e3ba7858a8df6b99a81b90779945a575b28b53e04d211b88c049699ae82cf",
+  "executable_sha256": "f22e60eafb02cb5f449be58838834f33b5c48aa326b153438421f12df9510985"
+}

@@ -1,0 +1,8 @@
+version b'2.39'
+tmpfile new_head True unchanged_head False
+fmemopen new_head True unchanged_head False
+open_memstream new_head False unchanged_head True
+version b'2.39'
+tmpfile present True before 3 after 4
+fmemopen present True before 3 after 4
+open_memstream present False before 3 after 3

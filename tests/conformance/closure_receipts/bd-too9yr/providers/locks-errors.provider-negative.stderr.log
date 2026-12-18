@@ -1,0 +1,140 @@
+provider tmpfile=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for tmpfile
+provider flockfile=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for flockfile
+provider funlockfile=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for funlockfile
+provider ftrylockfile=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for ftrylockfile
+provider __fsetlocking=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __fsetlocking
+provider fgetc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetc
+provider getc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for getc
+provider fgets=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgets
+provider fread=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fread
+provider fputc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputc
+provider putc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for putc
+provider fputs=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputs
+provider fwrite=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fwrite
+provider fflush=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fflush
+provider __fpending=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __fpending
+provider fseek=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fseek
+provider ftell=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for ftell
+provider rewind=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for rewind
+provider fgetpos=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetpos
+provider fsetpos=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fsetpos
+provider feof=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for feof
+provider ferror=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for ferror
+provider clearerr=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for clearerr
+provider ungetc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for ungetc
+provider setvbuf=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for setvbuf
+provider fclose=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fclose
+provider freopen=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for freopen
+provider fprintf=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fprintf
+provider __isoc99_fscanf=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __isoc99_fscanf
+provider getline=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for getline
+provider fgetwc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetwc
+provider getwc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for getwc
+provider fgetws=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetws
+provider fputwc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputwc
+provider putwc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for putwc
+provider fputws=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputws
+provider fwprintf=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fwprintf
+provider __isoc99_fwscanf=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __isoc99_fwscanf
+provider ungetwc=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for ungetwc
+provider fgetc_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetc_unlocked
+provider __uflow=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __uflow
+provider fgets_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgets_unlocked
+provider fread_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fread_unlocked
+provider fputc_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputc_unlocked
+provider __overflow=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __overflow
+provider fputs_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputs_unlocked
+provider fwrite_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fwrite_unlocked
+provider fflush_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fflush_unlocked
+provider feof_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for feof_unlocked
+provider ferror_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for ferror_unlocked
+provider clearerr_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for clearerr_unlocked
+provider fgetwc_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetwc_unlocked
+provider getwc_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for getwc_unlocked
+provider fgetws_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fgetws_unlocked
+provider fputwc_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputwc_unlocked
+provider putwc_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for putwc_unlocked
+provider fputws_unlocked=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fputws_unlocked
+provider __fgets_chk=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __fgets_chk
+provider __fgets_unlocked_chk=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __fgets_unlocked_chk
+provider __fgetws_chk=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __fgetws_chk
+provider __fgetws_unlocked_chk=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __fgetws_unlocked_chk
+provider fmemopen=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fmemopen
+provider open_memstream=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for open_memstream
+provider open_wmemstream=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for open_wmemstream
+provider fopencookie=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fopencookie
+provider puts=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for puts
+provider pthread_create=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for pthread_create
+provider pthread_join=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for pthread_join
+provider __register_atfork=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for __register_atfork
+provider fork=/usr/lib/x86_64-linux-gnu/libc.so.6
+FAIL: wrong stdio provider for fork

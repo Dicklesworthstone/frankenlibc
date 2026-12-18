@@ -1,0 +1,4 @@
+FAIL: --locks host (exit 1), see /data/projects/frankenlibc/target/conformance/core-followup-oEG0ozhL/gate65b-locks/locks-errors.host.{stdout,stderr}.log
+FAIL locks fork backing=2 caller=0 child=atfork-handler after-fork=busy status=2816
+FAIL: --locks host=FAIL strict=PASS hardened=PASS provider-negative=PASS
+Output differs from the GNU reference for strict hardened (see /data/projects/frankenlibc/target/conformance/core-followup-oEG0ozhL/gate65b-locks/locks-errors.*.stdout.log)

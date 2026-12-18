@@ -1,6 +1,6 @@
 {
   "matrix_version": 1,
-  "generated_utc": "2026-12-17T23:57:57Z",
+  "generated_utc": "2026-12-18T00:20:30Z",
   "description": "Verification obligations matrix for all open/in_progress critique beads. Maps each bead to required evidence types with current coverage status. Blocks bead closure when evidence is missing.",
   "schema": {
     "coverage_statuses": {
@@ -228,10 +228,10 @@
     ]
   },
   "dashboard": {
-    "total_critique_beads": 294,
-    "total_entries": 294,
+    "total_critique_beads": 295,
+    "total_entries": 295,
     "by_coverage_status": {
-      "complete": 216,
+      "complete": 217,
       "partial": 17,
       "missing": 61
     },
@@ -249,8 +249,8 @@
         "missing": 17
       },
       "P2": {
-        "total": 75,
-        "complete": 40,
+        "total": 76,
+        "complete": 41,
         "partial": 7,
         "missing": 28
       },
@@ -263,8 +263,8 @@
     },
     "by_obligation_type": {
       "unit_tests": {
-        "required": 293,
-        "complete": 225,
+        "required": 294,
+        "complete": 226,
         "partial": 7,
         "missing": 61
       },
@@ -301,8 +301,8 @@
     },
     "by_stream": {
       "abi": {
-        "total": 38,
-        "complete": 36,
+        "total": 39,
+        "complete": 37,
         "partial": 2,
         "missing": 0
       },
@@ -41767,6 +41767,183 @@
           }
         },
         "result_receipts": ["tests/conformance/closure_receipts/bd-time-signed-fields-f8kadc/receipt.json"]
+      }
+    },
+    {
+      "bead_id": "bd-too9yr",
+      "title": "Explain open_memstream inherited-lock discrepancy in GNU 2.43 reference run",
+      "priority": 2,
+      "status": "closed",
+      "assignee": "SageFox",
+      "labels": [],
+      "dependencies": [],
+      "obligations": {
+        "unit_tests": {
+          "required": true,
+          "scope": "Isolate an inherited open_memstream lock in both modes. Require child-handler acquisition, child I/O and both parent lock levels."
+        },
+        "e2e_scripts": {
+          "required": false,
+          "scope": ""
+        },
+        "structured_logs": {
+          "required": false,
+          "scope": ""
+        },
+        "perf_evidence": {
+          "required": false,
+          "scope": ""
+        },
+        "conformance_fixtures": {
+          "required": false,
+          "scope": ""
+        },
+        "golden_artifacts": {
+          "required": false,
+          "scope": ""
+        }
+      },
+      "coverage": {
+        "unit_tests": {
+          "status": "complete",
+          "artifacts": "tests/conformance/closure_receipts/bd-too9yr/receipt.json"
+        },
+        "e2e_scripts": {
+          "status": "not_required"
+        },
+        "structured_logs": {
+          "status": "not_required"
+        },
+        "perf_evidence": {
+          "status": "not_required"
+        },
+        "conformance_fixtures": {
+          "status": "not_required"
+        },
+        "golden_artifacts": {
+          "status": "not_required"
+        }
+      },
+      "coverage_summary": {
+        "overall": "complete",
+        "required": 1,
+        "complete": 1,
+        "partial": 0,
+        "missing": 0
+      },
+      "row": {
+        "bead_id": "bd-too9yr",
+        "stream": "abi",
+        "status": "complete",
+        "unit_cmds": [
+          "cargo test --locked -p frankenlibc-abi --test stdio_locking_stress_test -- --exact fork_recovers_quiescent_memstream_before_child_handlers --test-threads=1"
+        ],
+        "e2e_cmds": [],
+        "expected_assertions": [
+          "The registered native fork child handler recovers an otherwise quiescent stream. Child I/O does not affect the parent and both parent locks remain held until released."
+        ],
+        "log_schema_refs": [
+          "tests/conformance/closure_evidence_schema.json"
+        ],
+        "artifact_paths": [
+          "tests/conformance/closure_receipts/bd-too9yr/receipt.json",
+          "tests/conformance/closure_receipts/bd-too9yr/rch.json",
+          "tests/conformance/closure_receipts/bd-too9yr/providers/gate.log",
+          "tests/conformance/closure_receipts/bd-too9yr/providers/build.json"
+        ],
+        "perf_proof_refs": [],
+        "close_blockers": [],
+        "notes": "This investigation establishes the provider difference and tests native Rust lock recovery. The separate 203-case C comparison still fails on GNU 2.39 and 2.43 because the open_memstream lock remains busy in the handler and after fork. The receipt retains those failures alongside the older interposer results. No release qualification or global parity claim.",
+        "closure_evidence": {
+          "behavior": "An open_memstream lock held by another thread is recoverable in the native fork child handler. Verify recursive acquisition, child I/O, and parent lock depth independently of the live GNU reference result.",
+          "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "evidence_class": "executed_unit",
+          "claim_class": "executed_unit",
+          "source": {
+            "commit": "74be567b05173e3d1b074d5624d79bf654922cbd",
+            "files": {
+              "Cargo.toml": "dbf726b5a907f888998a27cb0bbf39e969702406245da70b1740c61957aa1b51",
+              "Cargo.lock": "b9e354faf8fb25d1e1a51d7d69e5791724c5cfa3ce55cc50e973c055628bcf27",
+              "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+              ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+              "crates/frankenlibc-abi/Cargo.toml": "2334acc1f64083819b8b82720125cff4cee340bfe5f7e1ba75ff90586c886f8e",
+              "crates/frankenlibc-abi/src/process_abi.rs": "f8435e648e3d886d233190004d323ef9dcda6d501c3132a9b0c94b7de0582cae",
+              "crates/frankenlibc-abi/src/stdio_abi.rs": "2b65d001b63b34c4c3de21b29b59cf9d5f5f143e0d270b3836898dec43deb7ac",
+              "crates/frankenlibc-abi/src/util.rs": "32c3cf484cbe81038bf0d74ac0477d4f1ff74a9c848a641176efa3816a38a601",
+              "crates/frankenlibc-abi/src/io_internal_abi.rs": "6c5b4142d800d7692276095c4e8268ef77294d7c54ec4e8c74d90a48dc878923",
+              "crates/frankenlibc-abi/src/pthread_abi.rs": "1e4d428182fc1de7283218c72195f675a0730ce294f8f77bfdefbbdd73e950dd",
+              "tests/integration/fixture_stdio.c": "dd369e38145c3527ca20745a2cd8a4d7ed7549f467689d30990e4009caf04083",
+              "scripts/check_stdio_native.sh": "28c13315d5a1d996e214fe6ed70cd6a912fdd27fa3b2cfa5a20f881a2082707b",
+              "crates/frankenlibc-abi/tests/stdio_locking_stress_test.rs": "50cfc8eb1205216da20e4869cfe4826479e8c35e3729f07f8549161e6c5c7415"
+            }
+          },
+          "behavior_paths": [
+            "crates/frankenlibc-abi/src/process_abi.rs",
+            "crates/frankenlibc-abi/src/stdio_abi.rs",
+            "crates/frankenlibc-abi/src/util.rs",
+            "crates/frankenlibc-abi/src/io_internal_abi.rs",
+            "crates/frankenlibc-abi/src/pthread_abi.rs"
+          ],
+          "test_paths": [
+            "tests/integration/fixture_stdio.c",
+            "scripts/check_stdio_native.sh",
+            "crates/frankenlibc-abi/tests/stdio_locking_stress_test.rs"
+          ],
+          "configuration": {
+            "architecture": "x86_64",
+            "mode": "strict",
+            "profile": "test",
+            "features": [
+              "default"
+            ]
+          },
+          "not_before": "2026-12-18T00:09:32Z",
+          "gate": {
+            "command": [
+              "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d",
+              "--exact",
+              "fork_recovers_quiescent_memstream_before_child_handlers",
+              "--test-threads=1"
+            ],
+            "environment": {
+              "FRANKENLIBC_MODE": "strict"
+            },
+            "build_command": [
+              "cargo",
+              "test",
+              "--locked",
+              "-j",
+              "1",
+              "-Zchecksum-freshness",
+              "--config",
+              "build.fingerprint=\"content\"",
+              "--config",
+              "profile.test.debug=0",
+              "--config",
+              "profile.test.incremental=false",
+              "--config",
+              "profile.test.strip=\"symbols\"",
+              "--config",
+              "env.FRANKENLIBC_MODE=\"strict\"",
+              "-p",
+              "frankenlibc-abi",
+              "--test",
+              "stdio_locking_stress_test",
+              "--no-run",
+              "--message-format=json"
+            ],
+            "artifacts": [
+              "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d"
+            ],
+            "result_format": "libtest",
+            "required_tests": [
+              "fork_recovers_quiescent_memstream_before_child_handlers"
+            ]
+          }
+        },
+        "result_receipts": [
+          "tests/conformance/closure_receipts/bd-too9yr/receipt.json"
+        ]
       }
     },
     {

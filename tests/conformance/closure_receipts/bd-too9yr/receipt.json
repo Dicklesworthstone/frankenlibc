@@ -1,0 +1,232 @@
+{
+  "schema_version": 1,
+  "bead_id": "bd-too9yr",
+  "contract": {
+    "behavior": "An open_memstream lock held by another thread is recoverable in the native fork child handler. Verify recursive acquisition, child I/O, and parent lock depth independently of the live GNU reference result.",
+    "acceptance_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "evidence_class": "executed_unit",
+    "claim_class": "executed_unit",
+    "source": {
+      "commit": "74be567b05173e3d1b074d5624d79bf654922cbd",
+      "files": {
+        "Cargo.toml": "dbf726b5a907f888998a27cb0bbf39e969702406245da70b1740c61957aa1b51",
+        "Cargo.lock": "b9e354faf8fb25d1e1a51d7d69e5791724c5cfa3ce55cc50e973c055628bcf27",
+        "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+        ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+        "crates/frankenlibc-abi/Cargo.toml": "2334acc1f64083819b8b82720125cff4cee340bfe5f7e1ba75ff90586c886f8e",
+        "crates/frankenlibc-abi/src/process_abi.rs": "f8435e648e3d886d233190004d323ef9dcda6d501c3132a9b0c94b7de0582cae",
+        "crates/frankenlibc-abi/src/stdio_abi.rs": "2b65d001b63b34c4c3de21b29b59cf9d5f5f143e0d270b3836898dec43deb7ac",
+        "crates/frankenlibc-abi/src/util.rs": "32c3cf484cbe81038bf0d74ac0477d4f1ff74a9c848a641176efa3816a38a601",
+        "crates/frankenlibc-abi/src/io_internal_abi.rs": "6c5b4142d800d7692276095c4e8268ef77294d7c54ec4e8c74d90a48dc878923",
+        "crates/frankenlibc-abi/src/pthread_abi.rs": "1e4d428182fc1de7283218c72195f675a0730ce294f8f77bfdefbbdd73e950dd",
+        "tests/integration/fixture_stdio.c": "dd369e38145c3527ca20745a2cd8a4d7ed7549f467689d30990e4009caf04083",
+        "scripts/check_stdio_native.sh": "28c13315d5a1d996e214fe6ed70cd6a912fdd27fa3b2cfa5a20f881a2082707b",
+        "crates/frankenlibc-abi/tests/stdio_locking_stress_test.rs": "50cfc8eb1205216da20e4869cfe4826479e8c35e3729f07f8549161e6c5c7415"
+      }
+    },
+    "behavior_paths": [
+      "crates/frankenlibc-abi/src/process_abi.rs",
+      "crates/frankenlibc-abi/src/stdio_abi.rs",
+      "crates/frankenlibc-abi/src/util.rs",
+      "crates/frankenlibc-abi/src/io_internal_abi.rs",
+      "crates/frankenlibc-abi/src/pthread_abi.rs"
+    ],
+    "test_paths": [
+      "tests/integration/fixture_stdio.c",
+      "scripts/check_stdio_native.sh",
+      "crates/frankenlibc-abi/tests/stdio_locking_stress_test.rs"
+    ],
+    "configuration": {
+      "architecture": "x86_64",
+      "mode": "strict",
+      "profile": "test",
+      "features": [
+        "default"
+      ]
+    },
+    "not_before": "2026-12-18T00:09:32Z",
+    "gate": {
+      "command": [
+        "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d",
+        "--exact",
+        "fork_recovers_quiescent_memstream_before_child_handlers",
+        "--test-threads=1"
+      ],
+      "environment": {
+        "FRANKENLIBC_MODE": "strict"
+      },
+      "build_command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-j",
+        "1",
+        "-Zchecksum-freshness",
+        "--config",
+        "build.fingerprint=\"content\"",
+        "--config",
+        "profile.test.debug=0",
+        "--config",
+        "profile.test.incremental=false",
+        "--config",
+        "profile.test.strip=\"symbols\"",
+        "--config",
+        "env.FRANKENLIBC_MODE=\"strict\"",
+        "-p",
+        "frankenlibc-abi",
+        "--test",
+        "stdio_locking_stress_test",
+        "--no-run",
+        "--message-format=json"
+      ],
+      "artifacts": [
+        "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d"
+      ],
+      "result_format": "libtest",
+      "required_tests": [
+        "fork_recovers_quiescent_memstream_before_child_handlers"
+      ]
+    }
+  },
+  "workspace_root": "/data/projects/frankenlibc",
+  "runner_architecture": "x86_64",
+  "build": {
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "-j",
+      "1",
+      "-Zchecksum-freshness",
+      "--config",
+      "build.fingerprint=\"content\"",
+      "--config",
+      "profile.test.debug=0",
+      "--config",
+      "profile.test.incremental=false",
+      "--config",
+      "profile.test.strip=\"symbols\"",
+      "--config",
+      "env.FRANKENLIBC_MODE=\"strict\"",
+      "-p",
+      "frankenlibc-abi",
+      "--test",
+      "stdio_locking_stress_test",
+      "--no-run",
+      "--message-format=json"
+    ],
+    "started_at": "2026-12-18T00:13:56.912027096+00:00",
+    "finished_at": "2026-12-18T00:19:42.190850859+00:00",
+    "exit_code": 0,
+    "stdout": "build.stdout",
+    "stdout_sha256": "5623ef7c294c4ca93715aff809eee0be896c81b58fd2780c249655d245ab94d6",
+    "stderr": "build.stderr",
+    "stderr_sha256": "93ade54b8ba2e8be50bc402118cf536fd4210ffa8608c7b5fd138a5b54d98f10"
+  },
+  "execution": {
+    "command": [
+      "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d",
+      "--exact",
+      "fork_recovers_quiescent_memstream_before_child_handlers",
+      "--test-threads=1"
+    ],
+    "started_at": "2026-12-18T00:19:55.963568216+00:00",
+    "finished_at": "2026-12-18T00:19:55.995620079+00:00",
+    "exit_code": 0,
+    "stdout": "execution.stdout",
+    "stdout_sha256": "5a6db53fbe59546a62c87e535df65b56d501c06c38a81447a7d1004b1b8c1bb0",
+    "stderr": "execution.stderr",
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "executed_cases": 1
+  },
+  "artifacts": {
+    "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d": "8c894f166b308f77ff310cbd34f0e5fe4f0731190340eff4b4b6fd250b5f7be4"
+  },
+  "artifact_files": {
+    "/data/tmp/rch/abi60c/.rch-target-vmi1149989-pool-9f18d32737b9568cd1d4ad2de28f60df/debug/build/frankenlibc-abi/fc727b2ac4924c5d/out/stdio_locking_stress_test-fc727b2ac4924c5d": "artifact-0"
+  },
+  "source_files": {
+    "Cargo.toml": "dbf726b5a907f888998a27cb0bbf39e969702406245da70b1740c61957aa1b51",
+    "Cargo.lock": "b9e354faf8fb25d1e1a51d7d69e5791724c5cfa3ce55cc50e973c055628bcf27",
+    "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf",
+    ".cargo/config.toml": "9229a4f7ce07f0148f0824986897987ecb21309739b86174f398dd13a55b4cc0",
+    "crates/frankenlibc-abi/Cargo.toml": "2334acc1f64083819b8b82720125cff4cee340bfe5f7e1ba75ff90586c886f8e",
+    "crates/frankenlibc-abi/src/process_abi.rs": "f8435e648e3d886d233190004d323ef9dcda6d501c3132a9b0c94b7de0582cae",
+    "crates/frankenlibc-abi/src/stdio_abi.rs": "2b65d001b63b34c4c3de21b29b59cf9d5f5f143e0d270b3836898dec43deb7ac",
+    "crates/frankenlibc-abi/src/util.rs": "32c3cf484cbe81038bf0d74ac0477d4f1ff74a9c848a641176efa3816a38a601",
+    "crates/frankenlibc-abi/src/io_internal_abi.rs": "6c5b4142d800d7692276095c4e8268ef77294d7c54ec4e8c74d90a48dc878923",
+    "crates/frankenlibc-abi/src/pthread_abi.rs": "1e4d428182fc1de7283218c72195f675a0730ce294f8f77bfdefbbdd73e950dd",
+    "tests/integration/fixture_stdio.c": "dd369e38145c3527ca20745a2cd8a4d7ed7549f467689d30990e4009caf04083",
+    "scripts/check_stdio_native.sh": "28c13315d5a1d996e214fe6ed70cd6a912fdd27fa3b2cfa5a20f881a2082707b",
+    "crates/frankenlibc-abi/tests/stdio_locking_stress_test.rs": "50cfc8eb1205216da20e4869cfe4826479e8c35e3729f07f8549161e6c5c7415"
+  },
+  "executable_sha256": "8c894f166b308f77ff310cbd34f0e5fe4f0731190340eff4b4b6fd250b5f7be4",
+  "rch": {
+    "source_content_receipt": "rch.json",
+    "sha256": "c7293a2a1c7f45f460d4155e7c90229c457205213bc3993eb04e0150d31cebac",
+    "worker_id": "vmi1149989",
+    "build_id": "30154070756951164",
+    "notes": "RCH built the named target. Cargo JSON and compiler diagnostics were separated from the combined transport log. The downloaded binary ran locally at its exact Cargo-reported path after byte comparison. Its digest matched before and after execution."
+  },
+  "repetitions": {
+    "per_mode": 20,
+    "strict": "strict.log",
+    "hardened": "hardened.log"
+  },
+  "comparison": {
+    "scope": "Provider comparison for bd-too9yr. The check is expected to report a difference on the recorded inputs. The retained library predates the current source, so these C runs do not qualify a fresh release.",
+    "gate": "scripts/check_stdio_native.sh --locks",
+    "gate_exit": 1,
+    "provider_bindings_checked": 70,
+    "cases_per_process": 203,
+    "probe": "providers/probe",
+    "build": "providers/build.json",
+    "retained_library_sha256": "740c2f381f59110a7992b937e3e795beeba5a18b7ab4b73579cb554f7f57bba5",
+    "controls": {
+      "omitted_preload_exit": 2,
+      "strict_exit": 0,
+      "hardened_exit": 0
+    },
+    "reference_loaders": [
+      {
+        "version": "2.39",
+        "prefix": "locks65-core24",
+        "libc_sha256": "3a15d66867d83762c7f2f1e37359cb8f6c5743edb369c65285cb0b1c4f7498bf"
+      },
+      {
+        "version": "2.43",
+        "prefix": "locks65-core26",
+        "libc_sha256": "9941dc28e68bc5fd788d9cd024c69e68c791d63799e7538a97b6040dd9f50fb6"
+      }
+    ],
+    "replay": "env -u LD_PRELOAD -u LD_AUDIT -u LD_LIBRARY_PATH -u FRANKENLIBC_MODE \"$dir/ld-linux-x86-64.so.2\" --library-path \"$dir\" providers/probe locks \"$dir/libc.so.6\"",
+    "observation": "Both GNU runtimes returned 1. Only the noncaller-owned open_memstream lock was busy in the handler and immediately after fork. The other 202 rows agree with both modes of the retained library.",
+    "ctx": "Both GNU runtimes had 3 entries in _IO_list_all before and after creating open_memstream. Each listed tmpfile and fmemopen when opened separately. These independent observations are consistent with a difference in stream coverage. They do not prove GNU's internal recovery algorithm."
+  },
+  "supplementary_sha256": {
+    "hardened.log": "7cc0b7f065a6c43d908d28abe5f3dcce45a0c16d9a3a7ce6464422b92efaafb2",
+    "strict.log": "2c91e230b05a4b2c445e3f8cc6f9c97fdcca34b7d6a838490b7864eade3ea877",
+    "providers/build.json": "883109762de85f96ef8f408cb210180cac7a8027bb69fce5852cb7a41160a8d1",
+    "providers/gate.log": "ffec1bedb6a20dfa76cab3ee55496ddb9b38545be2d5a04135d0834709e6b65d",
+    "providers/locks-errors.hardened.status": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "providers/locks-errors.hardened.stderr.log": "d0d0a5f365fe82395609589ca06350b7e6422fcc6e3c693ed14f2834891f1bf0",
+    "providers/locks-errors.hardened.stdout.log": "aa344cf62cde807c74cac434a37a33b98ddb425d01ae98c229a8886321db0316",
+    "providers/locks-errors.host.status": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "providers/locks-errors.host.stderr.log": "91e68b319b1887312657c104f6d59126ae454e227e5dfb601ae6b182a79c55b9",
+    "providers/locks-errors.host.stdout.log": "56b5d800a201650e07bbd67be29452924c6d12ea7e35be33db4e09f4677889d4",
+    "providers/locks-errors.provider-negative.stderr.log": "32b833aa4e55b5298d0f469e62c0fcd1689863486d65c7081dc2be7040996ada",
+    "providers/locks-errors.provider-negative.stdout.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "providers/locks-errors.strict.status": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "providers/locks-errors.strict.stderr.log": "d0d0a5f365fe82395609589ca06350b7e6422fcc6e3c693ed14f2834891f1bf0",
+    "providers/locks-errors.strict.stdout.log": "aa344cf62cde807c74cac434a37a33b98ddb425d01ae98c229a8886321db0316",
+    "providers/locks65-core24.err": "cac34ecb1b7b96e1cbe7097f1f7509c7e4eb529e8ebe35f34c10b02b964e29ea",
+    "providers/locks65-core24.out": "56b5d800a201650e07bbd67be29452924c6d12ea7e35be33db4e09f4677889d4",
+    "providers/locks65-core24.status": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "providers/locks65-core26.err": "5da67fcf47ecdfaeda0b0aad7d44537292ebbd423e1cc6d45304d058c8b1d945",
+    "providers/locks65-core26.out": "56b5d800a201650e07bbd67be29452924c6d12ea7e35be33db4e09f4677889d4",
+    "providers/locks65-core26.status": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+    "providers/probe": "f22e60eafb02cb5f449be58838834f33b5c48aa326b153438421f12df9510985",
+    "providers/stream61-core24.log": "91df9caf3f48df97e5e9837a277c3b3c0b68977b5c09af5f049ff80187e7ee4c",
+    "providers/stream61-core26.log": "383f6c1d25698aea386188a9e6ee3c68cc9420c9062fee35d71e6166c27f68b4"
+  }
+}

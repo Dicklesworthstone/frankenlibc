@@ -1,0 +1,4 @@
+version b'2.43'
+tmpfile present True before 3 after 4
+fmemopen present True before 3 after 4
+open_memstream present False before 3 after 3
