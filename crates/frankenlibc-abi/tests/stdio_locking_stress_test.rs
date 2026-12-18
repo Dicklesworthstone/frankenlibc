@@ -33,6 +33,156 @@ impl SharedFile {
     }
 }
 
+/// An explicit FILE lock held by another thread must be recovered before
+/// child handlers run, even for streams outside the host's global FILE list.
+#[test]
+fn fork_recovers_quiescent_memstream_before_child_handlers() {
+    use frankenlibc_abi::{malloc_abi, process_abi, pthread_abi, stdio_abi};
+    use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+    // Isolate the persistent atfork registration, process mode and watchdog
+    // from every other libtest thread, including concurrent stdio stressors.
+    const CHILD: &str = "FRANKENLIBC_MEMSTREAM_FORK_CHILD";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["strict", "hardened"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fork_recovers_quiescent_memstream_before_child_handlers",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("FRANKENLIBC_MODE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{mode}: {output:?}"
+            );
+        }
+        return;
+    };
+
+    static STREAM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static HANDLER: AtomicU8 = AtomicU8::new(0);
+    unsafe extern "C" fn child_handler() {
+        let fp = STREAM.load(Ordering::Acquire);
+        // SAFETY: this process registers only after publishing the live
+        // stream. No thread mutates its buffer or closes it across fork.
+        unsafe {
+            libc::alarm(5);
+            if ftrylockfile(fp) == 0 {
+                funlockfile(fp);
+                HANDLER.store(1, Ordering::Release);
+            } else {
+                HANDLER.store(2, Ordering::Release);
+            }
+        }
+    }
+
+    use_native_threaded_stdio();
+    assert_eq!(
+        frankenlibc_membrane::config::safety_level().heals_enabled(),
+        mode == "hardened"
+    );
+    let mut buffer = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: the isolated runner owns its alarm and both publication slots
+    // remain in scope through fclose.
+    let file = unsafe {
+        libc::alarm(20);
+        SharedFile(stdio_abi::open_memstream(&mut buffer, &mut size))
+    };
+    assert!(!file.as_ptr().is_null());
+    STREAM.store(file.as_ptr(), Ordering::Release);
+    // SAFETY: the callback lives for the lifetime of the subprocess.
+    let rc = unsafe { pthread_abi::pthread_atfork(None, None, Some(child_handler)) };
+    assert_eq!(rc, 0);
+
+    // Keep references to the publication slots out of the closure while
+    // fflush writes through the addresses supplied to open_memstream.
+    let published = &raw const buffer;
+    let length = &raw const size;
+    thread::scope(|scope| {
+        let (ready, held) = std::sync::mpsc::sync_channel(0);
+        let (release, command) = std::sync::mpsc::sync_channel(0);
+        let owner = &file;
+        scope.spawn(move || {
+            // SAFETY: file is live until this thread joins. The owner holds
+            // only the two explicit locks, never an in-flight buffer borrow.
+            unsafe {
+                flockfile(owner.as_ptr());
+                flockfile(owner.as_ptr());
+                for _ in 0..2 {
+                    ready.send(()).unwrap();
+                    command.recv().unwrap();
+                    funlockfile(owner.as_ptr());
+                }
+            }
+        });
+        held.recv().unwrap();
+        let fp = file.as_ptr();
+        // SAFETY: the owner cannot release either level until commanded.
+        // Only the child uses its private copy for I/O and exits via _exit.
+        unsafe {
+            assert_ne!(ftrylockfile(fp), 0);
+            let pid = process_abi::fork();
+            if pid == 0 {
+                libc::alarm(5);
+                match HANDLER.load(Ordering::Acquire) {
+                    1 => {}
+                    2 => libc::_exit(11),
+                    _ => libc::_exit(16),
+                }
+                if ftrylockfile(fp) != 0 || ftrylockfile(fp) != 0 {
+                    libc::_exit(12);
+                }
+                let byte = i32::from(b'x');
+                if stdio_abi::fputc(byte, fp) != byte
+                    || fflush(fp) != 0
+                    || *length != 1
+                    || (*published).is_null()
+                    || **published != b'x' as libc::c_char
+                {
+                    libc::_exit(13);
+                }
+                funlockfile(fp);
+                funlockfile(fp);
+                libc::_exit(0);
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            loop {
+                let waited = libc::waitpid(pid, &mut status, 0);
+                if waited == pid {
+                    break;
+                }
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::Interrupted
+                );
+            }
+            assert_eq!(status, 0, "memstream fork child failed in {mode}");
+            assert_eq!(HANDLER.load(Ordering::Acquire), 0);
+            assert_ne!(ftrylockfile(fp), 0);
+            release.send(()).unwrap();
+            held.recv().unwrap();
+            assert_ne!(ftrylockfile(fp), 0);
+            release.send(()).unwrap();
+        }
+    });
+    // SAFETY: the owner has joined. No further fork occurs in this runner.
+    unsafe {
+        assert_eq!(ftrylockfile(file.as_ptr()), 0);
+        funlockfile(file.as_ptr());
+        assert_eq!(fclose(file.as_ptr()), 0);
+        assert_eq!(size, 0, "child writes must not reach the parent");
+        malloc_abi::free(buffer.cast());
+        libc::alarm(0);
+    }
+}
+
 fn temp_path(name: &str) -> std::path::PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

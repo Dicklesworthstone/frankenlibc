@@ -2959,7 +2959,7 @@
       "write_count": 11
     },
     {
-      "access_count": 688,
+      "access_count": 689,
       "accesses": [
         {
           "line": 196,
@@ -4101,6 +4101,13 @@
           "path": "crates/frankenlibc-abi/tests/stdio_abi_test.rs",
           "scope": "abi",
           "snippet": "let hardened = std::env::var(\"FRANKENLIBC_MODE\").unwrap() == \"hardened\";"
+        },
+        {
+          "line": 55,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/stdio_locking_stress_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
           "line": 177,
@@ -6511,112 +6518,112 @@
           "snippet": "timeout --kill-after=2s 20s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 213,
+          "line": 215,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "settings=(-u FRANKENLIBC_MODE)"
         },
         {
-          "line": 216,
+          "line": 218,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "settings=(LD_PRELOAD=\"$LIB\" FRANKENLIBC_MODE=\"$mode\")"
         },
         {
-          "line": 231,
+          "line": 238,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 244,
+          "line": 251,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 10s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 390,
+          "line": 401,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 418,
+          "line": 429,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \\"
         },
         {
-          "line": 437,
+          "line": 448,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_STDIO_EXPECT_PROVIDER=\"${host_provider}\" \\"
         },
         {
-          "line": 448,
+          "line": 459,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_STDIO_EXPECT_PROVIDER=\"${LIB}\" \\"
         },
         {
-          "line": 473,
+          "line": 484,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 552,
+          "line": 563,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 571,
+          "line": 582,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 589,
+          "line": 600,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 595,
+          "line": 606,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 612,
+          "line": 623,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 619,
+          "line": 630,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 632,
+          "line": 643,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -7798,7 +7805,7 @@
       },
       "read_count": 57,
       "reference_count": 221,
-      "write_count": 415
+      "write_count": 416
     },
     {
       "access_count": 3,
@@ -11516,70 +11523,70 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 390,
+          "line": 401,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 418,
+          "line": 429,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \\"
         },
         {
-          "line": 473,
+          "line": 484,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 552,
+          "line": 563,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 571,
+          "line": 582,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 589,
+          "line": 600,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 595,
+          "line": 606,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 612,
+          "line": 623,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 619,
+          "line": 630,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 632,
+          "line": 643,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",

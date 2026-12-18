@@ -3313,11 +3313,19 @@ static int test_fork_stream_lock(int backing, int caller_owned) {
         _exit(3);
     if (fork_stream_lock_receive(ready[0]) != 'r') _exit(3);
     fork_stream_lock_probe = fp;
-    fork_stream_lock_handler_ok = 0;
+    /* A missing handler is a different failure from a busy inherited lock. */
+    fork_stream_lock_handler_ok = -1;
     pid_t child = fork();
     if (child == 0) {
         alarm(3);
-        if (!fork_stream_lock_handler_ok) _exit(11);
+        if (fork_stream_lock_handler_ok < 0) _exit(16);
+        if (!fork_stream_lock_handler_ok) {
+            /* Distinguish late recovery from a lock still owned by a vanished
+             * thread. Both outcomes violate the child-handler requirement. */
+            if (ftrylockfile(fp) != 0) _exit(11);
+            funlockfile(fp);
+            _exit(17);
+        }
         if (ftrylockfile(fp) != 0) _exit(14);
         if (ftrylockfile(fp) != 0) _exit(12);
         if (ferror(fp) != expected_error) _exit(15);
@@ -3336,11 +3344,13 @@ static int test_fork_stream_lock(int backing, int caller_owned) {
             const char *stage = "wait";
             if (waited == child && WIFEXITED(status)) {
                 switch (WEXITSTATUS(status)) {
-                case 11: stage = "atfork-handler"; break;
+                case 11: stage = "atfork-handler after-fork=busy"; break;
                 case 12: stage = "recursive-lock"; break;
                 case 13: stage = "write-flush"; break;
                 case 14: stage = "first-lock"; break;
                 case 15: stage = "error-indicator"; break;
+                case 16: stage = "missing-atfork-handler"; break;
+                case 17: stage = "atfork-handler after-fork=available"; break;
                 default: stage = "unexpected-exit"; break;
                 }
             }
@@ -3526,7 +3536,8 @@ int main(int argc, char **argv) {
             "__overflow", "fputs_unlocked", "fwrite_unlocked", "fflush_unlocked", "feof_unlocked",
             "ferror_unlocked", "clearerr_unlocked", "fgetwc_unlocked", "getwc_unlocked", "fgetws_unlocked",
             "fputwc_unlocked", "putwc_unlocked", "fputws_unlocked", "__fgets_chk", "__fgets_unlocked_chk",
-            "__fgetws_chk", "__fgetws_unlocked_chk", "fmemopen", "open_memstream", "open_wmemstream", "fopencookie", "puts", "fork"};
+            "__fgetws_chk", "__fgetws_unlocked_chk", "fmemopen", "open_memstream", "open_wmemstream", "fopencookie", "puts",
+            "pthread_create", "pthread_join", "__register_atfork", "fork"};
         if (argc != 3 || check_stdio_providers(argv[2], symbols,
                                               sizeof(symbols) / sizeof(symbols[0]))) return 2;
         return test_stream_locking();

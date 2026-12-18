@@ -206,6 +206,8 @@ for error_option in "${error_options[@]}"; do
   # Capture all three outcomes even when the live GNU reference fails.
   # Every process must meet its count, and both comparisons must still pass.
   failed=0
+  outcomes=()
+  mismatches=()
   for mode in host strict hardened; do
     prefix="$OUT_DIR/$error_kind-errors.$mode"
     if [[ "$mode" == host ]]; then
@@ -221,9 +223,14 @@ for error_option in "${error_options[@]}"; do
     printf '%s\n' "$status" >"$prefix.status"
     if [[ "$status" != 0 ]] || ! grep -Fxq "fixture_stdio $error_mode: PASS ($error_cases cases, 0 failed)" "$prefix.stdout.log"; then
       echo "FAIL: $error_option $mode (exit $status), see $prefix.{stdout,stderr}.log" >&2
+      awk '/^FAIL/ { print; if (++shown == 3) exit }' "$prefix.stderr.log" >&2
+      outcomes+=("$mode=FAIL")
       failed=1
+    else
+      outcomes+=("$mode=PASS")
     fi
-    if [[ "$mode" != host ]] && ! cmp "$OUT_DIR/$error_kind-errors.host.stdout.log" "$prefix.stdout.log"; then
+    if [[ "$mode" != host ]] && ! cmp -s "$OUT_DIR/$error_kind-errors.host.stdout.log" "$prefix.stdout.log"; then
+      mismatches+=("$mode")
       failed=1
     fi
   done
@@ -252,6 +259,10 @@ for error_option in "${error_options[@]}"; do
   fi
   verify_inputs
   if (( failed )); then
+    echo "FAIL: $error_option ${outcomes[*]} provider-negative=PASS" >&2
+    if (( ${#mismatches[@]} )); then
+      echo "Output differs from the GNU reference for ${mismatches[*]} (see $OUT_DIR/$error_kind-errors.*.stdout.log)" >&2
+    fi
     failed_suites+=("$error_option")
   else
     echo "check_stdio_native ${error_option}: PASS (${error_cases} live GNU cases, $((error_cases * 2)) native cases, 1 provider negative)"
