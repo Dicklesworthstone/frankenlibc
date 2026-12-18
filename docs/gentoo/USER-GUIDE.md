@@ -61,6 +61,17 @@ Most important runtime knobs:
 - `FRANKENLIBC_PACKAGE_BLOCKLIST="sys-libs/glibc ..."`
 - `FRANKENLIBC_LIB=/opt/frankenlibc/lib/libfrankenlibc_abi.so`
 
+Set `FRANKENLIBC_PORTAGE_ENABLE=0` before sourcing the Portage template to
+disable injection. Both templates default to 1 only when the variable is
+unset. Empty values and values other than 1 disable the hook. Sourcing
+`no-frankenlibc.conf` before or after the template sets the switch to 0.
+An explicit later assignment takes precedence at the next phase entry.
+
+The hook preserves the caller's preload list. If the caller already loaded
+the interposer, disabling injection cannot unload it. For a clean baseline
+start a new shell without FrankenLibC in its inherited `LD_PRELOAD` and
+check the mappings of a newly launched test process.
+
 ## Running Builds
 
 ## 1) Fast lane (recommended first)

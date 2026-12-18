@@ -51,7 +51,7 @@ frankenlibc::event_name() {
 }
 
 frankenlibc::log() {
-    local message="$*"
+    local message="$1" preload="${2-${LD_PRELOAD:-}}"
     local log_file="${FRANKENLIBC_PORTAGE_LOG:-/var/log/frankenlibc/portage/hooks.jsonl}"
     local ts event atom effective=0
     ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
@@ -72,7 +72,7 @@ frankenlibc::log() {
         "$(frankenlibc::json_escape "${FRANKENLIBC_MODE:-unknown}")" \
         "$(frankenlibc::json_escape "${FRANKENLIBC_PORTAGE_ENABLE-unset}")" \
         "${effective}" \
-        "$(frankenlibc::json_escape "${LD_PRELOAD:-}")" \
+        "$(frankenlibc::json_escape "${preload}")" \
         "$(frankenlibc::json_escape "${FRANKENLIBC_LOG_FILE:-${FRANKENLIBC_LOG:-}}")" \
         "$(frankenlibc::json_escape "${message}")" \
         >>"${log_file}" 2>/dev/null || true
@@ -188,7 +188,7 @@ frankenlibc::enable() {
     export FRANKENLIBC_PACKAGE="${atom}"
     export FRANKENLIBC_PHASE="${phase}"
 
-    frankenlibc::log "enabled: mode=${FRANKENLIBC_MODE} ld_preload=${next_ld_preload} log=${FRANKENLIBC_LOG}"
+    frankenlibc::log "enabled: mode=${FRANKENLIBC_MODE} ld_preload=${next_ld_preload} log=${FRANKENLIBC_LOG}" "${next_ld_preload}"
     export LD_PRELOAD="${next_ld_preload}"
 }
 

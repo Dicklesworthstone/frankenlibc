@@ -41,8 +41,9 @@ if [[ "${1:-}" == --hook-cases ]]; then
                     one) export FRANKENLIBC_PORTAGE_ENABLE=1 EBUILD_PHASE=src_test; expected=1 ;;
                     empty) export FRANKENLIBC_PORTAGE_ENABLE='' ;;
                     bad) export FRANKENLIBC_PORTAGE_ENABLE=no ;;
-                    # shellcheck source=configs/gentoo/no-frankenlibc.conf
-                    before) source "$exclusion" ;;
+                    before)
+                        # shellcheck source=configs/gentoo/no-frankenlibc.conf
+                        source "$exclusion" ;;
                     compile) export EBUILD_PHASE=compile ;;
                     binary) export MERGE_TYPE=binary ;;
                     static) export USE="abc static-libs xyz" ;;
@@ -136,6 +137,11 @@ for path in cases:
     events = [json.loads(line) for line in path.with_suffix(".jsonl").read_text().splitlines()]
     assert events and all(e["phase"] and e["message"] and "requested" in e for e in events), path
     assert any(e["effective"] == 1 for e in events) == enabled, path
+    for event in events:
+        if event["effective"]:
+            assert event["ld_preload"].replace(":", " ").split().count(sys.argv[1]) == 1, path
+        if scenario in {"zero", "before", "after", "excluded"}:
+            assert event["requested"] == "0", path
     assert events[-1]["effective"] == 0, path
 print(f"PASS {len(cases)} hook cases, candidate device and inode {identity}")
 PY

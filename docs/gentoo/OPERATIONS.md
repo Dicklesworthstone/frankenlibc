@@ -6,6 +6,25 @@ This runbook is for maintainers operating Gentoo validation lanes day-to-day.
 
 ## Preflight
 
+For a disabled run set `FRANKENLIBC_PORTAGE_ENABLE=0` before the phase
+begins. Inspect the hook JSONL for the phase, requested setting, effective
+decision and reason. A zero decision means the hook added nothing. A parent
+can still supply its own preload. Compare the candidate device and inode
+with the mappings of a fresh child during and after the phase.
+
+On Linux with bubblewrap, run the shell controls against a trusted build
+without installing it on the host.
+
+```bash
+FRANKENLIBC_TEST_LIBRARY="$PWD/target/release/libfrankenlibc_abi.so" \
+  tests/gentoo/test-integration.sh --hooks-only
+```
+
+Repeated entry restores the previous baseline before re-evaluating the
+switch. Exit restores the inherited logging and preload settings. The shell
+controls cover both templates. A package qualification also requires the
+installed Portage configuration and a real eligible ebuild.
+
 ```bash
 # Repo root
 python3 scripts/gentoo/validate-docs.py --strict

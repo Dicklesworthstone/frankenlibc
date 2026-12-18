@@ -1,4 +1,5 @@
-# /etc/portage/bashrc template for FrankenLibC interposition.
+# shellcheck shell=bash
+# Portage bashrc template for FrankenLibC interposition.
 #
 # Copy this file to:
 #   /etc/portage/bashrc
