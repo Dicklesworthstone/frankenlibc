@@ -325,6 +325,216 @@ fn printf_effects_verify_cli_direct_and_isolated() -> Result<(), Box<dyn std::er
 }
 
 #[test]
+fn mode_evidence_cli_executes_literal_in_both_modes() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::Value;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("printf-mode-{}-{run}", std::process::id()));
+    let fixtures = root.join("fixtures");
+    std::fs::create_dir_all(&fixtures)?;
+    let mut source: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/fixtures/printf_conformance.json"
+    ))?;
+    let cases = source["cases"].as_array_mut().unwrap();
+    cases.retain(|c| c["name"] == "snprintf_exact_fit");
+    assert_eq!(cases.len(), 1);
+    cases[0]["mode"] = "both".into();
+    std::fs::write(fixtures.join("literal.json"), serde_json::to_vec(&source)?)?;
+
+    for ambient in [None, Some("strict"), Some("hardened")] {
+        for isolated in [false, true] {
+            for command in ["verify", "conformance-matrix"] {
+                let stem = format!("{command}-{}-{isolated}", ambient.unwrap_or("unset"));
+                let json = root.join(format!("{stem}.json"));
+                let log = root.join(format!("{stem}.jsonl"));
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+                cmd.arg(command).arg("--fixture").arg(&fixtures);
+                cmd.env_remove("FRANKENLIBC_MODE");
+                if let Some(value) = ambient {
+                    cmd.env("FRANKENLIBC_MODE", value);
+                }
+                if isolated {
+                    cmd.arg("--isolate");
+                }
+                if command == "verify" {
+                    cmd.arg("--report").arg(json.with_extension("md"));
+                } else {
+                    cmd.args(["--mode", "both", "--fail-on-mismatch", "--output"])
+                        .arg(&json)
+                        .arg("--log")
+                        .arg(&log);
+                }
+                let output = cmd.output()?;
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                eprintln!(
+                    "{stem} exit={} report={json:?} log={log:?}\n{stderr}",
+                    output.status
+                );
+                assert!(output.status.success(), "{stem} {stderr}");
+                let report: Value = serde_json::from_slice(&std::fs::read(&json)?)?;
+                let (rows, events) = if command == "verify" {
+                    (&report["summary"]["results"], Vec::new())
+                } else {
+                    let events = std::fs::read_to_string(&log)?
+                        .lines()
+                        .map(serde_json::from_str::<Value>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (&report["cases"], events)
+                };
+                let rows = rows.as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                let mut pids = std::collections::BTreeSet::new();
+                for mode in ["strict", "hardened"] {
+                    let row = rows.iter().find(|r| r["mode"] == mode).unwrap();
+                    let policy = &row["runtime_mode"];
+                    let observed = &row["printf_check"]["observed"];
+                    let entry = &observed["abi_entry"];
+                    assert_eq!(row["passed"], true, "{row}");
+                    assert_eq!(policy["environment"], mode);
+                    assert_eq!(policy["before"], mode);
+                    assert_eq!(policy["after"], mode);
+                    assert_eq!(policy["child"]["isolated"], isolated);
+                    assert_eq!(policy["child"]["sequence"], 1);
+                    let pid = policy["pid"].as_u64().unwrap();
+                    assert!(pid > 0 && pids.insert(pid));
+                    assert_eq!(entry["pid"], pid);
+                    assert_eq!(entry["mode"], mode);
+                    assert_eq!(entry["calls"], 1);
+                    assert_eq!(
+                        observed["route"]["candidate_provider"],
+                        "frankenlibc_abi::stdio_abi::snprintf"
+                    );
+                    assert_eq!(
+                        observed["candidate"]["stored_bytes"],
+                        serde_json::json!(b"hello")
+                    );
+                    assert!(stderr.contains(row["trace_id"].as_str().unwrap()));
+                    if command != "verify" {
+                        assert!(
+                            events.iter().any(|e| {
+                                e["event"] == "conformance.runtime_mode_startup"
+                                    && e["outcome"] == "pass"
+                                    && e["mode"] == mode
+                                    && e["details"]["mode_source"] == "child_process_env"
+                                    && e["details"]["process_pid"] == pid
+                                    && e["details"]["published_mode"] == mode
+                            }),
+                            "{events:?}"
+                        );
+                        assert!(events.iter().any(|e| {
+                            e["event"] == "conformance.fixture_execution"
+                                && e["trace_id"] == row["trace_id"]
+                                && e["runtime_mode"] == mode
+                                && e["details"]["abi_entry"] == *entry
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mode_evidence_opposing_child_reports_actual_entry() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    for (ambient, requested) in [("strict", "hardened"), ("hardened", "strict")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args([
+                "conformance-matrix-case",
+                "--function",
+                "snprintf",
+                "--mode",
+                requested,
+            ])
+            .env("FRANKENLIBC_MODE", ambient)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let pid = child.id();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"size":6,"format":"hello"}"#)?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success());
+        let wire: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        eprintln!("opposing child exit={} {wire}", output.status);
+        assert_eq!(wire["startup_mode_matches"], false);
+        assert_eq!(wire["startup_published_mode"], ambient);
+        assert_eq!(wire["pid"], pid);
+        assert_eq!(wire["run"]["printf"]["abi_entry"]["mode"], ambient);
+        assert_eq!(wire["run"]["impl_output"], "hello");
+    }
+    Ok(())
+}
+
+#[test]
+fn mode_evidence_stream_failure_preserves_other_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let run = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("mode-stream-{}-{run}", std::process::id()));
+    let fixtures = root.join("fixtures");
+    std::fs::create_dir_all(&fixtures)?;
+    for cause in ["crash", "timeout"] {
+        let literal = |name| {
+            json!({
+                "name":name, "function":"snprintf", "mode":"both", "spec_section":"C",
+                "inputs":{"format":"hello","size":6}, "expected_output":"hello", "expected_return":5
+            })
+        };
+        let source = json!({
+            "version":"v1", "family":"stream", "captured_at":"2026-02-25T00:00:00Z",
+            "cases":[literal("first"), {
+                "name":"stop", "function":format!("__harness_test_{cause}"),
+                "mode":"strict", "spec_section":"test", "inputs":{}, "expected_output":"n/a"
+            }, literal("last")]
+        });
+        std::fs::write(fixtures.join("stream.json"), serde_json::to_vec(&source)?)?;
+        let json = root.join(format!("{cause}.json"));
+        let log = root.join(format!("{cause}.jsonl"));
+        let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args(["conformance-matrix", "--fixture"])
+            .arg(&fixtures)
+            .args(["--mode", "both", "--case-timeout-ms", "1000"])
+            .args(["--fail-on-mismatch", "--output"])
+            .arg(&json)
+            .arg("--log")
+            .arg(&log)
+            .output()?;
+        eprintln!("{cause} report={json:?} log={log:?} {output:?}");
+        assert!(!output.status.success());
+        let matrix: serde_json::Value = serde_json::from_slice(&std::fs::read(json)?)?;
+        let rows = matrix["cases"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().any(|r| r["status"] == cause));
+        assert!(rows.iter().any(|r| {
+            r["mode"] == "strict"
+                && r["status"] == "error"
+                && r["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("stream incomplete")
+        }));
+        let other: Vec<_> = rows.iter().filter(|r| r["mode"] == "hardened").collect();
+        assert_eq!(other.len(), 2);
+        assert!(other.iter().all(|r| r["passed"] == true));
+        assert_eq!(
+            other[0]["runtime_mode"]["pid"],
+            other[1]["runtime_mode"]["pid"]
+        );
+        for (index, row) in other.iter().enumerate() {
+            assert_eq!(row["runtime_mode"]["child"]["sequence"], index + 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn printf_conformance_fixture_exists() -> Result<(), String> {
     let path = repo_root()?.join("tests/conformance/fixtures/printf_conformance.json");
     assert!(path.exists(), "printf_conformance.json fixture must exist");

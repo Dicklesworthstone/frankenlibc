@@ -488,11 +488,51 @@ pub struct ErrorObservation {
 pub struct ObservedExecution {
     #[serde(flatten)]
     pub run: DifferentialExecution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<Box<RuntimeModeObservation>>,
     pub observation: Option<ErrorObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<HostObservation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printf: Option<Box<PrintfObservation>>,
+}
+
+/// Process policy is independent of fixture semantics. A modeled result may
+/// have this observation without ever entering the ABI under test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeModeObservation {
+    pub pid: u32,
+    pub environment: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildRequest {
+    pub isolated: bool,
+    pub sequence: u64,
+    pub request_sha256: String,
+}
+
+/// Resolve once through the normal ABI initializer. Only a published state
+/// counts, even when the initializer returned a temporary bootstrap default.
+pub fn resolve_process_mode() -> Option<&'static str> {
+    let _ = frankenlibc_abi::conformance_testing::current_mode_debug();
+    frankenlibc_abi::conformance_testing::published_mode()
+}
+
+impl RuntimeModeObservation {
+    #[must_use]
+    pub fn matches(&self, requested: &str) -> bool {
+        self.pid != 0
+            && matches!(requested, "strict" | "hardened")
+            && self.before.as_deref() == Some(requested)
+            && self.after == self.before
+            && (self.environment.as_deref() == Some(requested)
+                || (self.child.is_none() && self.environment.is_none() && requested == "strict"))
+    }
 }
 
 /// Bytes exclude the final terminator. On error there is no portable
@@ -509,12 +549,21 @@ pub struct PrintfEffects {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrintfObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_entry: Option<PrintfEntry>,
     pub candidate: PrintfEffects,
     pub host: Option<PrintfEffects>,
     /// The sprintf fixture adapter calls bounded snprintf.
     pub bounded_sprintf: bool,
     pub mapped_long_double: bool,
     pub route: PrintfRoute,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintfEntry {
+    pub pid: u32,
+    pub mode: Option<String>,
+    pub calls: u32,
 }
 
 /// This evidence describes a call in the fixture executable. Exported DSO
@@ -789,10 +838,18 @@ pub fn execute_observed_fixture_case(
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<ObservedExecution, String> {
+    let mut runtime_mode = RuntimeModeObservation {
+        pid: std::process::id(),
+        environment: std::env::var("FRANKENLIBC_MODE").ok(),
+        before: resolve_process_mode().map(str::to_owned),
+        after: None,
+        child: None,
+    };
     let _scope = CaptureScope::enter();
     let mut host_observation = None;
     let mut printf = None;
     let run = execute_with_reference(function, inputs, mode, &mut host_observation, &mut printf)?;
+    runtime_mode.after = frankenlibc_abi::conformance_testing::published_mode().map(str::to_owned);
     let observation = match ERROR_CAPTURE.get() {
         Capture::Recorded(value) => Some(value),
         Capture::Pending => None,
@@ -802,6 +859,7 @@ pub fn execute_observed_fixture_case(
     };
     Ok(ObservedExecution {
         run,
+        runtime_mode: Some(Box::new(runtime_mode)),
         observation,
         host_observation,
         printf,
@@ -6801,6 +6859,16 @@ struct PrintfOracle {
 }
 
 impl PrintfObservation {
+    #[must_use]
+    pub fn mode_matches(&self, process: &RuntimeModeObservation, requested: &str) -> bool {
+        process.matches(requested)
+            && self.abi_entry.as_ref().is_some_and(|entry| {
+                entry.pid == process.pid
+                    && entry.calls == 1
+                    && entry.mode.as_deref() == Some(requested)
+            })
+    }
+
     /// Replay the transport checks before treating an adapter comparison as
     /// evidence. Neither a matching display nor a claimed parity bit suffices.
     pub fn validate_route(
@@ -7720,7 +7788,11 @@ fn execute_fprintf_case(
 }
 
 impl BufferPrintf {
-    fn call(&self, oracle: Option<&PrintfOracle>) -> Result<(PrintfEffects, String), String> {
+    fn call(
+        &self,
+        oracle: Option<&PrintfOracle>,
+    ) -> Result<(PrintfEffects, String, Option<PrintfEntry>), String> {
+        let mut abi_entry = None;
         let size = self.capacity;
         // A nonzero fill makes missing terminators observable. Both guards
         // remain addressable even for a non-null zero-capacity destination.
@@ -7750,9 +7822,16 @@ impl BufferPrintf {
                 run_buffer_snprintf(frankenlibc_abi::stdio_abi::snprintf, dst, self)?
             };
             let after = read_abi_errno();
-            if frankenlibc_abi::stdio_abi::take_snprintf_entry() != Some((self.null_buffer, size)) {
+            let entry = frankenlibc_abi::stdio_abi::take_snprintf_entry()
+                .ok_or("missing snprintf ABI entry")?;
+            if entry.null_buffer != self.null_buffer || entry.capacity != size {
                 return Err("snprintf ABI destination or capacity mismatch".into());
             }
+            abi_entry = Some(PrintfEntry {
+                pid: std::process::id(),
+                mode: entry.mode.map(str::to_owned),
+                calls: entry.calls,
+            });
             record_error(ErrorObservation {
                 provider: ErrorProvider::FrankenlibcAbi,
                 channel: ErrorChannel::Errno,
@@ -7794,7 +7873,7 @@ impl BufferPrintf {
         } else {
             render_printf_buffer(data, size, rc)
         };
-        Ok((effects, display))
+        Ok((effects, display, abi_entry))
     }
 }
 
@@ -7810,7 +7889,7 @@ fn execute_buffer_printf(
     }
     let plan = BufferPrintf::parse(function, inputs, mode)?;
     let oracle = plan.oracle(mode)?;
-    let (candidate, impl_output) = plan.call(None)?;
+    let (candidate, impl_output, abi_entry) = plan.call(None)?;
     let route = plan.route(function, &candidate, oracle.as_ref())?;
     let (host, run) = if strict && plan.mapped_long_double {
         (
@@ -7821,7 +7900,7 @@ fn execute_buffer_printf(
             ),
         )
     } else if let Some(oracle) = oracle.as_ref() {
-        let (host, host_output) = plan.call(Some(oracle))?;
+        let (host, host_output, _) = plan.call(Some(oracle))?;
         let host_parity = host == candidate;
         let note = if function == "sprintf" {
             Some(format!(
@@ -7851,6 +7930,7 @@ fn execute_buffer_printf(
         )
     };
     *observation = Some(Box::new(PrintfObservation {
+        abi_entry,
         candidate,
         host,
         bounded_sprintf: function == "sprintf",

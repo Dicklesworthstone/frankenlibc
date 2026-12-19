@@ -159,6 +159,8 @@ pub struct ConformanceCaseRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<Box<frankenlibc_fixture_exec::RuntimeModeObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printf_check: Option<Box<crate::verify::PrintfCheck>>,
     pub host_parity: Option<bool>,
     pub note: Option<String>,
@@ -465,6 +467,7 @@ fn run_case_from_execution(
                 first_failing_field,
                 host_output: (case.function != "sprintf").then_some(run.host_output),
                 host_observation: observed.host_observation,
+                runtime_mode: observed.runtime_mode,
                 printf_check: output.printf,
                 host_parity,
                 note,
@@ -549,6 +552,7 @@ fn build_error_row(
         first_failing_field: Some(crate::verify::FailureField::Execution),
         host_output: None,
         host_observation: None,
+        runtime_mode: None,
         printf_check: None,
         host_parity: None,
         note,
@@ -660,6 +664,7 @@ mod tests {
             run,
             observation: None,
             host_observation: None,
+            runtime_mode: None,
             printf: None,
         })
     }

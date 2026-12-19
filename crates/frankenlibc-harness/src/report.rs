@@ -2433,6 +2433,13 @@ fn host_observation_consistent(
             return false;
         };
         return row.host_observation.is_none()
+            && crate::verify::printf_mode_matches(
+                row.runtime_mode.as_deref(),
+                observed,
+                &case.function,
+                &case.inputs,
+                &row.mode,
+            )
             && observed
                 .validate_route(&case.function, &case.inputs, &row.mode)
                 .is_ok()
@@ -3854,6 +3861,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t1".into(),
                 host_observation: None,
+                runtime_mode: None,
                 printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
@@ -3874,6 +3882,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t2".into(),
                 host_observation: None,
+                runtime_mode: None,
                 printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "string".into(),
@@ -3894,6 +3903,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t3".into(),
                 host_observation: None,
+                runtime_mode: None,
                 printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "math".into(),
@@ -3914,6 +3924,7 @@ mod tests {
                 inputs: serde_json::Value::Null,
                 trace_id: "t4".into(),
                 host_observation: None,
+                runtime_mode: None,
                 printf_check: None,
                 campaign: "fixture-verify".into(),
                 family: "pthread".into(),

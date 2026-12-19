@@ -5619,6 +5619,16 @@ pub mod conformance_testing {
         }
     }
 
+    /// Observe the published process policy without resolving it. In particular,
+    /// bootstrap passthrough and disabled policy are not evidence of strict mode.
+    pub fn published_mode() -> Option<&'static str> {
+        match MODE_STATE.load(AtomicOrdering::Acquire) {
+            MODE_STRICT => Some("strict"),
+            MODE_HARDENED => Some("hardened"),
+            _ => None,
+        }
+    }
+
     pub fn current_mode_debug() -> &'static str {
         let mode = super::mode();
         if mode.heals_enabled() {

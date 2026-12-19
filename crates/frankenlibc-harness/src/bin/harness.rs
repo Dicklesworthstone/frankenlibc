@@ -1,7 +1,7 @@
 //! CLI entrypoint for frankenlibc conformance harness.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 use std::process::Stdio;
@@ -62,7 +62,7 @@ enum Command {
         /// Run each fixture case in a child process so crash/abort cases become report rows.
         #[arg(long)]
         isolate: bool,
-        /// Per-case timeout used when `--isolate` is enabled.
+        /// Per-case timeout for both reusable and isolated child processes.
         #[arg(long, default_value_t = 5000)]
         case_timeout_ms: u64,
         /// Write reports even when some fixture rows fail.
@@ -710,7 +710,7 @@ enum Command {
         /// Run each fixture case in a child process to isolate crashes/timeouts.
         #[arg(long)]
         isolate: bool,
-        /// Per-case timeout used when `--isolate` is enabled.
+        /// Per-case timeout for both reusable and isolated child processes.
         #[arg(long, default_value_t = 5_000)]
         case_timeout_ms: u64,
         /// Performance budget in milliseconds used for WARN near-violation checks (>80%).
@@ -1840,62 +1840,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Verifying against fixtures in {}", fixture.display());
             let fixture_sets = load_fixture_sets(&fixture)?;
 
+            let run = {
+                let output = report
+                    .as_deref()
+                    .unwrap_or(Path::new("target/conformance/fixture_verify.md"));
+                let mut executor = ModeExecutor::new(output, isolate, case_timeout_ms)?;
+                run_fixture_verification_cli("fixture-verify", &fixture_sets, &mut executor)
+            };
+            let mut results = run.verification_results;
+            for row in &results {
+                log_mode_evidence(
+                    &row.trace_id,
+                    &row.mode,
+                    row.runtime_mode.as_deref(),
+                    row.printf_check.as_deref(),
+                    &row.actual,
+                );
+            }
             #[cfg(feature = "asupersync-tooling")]
-            let (mut results, suite) = {
-                if isolate {
-                    let output_hint = report
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("target/conformance/fixture_verify.md"));
-                    let exe =
-                        stable_conformance_case_runner(&std::env::current_exe()?, &output_hint)?;
-                    let timeout = Duration::from_millis(case_timeout_ms.max(1));
-                    let run = run_fixture_verification_isolated(
-                        "fixture-verify",
-                        &fixture_sets,
-                        &exe,
-                        timeout,
-                    );
-                    (run.verification_results, run.suite)
-                } else {
-                    let run =
-                        frankenlibc_harness::asupersync_orchestrator::run_fixture_verification(
-                            "fixture-verify",
-                            &fixture_sets,
-                        );
-                    (run.verification_results, run.suite)
-                }
-            };
-
-            #[cfg(not(feature = "asupersync-tooling"))]
-            let mut results = {
-                if isolate {
-                    let output_hint = report
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("target/conformance/fixture_verify.md"));
-                    let exe =
-                        stable_conformance_case_runner(&std::env::current_exe()?, &output_hint)?;
-                    let timeout = Duration::from_millis(case_timeout_ms.max(1));
-                    run_fixture_verification_isolated(
-                        "fixture-verify",
-                        &fixture_sets,
-                        &exe,
-                        timeout,
-                    )
-                    .verification_results
-                } else {
-                    let strict_runner =
-                        frankenlibc_harness::TestRunner::new("fixture-verify", "strict");
-                    let hardened_runner =
-                        frankenlibc_harness::TestRunner::new("fixture-verify", "hardened");
-
-                    let mut results = Vec::new();
-                    for set in &fixture_sets {
-                        results.extend(strict_runner.run(set));
-                        results.extend(hardened_runner.run(set));
-                    }
-                    results
-                }
-            };
+            let suite = run.suite;
 
             #[cfg(feature = "asupersync-tooling")]
             frankenlibc_harness::asupersync_orchestrator::validate_suite_evidence(
@@ -2884,31 +2847,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!("Unsupported mode '{mode}', expected strict|hardened|both")
             })?;
 
-            let mut matrix = if isolate {
-                let exe = stable_conformance_case_runner(&std::env::current_exe()?, &output)?;
-                let timeout = Duration::from_millis(case_timeout_ms.max(1));
+            let mut matrix = {
+                let mut executor = ModeExecutor::new(&output, isolate, case_timeout_ms)?;
                 frankenlibc_harness::conformance_matrix::build_conformance_matrix_with_executor(
                     &fixture_sets,
                     mode,
                     &campaign,
-                    |function, inputs, active_mode| match run_conformance_case_subprocess(
-                        &exe,
-                        function,
-                        inputs,
-                        active_mode,
-                        timeout,
-                    ) {
-                        Ok(run) => CaseExecution::Completed(run),
-                        Err(MatrixCaseSubprocessError::Timeout(err)) => CaseExecution::Timeout(err),
-                        Err(MatrixCaseSubprocessError::Crash(err)) => CaseExecution::Crash(err),
-                        Err(MatrixCaseSubprocessError::Error(err)) => CaseExecution::Error(err),
-                    },
-                )
-            } else {
-                frankenlibc_harness::conformance_matrix::build_conformance_matrix(
-                    &fixture_sets,
-                    mode,
-                    &campaign,
+                    |function, inputs, mode| executor.execute(function, inputs, mode),
                 )
             };
             let counts = FixtureCounts::from_inputs(
@@ -2920,6 +2865,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             counts.check_execution()?;
             matrix.fixture_counts = Some(counts);
+            for row in &matrix.cases {
+                log_mode_evidence(
+                    &row.trace_id,
+                    &row.mode,
+                    row.runtime_mode.as_deref(),
+                    row.printf_check.as_deref(),
+                    &row.actual_output,
+                );
+            }
             let body = serde_json::to_string_pretty(&matrix)?;
 
             if let Some(parent) = output.parent() {
@@ -2955,34 +2909,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::ConformanceMatrixCase { function, mode } => {
-            let mut stdin_buf = String::new();
-            std::io::stdin().read_to_string(&mut stdin_buf)?;
-            let inputs: serde_json::Value = serde_json::from_str(&stdin_buf)
-                .map_err(|err| format!("invalid case inputs json: {err}"))?;
-
-            if function == "__harness_test_timeout" {
-                std::thread::sleep(Duration::from_secs(30));
+            let environment = std::env::var("FRANKENLIBC_MODE").ok();
+            let startup = frankenlibc_fixture_exec::resolve_process_mode();
+            let isolated = function != MODE_STREAM;
+            let dispatch =
+                |symbol: &str, inputs: &serde_json::Value, sequence: u64| -> std::io::Result<()> {
+                    let envelope = MatrixCaseEnvelope::execute(
+                        symbol,
+                        inputs,
+                        &mode,
+                        environment.clone(),
+                        startup,
+                        isolated,
+                        sequence,
+                    );
+                    let mut stdout = std::io::stdout().lock();
+                    serde_json::to_writer(&mut stdout, &envelope)?;
+                    writeln!(stdout)?;
+                    stdout.flush()
+                };
+            if isolated {
+                let inputs = serde_json::from_reader(std::io::stdin().lock())
+                    .map_err(|err| format!("invalid case inputs json: {err}"))?;
+                dispatch(&function, &inputs, 1)?;
+            } else {
+                for (sequence, line) in (1_u64..).zip(std::io::stdin().lock().lines()) {
+                    let (symbol, inputs): (String, serde_json::Value) =
+                        serde_json::from_str(&line?)?;
+                    dispatch(&symbol, &inputs, sequence)?;
+                }
             }
-            if function == "__harness_test_crash" {
-                // Use a deterministic abnormal exit instead of abort(3).
-                // On hosts that route core dumps through a helper, abort can
-                // linger long enough for the parent timeout to win the race,
-                // which tests host core-dump policy rather than crash-row
-                // classification.
-                std::process::exit(134);
-            }
-
-            let startup_frankenlibc_mode = std::env::var("FRANKENLIBC_MODE").ok();
-            let envelope = match frankenlibc_fixture_exec::execute_observed_fixture_case(
-                &function, &inputs, &mode,
-            ) {
-                Ok(run) => MatrixCaseEnvelope::ok(run),
-                Err(err) => MatrixCaseEnvelope::error(err),
-            }
-            .with_startup_mode_evidence(&mode, startup_frankenlibc_mode);
-            let payload = serde_json::to_vec(&envelope)?;
-            std::io::stdout().write_all(&payload)?;
-            std::io::stdout().flush()?;
             // This command is intentionally subprocess-only. Replacing the
             // current process image skips the crashing fixture-exec teardown
             // path after the result has already been flushed to stdout.
@@ -5504,6 +5460,9 @@ struct KernelRegressionCliConfig {
 #[derive(Debug, Serialize, Deserialize)]
 struct MatrixCaseEnvelope {
     kind: String,
+    pid: u32,
+    request: frankenlibc_fixture_exec::ChildRequest,
+    startup_published_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run: Option<frankenlibc_fixture_exec::ObservedExecution>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5517,38 +5476,99 @@ struct MatrixCaseEnvelope {
 }
 
 impl MatrixCaseEnvelope {
-    fn ok(run: frankenlibc_fixture_exec::ObservedExecution) -> Self {
-        Self {
-            kind: "ok".to_string(),
-            run: Some(run),
-            error: None,
-            startup_runtime_mode: None,
-            startup_frankenlibc_mode: None,
-            startup_mode_matches: None,
-        }
-    }
-
-    fn error(error: String) -> Self {
-        Self {
-            kind: "error".to_string(),
-            run: None,
-            error: Some(error),
-            startup_runtime_mode: None,
-            startup_frankenlibc_mode: None,
-            startup_mode_matches: None,
-        }
-    }
-
-    fn with_startup_mode_evidence(
-        mut self,
-        expected_mode: &str,
-        frankenlibc_mode: Option<String>,
+    fn execute(
+        function: &str,
+        inputs: &serde_json::Value,
+        mode: &str,
+        environment: Option<String>,
+        startup: Option<&str>,
+        isolated: bool,
+        sequence: u64,
     ) -> Self {
-        let observed = frankenlibc_mode.unwrap_or_else(|| "<unset>".to_string());
-        self.startup_runtime_mode = Some(expected_mode.to_string());
-        self.startup_mode_matches = Some(observed == expected_mode);
-        self.startup_frankenlibc_mode = Some(observed);
-        self
+        if function == "__harness_test_timeout" {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        if function == "__harness_test_crash" {
+            // Avoid host core-dump helpers turning this into a timeout.
+            std::process::exit(134);
+        }
+        let pid = std::process::id();
+        let request = frankenlibc_harness::verify::child_request(
+            pid, sequence, isolated, function, inputs, mode,
+        );
+        let result =
+            frankenlibc_fixture_exec::execute_observed_fixture_case(function, inputs, mode);
+        let (kind, run, error) = match result {
+            Ok(mut run) => {
+                if let Some(process) = &mut run.runtime_mode {
+                    process.child = Some(request.clone());
+                }
+                ("ok", Some(run), None)
+            }
+            Err(error) => ("error", None, Some(error)),
+        };
+        Self {
+            kind: kind.into(),
+            pid,
+            request,
+            run,
+            error,
+            startup_published_mode: startup.map(str::to_owned),
+            startup_runtime_mode: Some(mode.into()),
+            startup_mode_matches: Some(
+                environment.as_deref() == Some(mode) && startup == Some(mode),
+            ),
+            startup_frankenlibc_mode: Some(environment.unwrap_or_else(|| "<unset>".into())),
+        }
+    }
+
+    fn validate(
+        self,
+        pid: u32,
+        expected: &frankenlibc_fixture_exec::ChildRequest,
+        mode: &str,
+        function: &str,
+    ) -> Result<CaseExecution, String> {
+        if self.pid != pid || self.request != *expected {
+            return Err(format!(
+                "stale case reply: expected pid={pid} {expected:?}, got pid={} {:?}",
+                self.pid, self.request
+            ));
+        }
+        if self.startup_mode_matches != Some(true)
+            || self.startup_runtime_mode.as_deref() != Some(mode)
+            || self.startup_frankenlibc_mode.as_deref() != Some(mode)
+            || self.startup_published_mode.as_deref() != Some(mode)
+        {
+            return Err(format!(
+                "runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, pid={pid} env={:?} published={:?}",
+                self.startup_frankenlibc_mode, self.startup_published_mode
+            ));
+        }
+        let run = match (self.kind.as_str(), self.run, self.error) {
+            ("ok", Some(run), None) => run,
+            ("error", None, Some(error)) => return Ok(CaseExecution::Error(error)),
+            _ => return Err(format!("inconsistent case envelope pid={pid}")),
+        };
+        let process = run.runtime_mode.as_deref().ok_or("missing process mode")?;
+        if process.pid != pid || process.child.as_ref() != Some(expected) || !process.matches(mode)
+        {
+            return Err(format!(
+                "runtime_mode_mismatch: pid={pid} expected={mode} observed={process:?}"
+            ));
+        }
+        if matches!(function, "snprintf" | "sprintf")
+            && !run
+                .printf
+                .as_ref()
+                .is_some_and(|p| p.mode_matches(process, mode))
+        {
+            let entry = run.printf.as_ref().and_then(|p| p.abi_entry.as_ref());
+            return Err(format!(
+                "snprintf ABI mode mismatch: pid={pid} expected={mode} entry={entry:?}"
+            ));
+        }
+        Ok(CaseExecution::Completed(run))
     }
 }
 
@@ -5559,67 +5579,238 @@ enum MatrixCaseSubprocessError {
     Error(String),
 }
 
-fn isolated_execution(
-    exe: &Path,
-    case: &frankenlibc_harness::FixtureCase,
-    mode: &str,
+const MODE_STREAM: &str = "__harness_mode_stream";
+
+/// One lazy child per immutable process policy. Never restart a broken stream
+/// and silently lose fixture state. The other mode can still finish normally.
+struct ModeExecutor {
+    exe: PathBuf,
+    isolated: bool,
     timeout: Duration,
-) -> CaseExecution {
-    match run_conformance_case_subprocess(exe, &case.function, &case.inputs, mode, timeout) {
-        Ok(run) => CaseExecution::Completed(run),
-        Err(MatrixCaseSubprocessError::Timeout(err)) => CaseExecution::Timeout(err),
-        Err(MatrixCaseSubprocessError::Crash(err)) => CaseExecution::Crash(err),
-        Err(MatrixCaseSubprocessError::Error(err)) => CaseExecution::Error(err),
+    streams: BTreeMap<String, Result<ModeStream, String>>,
+}
+
+impl ModeExecutor {
+    fn new(
+        output: &Path,
+        isolated: bool,
+        timeout_ms: u64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            exe: stable_conformance_case_runner(&std::env::current_exe()?, output)?,
+            isolated,
+            timeout: Duration::from_millis(timeout_ms.max(1)),
+            streams: BTreeMap::new(),
+        })
+    }
+
+    fn execute(&mut self, function: &str, inputs: &serde_json::Value, mode: &str) -> CaseExecution {
+        use MatrixCaseSubprocessError::{Crash, Error, Timeout};
+        if !matches!(mode, "strict" | "hardened") || function == MODE_STREAM {
+            return CaseExecution::Error(format!("unsupported case {function} mode={mode}"));
+        }
+        let result = if self.isolated {
+            run_conformance_case_subprocess(&self.exe, function, inputs, mode, self.timeout)
+        } else {
+            let slot = self.streams.entry(mode.to_owned()).or_insert_with(|| {
+                ModeStream::spawn(&self.exe, mode).map_err(|e| format!("start {mode} worker: {e}"))
+            });
+            let stream = match slot {
+                Ok(stream) => stream,
+                Err(reason) => {
+                    return CaseExecution::Error(format!("{mode} stream incomplete: {reason}"));
+                }
+            };
+            let result = stream.execute(function, inputs, mode, self.timeout);
+            if let Err(reason) = &result {
+                *slot = Err(format!("{reason:?}"));
+            }
+            result
+        };
+        match result {
+            Ok(execution) => execution,
+            Err(Timeout(err)) => CaseExecution::Timeout(err),
+            Err(Crash(err)) => CaseExecution::Crash(err),
+            Err(Error(err)) => CaseExecution::Error(err),
+        }
+    }
+}
+
+struct ModeStream {
+    child: std::process::Child,
+    sequence: u64,
+    requests: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    replies: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+}
+
+impl ModeStream {
+    fn spawn(exe: &Path, mode: &str) -> std::io::Result<Self> {
+        let mut child = ProcCommand::new(exe)
+            .args([
+                "conformance-matrix-case",
+                "--function",
+                MODE_STREAM,
+                "--mode",
+                mode,
+            ])
+            .env("FRANKENLIBC_MODE", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let (requests, incoming) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (outgoing, replies) = std::sync::mpsc::channel();
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+        let stream = Self {
+            child,
+            sequence: 0,
+            requests: Some(requests),
+            replies,
+        };
+        // Exactly one request in flight. The supervisor can reap the child
+        // even if it stops reading a large input or never finishes a reply.
+        std::thread::Builder::new().spawn(move || {
+            for payload in incoming {
+                let result = (|| {
+                    stdin.write_all(&payload)?;
+                    let mut line = Vec::new();
+                    stdout
+                        .by_ref()
+                        .take(64 * 1024 * 1024)
+                        .read_until(b'\n', &mut line)?;
+                    if !line.ends_with(b"\n") {
+                        return Err(std::io::Error::other("missing or oversized case reply"));
+                    }
+                    Ok(line)
+                })();
+                if outgoing.send(result).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(stream)
+    }
+
+    fn execute(
+        &mut self,
+        function: &str,
+        inputs: &serde_json::Value,
+        mode: &str,
+        timeout: Duration,
+    ) -> Result<CaseExecution, MatrixCaseSubprocessError> {
+        use MatrixCaseSubprocessError::{Crash, Error, Timeout};
+        use std::sync::mpsc::RecvTimeoutError;
+        let pid = self.child.id();
+        self.sequence += 1;
+        let request = frankenlibc_harness::verify::child_request(
+            pid,
+            self.sequence,
+            false,
+            function,
+            inputs,
+            mode,
+        );
+        let mut payload =
+            serde_json::to_vec(&(function, inputs)).map_err(|e| Error(e.to_string()))?;
+        payload.push(b'\n');
+        self.requests
+            .as_ref()
+            .expect("live stream")
+            .send(payload)
+            .map_err(|_| Error(format!("worker I/O stopped pid={pid}")))?;
+        let line = match self.replies.recv_timeout(timeout) {
+            Ok(Ok(line)) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(Timeout(format!(
+                    "case exceeded {}ms pid={pid}",
+                    timeout.as_millis()
+                )));
+            }
+            error => {
+                let status = self.child.try_wait();
+                return Err(Crash(format!(
+                    "pid={pid} status={status:?} reply={error:?}"
+                )));
+            }
+        };
+        let envelope: MatrixCaseEnvelope = serde_json::from_slice(&line)
+            .map_err(|e| Error(format!("invalid stream reply pid={pid}: {e}")))?;
+        envelope
+            .validate(pid, &request, mode, function)
+            .map_err(Error)
+    }
+}
+
+impl Drop for ModeStream {
+    fn drop(&mut self) {
+        // A clean EOF lets the worker use the same teardown as isolated cases.
+        // Never block cancellation indefinitely on a worker stuck in libc.
+        self.requests.take();
+        for _ in 0..10 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 #[cfg(feature = "asupersync-tooling")]
-fn run_fixture_verification_isolated(
+fn run_fixture_verification_cli(
     campaign: &str,
     fixture_sets: &[frankenlibc_harness::FixtureSet],
-    exe: &Path,
-    timeout: Duration,
+    executor: &mut ModeExecutor,
 ) -> frankenlibc_harness::asupersync_orchestrator::OrchestratedRun {
-    frankenlibc_harness::asupersync_orchestrator::run_isolated_verification(
+    frankenlibc_harness::asupersync_orchestrator::run_with_executor(
         campaign,
         fixture_sets,
-        |case, mode| isolated_execution(exe, case, mode, timeout),
+        if executor.isolated {
+            "isolated"
+        } else {
+            "direct"
+        },
+        |case, mode| executor.execute(&case.function, &case.inputs, mode),
     )
 }
 
 #[cfg(not(feature = "asupersync-tooling"))]
-struct IsolatedFixtureVerificationRun {
+struct FixtureVerificationRun {
     verification_results: Vec<frankenlibc_harness::verify::VerificationResult>,
 }
 
 #[cfg(not(feature = "asupersync-tooling"))]
-fn run_fixture_verification_isolated(
+fn run_fixture_verification_cli(
     campaign: &str,
     fixture_sets: &[frankenlibc_harness::FixtureSet],
-    exe: &Path,
-    timeout: Duration,
-) -> IsolatedFixtureVerificationRun {
+    executor: &mut ModeExecutor,
+) -> FixtureVerificationRun {
     let mut verification_results = Vec::new();
     let mut sets: Vec<&frankenlibc_harness::FixtureSet> = fixture_sets.iter().collect();
-    sets.sort_by(|a, b| {
-        a.family
-            .cmp(&b.family)
-            .then_with(|| a.captured_at.cmp(&b.captured_at))
-            .then_with(|| a.version.cmp(&b.version))
-    });
+    if executor.isolated {
+        sets.sort_by(|a, b| {
+            a.family
+                .cmp(&b.family)
+                .then_with(|| a.captured_at.cmp(&b.captured_at))
+                .then_with(|| a.version.cmp(&b.version))
+        });
+    }
 
     for set in sets {
         let mut cases: Vec<&frankenlibc_harness::FixtureCase> = set.cases.iter().collect();
-        cases.sort_by(|a, b| {
-            a.function
-                .cmp(&b.function)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.mode.cmp(&b.mode))
-        });
-
+        if executor.isolated {
+            cases.sort_by(|a, b| {
+                a.function
+                    .cmp(&b.function)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.mode.cmp(&b.mode))
+            });
+        }
         for case in cases {
             for exec_mode in verify_case_execution_modes(&case.mode) {
-                let execution = isolated_execution(exe, case, &exec_mode, timeout);
+                let execution = executor.execute(&case.function, &case.inputs, &exec_mode);
                 let result =
                     verify_result_from_case_execution(campaign, set, case, &exec_mode, execution);
                 verification_results.push(result);
@@ -5627,17 +5818,18 @@ fn run_fixture_verification_isolated(
         }
     }
 
-    IsolatedFixtureVerificationRun {
+    FixtureVerificationRun {
         verification_results,
     }
 }
 
 #[cfg(not(feature = "asupersync-tooling"))]
 fn verify_case_execution_modes(mode: &str) -> Vec<String> {
+    let mode = mode.trim();
     if mode.eq_ignore_ascii_case("both") {
         return vec![String::from("strict"), String::from("hardened")];
     }
-    vec![mode.to_string()]
+    vec![mode.to_ascii_lowercase()]
 }
 
 #[cfg(not(feature = "asupersync-tooling"))]
@@ -5726,6 +5918,7 @@ fn verify_result_from_case_execution(
                 ),
                 host_output: host_parity.map(|_| report_host_output),
                 host_observation: observed.host_observation,
+                runtime_mode: observed.runtime_mode,
                 printf_check: output.printf,
                 host_parity,
                 diff: check.with_diagnostic(diff),
@@ -5787,6 +5980,7 @@ fn verify_synthetic_failure(
         actual: actual.clone(),
         host_output: None,
         host_observation: None,
+        runtime_mode: None,
         printf_check: None,
         host_parity: None,
         diff: Some(frankenlibc_harness::diff::render_diff(
@@ -5924,7 +6118,7 @@ fn run_conformance_case_subprocess(
     inputs: &serde_json::Value,
     mode: &str,
     timeout: Duration,
-) -> Result<frankenlibc_fixture_exec::ObservedExecution, MatrixCaseSubprocessError> {
+) -> Result<CaseExecution, MatrixCaseSubprocessError> {
     let payload = serde_json::to_vec(inputs).map_err(|err| {
         MatrixCaseSubprocessError::Error(format!("serialize inputs failed: {err}"))
     })?;
@@ -5941,6 +6135,7 @@ fn run_conformance_case_subprocess(
         .spawn()
         .map_err(|err| MatrixCaseSubprocessError::Error(format!("spawn failed: {err}")))?;
 
+    let pid = child.id();
     let std::process::Output {
         status,
         stdout,
@@ -5970,28 +6165,10 @@ fn run_conformance_case_subprocess(
             String::from_utf8_lossy(&stdout)
         ))
     })?;
-    let observed_mode = envelope
-        .startup_frankenlibc_mode
-        .clone()
-        .unwrap_or_else(|| "<missing>".to_string());
-    if envelope.startup_mode_matches != Some(true) {
-        return Err(MatrixCaseSubprocessError::Error(format!(
-            "runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, child observed {observed_mode}"
-        )));
-    }
-    match envelope.kind.as_str() {
-        "ok" => envelope
-            .run
-            .ok_or_else(|| MatrixCaseSubprocessError::Error("missing run payload".to_string())),
-        "error" => Err(MatrixCaseSubprocessError::Error(
-            envelope
-                .error
-                .unwrap_or_else(|| "missing error payload".to_string()),
-        )),
-        other => Err(MatrixCaseSubprocessError::Error(format!(
-            "unknown envelope kind: {other}"
-        ))),
-    }
+    let request = frankenlibc_harness::verify::child_request(pid, 1, true, function, inputs, mode);
+    envelope
+        .validate(pid, &request, mode, function)
+        .map_err(MatrixCaseSubprocessError::Error)
 }
 
 fn run_kernel_mode_subprocess(
@@ -6223,6 +6400,29 @@ fn sanitize_trace_component(raw: &str) -> String {
     }
 }
 
+fn log_mode_evidence(
+    trace: &str,
+    mode: &str,
+    process: Option<&frankenlibc_fixture_exec::RuntimeModeObservation>,
+    printf: Option<&frankenlibc_harness::verify::PrintfCheck>,
+    diagnostic: &str,
+) {
+    let Some(process) = process else {
+        eprintln!("trace={trace} requested={mode} process=unobserved reason={diagnostic}");
+        return;
+    };
+    if let Some(observed) = printf.and_then(|check| check.observed.as_ref()) {
+        let route = &observed.route;
+        eprintln!(
+            "trace={trace} requested={mode} process={process:?} provider={} route={}->{} abi_entry={:?}",
+            route.candidate_provider,
+            route.requested_symbol,
+            route.executed_symbol,
+            observed.abi_entry
+        );
+    }
+}
+
 fn emit_conformance_matrix_logs(
     log_path: &Path,
     matrix_output_path: &Path,
@@ -6245,13 +6445,33 @@ fn emit_conformance_matrix_logs(
     let artifact_refs = vec![matrix_artifact.clone(), log_artifact.clone()];
 
     let mut duration_by_symbol: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
-    let mut startup_modes: BTreeSet<String> =
-        matrix.cases.iter().map(|case| case.mode.clone()).collect();
-    if startup_modes.is_empty() {
-        startup_modes.insert(matrix.mode.clone());
-    }
-
-    for active_mode in startup_modes {
+    let mut seen = BTreeSet::new();
+    for case in &matrix.cases {
+        let active_mode = &case.mode;
+        let process = case.runtime_mode.as_deref();
+        let pid = process.map(|p| p.pid);
+        if !seen.insert((active_mode, pid)) {
+            continue;
+        }
+        let outcome = match process {
+            Some(p)
+                if p.matches(active_mode)
+                    && p.child.as_ref().is_some_and(|request| {
+                        request.isolated == isolate && request.sequence > 0
+                    }) =>
+            {
+                Outcome::Pass
+            }
+            Some(_) => Outcome::Error,
+            None if case
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("runtime_mode")) =>
+            {
+                Outcome::Error
+            }
+            None => Outcome::Skip,
+        };
         let startup_trace_id = format!(
             "{}::runtime-mode-startup::{}",
             sanitize_trace_component(campaign),
@@ -6267,7 +6487,7 @@ fn emit_conformance_matrix_logs(
             .with_gate(CONFORMANCE_LOG_GATE)
             .with_mode(active_mode.as_str())
             .with_api("conformance", "runtime_mode_startup")
-            .with_outcome(Outcome::Pass)
+            .with_outcome(outcome)
             .with_errno(0)
             .with_healing_action("none")
             .with_artifacts(artifact_refs.clone())
@@ -6277,12 +6497,13 @@ fn emit_conformance_matrix_logs(
                 "expected_runtime_mode": active_mode,
                 "process_immutable": true,
                 "subprocess_isolated": isolate,
-                "mode_source": if isolate { "child_process_env" } else { "in_process_mode_argument" },
-                "mismatch_behavior": if isolate {
-                    "runtime_mode_startup_mismatch"
-                } else {
-                    "unsupported CLI modes fail before execution"
-                },
+                "mode_source": if process.is_some() { "child_process_env" } else { "unobserved" },
+                "process_pid": pid,
+                "published_mode": process.and_then(|p| p.before.as_deref()),
+                "observed_environment": process.and_then(|p| p.environment.as_deref()),
+                "case_trace_id": case.trace_id,
+                "reason": case.error,
+                "mismatch_behavior": "runtime_mode_startup_mismatch",
                 "ambient_tz_dependency": false,
                 "ambient_tz_policy": "not read for FRANKENLIBC_MODE selection",
                 "decision_path": "conformance->runtime_mode_startup"
@@ -6313,6 +6534,16 @@ fn emit_conformance_matrix_logs(
             entry.errno = case
                 .errno_check
                 .and_then(frankenlibc_harness::verify::ErrnoCheck::observed_errno);
+            // Fixture mode is a request. Populate the canonical ABI mode only
+            // for a matching, same-symbol call observed inside the provider.
+            if let Some(process) = case.runtime_mode.as_deref()
+                && let Some(observed) = case.printf_check.as_ref().and_then(|v| v.observed.as_ref())
+                && observed.route.executed_symbol == case.symbol
+                && !observed.mapped_long_double
+                && observed.mode_matches(process, &case.mode)
+            {
+                entry.runtime_mode = process.before.clone();
+            }
             entry
         };
         emitter.emit_entry(
@@ -6320,6 +6551,10 @@ fn emit_conformance_matrix_logs(
                 .with_duration_ms(duration_ms)
                 .with_details(serde_json::json!({
                     "case_name": case.case_name,
+                    "runtime_mode": case.runtime_mode,
+                    "abi_entry": case.printf_check.as_ref().and_then(|c| c.observed.as_ref()).and_then(|p| p.abi_entry.as_ref()),
+                    "printf_route": case.printf_check.as_ref().and_then(|c| c.observed.as_ref()).map(|p| &p.route),
+                    "reason": case.error,
                     "spec_section": case.spec_section,
                     "status": case.status,
                     "errno_check": case.errno_check,
@@ -6945,6 +7180,69 @@ mod tests {
         ConformanceCaseRow, ConformanceMatrixSummary, SymbolMatrixRow,
     };
 
+    #[test]
+    fn mode_evidence_rejects_stale_or_conflicting_replies_despite_identical_bytes() {
+        use serde_json::json;
+        let mode = frankenlibc_fixture_exec::resolve_process_mode().unwrap();
+        let opposite = if mode == "strict" {
+            "hardened"
+        } else {
+            "strict"
+        };
+        let inputs = json!({"size": 6, "format": "hello"});
+        let mut envelope = MatrixCaseEnvelope::execute(
+            "snprintf",
+            &inputs,
+            mode,
+            Some(mode.into()),
+            Some(mode),
+            false,
+            2,
+        );
+        // Model the explicit child environment without changing this test process.
+        let process = envelope
+            .run
+            .as_mut()
+            .unwrap()
+            .runtime_mode
+            .as_mut()
+            .unwrap();
+        process.environment = Some(mode.into());
+        let request = envelope.request.clone();
+        let pid = envelope.pid;
+        let original = serde_json::to_value(envelope).unwrap();
+        let validate = |wire| {
+            serde_json::from_value::<MatrixCaseEnvelope>(wire)
+                .unwrap()
+                .validate(pid, &request, mode, "snprintf")
+        };
+        assert!(matches!(
+            validate(original.clone()),
+            Ok(CaseExecution::Completed(_))
+        ));
+        for (path, changed) in [
+            ("/pid", json!(pid + 1)),
+            ("/request/sequence", json!(1)),
+            ("/request/isolated", json!(true)),
+            ("/startup_runtime_mode", json!(opposite)),
+            ("/startup_published_mode", json!(opposite)),
+            ("/startup_frankenlibc_mode", json!(opposite)),
+            ("/startup_mode_matches", json!(null)),
+            ("/run/runtime_mode", json!(null)),
+            ("/run/runtime_mode/before", json!(null)),
+            ("/run/runtime_mode/after", json!(opposite)),
+            ("/run/runtime_mode/child/request_sha256", json!("old")),
+            ("/run/printf/abi_entry", json!(null)),
+            ("/run/printf/abi_entry/pid", json!(pid + 1)),
+            ("/run/printf/abi_entry/calls", json!(2)),
+            ("/run/printf/abi_entry/mode", json!(opposite)),
+        ] {
+            let mut wire = original.clone();
+            *wire.pointer_mut(path).unwrap() = changed;
+            assert!(validate(wire).is_err(), "accepted {path}");
+        }
+    }
+
     fn case_child(script: &str) -> std::process::Child {
         ProcCommand::new("python3")
             .args(["-c", script])
@@ -7050,6 +7348,7 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())",
             actual_output: if passed { "1" } else { "2" }.to_string(),
             host_output: Some("1".to_string()),
             host_observation: None,
+            runtime_mode: None,
             printf_check: None,
             host_parity: Some(passed),
             note: None,
@@ -7260,6 +7559,14 @@ sys.stdout.buffer.write(sys.stdin.buffer.read())",
         assert!(
             body.contains("\"event\":\"conformance.runtime_mode_startup\"")
                 && body.contains("\"mismatch_behavior\":\"runtime_mode_startup_mismatch\"")
+        );
+        let startup = body
+            .lines()
+            .find(|line| line.contains("conformance.runtime_mode_startup"))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(startup).unwrap()["outcome"],
+            "skip"
         );
         assert!(
             body.contains("\"event\":\"conformance.benchmark_result\"")

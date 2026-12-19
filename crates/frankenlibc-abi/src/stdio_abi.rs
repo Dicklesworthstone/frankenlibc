@@ -15659,13 +15659,22 @@ pub(crate) fn write_all_fd_for_caller(fd: c_int, data: &[u8], caller: usize) -> 
 // A zero-sized call returns the same count for null and live destinations.
 // Only the conformance build records the arguments seen at the actual entry.
 #[cfg(feature = "conformance-testing")]
+#[derive(Clone, Copy, Debug)]
+pub struct SnprintfEntry {
+    pub null_buffer: bool,
+    pub capacity: usize,
+    pub mode: Option<&'static str>,
+    pub calls: u32,
+}
+
+#[cfg(feature = "conformance-testing")]
 thread_local! {
-    static SNPRINTF_ENTRY: core::cell::Cell<Option<(bool, usize)>> = const { core::cell::Cell::new(None) };
+    static SNPRINTF_ENTRY: core::cell::Cell<Option<SnprintfEntry>> = const { core::cell::Cell::new(None) };
 }
 
 /// Clear the previous call before dispatch and consume this thread's observation afterwards.
 #[cfg(feature = "conformance-testing")]
-pub fn take_snprintf_entry() -> Option<(bool, usize)> {
+pub fn take_snprintf_entry() -> Option<SnprintfEntry> {
     SNPRINTF_ENTRY.take()
 }
 
@@ -15678,7 +15687,14 @@ pub unsafe extern "C-unwind" fn snprintf(
     mut args: ...
 ) -> c_int {
     #[cfg(feature = "conformance-testing")]
-    SNPRINTF_ENTRY.set(Some((str_buf.is_null(), size)));
+    SNPRINTF_ENTRY.set(Some(SnprintfEntry {
+        null_buffer: str_buf.is_null(),
+        capacity: size,
+        mode: runtime_policy::conformance_testing::published_mode(),
+        calls: SNPRINTF_ENTRY
+            .get()
+            .map_or(1, |prev| prev.calls.saturating_add(1)),
+    }));
     if format.is_null() {
         return -1;
     }

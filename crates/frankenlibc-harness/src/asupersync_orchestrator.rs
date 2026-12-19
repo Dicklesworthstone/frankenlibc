@@ -55,7 +55,7 @@ pub fn run_isolated_verification(
     run_with_executor(campaign, fixture_sets, "isolated", execute)
 }
 
-fn run_with_executor(
+pub fn run_with_executor(
     campaign: &str,
     fixture_sets: &[FixtureSet],
     route: &str,
@@ -110,10 +110,11 @@ fn run_with_executor(
 }
 
 fn case_execution_modes(mode: &str) -> Vec<String> {
+    let mode = mode.trim();
     if mode.eq_ignore_ascii_case("both") {
         return vec![String::from("strict"), String::from("hardened")];
     }
-    vec![mode.to_string()]
+    vec![mode.to_ascii_lowercase()]
 }
 
 fn category_for_family(family: &str) -> TestCategory {
@@ -175,6 +176,7 @@ pub fn validate_suite_evidence(
                 || outcome.data["errno_check"] != json!(row.errno_check)
                 || outcome.data["host_parity"] != json!(row.host_parity)
                 || outcome.data["host_observation"] != json!(row.host_observation)
+                || outcome.data["runtime_mode"] != json!(row.runtime_mode)
                 || outcome.data["printf_check"] != json!(row.printf_check)
                 || outcome.data["first_failing_field"] != json!(row.first_failing_field)
             {
@@ -258,6 +260,7 @@ fn run_one_case(
         first_failing_field: evidence.first_failing_field,
         host_output: evidence.host_output.clone(),
         host_observation: evidence.host_observation,
+        runtime_mode: evidence.runtime_mode,
         printf_check: evidence.printf_check,
         host_parity: evidence.host_parity,
         diff: evidence.diff.clone(),
@@ -294,6 +297,7 @@ struct CaseEvidence {
     first_failing_field: Option<crate::verify::FailureField>,
     host_output: Option<String>,
     host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
+    runtime_mode: Option<Box<frankenlibc_fixture_exec::RuntimeModeObservation>>,
     printf_check: Option<Box<crate::verify::PrintfCheck>>,
     host_parity: Option<bool>,
     diff: Option<String>,
@@ -400,6 +404,7 @@ fn execute_case_with_evidence(
                     "errno_check": check,
                     "host_output": host_parity.map(|_| &report_host_output),
                     "host_observation": observed.host_observation,
+                    "runtime_mode": observed.runtime_mode,
                     "printf_check": output.printf,
                     "host_reference": if case.function == "sprintf" {
                         frankenlibc_fixture_exec::HostReference::CandidateOnly
@@ -429,6 +434,7 @@ fn execute_case_with_evidence(
                 first_failing_field,
                 host_output: host_parity.map(|_| report_host_output),
                 host_observation: observed.host_observation,
+                runtime_mode: observed.runtime_mode,
                 printf_check: output.printf,
                 host_parity,
                 diff: diff_out,
@@ -464,6 +470,7 @@ fn execute_case_with_evidence(
                 first_failing_field: Some(crate::verify::FailureField::Execution),
                 host_output: None,
                 host_observation: None,
+                runtime_mode: None,
                 printf_check: None,
                 host_parity: None,
                 diff: diff_out,

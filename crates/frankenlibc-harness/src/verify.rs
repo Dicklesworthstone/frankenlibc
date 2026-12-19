@@ -631,6 +631,52 @@ fn looks_float_like(value: &str) -> bool {
     value.contains('.') || value.contains('e') || value.contains('E')
 }
 
+/// Bind each reply to the actual child and its position in that mode's stream.
+/// Equal output (or even equal inputs) must not make replies interchangeable.
+#[must_use]
+pub fn child_request(
+    pid: u32,
+    sequence: u64,
+    isolated: bool,
+    symbol: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+) -> frankenlibc_fixture_exec::ChildRequest {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(pid, sequence, isolated, symbol, inputs, mode))
+        .expect("fixture operands are JSON");
+    frankenlibc_fixture_exec::ChildRequest {
+        isolated,
+        sequence,
+        request_sha256: hex_digest(&Sha256::digest(bytes)),
+    }
+}
+
+/// Replay the process and operation checks separately from the value comparison.
+#[must_use]
+pub fn printf_mode_matches(
+    process: Option<&frankenlibc_fixture_exec::RuntimeModeObservation>,
+    observed: &frankenlibc_fixture_exec::PrintfObservation,
+    symbol: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+) -> bool {
+    process.is_some_and(|p| {
+        observed.mode_matches(p, mode)
+            && match &p.child {
+                None => p.pid == std::process::id(),
+                Some(request) => {
+                    let sequence = request.sequence;
+                    let isolated = request.isolated;
+                    sequence > 0
+                        && (!isolated || sequence == 1)
+                        && *request
+                            == child_request(p.pid, sequence, isolated, symbol, inputs, mode)
+                }
+            }
+    })
+}
+
 /// Result of verifying a single fixture case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationResult {
@@ -674,6 +720,8 @@ pub struct VerificationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<Box<frankenlibc_fixture_exec::RuntimeModeObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printf_check: Option<Box<PrintfCheck>>,
     /// Whether our implementation matched the host-glibc oracle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -696,6 +744,15 @@ impl VerificationResult {
                 return None;
             }
             let observed = check.observed.as_ref()?;
+            if !printf_mode_matches(
+                self.runtime_mode.as_deref(),
+                observed,
+                &self.symbol,
+                &self.inputs,
+                &self.mode,
+            ) {
+                return None;
+            }
             observed
                 .validate_route(&self.symbol, &self.inputs, &self.mode)
                 .ok()?;
@@ -1021,6 +1078,7 @@ mod tests {
             first_failing_field: None,
             host_output: Some("ok".into()),
             host_observation: None,
+            runtime_mode: None,
             printf_check: None,
             host_parity: Some(passed),
             diff: if passed {
