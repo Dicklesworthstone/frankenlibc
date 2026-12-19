@@ -151,7 +151,7 @@ unsafe fn dlopen_pathname(name: &[u8], filename: *const c_char, flags: c_int) ->
         }
         Err(err) => err,
     };
-    if matches!(load_err, native::NativeLoadError::ClosureDenied) {
+    if load_err.forbids_fallback() {
         set_dlerror(load_err.as_dlerror());
         return std::ptr::null_mut();
     }

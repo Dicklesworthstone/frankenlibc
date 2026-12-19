@@ -31,6 +31,8 @@ mod debug_map;
 )]
 mod hwcaps;
 mod main_image;
+#[path = "../../../crates/frankenlibc-abi/src/dlfcn_requirements.rs"]
+mod requirements;
 mod tls_handoff;
 mod versions;
 
@@ -191,7 +193,7 @@ const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_RELRENT: i64 = 37;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
-const DT_FLAGS_1: i64 = 0x6fff_fffb;
+use requirements::DT_FLAGS_1;
 const DF_SYMBOLIC: usize = 0x2;
 const DF_TEXTREL: usize = 0x4;
 const DF_1_INITFIRST: usize = 0x20;
@@ -919,6 +921,9 @@ impl LoadedObj {
             let d = *p;
             if d.d_tag == DT_NULL {
                 break;
+            }
+            if let Some(reason) = requirements::unsupported(d.d_tag, d.d_val) {
+                fail(reason.to_bytes());
             }
             let val = d.d_val as usize;
             version_tags.read(d.d_tag, val);
@@ -3095,6 +3100,11 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             let bytes = core::slice::from_raw_parts(*entry, cstr_len(*entry));
             if let Some(list) = bytes.strip_prefix(b"LD_PRELOAD=") {
                 ld_preload = list;
+            }
+            if let Some(list) = bytes.strip_prefix(b"LD_AUDIT=")
+                && list.iter().any(|&byte| byte != b':')
+            {
+                fail(b"unsupported loader request LD_AUDIT");
             }
             entry = entry.add(1);
         }

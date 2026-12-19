@@ -215,7 +215,8 @@ unsafe fn dispatch(
             // Never repeat native relocation/IFUNC execution or ask the host
             // to reinterpret a bare name relative to this Rust wrapper.
             #[cfg(not(feature = "standalone"))]
-            if let Some(declined) = declined
+            if !err.forbids_fallback()
+                && let Some(declined) = declined
                 && let Some(path) = declined.host_path()
             {
                 abi::NATIVE_PATHNAME_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

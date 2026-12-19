@@ -30,6 +30,9 @@ mod candidate;
 #[path = "dlfcn_map_layout.rs"]
 mod map_layout;
 
+#[path = "dlfcn_requirements.rs"]
+mod requirements;
+
 #[path = "dlfcn_search.rs"]
 mod search;
 use search::{SearchContext, SearchPaths};
@@ -519,16 +522,17 @@ fn open_file(path: &Path) -> Option<(File, u64, u64)> {
 // Read runtime metadata rather than section headers: stripped objects retain
 // their load restrictions. Reject ambiguous/truncated dynamic segments before
 // mapping, TLS allocation, IFUNC execution, or constructor side effects.
-fn dynamic_flags(bytes: &[u8], object: &LoadedObject) -> Option<u64> {
+fn dynamic_flags(bytes: &[u8], object: &LoadedObject) -> Result<u64, NativeLoadError> {
+    let invalid = NativeLoadError::InvalidElf;
     let mut headers = object
         .program_headers
         .iter()
         .filter(|header| header.p_type == ProgramType::Dynamic);
     let Some(header) = headers.next() else {
-        return Some(0);
+        return Ok(0);
     };
     if headers.next().is_some() || header.p_filesz > header.p_memsz {
-        return None;
+        return Err(invalid);
     }
     if !object.program_headers.iter().any(|load| {
         if !load.is_load() {
@@ -542,32 +546,35 @@ fn dynamic_flags(bytes: &[u8], object: &LoadedObject) -> Option<u64> {
                 .checked_add(header.p_filesz)
                 .is_some_and(|end| end <= load.p_filesz)
     }) {
-        return None;
+        return Err(invalid);
     }
-    let offset = usize::try_from(header.p_offset).ok()?;
-    let size = usize::try_from(header.p_filesz).ok()?;
-    if size % 16 != 0 {
-        return None;
+    let offset = usize::try_from(header.p_offset).map_err(|_| invalid)?;
+    let size = usize::try_from(header.p_filesz).map_err(|_| invalid)?;
+    let segment = bytes
+        .get(offset..offset.checked_add(size).ok_or(invalid)?)
+        .ok_or(invalid)?;
+    let (entries, trailing) = segment.as_chunks::<16>();
+    if !trailing.is_empty() {
+        return Err(invalid);
     }
     let mut flags = None;
-    for entry in bytes
-        .get(offset..offset.checked_add(size)?)?
-        .as_chunks::<16>()
-        .0
-    {
-        let tag = i64::from_le_bytes(entry[..8].try_into().ok()?);
-        let value = u64::from_le_bytes(entry[8..].try_into().ok()?);
+    for entry in entries {
+        let tag = i64::from_le_bytes(entry[..8].try_into().map_err(|_| invalid)?);
+        let value = u64::from_le_bytes(entry[8..].try_into().map_err(|_| invalid)?);
         if tag == 0 {
-            return Some(flags.unwrap_or(0));
+            return Ok(flags.unwrap_or(0));
         }
-        if tag == 0x6fff_fffb {
+        if let Some(reason) = requirements::unsupported(tag, value) {
+            return Err(NativeLoadError::UnsupportedRequirement(reason));
+        }
+        if tag == requirements::DT_FLAGS_1 {
             if flags.is_some_and(|old| old != value) {
-                return None;
+                return Err(invalid);
             }
             flags = Some(value);
         }
     }
-    None
+    Err(invalid)
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -786,6 +793,7 @@ fn file_needs_host_runtime(file: &File) -> bool {
 pub(in crate::dlfcn_abi) enum NativeLoadError {
     NotFound,
     InvalidElf,
+    UnsupportedRequirement(&'static core::ffi::CStr),
     NoOpenOrPie,
     UnsupportedTls,
     MissingDependency,
@@ -798,10 +806,18 @@ pub(in crate::dlfcn_abi) enum NativeLoadError {
 }
 
 impl NativeLoadError {
+    // A native group refusal is final even when another dependency makes
+    // its root eligible for ordinary interpose fallback.
+    #[cfg(not(feature = "standalone"))]
+    pub(in crate::dlfcn_abi) fn forbids_fallback(self) -> bool {
+        matches!(self, Self::ClosureDenied | Self::UnsupportedRequirement(_))
+    }
+
     pub(in crate::dlfcn_abi) const fn as_dlerror(self) -> &'static [u8] {
         match self {
             Self::NotFound => dlfcn_core::ERR_NOT_FOUND,
             Self::InvalidElf => dlfcn_core::ERR_INVALID_ELF,
+            Self::UnsupportedRequirement(reason) => reason.to_bytes_with_nul(),
             Self::NoOpenOrPie => dlfcn_core::ERR_NOOPEN_OR_PIE,
             Self::UnsupportedTls => dlfcn_core::ERR_UNSUPPORTED_TLS,
             Self::MissingDependency => dlfcn_core::ERR_MISSING_DEPENDENCY,
@@ -869,7 +885,7 @@ fn prepare_file(
         return Err(NativeLoadError::InvalidElf);
     }
     tls::validate(object_ref, &bytes)?;
-    let flags = dynamic_flags(&bytes, object_ref).ok_or(NativeLoadError::InvalidElf)?;
+    let flags = dynamic_flags(&bytes, object_ref)?;
     // PIE also has ET_DYN, but is not a dlopen-able shared library. NOOPEN
     // applies to dependencies as well as the explicitly requested root.
     if flags & (DF_1_NOOPEN | DF_1_PIE) != 0 {
