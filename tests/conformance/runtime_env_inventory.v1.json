@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 389,
+          "line": 422,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 459,
+          "line": 496,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -947,7 +947,7 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_E2E_LIB_PATH:-}\" && ! \"$FRANKENLIBC_HEALING_LIBRARY\" -ef \"$FRANKENLIBC_E2E_LIB_PATH\" ]]; then"
         },
         {
-          "line": 35,
+          "line": 36,
           "operation": "read",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -975,70 +975,70 @@
           "snippet": "--config env.FRANKENLIBC_E2E_LIB_PATH.force=true \\"
         },
         {
-          "line": 241,
+          "line": 290,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 261,
+          "line": 310,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "(\"e2e_suite.sh\", [\"fault\"], \"FRANKENLIBC_E2E_LIB_PATH\")):"
         },
         {
-          "line": 291,
+          "line": 340,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 324,
+          "line": 373,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "pin = \"FRANKENLIBC_E2E_LIB_PATH\""
         },
         {
-          "line": 349,
+          "line": 398,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": sys.executable,"
         },
         {
-          "line": 351,
+          "line": 400,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": sys.executable,"
         },
         {
-          "line": 374,
+          "line": 423,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "(\"FRANKENLIBC_E2E_LIB_PATH\", __file__, \"conflicting healing and E2E library pins\"),"
         },
         {
-          "line": 400,
+          "line": 449,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_E2E_LIB_PATH=sys.executable,"
         },
         {
-          "line": 424,
+          "line": 473,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_E2E_LIB_PATH=sys.executable, E2E_EXPECTED_LIBRARY_SHA256=\"0\" * 64)"
         },
         {
-          "line": 543,
+          "line": 592,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -1567,7 +1567,7 @@
           "snippet": "\"FRANKENLIBC_GROUP_PATH\","
         },
         {
-          "line": 17636,
+          "line": 17661,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -1674,14 +1674,28 @@
       "write_count": 6
     },
     {
-      "access_count": 3,
+      "access_count": 5,
       "accesses": [
         {
-          "line": 632,
+          "line": 640,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
-          "snippet": "&& let Ok(spec) = std::env::var(\"FRANKENLIBC_HEALING_ACTION_POLICY\")"
+          "snippet": "if let Ok(spec) = std::env::var(\"FRANKENLIBC_HEALING_ACTION_POLICY\")"
+        },
+        {
+          "line": 376,
+          "operation": "reference",
+          "path": "scripts/check_healing_oracle.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_HEALING_ACTION_POLICY\": f\"{action}={spec}\","
+        },
+        {
+          "line": 379,
+          "operation": "reference",
+          "path": "scripts/check_healing_oracle.sh",
+          "scope": "scripts",
+          "snippet": "item = {\"case_id\": case_id, \"policy\": env[\"FRANKENLIBC_HEALING_ACTION_POLICY\"],"
         },
         {
           "line": 549,
@@ -1711,7 +1725,7 @@
         "safety_impact": "high"
       },
       "read_count": 1,
-      "reference_count": 2,
+      "reference_count": 4,
       "write_count": 0
     },
     {
@@ -1725,7 +1739,7 @@
           "snippet": "const HEAL_LOG_KEY: &[u8] = b\"FRANKENLIBC_HEAL_LOG=\";"
         },
         {
-          "line": 1054,
+          "line": 1115,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -1837,14 +1851,14 @@
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "if [[ \"${FRANKENLIBC_HOOKS_LOADED:-0}\" == \"1\" ]]; then"
+          "snippet": "if [[ \"${FRANKENLIBC_HOOKS_LOADED:-0}\" == \"1\" ]] && declare -F frankenlibc::phase_enter >/dev/null; then"
         },
         {
           "line": 19,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "export FRANKENLIBC_HOOKS_LOADED=1"
+          "snippet": "FRANKENLIBC_HOOKS_LOADED=1"
         }
       ],
       "env_key": "FRANKENLIBC_HOOKS_LOADED",
@@ -1948,7 +1962,7 @@
       "write_count": 5
     },
     {
-      "access_count": 45,
+      "access_count": 44,
       "accesses": [
         {
           "line": 606,
@@ -2035,7 +2049,7 @@
           "snippet": "echo \"FAIL: set FRANKENLIBC_LIB to a standalone+owned-unwind-stub library or an explicitly labeled exact-source component\""
         },
         {
-          "line": 35,
+          "line": 36,
           "operation": "read",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -2077,46 +2091,32 @@
           "snippet": "env_lib = os.environ.get(\"FRANKENLIBC_LIB\")"
         },
         {
-          "line": 136,
+          "line": 119,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "if [[ -z \"${FRANKENLIBC_LIB:-}\" ]]; then"
+          "snippet": "local lib=\"${FRANKENLIBC_LIB-/opt/frankenlibc/lib/libfrankenlibc_abi.so}\""
         },
         {
-          "line": 137,
-          "operation": "write",
+          "line": 141,
+          "operation": "reference",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "export FRANKENLIBC_LIB=\"/opt/frankenlibc/lib/libfrankenlibc_abi.so\""
+          "snippet": "frankenlibc::log \"skip: invalid or unreadable FRANKENLIBC_LIB (${lib})\""
         },
         {
-          "line": 139,
+          "line": 151,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "if [[ ! -r \"${FRANKENLIBC_LIB}\" ]]; then"
+          "snippet": "local lib=\"${FRANKENLIBC_LIB-/opt/frankenlibc/lib/libfrankenlibc_abi.so}\""
         },
         {
-          "line": 140,
+          "line": 65,
           "operation": "read",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "path": "scripts/gentoo/test-runner.py",
           "scope": "scripts",
-          "snippet": "frankenlibc::log \"skip: FRANKENLIBC_LIB unreadable (${FRANKENLIBC_LIB})\""
-        },
-        {
-          "line": 147,
-          "operation": "read",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "local lib=\"${FRANKENLIBC_LIB}\""
-        },
-        {
-          "line": 181,
-          "operation": "read",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "local lib=\"${FRANKENLIBC_LIB:-}\""
+          "snippet": "library = Path(os.environ[\"FRANKENLIBC_LIB\"])"
         },
         {
           "line": 11,
@@ -2133,14 +2133,14 @@
           "snippet": "\"${FRANKENLIBC_LIB:-}\""
         },
         {
-          "line": 242,
+          "line": 291,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_SMOKE_OUT_ROOT\", \"FRANKENLIBC_LIB\", \"E2E_EXPECTED_LIBRARY_SHA256\","
         },
         {
-          "line": 290,
+          "line": 339,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -2252,6 +2252,13 @@
           "snippet": "fl_env = args.frankenlibc_lib or os.environ.get(\"FRANKENLIBC_LIB\")"
         },
         {
+          "line": 53,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "missing) export FRANKENLIBC_LIB=/tmp/missing.so ;;"
+        },
+        {
           "line": 629,
           "operation": "reference",
           "path": "tests/gentoo/test_security_validation.py",
@@ -2278,12 +2285,12 @@
         "parse_rule": "shell path lookup with existence check",
         "safety_impact": "medium"
       },
-      "read_count": 29,
-      "reference_count": 7,
+      "read_count": 27,
+      "reference_count": 8,
       "write_count": 9
     },
     {
-      "access_count": 52,
+      "access_count": 61,
       "accesses": [
         {
           "line": 280,
@@ -2293,7 +2300,7 @@
           "snippet": "const LOG_PATH_KEY: &[u8] = b\"FRANKENLIBC_LOG=\";"
         },
         {
-          "line": 6603,
+          "line": 6620,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -2363,14 +2370,14 @@
           "snippet": "assert!(gentoo_md.contains(\"FRANKENLIBC_LOG=/results/frankenlibc.jsonl\"));"
         },
         {
-          "line": 1122,
+          "line": 1190,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
           "snippet": "let fd = std::env::var_os(\"FRANKENLIBC_LOG\")"
         },
         {
-          "line": 1220,
+          "line": 1288,
           "operation": "read",
           "path": "crates/frankenlibc-membrane/src/heal.rs",
           "scope": "membrane",
@@ -2419,11 +2426,18 @@
           "snippet": "\"FRANKENLIBC_LOG must contain structured quarantine_depth_transition JSONL record; got:\\n{log_text}\""
         },
         {
-          "line": 511,
+          "line": 32,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_LOG=\"${runtime_log}\" \\"
+        },
+        {
+          "line": 528,
+          "operation": "write",
+          "path": "scripts/c_fixture_suite.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_LOG=\"${dir}/runtime.jsonl\" LD_PRELOAD=\"${LIB_PATH}\" \\"
         },
         {
           "line": 236,
@@ -2447,11 +2461,39 @@
           "snippet": "\"FRANKENLIBC_LOG\", \"FRANKENLIBC_ALLOCATOR_PROVIDER\","
         },
         {
+          "line": 375,
+          "operation": "reference",
+          "path": "scripts/check_healing_oracle.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_LOG\": str(policy_log), \"LD_PRELOAD\": library,"
+        },
+        {
           "line": 984,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "env.pop(\"FRANKENLIBC_LOG\", None)"
+        },
+        {
+          "line": 163,
+          "operation": "write",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_LOG=${runtime_log}\", \"LD_PRELOAD=${preload}\","
+        },
+        {
+          "line": 173,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "keys = (\"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\", \"LD_PRELOAD\", \"FRANKENLIBC_TEST_LIBRARY\","
+        },
+        {
+          "line": 275,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "verify(observed.get(\"FRANKENLIBC_LOG\") == str(case / \"runtime.jsonl\"), \"fixture_log_mismatch\")"
         },
         {
           "line": 548,
@@ -2545,42 +2587,49 @@
           "snippet": "export FRANKENLIBC_LOG=\"${FRANKENLIBC_LOG_FILE}\""
         },
         {
-          "line": 73,
+          "line": 76,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "\"$(frankenlibc::json_escape \"${FRANKENLIBC_LOG_FILE:-${FRANKENLIBC_LOG:-}}\")\" \\"
         },
         {
-          "line": 170,
+          "line": 165,
+          "operation": "reference",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "declare -ga _flc_phase_vars=(LD_PRELOAD FRANKENLIBC_MODE FRANKENLIBC_LOG FRANKENLIBC_LOG_FILE"
+        },
+        {
+          "line": 185,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_LOG=\"${log_dir}/${phase}.jsonl\""
         },
         {
-          "line": 171,
+          "line": 186,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_LOG_FILE=\"${FRANKENLIBC_LOG}\""
         },
         {
-          "line": 176,
+          "line": 191,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "frankenlibc::log \"enabled: mode=${FRANKENLIBC_MODE} ld_preload=${next_ld_preload} log=${FRANKENLIBC_LOG}\""
+          "snippet": "frankenlibc::log \"enabled: mode=${FRANKENLIBC_MODE} ld_preload=${next_ld_preload} log=${FRANKENLIBC_LOG}\" \"${next_ld_preload}\""
+        },
+        {
+          "line": 232,
+          "operation": "write",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_LOG='' FRANKENLIBC_LOG_FILE='' python3 -I /opt/frankenlibc/test-runner.py \\"
         },
         {
           "line": 193,
-          "operation": "reference",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "unset FRANKENLIBC_LOG"
-        },
-        {
-          "line": 183,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
@@ -2648,6 +2697,27 @@
           "path": "tests/cve_arena/zlib_qualification.py",
           "scope": "tests",
           "snippet": "\"FRANKENLIBC_LOG=/job/staging/heal.jsonl\","
+        },
+        {
+          "line": 36,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "FRANKENLIBC_LOG=''"
+        },
+        {
+          "line": 106,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"${FRANKENLIBC_MODE-unset}\" == \"$saved_mode\" && \"${FRANKENLIBC_LOG-unset}\" == '' ]]"
+        },
+        {
+          "line": 107,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"${FRANKENLIBC_LOG@a}\" != *x* && -z \"${FRANKENLIBC_PHASE_ACTIVE+x}\" ]]"
         }
       ],
       "env_key": "FRANKENLIBC_LOG",
@@ -2662,12 +2732,12 @@
         "parse_rule": "shell export consumed by runtime evidence/metrics logging",
         "safety_impact": "medium"
       },
-      "read_count": 7,
-      "reference_count": 32,
-      "write_count": 14
+      "read_count": 9,
+      "reference_count": 35,
+      "write_count": 18
     },
     {
-      "access_count": 14,
+      "access_count": 15,
       "accesses": [
         {
           "line": 46,
@@ -2733,7 +2803,7 @@
           "snippet": "\"FRANKENLIBC_LOG_DIR=/results/portage-frankenlibc\","
         },
         {
-          "line": 149,
+          "line": 153,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
@@ -2761,6 +2831,13 @@
           "snippet": "printf '{\"call\":\"malloc\",\"action\":\"ClampSize\"}\\n' >> \"${FRANKENLIBC_LOG_DIR}/app-misc__hello/src_test.jsonl\""
         },
         {
+          "line": 26,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "export FRANKENLIBC_LOG_DIR=/tmp/runtime"
+        },
+        {
           "line": 112,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
@@ -2782,10 +2859,10 @@
       },
       "read_count": 11,
       "reference_count": 0,
-      "write_count": 4
+      "write_count": 5
     },
     {
-      "access_count": 30,
+      "access_count": 35,
       "accesses": [
         {
           "line": 6510,
@@ -2893,32 +2970,32 @@
           "snippet": "export FRANKENLIBC_LOG=\"${FRANKENLIBC_LOG_FILE}\""
         },
         {
-          "line": 73,
+          "line": 76,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "\"$(frankenlibc::json_escape \"${FRANKENLIBC_LOG_FILE:-${FRANKENLIBC_LOG:-}}\")\" \\"
         },
         {
-          "line": 171,
+          "line": 165,
+          "operation": "reference",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "declare -ga _flc_phase_vars=(LD_PRELOAD FRANKENLIBC_MODE FRANKENLIBC_LOG FRANKENLIBC_LOG_FILE"
+        },
+        {
+          "line": 186,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_LOG_FILE=\"${FRANKENLIBC_LOG}\""
         },
         {
-          "line": 194,
-          "operation": "reference",
+          "line": 232,
+          "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "unset FRANKENLIBC_LOG_FILE"
-        },
-        {
-          "line": 140,
-          "operation": "write",
-          "path": "scripts/gentoo/test-runner.py",
-          "scope": "scripts",
-          "snippet": "env_prefix = f\"FRANKENLIBC_PORTAGE_ENABLE=1 FRANKENLIBC_MODE={shlex.quote(franken_mode)} FRANKENLIBC_LOG_FILE=/results/frankenlibc.jsonl\""
+          "snippet": "FRANKENLIBC_LOG='' FRANKENLIBC_LOG_FILE='' python3 -I /opt/frankenlibc/test-runner.py \\"
         },
         {
           "line": 534,
@@ -2963,14 +3040,49 @@
           "snippet": "printf '{\"call\":\"free\",\"action\":\"ReturnSafeDefault\"}\\n' >> \"${FRANKENLIBC_LOG_FILE}\""
         },
         {
+          "line": 35,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "export LD_PRELOAD=libm.so.6 FRANKENLIBC_LOG_FILE=/tmp/caller.log"
+        },
+        {
+          "line": 76,
+          "operation": "reference",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"$LD_PRELOAD\" == \"$saved_ld\" && \"$FRANKENLIBC_LOG_FILE\" == /tmp/caller.log ]]"
+        },
+        {
           "line": 86,
+          "operation": "reference",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"$FRANKENLIBC_LOG_FILE\" == */\"$EBUILD_PHASE\".jsonl ]]"
+        },
+        {
+          "line": 89,
+          "operation": "reference",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"$LD_PRELOAD\" == \"$saved_ld\" && \"$FRANKENLIBC_LOG_FILE\" == /tmp/caller.log ]]"
+        },
+        {
+          "line": 105,
+          "operation": "reference",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"$LD_PRELOAD\" == \"$saved_ld\" && \"$FRANKENLIBC_LOG_FILE\" == /tmp/caller.log ]]"
+        },
+        {
+          "line": 228,
           "operation": "read",
           "path": "tests/gentoo/test-integration.sh",
           "scope": "tests",
           "snippet": "[[ -n \"${FRANKENLIBC_LOG_FILE:-}\" ]]"
         },
         {
-          "line": 87,
+          "line": 229,
           "operation": "read",
           "path": "tests/gentoo/test-integration.sh",
           "scope": "tests",
@@ -3011,11 +3123,11 @@
         "safety_impact": "low"
       },
       "read_count": 6,
-      "reference_count": 14,
-      "write_count": 11
+      "reference_count": 18,
+      "write_count": 12
     },
     {
-      "access_count": 667,
+      "access_count": 697,
       "accesses": [
         {
           "line": 196,
@@ -3025,112 +3137,112 @@
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_MODE=\";"
         },
         {
-          "line": 6020,
+          "line": 6037,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let previous = std::env::var_os(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6024,
+          "line": 6041,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", v);"
         },
         {
-          "line": 6026,
+          "line": 6043,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6038,
+          "line": 6055,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", previous);"
         },
         {
-          "line": 6040,
+          "line": 6057,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::remove_var(\"FRANKENLIBC_MODE\");"
         },
         {
-          "line": 6301,
+          "line": 6318,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6321,
+          "line": 6338,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6383,
+          "line": 6400,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"strict\");"
         },
         {
-          "line": 6430,
+          "line": 6447,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "let exact_key = CString::new(\"FRANKENLIBC_MODE=\").expect(\"exact key row\");"
         },
         {
-          "line": 6434,
+          "line": 6451,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "assert!(!cstr_has_byte_prefix(empty.as_ptr(), b\"FRANKENLIBC_MODE=\"));"
         },
         {
-          "line": 6437,
+          "line": 6454,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6441,
+          "line": 6458,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6445,
+          "line": 6462,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "b\"FRANKENLIBC_MODE=\""
         },
         {
-          "line": 6453,
+          "line": 6470,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "envp.push(c\"FRANKENLIBC_MODE=hardened\".as_ptr().cast_mut());"
         },
         {
-          "line": 6469,
+          "line": 6486,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"bogus\");"
         },
         {
-          "line": 6601,
+          "line": 6618,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -3571,35 +3683,42 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 2699,
+          "line": 1109,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 2806,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 2833,
+          "line": 2940,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 3029,
+          "line": 3136,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
         },
         {
-          "line": 3131,
+          "line": 3238,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
         },
         {
-          "line": 3228,
+          "line": 3335,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
@@ -4509,42 +4628,49 @@
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"hardened\");"
         },
         {
-          "line": 2970,
+          "line": 2912,
           "operation": "read",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
-          "snippet": "let startup_frankenlibc_mode = std::env::var(\"FRANKENLIBC_MODE\").ok();"
+          "snippet": "let environment = std::env::var(\"FRANKENLIBC_MODE\").ok();"
         },
         {
-          "line": 5958,
+          "line": 5544,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/src/bin/harness.rs",
+          "scope": "harness",
+          "snippet": "\"runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, pid={pid} env={:?} published={:?}\","
+        },
+        {
+          "line": 5656,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 6000,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/src/bin/harness.rs",
-          "scope": "harness",
-          "snippet": "\"runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, child observed {observed_mode}\""
-        },
-        {
-          "line": 6042,
+          "line": 6131,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 6297,
+          "line": 6198,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/src/bin/harness.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 6496,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "\"env_key\": \"FRANKENLIBC_MODE\","
         },
         {
-          "line": 6308,
+          "line": 6508,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
@@ -4691,6 +4817,20 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
+          "line": 83,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/inet_ops_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 525,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/inet_ops_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
           "line": 121,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/kernel_regression_mode_cli_contract_test.rs",
@@ -4782,6 +4922,34 @@
           "snippet": "Some(\"FRANKENLIBC_MODE\")"
         },
         {
+          "line": 353,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/printf_conformance_conformance_test.rs",
+          "scope": "harness",
+          "snippet": "cmd.env_remove(\"FRANKENLIBC_MODE\");"
+        },
+        {
+          "line": 355,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/printf_conformance_conformance_test.rs",
+          "scope": "harness",
+          "snippet": "cmd.env(\"FRANKENLIBC_MODE\", value);"
+        },
+        {
+          "line": 469,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/printf_conformance_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
+        },
+        {
+          "line": 596,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/printf_conformance_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", ambient)"
+        },
+        {
           "line": 532,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
@@ -4789,21 +4957,49 @@
           "snippet": "&[(\"LD_PRELOAD\", lib_str), (\"FRANKENLIBC_MODE\", mode)],"
         },
         {
-          "line": 202,
+          "line": 206,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_completion_contract_test.rs",
           "scope": "harness",
           "snippet": "Some(\"FRANKENLIBC_MODE\")"
         },
         {
-          "line": 145,
+          "line": 267,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_completion_contract_test.rs",
+          "scope": "harness",
+          "snippet": "assert_eq!(child[\"env\"][\"FRANKENLIBC_MODE\"], launch[\"declared_mode\"]);"
+        },
+        {
+          "line": 90,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
+          "scope": "harness",
+          "snippet": "let mode = r#\"FRANKENLIBC_MODE=\"${mode}\"\"#;"
+        },
+        {
+          "line": 94,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
+          "scope": "harness",
+          "snippet": "(mode, \"FRANKENLIBC_MODE=strict\", \"fixture_mode_mismatch\"),"
+        },
+        {
+          "line": 146,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
+          "scope": "harness",
+          "snippet": "\"\\n# env FRANKENLIBC_MODE=\\\"${mode}\\\" LD_PRELOAD=\\\"${LIB_PATH}\\\" \\\"${bin}\\\"\\n\","
+        },
+        {
+          "line": 235,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
         },
         {
-          "line": 151,
+          "line": 241,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
           "scope": "harness",
@@ -4964,11 +5160,39 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 4529,
+          "line": 875,
+          "operation": "read",
+          "path": "crates/frankenlibc_conformance/src/lib.rs",
+          "scope": "other",
+          "snippet": "environment: std::env::var(\"FRANKENLIBC_MODE\").ok(),"
+        },
+        {
+          "line": 4698,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 16917,
+          "operation": "write",
+          "path": "crates/frankenlibc_conformance/src/lib.rs",
+          "scope": "other",
+          "snippet": "\"run {function} in a process with FRANKENLIBC_MODE={mode}\""
+        },
+        {
+          "line": 34816,
+          "operation": "write",
+          "path": "crates/frankenlibc_conformance/src/lib.rs",
+          "scope": "other",
+          "snippet": "command.env(\"FRANKENLIBC_MODE\", mode);"
+        },
+        {
+          "line": 36544,
+          "operation": "read",
+          "path": "crates/frankenlibc_conformance/src/lib.rs",
+          "scope": "other",
+          "snippet": "assert_eq!(std::env::var(\"FRANKENLIBC_MODE\").unwrap(), mode);"
         },
         {
           "line": 188,
@@ -4999,11 +5223,18 @@
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" bash -lc \"${cmd}\""
         },
         {
-          "line": 511,
+          "line": 32,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_LOG=\"${runtime_log}\" \\"
+        },
+        {
+          "line": 527,
+          "operation": "write",
+          "path": "scripts/c_fixture_suite.sh",
+          "scope": "scripts",
+          "snippet": "timeout \"${TIMEOUT_SECONDS}\" env FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
           "line": 167,
@@ -5328,11 +5559,18 @@
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" \"${FRANKENLIBC_HEALING_PROBE}\" \\"
         },
         {
-          "line": 327,
+          "line": 328,
           "operation": "write",
           "path": "scripts/check_healing_oracle.sh",
           "scope": "scripts",
           "snippet": "f\"FRANKENLIBC_MODE={row.get('mode')}\", probe, \"--healing-case\","
+        },
+        {
+          "line": 374,
+          "operation": "reference",
+          "path": "scripts/check_healing_oracle.sh",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_HEALING_RUN_ID\": run_id, \"FRANKENLIBC_MODE\": \"hardened\","
         },
         {
           "line": 77,
@@ -6252,25 +6490,74 @@
           "snippet": "BENCH_HARDENED_OFF=\"$(timeout 30 env FRANKENLIBC_MODE=hardened FRANKENLIBC_RUNTIME_MATH=off LD_PRELOAD=\"${LIB_PATH}\" \"${FIXTURE_BIN}\" --bench-same-invocation)\""
         },
         {
-          "line": 139,
+          "line": 157,
+          "operation": "write",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "require(any(word.startswith(\"FRANKENLIBC_MODE=\") for word in words),"
+        },
+        {
+          "line": 159,
+          "operation": "write",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "require(\"FRANKENLIBC_MODE=${mode}\" in words, \"fixture_mode_mismatch\", \"wrong mode assignment\")"
+        },
+        {
+          "line": 162,
+          "operation": "write",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "require(words == [\"timeout\", \"${TIMEOUT_SECONDS}\", \"env\", \"FRANKENLIBC_MODE=${mode}\","
+        },
+        {
+          "line": 173,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "keys = (\"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\", \"LD_PRELOAD\", \"FRANKENLIBC_TEST_LIBRARY\","
+        },
+        {
+          "line": 237,
+          "operation": "write",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "env = dict(PATH=\"/usr/bin:/bin\", TZ=\"Pacific/Auckland\", FRANKENLIBC_MODE=inherited,"
+        },
+        {
+          "line": 267,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "row.update(pid=child[\"pid\"], observed_mode=observed.get(\"FRANKENLIBC_MODE\"),"
+        },
+        {
+          "line": 307,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "require(policy.get(\"env_key\") == \"FRANKENLIBC_MODE\", \"policy_env_key\", \"coverage policy must target FRANKENLIBC_MODE\")"
         },
         {
-          "line": 162,
+          "line": 330,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "require(row.get(\"sets_frankenlibc_mode\") is True, \"mode_env_not_set\", f\"{campaign_id}: FRANKENLIBC_MODE must be set before subprocess launch\", campaign_id=campaign_id)"
         },
         {
-          "line": 169,
+          "line": 337,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "require(controls.get(\"inherited_frankenlibc_mode_is_overridden\") is True, \"inherited_mode_not_overridden\", f\"{campaign_id}: inherited FRANKENLIBC_MODE must be overridden\", campaign_id=campaign_id)"
+        },
+        {
+          "line": 436,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage_completion_contract.sh",
+          "scope": "scripts",
+          "snippet": "or child[\"env\"][\"FRANKENLIBC_MODE\"] != mode or child[\"pid\"] != row[\"pid\"]"
         },
         {
           "line": 162,
@@ -6413,154 +6700,154 @@
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 85,
+          "line": 86,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 98,
+          "line": 99,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 110,
+          "line": 111,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 20s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 138,
+          "line": 139,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 153,
+          "line": 154,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 165,
+          "line": 166,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 20s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 215,
+          "line": 216,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "settings=(-u FRANKENLIBC_MODE)"
         },
         {
-          "line": 218,
+          "line": 219,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "settings=(LD_PRELOAD=\"$LIB\" FRANKENLIBC_MODE=\"$mode\")"
         },
         {
-          "line": 238,
+          "line": 239,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE \\"
         },
         {
-          "line": 251,
+          "line": 252,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 10s env LD_PRELOAD=\"${LIB}\" FRANKENLIBC_MODE=\"${mode}\" \\"
         },
         {
-          "line": 401,
+          "line": 414,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 429,
+          "line": 442,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \\"
         },
         {
-          "line": 448,
+          "line": 461,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_STDIO_EXPECT_PROVIDER=\"${host_provider}\" \\"
         },
         {
-          "line": 459,
+          "line": 472,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_STDIO_EXPECT_PROVIDER=\"${LIB}\" \\"
         },
         {
-          "line": 484,
+          "line": 497,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 563,
+          "line": 576,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 582,
+          "line": 595,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 600,
+          "line": 613,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 606,
+          "line": 619,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 623,
+          "line": 636,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
-        },
-        {
-          "line": 630,
-          "operation": "reference",
-          "path": "scripts/check_stdio_native.sh",
-          "scope": "scripts",
-          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
           "line": 643,
+          "operation": "reference",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
+        },
+        {
+          "line": 656,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -6980,39 +7267,53 @@
           "snippet": "FRANKENLIBC_MODE=\"${MODE}\" TIMEOUT_SECONDS=30 \\"
         },
         {
-          "line": 71,
+          "line": 72,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "\"$(frankenlibc::json_escape \"${FRANKENLIBC_MODE:-unknown}\")\" \\"
         },
         {
-          "line": 148,
+          "line": 152,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "local mode=\"${FRANKENLIBC_MODE:-hardened}\""
         },
         {
-          "line": 169,
+          "line": 165,
+          "operation": "reference",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "declare -ga _flc_phase_vars=(LD_PRELOAD FRANKENLIBC_MODE FRANKENLIBC_LOG FRANKENLIBC_LOG_FILE"
+        },
+        {
+          "line": 184,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_MODE=\"${mode}\""
         },
         {
-          "line": 176,
+          "line": 191,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "frankenlibc::log \"enabled: mode=${FRANKENLIBC_MODE} ld_preload=${next_ld_preload} log=${FRANKENLIBC_LOG}\""
+          "snippet": "frankenlibc::log \"enabled: mode=${FRANKENLIBC_MODE} ld_preload=${next_ld_preload} log=${FRANKENLIBC_LOG}\" \"${next_ld_preload}\""
         },
         {
-          "line": 140,
+          "line": 80,
+          "operation": "read",
+          "path": "scripts/gentoo/test-runner.py",
+          "scope": "scripts",
+          "snippet": "\"mode\": os.environ[\"FRANKENLIBC_MODE\"], \"enabled\": os.environ[\"FRANKENLIBC_PORTAGE_ENABLE\"],"
+        },
+        {
+          "line": 320,
           "operation": "write",
           "path": "scripts/gentoo/test-runner.py",
           "scope": "scripts",
-          "snippet": "env_prefix = f\"FRANKENLIBC_PORTAGE_ENABLE=1 FRANKENLIBC_MODE={shlex.quote(franken_mode)} FRANKENLIBC_LOG_FILE=/results/frankenlibc.jsonl\""
+          "snippet": "\"-e\", f\"FRANKENLIBC_PORTAGE_ENABLE={enabled}\", \"-e\", f\"FRANKENLIBC_MODE={franken_mode}\","
         },
         {
           "line": 14,
@@ -7029,63 +7330,63 @@
           "snippet": "if ! run_cmd env FRANKENLIBC_MODE=\"${MODE}\" \"${ROOT_DIR}/scripts/gentoo/build-package.sh\" \"${atom}\" \"${out_dir}\"; then"
         },
         {
-          "line": 183,
+          "line": 10,
+          "operation": "reference",
+          "path": "scripts/ld_preload_smoke.sh",
+          "scope": "scripts",
+          "snippet": "unset LD_PRELOAD LD_AUDIT FRANKENLIBC_MODE"
+        },
+        {
+          "line": 193,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "if k not in (\"LD_PRELOAD\", \"LD_AUDIT\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\")}"
         },
         {
-          "line": 202,
+          "line": 212,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "child_env.update(LD_PRELOAD=library, FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 812,
+          "line": 822,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' \"${baseline}\" > \"${baseline%.txt}.normalized.txt\" || [[ \"$?\" == 1 ]] || return 1"
         },
         {
-          "line": 813,
+          "line": 823,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' \"${preloaded}\" > \"${preloaded%.txt}.normalized.txt\" || [[ \"$?\" == 1 ]] || return 1"
         },
         {
-          "line": 861,
+          "line": 884,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 925,
+          "line": 947,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 992,
+          "line": 1078,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 1123,
-          "operation": "write",
-          "path": "scripts/ld_preload_smoke.sh",
-          "scope": "scripts",
-          "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
-        },
-        {
-          "line": 1620,
+          "line": 1575,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
@@ -7246,21 +7547,21 @@
           "snippet": "for key in [\"FRANKENLIBC_MODE\", \"LD_PRELOAD\", \"PATH\", \"TMPDIR\"]:"
         },
         {
-          "line": 73,
+          "line": 78,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 76,
+          "line": 81,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "assert \"FRANKENLIBC_MODE\" not in modes[\"glibc\"]"
         },
         {
-          "line": 79,
+          "line": 84,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -7281,21 +7582,28 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1373,
+          "line": 1201,
+          "operation": "write",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_MODE=mode))"
+        },
+        {
+          "line": 1480,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 2230,
+          "line": 2345,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2434,
+          "line": 2549,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -7554,6 +7862,20 @@
           "snippet": "env[\"FRANKENLIBC_MODE\"] = \"strict\""
         },
         {
+          "line": 77,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "saved_mode=\"${FRANKENLIBC_MODE-unset}\""
+        },
+        {
+          "line": 106,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"${FRANKENLIBC_MODE-unset}\" == \"$saved_mode\" && \"${FRANKENLIBC_LOG-unset}\" == '' ]]"
+        },
+        {
           "line": 105,
           "operation": "write",
           "path": "tests/gentoo/test_docker_integration.py",
@@ -7705,9 +8027,9 @@
         "parse_rule": "case-insensitive parser in membrane config; unknown values resolve to strict",
         "safety_impact": "high"
       },
-      "read_count": 57,
-      "reference_count": 221,
-      "write_count": 394
+      "read_count": 62,
+      "reference_count": 229,
+      "write_count": 411
     },
     {
       "access_count": 3,
@@ -8334,21 +8656,28 @@
       "write_count": 0
     },
     {
-      "access_count": 2,
+      "access_count": 3,
       "accesses": [
         {
-          "line": 173,
+          "line": 166,
+          "operation": "reference",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_PHASE_ACTIVE FRANKENLIBC_PACKAGE FRANKENLIBC_PHASE)"
+        },
+        {
+          "line": 188,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_PACKAGE=\"${atom}\""
         },
         {
-          "line": 196,
-          "operation": "reference",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "unset FRANKENLIBC_PACKAGE"
+          "line": 108,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ -z \"${FRANKENLIBC_PHASE+x}\" && -z \"${FRANKENLIBC_PACKAGE+x}\" ]]"
         }
       ],
       "env_key": "FRANKENLIBC_PACKAGE",
@@ -8363,26 +8692,40 @@
         "parse_rule": "set by hook from CATEGORY/PF for per-phase context annotation",
         "safety_impact": "low"
       },
-      "read_count": 0,
+      "read_count": 1,
       "reference_count": 1,
       "write_count": 1
     },
     {
-      "access_count": 2,
+      "access_count": 4,
       "accesses": [
         {
-          "line": 108,
+          "line": 111,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "local blocklist=\"${FRANKENLIBC_PACKAGE_BLOCKLIST:-sys-libs/glibc sys-apps/shadow}\""
         },
         {
-          "line": 125,
+          "line": 129,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "frankenlibc::log \"skip: atom in blocklist (${FRANKENLIBC_PACKAGE_BLOCKLIST:-})\""
+        },
+        {
+          "line": 51,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "pn) export FRANKENLIBC_PACKAGE_BLOCKLIST=sys-apps/coreutils ;;"
+        },
+        {
+          "line": 52,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "pf) export FRANKENLIBC_PACKAGE_BLOCKLIST=sys-apps/coreutils-9.9 ;;"
         }
       ],
       "env_key": "FRANKENLIBC_PACKAGE_BLOCKLIST",
@@ -8399,7 +8742,7 @@
       },
       "read_count": 2,
       "reference_count": 0,
-      "write_count": 0
+      "write_count": 2
     },
     {
       "access_count": 28,
@@ -8594,7 +8937,7 @@
           "snippet": "let _guard = EnvVarGuard::set(\"FRANKENLIBC_PASSWD_PATH\", path_str);"
         },
         {
-          "line": 17642,
+          "line": 17667,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -8896,21 +9239,28 @@
       "write_count": 5
     },
     {
-      "access_count": 2,
+      "access_count": 3,
       "accesses": [
         {
-          "line": 174,
+          "line": 166,
+          "operation": "reference",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_PHASE_ACTIVE FRANKENLIBC_PACKAGE FRANKENLIBC_PHASE)"
+        },
+        {
+          "line": 189,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_PHASE=\"${phase}\""
         },
         {
-          "line": 197,
-          "operation": "reference",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "unset FRANKENLIBC_PHASE"
+          "line": 108,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ -z \"${FRANKENLIBC_PHASE+x}\" && -z \"${FRANKENLIBC_PACKAGE+x}\" ]]"
         }
       ],
       "env_key": "FRANKENLIBC_PHASE",
@@ -8925,33 +9275,47 @@
         "parse_rule": "set by hook from EBUILD_PHASE when instrumentation is active",
         "safety_impact": "low"
       },
-      "read_count": 0,
+      "read_count": 1,
       "reference_count": 1,
       "write_count": 1
     },
     {
-      "access_count": 3,
+      "access_count": 5,
       "accesses": [
         {
-          "line": 172,
+          "line": 166,
+          "operation": "reference",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_PHASE_ACTIVE FRANKENLIBC_PACKAGE FRANKENLIBC_PHASE)"
+        },
+        {
+          "line": 187,
           "operation": "write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_PHASE_ACTIVE=1"
         },
         {
-          "line": 195,
-          "operation": "reference",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "unset FRANKENLIBC_PHASE_ACTIVE"
+          "line": 84,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"${FRANKENLIBC_PHASE_ACTIVE:-0}\" == \"$expected\" ]]"
         },
         {
-          "line": 210,
+          "line": 97,
           "operation": "read",
-          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
-          "scope": "scripts",
-          "snippet": "if [[ \"${FRANKENLIBC_PHASE_ACTIVE:-0}\" == \"1\" ]]; then"
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ -z \"${FRANKENLIBC_PHASE_ACTIVE+x}\" && \"$LD_PRELOAD\" == \"$saved_ld\" ]]"
+        },
+        {
+          "line": 107,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"${FRANKENLIBC_LOG@a}\" != *x* && -z \"${FRANKENLIBC_PHASE_ACTIVE+x}\" ]]"
         }
       ],
       "env_key": "FRANKENLIBC_PHASE_ACTIVE",
@@ -8967,7 +9331,7 @@
         "parse_rule": "internal shell phase-activation flag set/unset by hook enter/exit",
         "safety_impact": "low"
       },
-      "read_count": 1,
+      "read_count": 3,
       "reference_count": 1,
       "write_count": 1
     },
@@ -8989,14 +9353,14 @@
           "snippet": "export FRANKENLIBC_PHASE_ALLOWLIST=\"${FRANKENLIBC_PHASE_ALLOWLIST:-src_test pkg_test}\""
         },
         {
-          "line": 85,
+          "line": 88,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "local allowlist=\"${FRANKENLIBC_PHASE_ALLOWLIST:-src_test pkg_test}\""
         },
         {
-          "line": 121,
+          "line": 125,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
@@ -9047,7 +9411,7 @@
       "write_count": 0
     },
     {
-      "access_count": 14,
+      "access_count": 22,
       "accesses": [
         {
           "line": 94,
@@ -9071,32 +9435,39 @@
           "snippet": "\"FRANKENLIBC_PORTAGE_ENABLE=1\","
         },
         {
-          "line": 116,
+          "line": 73,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "if [[ \"${FRANKENLIBC_PORTAGE_ENABLE:-1}\" != \"1\" ]]; then"
+          "snippet": "\"$(frankenlibc::json_escape \"${FRANKENLIBC_PORTAGE_ENABLE-unset}\")\" \\"
         },
         {
-          "line": 117,
+          "line": 120,
+          "operation": "read",
+          "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
+          "scope": "scripts",
+          "snippet": "if [[ \"${FRANKENLIBC_PORTAGE_ENABLE-1}\" != \"1\" ]]; then"
+        },
+        {
+          "line": 121,
           "operation": "read_write",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
-          "snippet": "frankenlibc::log \"disabled: FRANKENLIBC_PORTAGE_ENABLE=${FRANKENLIBC_PORTAGE_ENABLE:-0}\""
+          "snippet": "frankenlibc::log \"disabled: FRANKENLIBC_PORTAGE_ENABLE=${FRANKENLIBC_PORTAGE_ENABLE}\""
         },
         {
-          "line": 138,
+          "line": 80,
+          "operation": "read",
+          "path": "scripts/gentoo/test-runner.py",
+          "scope": "scripts",
+          "snippet": "\"mode\": os.environ[\"FRANKENLIBC_MODE\"], \"enabled\": os.environ[\"FRANKENLIBC_PORTAGE_ENABLE\"],"
+        },
+        {
+          "line": 320,
           "operation": "write",
           "path": "scripts/gentoo/test-runner.py",
           "scope": "scripts",
-          "snippet": "env_prefix = \"FRANKENLIBC_PORTAGE_ENABLE=0\""
-        },
-        {
-          "line": 140,
-          "operation": "write",
-          "path": "scripts/gentoo/test-runner.py",
-          "scope": "scripts",
-          "snippet": "env_prefix = f\"FRANKENLIBC_PORTAGE_ENABLE=1 FRANKENLIBC_MODE={shlex.quote(franken_mode)} FRANKENLIBC_LOG_FILE=/results/frankenlibc.jsonl\""
+          "snippet": "\"-e\", f\"FRANKENLIBC_PORTAGE_ENABLE={enabled}\", \"-e\", f\"FRANKENLIBC_MODE={franken_mode}\","
         },
         {
           "line": 226,
@@ -9146,6 +9517,55 @@
           "path": "tests/gentoo/test-build-runner.py",
           "scope": "tests",
           "snippet": "self.assertIn(\"FRANKENLIBC_PORTAGE_ENABLE=1\", env_values)"
+        },
+        {
+          "line": 40,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "zero) export FRANKENLIBC_PORTAGE_ENABLE=0 ;;"
+        },
+        {
+          "line": 41,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "one) export FRANKENLIBC_PORTAGE_ENABLE=1 EBUILD_PHASE=src_test; expected=1 ;;"
+        },
+        {
+          "line": 42,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "empty) export FRANKENLIBC_PORTAGE_ENABLE='' ;;"
+        },
+        {
+          "line": 43,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "bad) export FRANKENLIBC_PORTAGE_ENABLE=no ;;"
+        },
+        {
+          "line": 60,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "export FRANKENLIBC_PORTAGE_ENABLE=0"
+        },
+        {
+          "line": 74,
+          "operation": "reference",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "[[ \"$FRANKENLIBC_PORTAGE_ENABLE\" == 0 ]]"
+        },
+        {
+          "line": 95,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "export FRANKENLIBC_PORTAGE_ENABLE=0"
         }
       ],
       "env_key": "FRANKENLIBC_PORTAGE_ENABLE",
@@ -9161,12 +9581,12 @@
         "parse_rule": "enabled only when value == \"1\"",
         "safety_impact": "medium"
       },
-      "read_count": 4,
-      "reference_count": 0,
-      "write_count": 12
+      "read_count": 6,
+      "reference_count": 1,
+      "write_count": 17
     },
     {
-      "access_count": 10,
+      "access_count": 11,
       "accesses": [
         {
           "line": 72,
@@ -9232,6 +9652,13 @@
           "snippet": "printf '{\"event\":\"enable\",\"message\":\"enabled: fake emerge\"}\\n' >> \"${FRANKENLIBC_PORTAGE_LOG}\""
         },
         {
+          "line": 34,
+          "operation": "write",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "export FRANKENLIBC_PORTAGE_LOG=\"/tmp/hooks/$label.jsonl\""
+        },
+        {
           "line": 112,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
@@ -9253,7 +9680,7 @@
       },
       "read_count": 7,
       "reference_count": 0,
-      "write_count": 4
+      "write_count": 5
     },
     {
       "access_count": 2,
@@ -9693,7 +10120,7 @@
           "snippet": "const KEY_EQ: &[u8] = b\"FRANKENLIBC_RUNTIME_MATH=\";"
         },
         {
-          "line": 6602,
+          "line": 6619,
           "operation": "write",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -9728,7 +10155,7 @@
           "snippet": ".env(\"FRANKENLIBC_RUNTIME_MATH\", math)"
         },
         {
-          "line": 3030,
+          "line": 3137,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
@@ -10368,7 +10795,7 @@
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_SHADOW_PATH\").unwrap();"
         },
         {
-          "line": 17648,
+          "line": 17673,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -10395,7 +10822,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 132,
+          "line": 136,
           "operation": "read",
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
@@ -10542,7 +10969,7 @@
           "snippet": "\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\","
         },
         {
-          "line": 35,
+          "line": 36,
           "operation": "read",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -10556,42 +10983,42 @@
           "snippet": "path_text = os.environ.get(\"FRANKENLIBC_ABI_LIB\") or os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\")"
         },
         {
-          "line": 241,
+          "line": 290,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 260,
+          "line": 309,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "for script, args, pin in ((\"ld_preload_smoke.sh\", [\"--performance-only\"], \"FRANKENLIBC_SMOKE_LIB_PATH\"),"
         },
         {
-          "line": 492,
+          "line": 541,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "result = self.invoke(script, FRANKENLIBC_SMOKE_LIB_PATH=str(missing))"
         },
         {
-          "line": 505,
+          "line": 554,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_SMOKE_LIB_PATH\": str(ambiguous)}, \"invalid smoke library path\"),"
         },
         {
-          "line": 506,
+          "line": 555,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2236,
+          "line": 2336,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10632,7 +11059,7 @@
       "access_count": 15,
       "accesses": [
         {
-          "line": 5485,
+          "line": 5492,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -10827,7 +11254,7 @@
       "write_count": 2
     },
     {
-      "access_count": 128,
+      "access_count": 133,
       "accesses": [
         {
           "line": 93,
@@ -10956,7 +11383,7 @@
           "snippet": "command=(env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB_PATH}\" LD_PRELOAD=\"${LIB_PATH}\" \"$3\")"
         },
         {
-          "line": 496,
+          "line": 26,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
@@ -11376,6 +11803,20 @@
           "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$LIB_PATH\" FRANKENLIBC_SMOKE_LIB_PATH=\"$LIB_PATH\""
         },
         {
+          "line": 173,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "keys = (\"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\", \"LD_PRELOAD\", \"FRANKENLIBC_TEST_LIBRARY\","
+        },
+        {
+          "line": 279,
+          "operation": "reference",
+          "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+          "scope": "scripts",
+          "snippet": "verify(observed.get(\"FRANKENLIBC_TEST_LIBRARY\") == (provider if name == \"fixture_startup\" else None)"
+        },
+        {
           "line": 22,
           "operation": "read",
           "path": "scripts/check_runtime_ready_arm_e2e.sh",
@@ -11418,77 +11859,77 @@
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 35,
+          "line": 36,
           "operation": "read",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 401,
+          "line": 414,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=\"$LIB\" FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 429,
+          "line": 442,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "timeout --kill-after=2s 30s env -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"$LIB\" \\"
         },
         {
-          "line": 484,
+          "line": 497,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 563,
+          "line": 576,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
-          "line": 582,
+          "line": 595,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 600,
+          "line": 613,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
         },
         {
-          "line": 606,
+          "line": 619,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
-          "line": 623,
+          "line": 636,
           "operation": "reference",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE -u FRANKENLIBC_TEST_LIBRARY \\"
-        },
-        {
-          "line": 630,
-          "operation": "write",
-          "path": "scripts/check_stdio_native.sh",
-          "scope": "scripts",
-          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
         },
         {
           "line": 643,
+          "operation": "write",
+          "path": "scripts/check_stdio_native.sh",
+          "scope": "scripts",
+          "snippet": "env -u LD_PRELOAD -u FRANKENLIBC_MODE FRANKENLIBC_TEST_LIBRARY=\"${LIB}\" \\"
+        },
+        {
+          "line": 656,
           "operation": "write",
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
@@ -11621,70 +12062,70 @@
           "snippet": "timeout 60 env -u LD_AUDIT LD_PRELOAD=\"$library\" FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 241,
+          "line": 290,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 264,
+          "line": 313,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
         },
         {
-          "line": 265,
+          "line": 314,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({pin: host, \"FRANKENLIBC_TEST_LIBRARY\": str(cached)}, \"conflicting\"),"
         },
         {
-          "line": 291,
+          "line": 340,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({\"FRANKENLIBC_E2E_LIB_PATH\": str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 327,
+          "line": 376,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "({pin: str(cached), \"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting\"),"
         },
         {
-          "line": 352,
+          "line": 401,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_TEST_LIBRARY\": __file__}, \"conflicting library pins\"),"
         },
         {
-          "line": 473,
+          "line": 522,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_TEST_LIBRARY=str(self.root / \"missing-pin.so\"))"
         },
         {
-          "line": 504,
+          "line": 553,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host}, \"missing runtime exports\"),"
         },
         {
-          "line": 506,
+          "line": 555,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2236,
+          "line": 2336,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11698,11 +12139,32 @@
           "snippet": "keys = [\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"]"
         },
         {
-          "line": 1373,
+          "line": 1190,
+          "operation": "reference",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "wrong = run(\"no-preload\", {\"FRANKENLIBC_TEST_LIBRARY\": str(library)})"
+        },
+        {
+          "line": 1200,
+          "operation": "write",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "result = run(mode, dict(LD_PRELOAD=str(library), FRANKENLIBC_TEST_LIBRARY=str(library),"
+        },
+        {
+          "line": 1480,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
+        },
+        {
+          "line": 7,
+          "operation": "read",
+          "path": "tests/gentoo/test-integration.sh",
+          "scope": "tests",
+          "snippet": "LIBRARY=\"${FRANKENLIBC_TEST_LIBRARY:-${ROOT}/target/release/libfrankenlibc_abi.so}\""
         },
         {
           "line": 1,
@@ -11738,9 +12200,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 12,
-      "reference_count": 46,
-      "write_count": 70
+      "read_count": 13,
+      "reference_count": 49,
+      "write_count": 71
     },
     {
       "access_count": 7,
@@ -11915,7 +12377,7 @@
           "snippet": "if crate::startup_abi::startup_env_var_equals_one(b\"FRANKENLIBC_THREAD_NATIVE=\") {"
         },
         {
-          "line": 5486,
+          "line": 5493,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/runtime_policy.rs",
           "scope": "abi",
@@ -12607,8 +13069,8 @@
   ],
   "schema_version": "v1",
   "summary": {
-    "keys_with_reads": 63,
-    "keys_with_writes": 49,
+    "keys_with_reads": 65,
+    "keys_with_writes": 50,
     "scanned_extensions": [
       ".py",
       ".rs",
