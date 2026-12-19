@@ -54,6 +54,7 @@ class TestRepositoryRelease(unittest.TestCase):
         "check_stub_todo_debt_census.sh",
         "check_runtime_env_inventory.sh",
         "check_semantic_contract_drift.sh",
+        "check_replacement_levels.sh --release-library /candidate dir/lib.so",
         "check_replacement_guard.sh interpose",
         "check_replacement_guard.sh replacement",
     ]
@@ -80,7 +81,7 @@ class TestRepositoryRelease(unittest.TestCase):
                     done
                     return 0
                 }
-                check_repository_release "$PWD"
+                check_repository_release "$PWD" "/candidate dir/lib.so"
             """, "release-test", *failures],
             cwd=REPO_ROOT, capture_output=True, text=True, check=False, timeout=15,
         )

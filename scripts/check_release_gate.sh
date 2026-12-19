@@ -8,7 +8,7 @@
 # 4. All three gate levels checked in dry-run
 # 5. Python unit tests pass
 # 6. FEATURE_PARITY claims are backed by execution or an open bug
-# 7. Every required repository check succeeds, including both ABI profiles
+# 7. Both ABI profiles and the L1 startup measurements qualify the release
 # 8. The selected Gentoo campaign qualifies against the actual candidate
 #
 # Exit 0 on PASS, 1 on FAIL.
@@ -17,10 +17,13 @@
 # Use a subshell to keep the two replacement reports separate and avoid
 # leaking their paths into any subsequent invocation.
 check_repository_release() (
-  local root="$1" gate option detail rc runner
+  local root="$1" candidate="$2" gate option detail rc runner
   local -a failures=()
   cd "$root" || return 1
   while read -r gate option detail; do
+    if [[ "$gate" == check_replacement_levels.sh ]]; then
+      detail="$candidate"
+    fi
     echo "=== $gate ${option}${detail:+ $detail} ==="
     if [[ "$gate" == check_replacement_guard.sh ]]; then
       export FRANKENLIBC_REPLACEMENT_GUARD_REPORT="$PWD/target/conformance/replacement_guard.$option.report.json"
@@ -49,6 +52,7 @@ check_support_matrix_maintenance.sh --strict
 check_stub_todo_debt_census.sh
 check_runtime_env_inventory.sh
 check_semantic_contract_drift.sh
+check_replacement_levels.sh --release-library
 check_replacement_guard.sh interpose
 check_replacement_guard.sh replacement
 GATES
@@ -205,10 +209,13 @@ print("PASS: FEATURE_PARITY.md execution-receipt check (0 unexecuted candidate d
 PY
 
 failed=0
-check_repository_release "$ROOT" || failed=1
+release_library="${FLC_GENTOO_RELEASE_LIBRARY:-$ROOT/target/release/libfrankenlibc_abi.so}"
+# Resolve relative paths before the repository checks change directories.
+[[ "$release_library" == /* ]] || release_library="$PWD/$release_library"
+check_repository_release "$ROOT" "$release_library" || failed=1
 python3 "$SCRIPT" --level all \
   --data-dir "${FLC_GENTOO_RELEASE_DATA:-$ROOT/artifacts/gentoo-tests}" \
-  --library "${FLC_GENTOO_RELEASE_LIBRARY:-$ROOT/target/release/libfrankenlibc_abi.so}" \
+  --library "$release_library" \
   --output "${FLC_GENTOO_RELEASE_REPORT:-$TMPDIR/qualification.json}" || failed=1
 (( failed == 0 )) || fail "repository or Gentoo release requirements did not pass"
 

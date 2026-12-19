@@ -1352,6 +1352,10 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
     for scenario in [
         "consistent",
         "blocked",
+        "release_match",
+        "release_wrong",
+        "release_missing",
+        "release_blocked",
         "swapped",
         "missing",
         "malformed",
@@ -1530,7 +1534,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         match scenario {
             "altered_scope" => battery["required_startup_cases"]["both"][0] = "unknown".into(),
             "retagged" => battery["actual"]["source_report_sha256"] = "0".repeat(64).into(),
-            "blocked" => {
+            "blocked" | "release_blocked" => {
                 smoke["summary"]["xfails"] = 1.into();
                 battery["actual"]["xfails"] = 1.into();
                 battery["outcome"] = "blocked".into();
@@ -1555,14 +1559,24 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         }
         let report_path = dir.join("report.json");
         let log_path = dir.join("log.jsonl");
-        let output = Command::new("bash")
-            .arg(dir.join("scripts/check_replacement_levels.sh"))
+        let mut command = Command::new("bash");
+        command.arg(dir.join("scripts/check_replacement_levels.sh"));
+        if scenario.starts_with("release_") {
+            let candidate = dir.join("release candidate.so");
+            if scenario == "release_wrong" {
+                std::fs::write(&candidate, b"different release").unwrap();
+            } else if scenario != "release_missing" {
+                std::fs::write(&candidate, subject).unwrap();
+            }
+            command.arg("--release-library").arg(candidate);
+        }
+        let output = command
             .env("FLC_REPLACEMENT_LEVELS_REPORT_PATH", &report_path)
             .env("FLC_REPLACEMENT_LEVELS_LOG_PATH", &log_path)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
-        let valid = matches!(scenario, "consistent" | "blocked");
+        let valid = matches!(scenario, "consistent" | "blocked" | "release_match");
         assert_eq!(output.status.success(), valid, "{scenario}: {text}");
         let outcome = if valid { "PASS" } else { "FAILED" };
         assert!(
@@ -1596,6 +1610,9 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
             assert!(text.contains("validation_error") && text.contains("check_coverage"));
         }
         let rejection = match scenario {
+            "release_wrong" => "release library SHA-256 differs from paired startup evidence",
+            "release_missing" => "missing release library",
+            "release_blocked" => "L1 release blocked by hardened_smoke_battery",
             "report_swap" => "source report SHA-256 mismatch",
             "library_swap" => "library SHA-256 mismatch",
             "library_rebound" | "changed_library" => "measured library SHA-256 mismatch",

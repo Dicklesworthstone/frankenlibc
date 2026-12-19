@@ -9,11 +9,21 @@
 #   5. Gate criteria thresholds are monotonically tightening.
 #   6. README claim and release-tag policy do not drift above current_level.
 #   7. README smoke-readiness prose does not overclaim beyond replacement-level blockers.
+#   8. With --release-library PATH, L1 passes for the selected release bytes.
 #
 # Exit codes:
 #   0 — all checks pass
 #   1 — validation errors found
 set -euo pipefail
+
+release_library=""
+if (( $# )); then
+    if [[ $# != 2 || "$1" != --release-library || -z "${2:-}" ]]; then
+        echo "usage: $0 [--release-library PATH]" >&2
+        exit 2
+    fi
+    release_library="$2"
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LEVELS="${ROOT}/tests/conformance/replacement_levels.json"
@@ -703,6 +713,7 @@ echo "--- Check 8: Structured L1 objective gate artifacts ---"
 if artifact_output=$(
 ROOT="${ROOT}" \
 SHELL_FAILURES="${failures}" \
+RELEASE_LIBRARY="${release_library}" \
 LEVELS="${LEVELS}" \
 MATRIX="${MATRIX}" \
 README="${README}" \
@@ -1272,6 +1283,9 @@ required_checks = (
     "status_progression", "gate_criteria_monotonicity", "claim_drift",
     "l1_crt_startup_tls_proof_matrix", "l1_objective_gate_consistency",
 )
+release_library = os.environ["RELEASE_LIBRARY"]
+if release_library:
+    required_checks += ("l1_release_candidate",)
 
 
 def add_check(check_id: str, name: str, artifact_ref: str, failures: list[str]) -> None:
@@ -1572,6 +1586,21 @@ try:
         rel(levels_path),
         validate_l1_objective_gate_consistency(levels, objective_gate, l1_crt_matrix, smoke_summary),
     )
+    if release_library:
+        # A consistent historical blocker is valid documentation. Only a
+        # passing objective backed by this candidate can authorize release.
+        candidate = Path(release_library)
+        release_failures = []
+        if objective_gate.get("status") != "pass":
+            blocked = [row["id"] for row in objective_gate["obligations"]
+                       if row.get("outcome") != "pass"]
+            release_failures.append(f"L1 release blocked by {', '.join(blocked)}")
+        if not candidate.is_file():
+            release_failures.append(f"missing release library: {candidate}")
+        elif hashlib.sha256(candidate.read_bytes()).hexdigest() != smoke_summary.get("lib_sha256"):
+            release_failures.append("release library SHA-256 differs from paired startup evidence")
+        add_check("l1_release_candidate", "L1 qualified the selected release library",
+                  rel(candidate), release_failures)
 except Exception as exc:
     # Keep completed checks, but never let a partial report certify the run.
     add_check("validation_error", "Failed while validating replacement levels",
