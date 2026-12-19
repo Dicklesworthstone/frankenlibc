@@ -691,6 +691,11 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
+# Include the inventory verdict in the same report as every other check.
+if ! python3 "$ROOT/scripts/check_provenance_dag.py" --inventory; then
+    failures=$((failures + 1))
+fi
+
 # Check 8: Structured L1 objective gate artifacts
 # ---------------------------------------------------------------------------
 echo "--- Check 8: Structured L1 objective gate artifacts ---"
@@ -903,6 +908,44 @@ def find_obligation(objective_gate: dict, obligation_id: str) -> dict:
     return {}
 
 
+def startup_pair_error(case, report):
+    """Replay the median from complete matching pairs, including the slowest."""
+    samples = case.get("startup_samples")
+    if not isinstance(samples, list) or len(samples) != 3:
+        return "expected three startup pairs"
+    ratios = []
+    for index, pair in enumerate(samples, 1):
+        if (not isinstance(pair, dict) or type(pair.get("sample")) is not int
+                or pair["sample"] != index):
+            return f"invalid sample number {index}"
+        for field in ("run_id", "lib_sha256", "mode", "case"):
+            source = report if field in ("run_id", "lib_sha256") else case
+            if pair.get(field) != source[field]:
+                return f"sample {index} {field} mismatch"
+        for field in ("baseline_rc", "preload_rc"):
+            if type(pair.get(field)) is not int or pair[field] != 0:
+                return f"sample {index} invalid {field}"
+        if pair.get("stdout_match") is not True or pair.get("stderr_match") is not True:
+            return f"sample {index} stream mismatch"
+        base, pre = pair.get("baseline_latency_ns"), pair.get("preload_latency_ns")
+        if type(base) is not int or base <= 0 or type(pre) is not int or pre <= 0:
+            return f"sample {index} invalid duration"
+        ratio = pre * 1_000_000 // base
+        if type(pair.get("latency_ratio_ppm")) is not int or pair["latency_ratio_ppm"] != ratio:
+            return f"sample {index} ratio mismatch"
+        ratios.append(ratio)
+    low, median, high = sorted(ratios)
+    if case.get("latency_ratio_range_ppm") != [low, high]:
+        return "startup ratio range mismatch"
+    if case["latency_ratio_ppm"] != median or not any(
+            pair["latency_ratio_ppm"] == median
+            and pair["baseline_latency_ns"] == case["baseline_latency_ns"]
+            and pair["preload_latency_ns"] == case["preload_latency_ns"]
+            for pair in samples):
+        return "selected startup pair is not the measured median"
+    return None
+
+
 def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
     """A promotion needs measured startup results in each mode."""
     failures = []
@@ -919,6 +962,9 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
             return ["smoke library path mismatch"]
         if hashlib.sha256(lib_path.read_bytes()).hexdigest() != smoke.get("lib_sha256"):
             return ["smoke library SHA-256 mismatch"]
+        if (report.get("lib_sha256") != smoke["lib_sha256"]
+                or report.get("lib_sha256_after") != smoke["lib_sha256"]):
+            return ["smoke measured library SHA-256 mismatch"]
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return [f"invalid smoke source evidence: {exc}"]
     if not smoke.get("run_id") or report.get("run_id") != smoke["run_id"]:
@@ -970,14 +1016,18 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
         if (not all(case.get(k) is True for k in (
                 "parity_required", "parity_pass", "stdout_match", "stderr_match",
                 "perf_required", "perf_pass"))
-                or case.get("baseline_rc") != 0
+                or type(case.get("baseline_rc")) is not int or case["baseline_rc"] != 0
+                or type(case.get("preload_rc")) is not int
                 or type(baseline) is not int or baseline <= 0
                 or type(preload) is not int or preload <= 0
+                or type(case.get("latency_ratio_ppm")) is not int
                 or case.get("latency_ratio_ppm") != preload * 1_000_000 // baseline
                 or case["latency_ratio_ppm"] > limit):
             if mode not in invalid:
                 failures.append(f"missing or contradictory paired smoke measurements at {mode}/{name}")
             invalid.add(mode)
+        elif error := startup_pair_error(case, report):
+            failures.append(f"smoke {mode}/{name}: {error}")
         else:
             timed[mode].add(name)
     # Additional workloads may run, but cannot take the place of missing ones.
@@ -1702,11 +1752,6 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
-# Active semantic claims must be backed by the build that executed them.
-if ! python3 "$ROOT/scripts/check_provenance_dag.py" --inventory; then
-    failures=$((failures + 1))
-fi
-
 # Summary
 # ---------------------------------------------------------------------------
 echo "=== Summary ==="

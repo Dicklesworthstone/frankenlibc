@@ -1357,6 +1357,16 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         "malformed",
         "report_swap",
         "library_swap",
+        "library_rebound",
+        "sample_rebound",
+        "changed_library",
+        "stale_sample",
+        "failed_confirmation",
+        "stream_mismatch",
+        "missing_pair",
+        "wrong_median",
+        "wrong_range",
+        "bad_provenance",
         "strict_only",
         "timing_disabled",
         "ratio_forged",
@@ -1372,6 +1382,8 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         std::fs::create_dir(dir.join("scripts")).unwrap();
         for path in [
             "scripts/check_replacement_levels.sh",
+            "scripts/check_provenance_dag.py",
+            "tests/conformance/semantic_promotion_receipts.v1.json",
             "support_matrix.json",
             "README.md",
             "tests/conformance/l1_crt_startup_tls_proof_matrix.v1.json",
@@ -1417,12 +1429,23 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
                 .chain(scope[mode].as_array().unwrap());
             assert_eq!(names.clone().count(), count);
             for name in names.take(if scenario == "partial" { 2 } else { count }) {
+                // The first pair exceeds the budget. The selected median
+                // must still come from a complete, successful triplet.
+                let samples = [(1, 210), (2, 150), (3, 140)].map(|(index, pre)| {
+                    serde_json::json!({
+                        "sample":index, "run_id":smoke["run_id"], "mode":mode, "case":name,
+                        "lib_sha256":smoke["lib_sha256"], "baseline_latency_ns":100,
+                        "preload_latency_ns":pre, "latency_ratio_ppm":pre * 10000,
+                        "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true
+                    })
+                });
                 cases.push(serde_json::json!({
                     "mode":mode, "case":name, "status":"pass",
                     "signature_guard_triggered":false, "parity_required":true,
                     "parity_pass":true, "perf_required":true, "perf_pass":true,
                     "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true,
                     "baseline_latency_ns":100, "preload_latency_ns":150, "latency_ratio_ppm":1500000,
+                    "startup_samples":samples, "latency_ratio_range_ppm":[1400000,2100000],
                     "valgrind_pass":true
                 }));
             }
@@ -1440,6 +1463,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         smoke["summary"]["passes"] = cases.len().into();
         let mut raw = serde_json::json!({
             "run_id":"isolated-run", "lib_path":"subject", "perf_ratio_max_ppm":2000000,
+            "lib_sha256":smoke["lib_sha256"], "lib_sha256_after":smoke["lib_sha256"],
             "summary":smoke["summary"], "stress_iters":smoke["stress_iters"],
             "timeout_seconds":smoke["timeout_seconds"],
             "enforce_perf_modes":["strict","hardened"], "enforce_parity_modes":["strict","hardened"],
@@ -1452,6 +1476,33 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
             "duplicate" => raw["cases"][1]["case"] = raw["cases"][0]["case"].clone(),
             "substitution" => raw["cases"][0]["case"] = "unknown_replacement".into(),
             "library_swap" => std::fs::write(dir.join("subject"), b"other subject").unwrap(),
+            "library_rebound" | "sample_rebound" => {
+                std::fs::write(dir.join("subject"), b"replacement").unwrap();
+                smoke["lib_sha256"] = sha256(b"replacement").into();
+                if scenario == "sample_rebound" {
+                    raw["lib_sha256"] = smoke["lib_sha256"].clone();
+                    raw["lib_sha256_after"] = smoke["lib_sha256"].clone();
+                }
+            }
+            "changed_library" => raw["lib_sha256_after"] = sha256(b"changed").into(),
+            "stale_sample" => {
+                raw["cases"][0]["startup_samples"][1]["run_id"] = "previous-run".into();
+            }
+            "failed_confirmation" => {
+                raw["cases"][0]["startup_samples"][2]["preload_rc"] = 23.into();
+            }
+            "stream_mismatch" => {
+                raw["cases"][0]["startup_samples"][2]["stdout_match"] = false.into();
+            }
+            "missing_pair" => raw["cases"][0]["startup_samples"] = serde_json::Value::Null,
+            "wrong_median" => {
+                raw["cases"][0]["latency_ratio_ppm"] = 1400000.into();
+                raw["cases"][0]["preload_latency_ns"] = 140.into();
+            }
+            "wrong_range" => raw["cases"][0]["latency_ratio_range_ppm"][1] = 1500000.into(),
+            "bad_provenance" => {
+                std::fs::write(data.join("semantic_promotion_receipts.v1.json"), b"{}").unwrap();
+            }
             _ => {}
         }
         let bytes = serde_json::to_vec(&raw).unwrap();
@@ -1547,6 +1598,15 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         let rejection = match scenario {
             "report_swap" => "source report SHA-256 mismatch",
             "library_swap" => "library SHA-256 mismatch",
+            "library_rebound" | "changed_library" => "measured library SHA-256 mismatch",
+            "sample_rebound" => "sample 1 lib_sha256 mismatch",
+            "stale_sample" => "sample 2 run_id mismatch",
+            "failed_confirmation" => "sample 3 invalid preload_rc",
+            "stream_mismatch" => "sample 3 stream mismatch",
+            "missing_pair" => "expected three startup pairs",
+            "wrong_median" => "selected startup pair is not the measured median",
+            "wrong_range" => "startup ratio range mismatch",
+            "bad_provenance" => "shell_validation",
             "strict_only" => "enforce_perf_modes",
             "timing_disabled" | "ratio_forged" => "paired smoke measurements at hardened/",
             "duplicate" => "duplicate smoke case",

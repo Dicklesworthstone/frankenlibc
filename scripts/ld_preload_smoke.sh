@@ -5,6 +5,10 @@
 # any non-zero/timeout outcome.
 set -euo pipefail
 
+# The timeout and env wrappers and the baseline must run on the host. Inject
+# the selected library and mode only into the command on the preload arm.
+unset LD_PRELOAD LD_AUDIT FRANKENLIBC_MODE
+
 if [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" && "${1:-}" != "--allocator-work-only" ) ]]; then
   echo "usage: $0 [--performance-only|--canary-only|--allocator-work-only]" >&2
   exit 2
@@ -74,6 +78,12 @@ if [[ "${1:-}" == --allocator-work-only ]]; then
   LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --allocator-candidate)" || exit 2
 else
   LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library)" || exit 2
+fi
+LIB_SHA256="$(sha256sum < "${LIB_PATH}")"
+LIB_SHA256="${LIB_SHA256%% *}"
+if [[ -n "${E2E_EXPECTED_LIBRARY_SHA256:-}" && "${E2E_EXPECTED_LIBRARY_SHA256}" != "${LIB_SHA256}" ]]; then
+  echo "ld_preload_smoke: library SHA-256 mismatch before timing" >&2
+  exit 2
 fi
 
 mkdir -p "${OUT_ROOT}"
@@ -831,12 +841,17 @@ run_case() {
   printf '%q ' "$@" > "${case_dir}/command.shline"
   echo "" >> "${case_dir}/command.shline"
 
-  local baseline_stdout="${case_dir}/baseline.stdout.txt"
-  local baseline_stderr="${case_dir}/baseline.stderr.txt"
-  local preload_stdout="${case_dir}/stdout.txt"
-  local preload_stderr="${case_dir}/stderr.txt"
   local valgrind_stdout="${case_dir}/valgrind.stdout.txt"
   local valgrind_stderr="${case_dir}/valgrind.stderr.txt"
+
+  local parity_required=0 perf_required=0 pair_count=1
+  if mode_requires_parity "${mode}" "${ENFORCE_PARITY_MODES}"; then
+    parity_required=1
+  fi
+  if mode_requires_parity "${mode}" "${ENFORCE_PERF_MODES}"; then
+    perf_required=1
+    pair_count=3
+  fi
 
   # Spawn baseline through the same `timeout -> env -> "$@"` wrapper chain as
   # preload so single-shot `PERF_RATIO_MAX_PPM=2000000` (`2.0x`) measures
@@ -844,130 +859,70 @@ run_case() {
   # Ubuntu 25.10, `uutils/coreutils` `/usr/bin/env` alone costs ~12 ms vs
   # `libfrankenlibc_abi.so`'s `0.05 ms` `LD_DEBUG=statistics` relocation/init
   # cost, turning 11 ms single-shot fixtures into `2.01x-2.44x` false ratios).
-  local baseline_start_ns
-  baseline_start_ns="$(date +%s%N)"
-  set +e
-  timeout --kill-after=2s "${TIMEOUT_SECONDS}" env "$@" > "${baseline_stdout}" 2> "${baseline_stderr}"
-  local baseline_rc=$?
-  set -e
-  local baseline_end_ns
-  baseline_end_ns="$(date +%s%N)"
-  local baseline_latency_ns=$((baseline_end_ns - baseline_start_ns))
+  # Apply the same three-pair median to every timed workload. A lucky first
+  # sample must not conceal two slow runs. Retain even a failed attempt.
+  local sample_bases=() sample_pres=() sample_ratios=()
+  local sample prefix start_ns end_ns preload_stderr
+  local baseline_rc preload_rc baseline_latency_ns preload_latency_ns latency_ratio_ppm
+  local stdout_match=1 stderr_match=1 parity_pass=1 perf_pass=1
+  for ((sample=1; sample<=pair_count; sample++)); do
+    prefix="${case_dir}/"
+    if (( sample > 1 )); then
+      prefix+="confirm-${sample}."
+    fi
+    preload_stderr="${prefix}stderr.txt"
+    baseline_rc=0
+    start_ns="$(date +%s%N)"
+    timeout --kill-after=2s "${TIMEOUT_SECONDS}" env "$@" \
+      > "${prefix}baseline.stdout.txt" 2> "${prefix}baseline.stderr.txt" || baseline_rc=$?
+    end_ns="$(date +%s%N)"
+    baseline_latency_ns=$((end_ns - start_ns))
 
-  local preload_start_ns
-  preload_start_ns="$(date +%s%N)"
-  set +e
-  timeout --kill-after=2s "${TIMEOUT_SECONDS}" \
-    env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" "$@" \
-    > "${preload_stdout}" 2> "${preload_stderr}"
-  local preload_rc=$?
-  set -e
-  local preload_end_ns
-  preload_end_ns="$(date +%s%N)"
-  local preload_latency_ns=$((preload_end_ns - preload_start_ns))
-
+    preload_rc=0
+    start_ns="$(date +%s%N)"
+    timeout --kill-after=2s "${TIMEOUT_SECONDS}" \
+      env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" "$@" \
+      > "${prefix}stdout.txt" 2> "${preload_stderr}" || preload_rc=$?
+    end_ns="$(date +%s%N)"
+    preload_latency_ns=$((end_ns - start_ns))
+    latency_ratio_ppm=0
+    if (( baseline_latency_ns > 0 )); then
+      latency_ratio_ppm=$((preload_latency_ns * 1000000 / baseline_latency_ns))
+    fi
+    compare_case_stdout "${label}" "${prefix}baseline.stdout.txt" "${prefix}stdout.txt" || stdout_match=0
+    cmp -s "${prefix}baseline.stderr.txt" "${preload_stderr}" || stderr_match=0
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${sample}" "${baseline_latency_ns}" "${preload_latency_ns}" "${latency_ratio_ppm}" \
+      "${baseline_rc}" "${preload_rc}" "${stdout_match}" "${stderr_match}" \
+      "${RUN_ID}" "${mode}" "${label}" "${LIB_SHA256}" >> "${case_dir}/timing.tsv" || return 1
+    if (( baseline_rc != preload_rc || !stdout_match || !stderr_match )); then
+      parity_pass=0
+      break
+    fi
+    if (( preload_rc != 0 || baseline_latency_ns <= 0 || preload_latency_ns <= 0 )); then
+      break
+    fi
+    sample_bases+=("${baseline_latency_ns}")
+    sample_pres+=("${preload_latency_ns}")
+    sample_ratios+=("${latency_ratio_ppm}")
+  done
+  if (( ${#sample_ratios[@]} == 3 )); then
+    local r0="${sample_ratios[0]}" r1="${sample_ratios[1]}" r2="${sample_ratios[2]}"
+    local med_idx=0
+    if (( (r1 >= r0 && r1 <= r2) || (r1 >= r2 && r1 <= r0) )); then
+      med_idx=1
+    elif (( (r2 >= r0 && r2 <= r1) || (r2 >= r1 && r2 <= r0) )); then
+      med_idx=2
+    fi
+    baseline_latency_ns="${sample_bases[med_idx]}"
+    preload_latency_ns="${sample_pres[med_idx]}"
+    latency_ratio_ppm="${sample_ratios[med_idx]}"
+  fi
   printf '%s\n' "${baseline_rc}" > "${case_dir}/baseline.exit_code"
   printf '%s\n' "${preload_rc}" > "${case_dir}/preload.exit_code"
   printf '%s\n' "${baseline_latency_ns}" > "${case_dir}/baseline.latency_ns"
   printf '%s\n' "${preload_latency_ns}" > "${case_dir}/preload.latency_ns"
-
-  local stdout_match=1
-  local stderr_match=1
-  compare_case_stdout "${label}" "${baseline_stdout}" "${preload_stdout}" || stdout_match=0
-  cmp -s "${baseline_stderr}" "${preload_stderr}" || stderr_match=0
-
-  local parity_required=0
-  if mode_requires_parity "${mode}" "${ENFORCE_PARITY_MODES}"; then
-    parity_required=1
-  fi
-
-  local perf_required=0
-  if mode_requires_parity "${mode}" "${ENFORCE_PERF_MODES}"; then
-    perf_required=1
-  fi
-
-  local latency_ratio_ppm=0
-  if [[ "${baseline_latency_ns}" -gt 0 ]]; then
-    latency_ratio_ppm=$((preload_latency_ns * 1000000 / baseline_latency_ns))
-  fi
-
-  local parity_pass=1
-  if [[ "${baseline_rc}" -ne "${preload_rc}" || "${stdout_match}" -ne 1 || "${stderr_match}" -ne 1 ]]; then
-    parity_pass=0
-  fi
-
-  # Single-shot 10-20ms process spawns on a shared host exhibit ~1.1% OS
-  # scheduler-jitter outliers (~86% suite-wide false-fail rate across 178 strict
-  # cases even at p50=1.10x). In both modes, when sample 1 passes exit+parity but trips
-  # PERF_RATIO_MAX_PPM, collect 2 more paired (baseline, preload) samples and
-  # take the 3-sample median pair against the unchanged PERF_RATIO_MAX_PPM
-  # threshold. True >=2.0x regressions still fail the median; any confirmation
-  # exit failure marks preload_rc/parity_pass failed.
-  if [[ "${perf_required}" -eq 1 && "${preload_rc}" -eq 0 && "${parity_pass}" -eq 1 && "${latency_ratio_ppm}" -gt "${PERF_RATIO_MAX_PPM}" ]]; then
-    local sample_bases=("${baseline_latency_ns}")
-    local sample_pres=("${preload_latency_ns}")
-    local sample_ratios=("${latency_ratio_ppm}")
-    local confirm_idx
-    printf '1\t%s\t%s\t%s\n' "${baseline_latency_ns}" "${preload_latency_ns}" "${latency_ratio_ppm}" >> "${case_dir}/timing.tsv"
-    for confirm_idx in 2 3; do
-      local c_base_start c_base_end c_base_rc c_pre_start c_pre_end c_pre_rc
-      local prefix="${case_dir}/confirm-${confirm_idx}"
-      c_base_start="$(date +%s%N)"
-      set +e
-      timeout --kill-after=2s "${TIMEOUT_SECONDS}" env "$@" > "${prefix}.baseline.stdout.txt" 2> "${prefix}.baseline.stderr.txt"
-      c_base_rc=$?
-      set -e
-      c_base_end="$(date +%s%N)"
-
-      c_pre_start="$(date +%s%N)"
-      set +e
-      timeout --kill-after=2s "${TIMEOUT_SECONDS}" \
-        env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB_PATH}" "$@" \
-        > "${prefix}.stdout.txt" 2> "${prefix}.stderr.txt"
-      c_pre_rc=$?
-      set -e
-      c_pre_end="$(date +%s%N)"
-
-      compare_case_stdout "${label}" "${prefix}.baseline.stdout.txt" "${prefix}.stdout.txt" || stdout_match=0
-      cmp -s "${prefix}.baseline.stderr.txt" "${prefix}.stderr.txt" || stderr_match=0
-      if [[ "${c_pre_rc}" -ne 0 || "${c_base_rc}" -ne "${c_pre_rc}" || "${stdout_match}" -ne 1 || "${stderr_match}" -ne 1 ]]; then
-        baseline_rc="${c_base_rc}"
-        preload_rc="${c_pre_rc}"
-        parity_pass=0
-        break
-      fi
-      local c_base_ns=$((c_base_end - c_base_start))
-      local c_pre_ns=$((c_pre_end - c_pre_start))
-      local c_ratio_ppm=0
-      if [[ "${c_base_ns}" -gt 0 ]]; then
-        c_ratio_ppm=$((c_pre_ns * 1000000 / c_base_ns))
-      fi
-      printf '%s\t%s\t%s\t%s\n' "${confirm_idx}" "${c_base_ns}" "${c_pre_ns}" "${c_ratio_ppm}" >> "${case_dir}/timing.tsv"
-      if [[ "${c_base_ns}" -le 0 || "${c_pre_ns}" -le 0 ]]; then
-        break
-      fi
-      sample_bases+=("${c_base_ns}")
-      sample_pres+=("${c_pre_ns}")
-      sample_ratios+=("${c_ratio_ppm}")
-    done
-    if [[ "${#sample_ratios[@]}" -eq 3 ]]; then
-      local r0="${sample_ratios[0]}" r1="${sample_ratios[1]}" r2="${sample_ratios[2]}"
-      local med_idx=0
-      if (( (r1 >= r0 && r1 <= r2) || (r1 >= r2 && r1 <= r0) )); then
-        med_idx=1
-      elif (( (r2 >= r0 && r2 <= r1) || (r2 >= r1 && r2 <= r0) )); then
-        med_idx=2
-      fi
-      baseline_latency_ns="${sample_bases[${med_idx}]}"
-      preload_latency_ns="${sample_pres[${med_idx}]}"
-      latency_ratio_ppm="${sample_ratios[${med_idx}]}"
-      printf '%s\n' "${baseline_latency_ns}" > "${case_dir}/baseline.latency_ns"
-      printf '%s\n' "${preload_latency_ns}" > "${case_dir}/preload.latency_ns"
-    fi
-  fi
-
-  local perf_pass=1
-  if [[ "${perf_required}" -eq 1 && ( "${baseline_latency_ns}" -le 0 || "${preload_latency_ns}" -le 0 || "${latency_ratio_ppm}" -gt "${PERF_RATIO_MAX_PPM}" ) ]]; then
+  if (( perf_required && (${#sample_ratios[@]} != 3 || latency_ratio_ppm > PERF_RATIO_MAX_PPM) )); then
     perf_pass=0
   fi
 
@@ -1702,6 +1657,12 @@ run_deployed_overhead || deployed_overhead_exit=$?
 if [[ "${deployed_overhead_exit}" -ne 0 ]]; then
   overall_failed=1
 fi
+LIB_SHA256_AFTER="$(sha256sum < "${LIB_PATH}")" || LIB_SHA256_AFTER=unreadable
+LIB_SHA256_AFTER="${LIB_SHA256_AFTER%% *}"
+if [[ "${LIB_SHA256_AFTER}" != "${LIB_SHA256}" ]]; then
+  echo "ld_preload_smoke: measured library changed during the run" >&2
+  overall_failed=1
+fi
 emit_trace "info" "suite_end" "all" "all" "$([[ "${overall_failed}" -eq 0 ]] && echo "pass" || echo "fail")" \
   "orchestration" "None" "0" "0" "[]" "suite" "orchestration" "none" "0" "0"
 
@@ -1719,6 +1680,8 @@ export LD_PRELOAD_SMOKE_ENFORCE_PERF_MODES="${ENFORCE_PERF_MODES}"
 export LD_PRELOAD_SMOKE_FAILS="${fails}"
 export LD_PRELOAD_SMOKE_FAILURE_SIGNATURE_DENYLIST="${FAILURE_SIGNATURE_DENYLIST}"
 export LD_PRELOAD_SMOKE_LIB_PATH="${LIB_PATH}"
+export LD_PRELOAD_SMOKE_LIB_SHA256="${LIB_SHA256}"
+export LD_PRELOAD_SMOKE_LIB_SHA256_AFTER="${LIB_SHA256_AFTER}"
 export LD_PRELOAD_SMOKE_OVERALL_FAILED="${overall_failed}"
 export LD_PRELOAD_SMOKE_PASSES="${passes}"
 export LD_PRELOAD_SMOKE_PERF_RATIO_MAX_PPM="${PERF_RATIO_MAX_PPM}"
@@ -1742,9 +1705,32 @@ from pathlib import Path
 cases = []
 env = os.environ
 
+
+def startup_samples(row):
+    source = Path(env["LD_PRELOAD_SMOKE_CASE_TSV"]).parent / row["mode"] / row["label"] / "timing.tsv"
+    if not source.is_file() and row["perf_required"] == "0":
+        return []  # Preload-only probes and optional skips have no baseline.
+    pairs = []
+    with source.open(encoding="utf-8") as stream:
+        for fields in csv.reader(stream, delimiter="\t"):
+            index, base, pre, ppm, base_rc, pre_rc, stdout, stderr, run, mode, label, digest = fields
+            if (run, mode, label, digest) != (env["LD_PRELOAD_SMOKE_RUN_ID"], row["mode"],
+                                              row["label"], env["LD_PRELOAD_SMOKE_LIB_SHA256"]):
+                raise ValueError(f"{source}: timing sample belongs to another run or library")
+            pairs.append(dict(sample=int(index), run_id=run, mode=mode, case=label, lib_sha256=digest,
+                              baseline_latency_ns=int(base), preload_latency_ns=int(pre),
+                              latency_ratio_ppm=int(ppm), baseline_rc=int(base_rc), preload_rc=int(pre_rc),
+                              stdout_match=stdout == "1", stderr_match=stderr == "1"))
+    if row["perf_required"] == "1" and row["status"] == "pass" and len(pairs) != 3:
+        raise ValueError(f"{source}: incomplete startup measurements")
+    return pairs
+
+
 with open(env["LD_PRELOAD_SMOKE_CASE_TSV"], "r", encoding="utf-8") as fh:
     reader = csv.DictReader(fh, delimiter="\t")
     for row in reader:
+        pairs = startup_samples(row)
+        ratios = [pair["latency_ratio_ppm"] for pair in pairs]
         cases.append(
             {
                 "mode": row["mode"],
@@ -1759,6 +1745,8 @@ with open(env["LD_PRELOAD_SMOKE_CASE_TSV"], "r", encoding="utf-8") as fh:
                 "perf_required": bool(int(row["perf_required"])),
                 "perf_pass": bool(int(row["perf_pass"])),
                 "latency_ratio_ppm": int(row["latency_ratio_ppm"]),
+                "startup_samples": pairs,
+                "latency_ratio_range_ppm": [min(ratios), max(ratios)] if len(ratios) > 1 else None,
                 "baseline_rc": int(row["baseline_rc"]),
                 "preload_rc": int(row["preload_rc"]),
                 "stdout_match": bool(int(row["stdout_match"])),
@@ -1814,6 +1802,8 @@ payload = {
     "bead_id": env["LD_PRELOAD_SMOKE_BEAD_ID"],
     "run_id": env["LD_PRELOAD_SMOKE_RUN_ID"],
     "lib_path": env["LD_PRELOAD_SMOKE_LIB_PATH"],
+    "lib_sha256": env["LD_PRELOAD_SMOKE_LIB_SHA256"],
+    "lib_sha256_after": env["LD_PRELOAD_SMOKE_LIB_SHA256_AFTER"],
     "timeout_seconds": int(env["LD_PRELOAD_SMOKE_TIMEOUT_SECONDS"]),
     "stress_iters": int(env["LD_PRELOAD_SMOKE_STRESS_ITERS"]),
     "enforce_parity_modes": [
@@ -1944,6 +1934,8 @@ PY
 {
   echo "run_id=${RUN_ID}"
   echo "lib_path=${LIB_PATH}"
+  echo "lib_sha256=${LIB_SHA256}"
+  echo "lib_sha256_after=${LIB_SHA256_AFTER}"
   echo "nontrivial=${NONTRIVIAL_DESC}"
   echo "timeout_seconds=${TIMEOUT_SECONDS}"
   echo "stress_iters=${STRESS_ITERS}"
