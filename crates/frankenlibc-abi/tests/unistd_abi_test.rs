@@ -14322,11 +14322,36 @@ fn yp_next_zeroes_all_outputs() {
 #[test]
 fn yp_all_does_not_invoke_callback_and_returns_ypdomain() {
     use frankenlibc_abi::unistd_abi::yp_all;
+
+    // The public ypall_callback ABI pairs a foreach function with opaque caller data.
+    #[repr(C)]
+    struct Callback {
+        foreach: extern "C" fn(c_int, *mut c_char, c_int, *mut c_char, c_int, *mut c_char) -> c_int,
+        data: *mut c_char,
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn count(
+        _: c_int,
+        _: *mut c_char,
+        _: c_int,
+        _: *mut c_char,
+        _: c_int,
+        _: *mut c_char,
+    ) -> c_int {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+
     let dom = CString::new("d").unwrap();
     let map = CString::new("netgroup").unwrap();
-    let cb_dummy: usize = 0xCAFEBABE;
-    let rc = unsafe { yp_all(dom.as_ptr(), map.as_ptr(), cb_dummy as *mut c_void) };
+    let mut cb = Callback {
+        foreach: count,
+        data: std::ptr::null_mut(),
+    };
+    // SAFETY: both C strings and the callback record live through this synchronous call.
+    let rc = unsafe { yp_all(dom.as_ptr(), map.as_ptr(), (&raw mut cb).cast()) };
     assert_eq!(rc, 3);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -18276,8 +18301,15 @@ fn prepare_niscall_returns_nameunreachable() {
 #[test]
 fn yp_check_reports_no_nis_configured() {
     use frankenlibc_abi::unistd_abi::__yp_check;
+    // SAFETY: the domain slot is optional.
     let rc = unsafe { __yp_check(std::ptr::null_mut()) };
     assert_eq!(rc, 0);
+    let mut original = *b"local\0";
+    let mut domain = original.as_mut_ptr().cast::<c_char>();
+    // SAFETY: the slot is writable and its original contents stay live.
+    assert_eq!(unsafe { __yp_check(&mut domain) }, 0);
+    assert_eq!(domain, original.as_mut_ptr().cast::<c_char>());
+    assert_eq!(&original, b"local\0");
 }
 
 #[test]
