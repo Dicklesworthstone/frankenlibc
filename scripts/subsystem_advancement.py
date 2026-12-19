@@ -145,8 +145,15 @@ def required_work(root, matrix, profiles, inputs):
     policy = load("perf_budget_policy.json")
     limit = min(baseline["regression_detection"]["max_regression_pct"],
                 policy["regression_policy"]["max_regression_pct"])
-    bench_specs = {s["id"] + "/" + b["name"] for s in baseline["benchmark_suites"]["suites"]
-                   for b in s["benchmarks"]}
+    bench_specs = {}
+    for suite in baseline["benchmark_suites"]["suites"]:
+        plan = suite["criterion_config"]
+        dag.require(type(plan["sample_size"]) is int and plan["sample_size"] > 0,
+                    f"invalid sample size for {suite['id']}")
+        for benchmark in suite["benchmarks"]:
+            key = suite["id"] + "/" + benchmark["name"]
+            dag.require(key not in bench_specs, f"ambiguous benchmark {key}")
+            bench_specs[key] = plan
     benches = defaultdict(lambda: {mode: {} for mode in dag.MODES})
     for row in load("benchmark_coverage_inventory.v1.json")["inventory_rows"]:
         b = row["current_benchmark"]
@@ -157,9 +164,13 @@ def required_work(root, matrix, profiles, inputs):
         # A representative inventory row must not erase the other reviewed sizes.
         symbol, mode = row["symbol"], row["runtime_mode"]
         suite = key.split("/")[0]
+        source = dag.digest(root / b["bench_file"])
         for workload in sorted(bench_specs):
             if workload == key or workload.startswith(f"{suite}/{symbol}_"):
-                benches[symbol][mode][workload] = dag.digest(root / b["bench_file"])
+                # Bind sample count, warm-up and measurement settings to the
+                # workload revision before looking at either arm's timings.
+                benches[symbol][mode][workload] = dict(source_sha256=source,
+                                                       criterion_config=bench_specs[workload])
 
     blockers = load("semantic_contract_inventory.v1.json")["entries"]
     blockers += load("support_semantic_overlay.v1.json")["audited_entries"]
@@ -253,6 +264,7 @@ def check_pair(pair, work, mode, provider, limit):
     """Compute verdicts from both arms. Equal medians are a tie, never a speedup."""
     dag.require(passed(pair) and pair["family"] == work["family"], "benchmark owner or status")
     dag.require(isinstance(pair["cpu"], str) and pair["cpu"].strip(), "missing CPU")
+    expected = work["benchmarks"][mode][pair["id"]]["criterion_config"]["sample_size"]
     for arm, source in (("candidate", "candidate_provider_sha256"), ("incumbent", "host_provider_sha256")):
         row = pair[arm]
         dag.require(passed(row) and row["mode"] == mode and row["provider_sha256"] == provider[source]
@@ -261,11 +273,12 @@ def check_pair(pair, work, mode, provider, limit):
                     and row["benchmark_id"] == pair["id"] and row["binding"] == pair["binding"],
                     f"{arm} binding mismatch")
         dag.require(type(row["iterations"]) is int and row["iterations"] > 0
-                    and isinstance(row["ns"], list) and row["ns"]
+                    and isinstance(row["ns"], list)
                     and all(type(t) is int and t > 0 for t in row["ns"]), f"invalid {arm} samples")
+        dag.require(len(row["ns"]) == expected,
+                    f"{arm} sample count {len(row['ns'])}, expected {expected}")
     candidate, incumbent = pair["candidate"], pair["incumbent"]
-    dag.require(candidate["iterations"] == incumbent["iterations"]
-                and len(candidate["ns"]) == len(incumbent["ns"]), "unequal benchmark work")
+    dag.require(candidate["iterations"] == incumbent["iterations"], "unequal benchmark work")
     current, baseline = median(candidate["ns"]), median(incumbent["ns"])
     dag.require(current * 100 <= baseline * (100 + limit), "benchmark regression")
     budget = work["budget"].get(mode + "_mode_ns")

@@ -308,7 +308,8 @@ def phase4_run(tmp_path, bundle, monkeypatch):
     write("perf_budget_policy.json", regression_policy=dict(max_regression_pct=15),
           budgets=dict(strict_hotpath=dict(strict_mode_ns=20, hardened_mode_ns=200)))
     write("perf_baseline_spec.json", regression_detection=dict(max_regression_pct=15),
-          benchmark_suites=dict(suites=[dict(id="string", benchmarks=[dict(name=s) for s in names])]))
+          benchmark_suites=dict(suites=[dict(id="string", benchmarks=[dict(name=s) for s in names],
+              criterion_config=dict(sample_size=3, warm_up_time_ms=1, measurement_time_secs=2))]))
     (root / "workload").write_bytes(b"16-byte test input")
     write("benchmark_coverage_inventory.v1.json", inventory_rows=[
         dict(symbol=s, runtime_mode=m, missing_benchmark_reason="none",
@@ -387,11 +388,12 @@ Num: Value Size Type Bind Vis Ndx Name
         rows = {r["family"]: r for r in report["records"] if r["profile"] == profile} if report else {}
         return findings, rows
 
-    return logs["memcpy", "hardened"], reconcile
+    return logs, reconcile
 
 
 def test_benchmark_owner_isolates_family_and_old_build(tmp_path, phase4_run):
-    row, reconcile = phase4_run
+    logs, reconcile = phase4_run
+    row = logs["memcpy", "hardened"]
     findings, before = reconcile()
     assert not findings and {r["status"] for r in before.values()} == {"eligible"}  # exact ties
     directory = tmp_path / "target/conformance/qualified" / dag.digest(tmp_path / "elf")
@@ -413,11 +415,63 @@ def test_benchmark_owner_isolates_family_and_old_build(tmp_path, phase4_run):
     assert snapshots == {p: dag.digest(p) for p in directory.glob("*.json")}
 
 
+@pytest.mark.parametrize("samples", [[10], [9, 10, 10, 11]])
+def test_phase4_rejects_resized_timing_pairs(phase4_run, samples):
+    logs, reconcile = phase4_run
+    findings, before = reconcile()
+    assert not findings and before["memory"]["status"] == "eligible"
+    pair, = logs["memcpy", "hardened"]["benchmarks"]
+    # Both arms still have the same size, p50, ratio, and iteration count.
+    for arm in ("candidate", "incumbent"):
+        pair[arm]["ns"] = samples.copy()
+    findings, after = reconcile()
+    assert [f["field"] for f in findings] == ["memory"]
+    assert after["string"]["status"] == "eligible"
+    assert after["memory"]["status"] == "blocked"
+    assert after["memory"]["failures"]["memcpy"] == [
+        f"hardened: string/memcpy: candidate sample count {len(samples)}, expected 3"]
+
+
+@pytest.mark.parametrize("field", ["sample_size", "warm_up_time_ms", "measurement_time_secs"])
+def test_phase4_rejects_retained_pair_after_plan_change(tmp_path, phase4_run, field):
+    _, reconcile = phase4_run
+    path = tmp_path / "tests/conformance/perf_baseline_spec.json"
+    spec = dag.parse(path.read_bytes())
+    spec["benchmark_suites"]["suites"][0]["criterion_config"][field] += 1
+    path.write_text(json.dumps(spec))
+    findings, rows = reconcile()
+    assert {f["field"] for f in findings} == {"memory", "string"}
+    for row in rows.values():
+        assert row["status"] == "blocked"
+        assert "candidate binding mismatch" in str(row["failures"])
+
+
+@pytest.mark.parametrize("other, affected", [
+    (("strlen", "hardened"), {"memory", "string"}),
+    (("memcpy", "strict"), {"memory"}),
+])
+def test_phase4_pair_exchange_preserves_totals(phase4_run, other, affected):
+    logs, reconcile = phase4_run
+    a, b = logs["memcpy", "hardened"], logs[other]
+    a["benchmarks"], b["benchmarks"] = b["benchmarks"], a["benchmarks"]
+    findings, rows = reconcile()
+    assert {f["field"] for f in findings} == affected
+    for family, row in rows.items():
+        if family in affected:
+            assert row["status"] == "blocked"
+            reason = "unknown benchmarks binding" if other[0] == "strlen" else "candidate binding mismatch"
+            assert reason in str(row["failures"])
+        else:
+            assert row["status"] == "eligible"
+
+
 @pytest.mark.parametrize("change", ["absent", "mixed", "self", "size", "regression", "budget",
                                     "stale", "policy", "host", "waived", "duplicate", "cpu",
-                                    "mode", "binding", "unexecuted", "control"])
+                                    "mode", "binding", "unexecuted", "control", "truncated_host",
+                                    "version", "profile", "no_binding", "strict", "hardened"])
 def test_phase4_rejects_rehashed_bad_detail(phase4_run, change):
-    row, reconcile = phase4_run
+    logs, reconcile = phase4_run
+    row = logs["memcpy", "hardened"]
     pair = row["benchmarks"][0]
     if change == "absent":
         row["benchmarks"] = []
@@ -451,7 +505,36 @@ def test_phase4_rejects_rehashed_bad_detail(phase4_run, change):
         pair["incumbent"]["executed"] = False
     elif change == "control":
         row["cases"][1]["candidate"]["output"] = "ABC"
+    elif change == "truncated_host":
+        pair["incumbent"]["ns"] = [10]
+    elif change == "version":
+        pair["binding"] = "memcpy@GLIBC_2.2.5"
+    elif change == "profile":
+        row["profile"] = "standalone-replace-release-linux-aarch64"
+    elif change == "no_binding":
+        pair["candidate"].pop("binding")
+    elif change in ("strict", "hardened"):
+        # Preserve log counts while replacing a required case with an unrelated one.
+        logs["memcpy", change]["cases"][0]["id"] = f"fixture::strlen::empty::{change}"
     findings, rows = reconcile()
     assert [f["field"] for f in findings] == ["memory"]
     assert rows["string"]["status"] == "eligible"
     assert rows["memory"]["failures"]["memcpy"]
+
+
+@pytest.mark.parametrize("candidate_ns, allowed", [(115, True), (116, False)])
+def test_phase4_threshold_uses_incumbent_p50(phase4_run, candidate_ns, allowed):
+    logs, reconcile = phase4_run
+    pair, = logs["memcpy", "hardened"]["benchmarks"]
+    # Unsorted, with an outlier on the incumbent. Comparing means or array
+    # midpoints would miss the loss immediately above the 15 percent limit.
+    pair["incumbent"]["ns"] = [100, 1000, 99]
+    pair["candidate"]["ns"] = [candidate_ns + 1, 1, candidate_ns]
+    findings, rows = reconcile()
+    assert rows["string"]["status"] == "eligible"
+    if allowed:
+        assert not findings and rows["memory"]["status"] == "eligible"
+    else:
+        assert [f["field"] for f in findings] == ["memory"]
+        assert rows["memory"]["failures"]["memcpy"] == [
+            "hardened: string/memcpy: benchmark regression"]
