@@ -433,7 +433,7 @@ fn run_case_from_execution(
             let first_failing_field = output.first_failure(check, host_matches);
             let passed = first_failing_field.is_none();
             let diff_offset = if let Some(printf) = &output.printf {
-                printf.first_byte_difference
+                printf.first_byte_difference.map(report_offset)
             } else if !output_matches {
                 first_diff_offset(&case.expected_output, &run.impl_output)
             } else if !host_matches {
@@ -607,19 +607,23 @@ pub(crate) fn hex_encode(buf: &[u8]) -> String {
     out
 }
 
+fn report_offset(index: usize) -> u64 {
+    u64::try_from(index).unwrap_or(u64::MAX)
+}
+
 fn first_diff_offset(expected: &str, actual: &str) -> Option<u64> {
     let a = expected.as_bytes();
     let b = actual.as_bytes();
     let min_len = a.len().min(b.len());
     for idx in 0..min_len {
         if a[idx] != b[idx] {
-            return Some(u64::try_from(idx).unwrap_or(u64::MAX));
+            return Some(report_offset(idx));
         }
     }
     if a.len() == b.len() {
         None
     } else {
-        Some(u64::try_from(min_len).unwrap_or(u64::MAX))
+        Some(report_offset(min_len))
     }
 }
 
@@ -668,6 +672,30 @@ mod tests {
         assert_eq!(first_diff_offset("abc", "abc"), None);
         assert_eq!(first_diff_offset("abc", "axc"), Some(1));
         assert_eq!(first_diff_offset("abc", "ab"), Some(2));
+    }
+
+    #[test]
+    fn printf_effects_matrix_reports_byte_offset_after_embedded_nul() -> TestResult {
+        let fixture = FixtureSet::from_json(
+            r#"{
+                "version":"v1",
+                "family":"stdio/printf",
+                "captured_at":"2026-02-13T00:00:00Z",
+                "cases":[{
+                    "name":"after_nul","function":"snprintf","spec_section":"C11 7.21.6.5",
+                    "inputs":{"format":"a%cb","args":[0],"size":4},
+                    "expected_output_bytes":[97,0,120],"expected_return":3,"mode":"strict"
+                }]
+            }"#,
+        )?;
+        let report = build_conformance_matrix(&[fixture], MatrixMode::Strict, "unit");
+        let row = report.cases.first().ok_or("missing printf matrix row")?;
+        assert_eq!(row.status, "fail");
+        assert_eq!(row.diff_offset, Some(2));
+        let check = row.printf_check.as_ref().ok_or("missing printf check")?;
+        assert_eq!(check.first_byte_difference, Some(2));
+        assert_eq!(check.return_matches, Some(true));
+        Ok(())
     }
 
     #[test]
