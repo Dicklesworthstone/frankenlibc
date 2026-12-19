@@ -341,19 +341,21 @@ def load_validation_results(data_dir: Path, level: str, library: Path,
     if campaign["build_sha256"] != RUNNER["digest"](library):
         raise ValueError("campaign library changed")
     result.campaign = campaign
-    if summary["package_count"] != len(selection):
+    if type(summary["package_count"]) is not int or summary["package_count"] != len(selection):
         raise ValueError("wrong campaign size")
     rows = index_packages(summary["telemetry"]["packages"], selection)
     perf = read_object(data_dir / "perf-results" / "perf_benchmark_results.v1.json")
     regression = read_object(data_dir / "regression_report.v1.json")
     for report in (perf, regression):
         if (report["schema_version"] != "v1" or report["campaign"] != campaign
-                or report["dry_run"] is not False or report["total_packages"] != len(selection)):
+                or report["dry_run"] is not False or type(report["total_packages"]) is not int
+                or report["total_packages"] != len(selection)):
             raise ValueError("inconsistent regression or performance evidence")
     timings = index_packages(perf["packages"], selection)
     reported = regression["regressions"]
-    if (len(reported) != regression["total_regressions"]
-            or any(r["package"] not in selection or r["run_id"] != rows[r["package"]]["run_id"] for r in reported)):
+    if (type(regression["total_regressions"]) is not int or len(reported) != regression["total_regressions"]
+            or any(r["package"] not in selection or r["run_id"] != rows[r["package"]]["run_id"]
+                   or type(r["occurrence"]) is not int or r["occurrence"] < 1 for r in reported)):
         raise ValueError("inconsistent regression count or run")
 
     overheads = []
@@ -396,12 +398,15 @@ def load_validation_results(data_dir: Path, level: str, library: Path,
                 status = observed.get((test["name"], test["occurrence"]))
                 result.test_pass += int(status == "PASS")
                 result.unresolved += int(status not in ("PASS", "FAIL"))
-            if (comparison != trial["comparison"] or row["verdict"] != comparison["verdict"]
-                    or row["unresolved"] != comparison["unresolved"]
+            if (not RUNNER["same_evidence"](comparison, trial["comparison"])
+                    or row["verdict"] != comparison["verdict"]
+                    or not RUNNER["same_evidence"](row["unresolved"], comparison["unresolved"])
                     or comparison["verdict"] in {"SIMULATED", "INCOMPLETE"}):
                 raise ValueError(f"incomplete or inconsistent test results {comparison['reasons']}")
             timing = timings[package]
             if (timing["run_id"] != run_id or timing["dry_run"] is not False
+                    or type(timing["build_time_baseline_s"]) not in (int, float)
+                    or type(timing["build_time_instrumented_s"]) not in (int, float)
                     or timing["build_time_baseline_s"] != base.duration_seconds
                     or timing["build_time_instrumented_s"] != inst.duration_seconds):
                 raise ValueError("inconsistent performance pair")

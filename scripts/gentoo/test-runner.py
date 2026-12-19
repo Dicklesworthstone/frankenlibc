@@ -237,6 +237,21 @@ def compare_mode_results(baseline: ModeResult, instrumented: ModeResult) -> Dict
     }
 
 
+def same_evidence(saved, observed) -> bool:
+    """Compare JSON values without treating true, 1 and 1.0 as the same occurrence."""
+    if type(saved) is not type(observed):
+        return False
+    if isinstance(saved, dict):
+        return saved.keys() == observed.keys() and all(
+            same_evidence(value, observed[key]) for key, value in saved.items()
+        )
+    if isinstance(saved, list):
+        return len(saved) == len(observed) and all(
+            same_evidence(a, b) for a, b in zip(saved, observed)
+        )
+    return saved == observed
+
+
 def read_lane(data: dict) -> ModeResult:
     """Reconstruct observations from the original bytes before trusting saved counts."""
     if not isinstance(data, dict):
@@ -251,7 +266,7 @@ def read_lane(data: dict) -> ModeResult:
     parsed = parse_test_log(Path(saved.log_file), saved.exit_code, saved.duration_seconds)
     for key in ("log_sha256", "observations", "phase", "total_tests", "passed", "failed", "skipped",
                 "failed_tests", "timed_out", "signal"):
-        if getattr(saved, key) != getattr(parsed, key):
+        if not same_evidence(getattr(saved, key), getattr(parsed, key)):
             parsed.reasons.append(f"inconsistent:{key}")
     parsed.command = saved.command
     parsed.reasons.extend(reason for reason in saved.reasons if reason not in parsed.reasons)

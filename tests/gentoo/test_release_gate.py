@@ -498,11 +498,46 @@ class TestCampaignReplay(unittest.TestCase):
         self.assertEqual(len(missing), 1)
         self.assertEqual(missing[0]["unresolved"][0]["name"], "second")
 
+    def test_one_field_package_identity_challenges_keep_counts(self):
+        trial = self.prepare()[0]
+        lane = trial["instrumented"]
+        log = Path(lane["log_file"])
+        saved = log.parents[1] / "result.json"
+        original = saved.read_bytes()
+        control = self.check_cli("tier1", 1)[0]
+        # This synthetic parser control must always fail candidate qualification.
+        # Only the evidence decision for the selected package should change.
+        self.assertEqual([i["check"] for i in control["issues"]], ["candidate"])
+        packages = {p["package"]: p for p in control["results"]["packages"]}
+        self.assertEqual(packages[trial["package"]]["status"], "NEUTRAL")
+        for field, value in (("name", "renamed"), ("occurrence", 2),
+                             ("occurrence", True), ("occurrence", 1.0)):
+            with self.subTest(field=field, value=value):
+                changed = json.loads(original)
+                changed["instrumented"]["observations"][0][field] = value
+                saved.write_text(json.dumps(changed))
+                gate = self.check_cli("tier1", 1)[0]
+                self.assertEqual(rg_mod.RUNNER["digest"](log), lane["log_sha256"])
+                for count in ("test_total", "test_pass", "unresolved"):
+                    self.assertEqual(gate["results"][count], control["results"][count])
+                affected = [row for row in gate["results"]["packages"]
+                            if row != packages[row["package"]]]
+                self.assertEqual([row["package"] for row in affected], [trial["package"]])
+                self.assertEqual(affected[0]["reasons"], ["instrumented:inconsistent:observations"])
+                self.assertEqual(affected[0]["status"], "incomplete")
+                self.assertTrue(any(i["check"] == "evidence" and "inconsistent:observations" in i["message"]
+                                    for i in gate["issues"]))
+        saved.write_bytes(original)
+        self.assertEqual(self.check_cli("tier1", 1)[0], control)
+
     def test_no_swapped_or_stale_inputs(self):
         self.prepare()
-        for key, value in (("dry_run", True), ("package_count", 5)):
+        for key, value in (("dry_run", True), ("package_count", 5),
+                           ("package_count", float(self.summary["package_count"]))):
             (self.root / "summary.json").write_text(json.dumps({**self.summary, key: value}))
-            self.check_cli("tier1", 1)
+            gate = self.check_cli("tier1", 1)[0]
+            reason = "simulated summary" if key == "dry_run" else "wrong campaign size"
+            self.assertIn(reason, gate["issues"][0]["message"])
         rows = self.summary["telemetry"]["packages"]
         saved = rows[0]["package"]
         for wrong in ("sys-libs/glibc", "net-misc/curl", rows[1]["package"]):
@@ -518,7 +553,12 @@ class TestCampaignReplay(unittest.TestCase):
         self.prepare()
         reg = self.root / "regression_report.v1.json"
         report = rg_mod.read_object(reg)
-        reg.write_text(json.dumps({**report, "total_regressions": 99}))
+        for count in (99, False, 0.0):
+            reg.write_text(json.dumps({**report, "total_regressions": count}))
+            self.assertIn("regression count", self.check_cli("tier1", 1)[0]["issues"][0]["message"])
+        first = self.summary["telemetry"]["packages"][0]
+        regression = dict(package=first["package"], run_id=first["run_id"], test="second", occurrence=True)
+        reg.write_text(json.dumps({**report, "total_regressions": 1, "regressions": [regression]}))
         self.assertIn("regression count", self.check_cli("tier1", 1)[0]["issues"][0]["message"])
         reg.write_text(json.dumps(report))
         perf = self.root / "perf-results/perf_benchmark_results.v1.json"
