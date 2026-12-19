@@ -87,7 +87,7 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 857,
+          "line": 858,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -108,7 +108,7 @@
           "snippet": "\"FRANKENLIBC_ALLOCATOR_INTERPOSE_POLICY\": \"observe\","
         },
         {
-          "line": 3965,
+          "line": 3975,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -190,7 +190,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 880,
+          "line": 881,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -217,7 +217,7 @@
       "access_count": 10,
       "accesses": [
         {
-          "line": 886,
+          "line": 887,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -280,7 +280,7 @@
           "snippet": "\"FRANKENLIBC_CLOSURE_ALLOWLIST\": str(allowlist),"
         },
         {
-          "line": 3993,
+          "line": 4003,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -362,7 +362,7 @@
       "access_count": 7,
       "accesses": [
         {
-          "line": 883,
+          "line": 884,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -404,7 +404,7 @@
           "snippet": "\"FRANKENLIBC_CLOSURE_DENY_LEARN_LOG\": str(spoof_log),"
         },
         {
-          "line": 3978,
+          "line": 3988,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -552,7 +552,7 @@
       "access_count": 10,
       "accesses": [
         {
-          "line": 848,
+          "line": 849,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -615,7 +615,7 @@
           "snippet": "\"FRANKENLIBC_CLOSURE_MODE\": \"strict\","
         },
         {
-          "line": 3960,
+          "line": 3970,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -644,28 +644,28 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 428,
+          "line": 455,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 505,
+          "line": 532,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "self.assertIn(\"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\","
         },
         {
-          "line": 3832,
+          "line": 3842,
           "operation": "write",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
           "snippet": "const REEXEC_ACTIVE_ENV: &[u8] = b\"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE=1\\0\";"
         },
         {
-          "line": 3900,
+          "line": 3910,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -699,14 +699,14 @@
           "snippet": "\"FRANKENLIBC_CLOSURE_REEXEC_EXEC\": str(reexec_handler),"
         },
         {
-          "line": 3930,
+          "line": 3940,
           "operation": "write",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
           "snippet": "if !entry.starts_with(b\"FRANKENLIBC_CLOSURE_REEXEC_EXEC=\") {"
         },
         {
-          "line": 3988,
+          "line": 3998,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -740,7 +740,7 @@
           "snippet": "\"FRANKENLIBC_CLOSURE_REEXEC_REQUEST\": str(reexec_req_1),"
         },
         {
-          "line": 3983,
+          "line": 3993,
           "operation": "read",
           "path": "tools/ld_frankenlibc/src/lib.rs",
           "scope": "loader",
@@ -7596,14 +7596,14 @@
           "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 2345,
+          "line": 2349,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2549,
+          "line": 2553,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -10046,7 +10046,7 @@
       "access_count": 2,
       "accesses": [
         {
-          "line": 877,
+          "line": 878,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -10083,7 +10083,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 811,
+          "line": 812,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/dlfcn_open.rs",
           "scope": "abi",
@@ -11018,7 +11018,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2340,
+          "line": 2349,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -12125,7 +12125,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2340,
+          "line": 2349,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",

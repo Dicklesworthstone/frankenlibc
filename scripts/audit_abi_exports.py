@@ -51,7 +51,10 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import NamedTuple
 
-from link_standalone import NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, dynamic_symbol_rows, nis_imports
+from link_standalone import (
+    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, dynamic_symbol_rows, nis_imports,
+    unsupported_loader_requirements,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "crates" / "frankenlibc-abi" / "src"
@@ -850,9 +853,11 @@ def audit_consumers(paths):
         if not re.search(r"^\s*Type:\s+(?:EXEC|DYN)\b", table, re.M):
             raise ValueError(f"{path}: expected a dynamic executable or shared object")
         imports = nis_imports(table)
+        unsupported = unsupported_loader_requirements(table)
         reports.append({"path": str(path), "sha256": digest, "imports": imports,
-                        "blocked": any(item["required"] for item in imports)})
-    print(json.dumps({"scope": "files_dns_nis_requirements", "consumers": reports}, sort_keys=True))
+                        "unsupported_loader_requirements": unsupported,
+                        "blocked": bool(unsupported) or any(item["required"] for item in imports)})
+    print(json.dumps({"scope": "standalone_loader_and_nis_requirements", "consumers": reports}, sort_keys=True))
     return 3 if any(row["blocked"] for row in reports) else 0
 
 
@@ -866,6 +871,8 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
     facts = inspect_release_elf(library, digest, table, arch)
     context["release_elf"] = facts
     errors.extend(release_elf_errors(facts, arch, profile))
+    if profile != "interpose":
+        errors.extend(f"unsupported ELF requirement {name}" for name in unsupported_loader_requirements(table))
     if arch == "aarch64" and profile == "standalone-replace":
         errors.extend(arm_binding_errors(table))
     if baseline is not None:
@@ -922,7 +929,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--library", type=pathlib.Path, help="release shared object to inspect")
     parser.add_argument("--consumer", type=pathlib.Path, action="append",
-                        help="report required and weak NIS imports in an executable or DSO (repeatable)")
+                        help="check standalone loader requirements and NIS imports in an executable or DSO (repeatable)")
     parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
     parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
                         default="interpose")
@@ -932,7 +939,7 @@ def main() -> int:
     try:
         if args.consumer:
             if args.library or args.compare_to or args.profile != "interpose" or args.json_only or args.deterministic:
-                parser.error("--consumer is a separate files/DNS check, use it without library options")
+                parser.error("use --consumer without library options")
             return audit_consumers(args.consumer)
         if args.library:
             return audit_library(args.library.resolve(strict=True), args.profile, args.json_only, args.compare_to)

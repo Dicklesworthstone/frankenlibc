@@ -18,7 +18,10 @@ from audit_abi_exports import (
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
-from link_standalone import RESTRICTED_NIS, check_arm_loader, executable_entry, nis_imports
+from link_standalone import (
+    RESTRICTED_NIS, check_arm_loader, dynamic, executable_entry, nis_imports,
+    unsupported_loader_requirements,
+)
 from ws8_build import verify_termios_imports
 
 
@@ -44,6 +47,25 @@ Version needs section '.gnu.version_r' contains 1 entry:
 
 
 class AbiAudit(unittest.TestCase):
+    def test_unsupported_loader_requirements(self):
+        ordinary = """ 0x0000000000000001 (NEEDED) Shared library: [libFILTER.so]
+ 0x000000000000000e (SONAME) Library soname: [GLOBAUDIT]
+ 0x000000006ffffffb (FLAGS_1) Flags: NOW NODELETE PIE
+"""
+        self.assertEqual(dynamic(ordinary, "app"), (["libFILTER.so"], ["GLOBAUDIT"]))
+        rows = """ 0x000000006ffffefc (AUDIT) Audit library: []
+ 0x6ffffefb (DEPAUDIT) Dependency audit library: [libtrace.so]
+ 0x7ffffffd (AUXILIARY) Auxiliary library: [liboptional.so]
+ 0x7fffffff (FILTER) Filter library: [libreal.so]
+ 0x6ffffffb (FLAGS_1) Flags: NOW LOADFLTR GLOBAUDIT PIE WEAKFILTER
+"""
+        expected = ["DF_1_GLOBAUDIT", "DF_1_LOADFLTR", "DF_1_WEAKFILTER",
+                    "DT_AUDIT", "DT_AUXILIARY", "DT_DEPAUDIT", "DT_FILTER"]
+        self.assertEqual(unsupported_loader_requirements(ordinary + rows + rows), expected)
+        for row in rows.splitlines():
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "app: unsupported ELF requirements"):
+                dynamic(ordinary + row, "app")
+
     def test_nis_requirements_distinguish_weak_versioned_and_defined_symbols(self):
         strong = HEADER.replace("WEAK DEFAULT UND imported", "GLOBAL DEFAULT UND yp_master")
         for symbol, capability in (("yp_master", "yp_service"), ("__yp_check", "yp_private"),

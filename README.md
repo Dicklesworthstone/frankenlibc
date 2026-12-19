@@ -220,9 +220,9 @@ The files-and-DNS profile has no YP service or NIS+ cold-start store. Its 11 pub
 compatibility only. The ABI report separates these from 31 local NIS XDR operations
 under `nis_compatibility`. To check an executable and its application DSOs
 before running them, use `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
-The check reads each supplied dynamic symbol table without loading the objects. It exits
-3 on required imports from these groups and reports weak references separately. The installed
-runtime linker driver and workload checks apply this rule before publishing a program.
+The check inspects ELF metadata without loading objects. It exits 3 on required NIS imports
+from these groups or unsupported standalone audit and filter requirements. It reports weak
+imports separately. The installed linker driver and workload checks enforce both rules.
 Include each dependency explicitly. The check cannot see later string-based `dlsym` requests.
 
 The NIS wire contract uses [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html)

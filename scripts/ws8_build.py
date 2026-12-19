@@ -2004,7 +2004,7 @@ def workload_link_inputs(compiler, arguments, runtime, libraries):
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", alias) or alias in inputs:
                 raise ValueError(f"invalid or ambiguous workload provider: {alias}")
             inputs[alias] = path
-        needed, _ = dynamic(inspect(reader, "-dW", path))
+        needed, _ = dynamic(inspect(reader, "-dW", path), path)
         for dependency in needed:
             if dependency in PACKAGED_SONAMES and dependency != "libc.so.6":
                 indirect = runtime / dependency
@@ -2054,7 +2054,8 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
     if runtime is not None:
         if (not matches_digest(digest(loader), loader_hash) or not valid_probe_elf(
                 binary, os.uname().machine, loader, dependencies=needed, library_dirs=dirs, require_rpath=True)):
-            # Report the exact imports on rejection without a second readelf on successful links.
+            # Report exact requirements without a second readelf on successful links.
+            dynamic(inspect(["readelf"], "-dW", binary), binary)
             check_nis_requirements(["readelf"], binary)
             raise ValueError("wrong installed workload ELF or interpreter")
         receipt["ld_so_sha256"] = loader_hash
@@ -2120,7 +2121,10 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
         interpreters = re.findall(r"\[Requesting program interpreter: (.*?)\]", run.stdout)
         if len(re.findall(r"^\s*INTERP\s", run.stdout, re.M)) != int(is_probe):
             return False
-        needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", run.stdout)
+        try:
+            needed, sonames = dynamic(run.stdout, path)
+        except ValueError:
+            return False
         if is_probe:
             if require_rpath and "(RUNPATH)" in run.stdout:
                 return False
@@ -2133,7 +2137,7 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
             paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", run.stdout, re.M)
             if interpreters != [str(loader)] or needed != list(dependencies) or paths != [search_path]:
                 return False
-        elif interpreters or needed or re.findall(r"\(SONAME\).*?\[(.*?)\]", run.stdout) != ["ld-frankenlibc.so"]:
+        elif interpreters or needed or sonames != ["ld-frankenlibc.so"]:
             return False
     return True
 

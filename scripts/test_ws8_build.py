@@ -2162,6 +2162,11 @@ class StandalonePair(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("unavailable NIS requirements: yp_bind", rejected.stderr)
         self.assertEqual(digest(binary), before)
+        # A filter can export the requested symbol with no extra NEEDED entry.
+        filtered = app / "libfiltered.so"
+        shared(filtered, "int query(void) { return 7; }", "-Wl,--filter,libreal.so")
+        with self.assertRaisesRegex(ValueError, "libfiltered.so: unsupported ELF requirements: DT_FILTER"):
+            workload_link_inputs("gcc", [source.name], runtime, [filtered])
         # Also refuse a dependency hidden behind an ordinary library export.
         nis_dso = app / "libmaps.so"
         shared(nis_dso, 'extern int yp_bind(const char *); int query(void) { return yp_bind("local"); }')
@@ -2187,11 +2192,15 @@ class StandalonePair(unittest.TestCase):
         clean, = json.loads(accepted.stdout)["consumers"]
         self.assertFalse(clean["blocked"])
         self.assertEqual(clean["sha256"], digest(lookup))
-        assessment = subprocess.run([*audit, "--consumer", str(nis_dso), "--consumer", str(codec)],
+        assessment = subprocess.run([*audit, "--consumer", str(nis_dso), "--consumer", str(codec),
+                                     "--consumer", str(filtered)],
                                     text=True, capture_output=True, timeout=30)
         self.assertEqual(assessment.returncode, 3, assessment.stderr)
-        ordinary, yp, xdr = json.loads(assessment.stdout)["consumers"]
+        ordinary, yp, xdr, refusal = json.loads(assessment.stdout)["consumers"]
         self.assertEqual(ordinary, clean)
+        self.assertTrue(refusal["blocked"])
+        self.assertEqual(refusal["imports"], [])
+        self.assertEqual(refusal["unsupported_loader_requirements"], ["DT_FILTER"])
         self.assertTrue(yp["blocked"] and xdr["blocked"])
         self.assertEqual(yp["imports"], [{"capability": "yp_service", "required": True,
                                          "operational_status": "unavailable", "symbol": "yp_bind"}])

@@ -130,7 +130,26 @@ def identity(headers):
     return tuple(fields[name].strip() for name in ("Class", "Data", "Machine"))
 
 
-def dynamic(text):
+def unsupported_loader_requirements(text):
+    """Match GNU readelf -dW rows, never library names or dynamic symbol names."""
+    tags = {0x6FFFFEFB: "DT_DEPAUDIT", 0x6FFFFEFC: "DT_AUDIT",
+            0x7FFFFFFD: "DT_AUXILIARY", 0x7FFFFFFF: "DT_FILTER"}
+    unsupported = set()
+    for raw, kind, value in re.findall(
+            r"^[ \t]*(0x[0-9a-fA-F]+)[ \t]+\(([^)\n]+)\)[ \t]*(.*)$", text, re.M):
+        tag = int(raw, 16)
+        if tag in tags:
+            unsupported.add(tags[tag])
+        elif tag == 0x6FFFFFFB and kind == "FLAGS_1":
+            flags = {"LOADFLTR", "GLOBAUDIT", "WEAKFILTER"}.intersection(value.split())
+            unsupported.update("DF_1_" + flag for flag in flags)
+    return sorted(unsupported)
+
+
+def dynamic(text, path):
+    unsupported = unsupported_loader_requirements(text)
+    if unsupported:
+        raise ValueError(f"{path}: unsupported ELF requirements: {', '.join(unsupported)}")
     return (re.findall(r"\(NEEDED\).*?\[(.*?)\]", text),
             re.findall(r"\(SONAME\).*?\[(.*?)\]", text))
 
@@ -162,7 +181,7 @@ def inspect_interpreter(readelf, path, *, machine=None):
         raise ValueError(f"{path}: expected little-endian ELF64 {machine}, got {arch}")
     if not executable_entry(headers):
         raise ValueError(f"{path}: interpreter entry is outside executable code")
-    needed, soname = dynamic(inspect(readelf, "-dW", path))
+    needed, soname = dynamic(inspect(readelf, "-dW", path), path)
     if needed:
         raise ValueError(f"interpreter has dynamic dependencies: {needed}")
     return arch, soname
@@ -209,7 +228,7 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     for provider in [*libraries, libc]:
         path = provider.absolute()
         table = inspect(readelf, "-dW", path)
-        needed, sonames = dynamic(table)
+        needed, sonames = dynamic(table, path)
         name = sonames[0] if sonames else path.name
         if packaged:
             if identity(inspect(readelf, "-hW", path)) != interp_identity:
@@ -316,7 +335,7 @@ def main():
         if identity(headers) != interp_identity:
             parser.error(f"interpreter architecture {interp_identity} differs from executable {identity(headers)}")
         table = inspect(readelf, "-dW", binary)
-        needed, _ = dynamic(table)
+        needed, _ = dynamic(table, binary)
         if needed != list(providers):
             parser.error(f"unexpected executable dependencies: {needed}; expected {list(providers)}")
         if args.runtime_dir:
