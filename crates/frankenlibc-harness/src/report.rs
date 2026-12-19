@@ -2455,11 +2455,11 @@ fn host_observation_consistent(
     HostObservation::replay(
         &case.function,
         &row.mode,
+        row.runtime_mode.as_deref(),
         &case.inputs,
         row.host_observation.as_deref(),
         check.observation,
-        &row.actual_output,
-        host_output,
+        (&row.actual_output, host_output),
     )
     .is_ok_and(|verified| verified == row.host_parity)
 }

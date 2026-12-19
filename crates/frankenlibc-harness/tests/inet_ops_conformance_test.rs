@@ -5,8 +5,10 @@
 
 use frankenlibc_fixture_exec::{ErrorChannel, ObservedExecution, execute_observed_fixture_case};
 use frankenlibc_harness::conformance_matrix::{
-    CaseExecution, MatrixMode, build_conformance_matrix, build_conformance_matrix_with_executor,
+    CaseExecution, ConformanceMatrixReport, MatrixMode, build_conformance_matrix,
+    build_conformance_matrix_with_executor,
 };
+use frankenlibc_harness::report::ErrnoEdgeCaseReport;
 use frankenlibc_harness::verify::{ErrnoCheck, ErrorVerdict, FailureField};
 use frankenlibc_harness::{FixtureSet, TestRunner};
 use serde::Deserialize;
@@ -534,6 +536,7 @@ fn inet_direct_isolated_and_matrix_agree_in_each_process_mode() -> Result<(), St
     };
     let selected = MatrixMode::from_str_loose(&mode).unwrap();
     let raw = include_str!("../../../tests/conformance/fixtures/inet_ops.json");
+    check_saved_inet_matrix(raw, selected)?;
     let runner = TestRunner::new("inet", &mode);
     for seed in [0, 77] {
         let mut fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
@@ -642,6 +645,58 @@ fn inet_direct_isolated_and_matrix_agree_in_each_process_mode() -> Result<(), St
         ("inet_pton", json!({"af": 2, "src": "x\0y"})),
     ] {
         assert!(execute_observed_fixture_case(name, &bad, &mode).is_err());
+    }
+    Ok(())
+}
+
+// Each family has the same case name, return code and errno. Only the
+// operands and the bytes written distinguish these three successful parses.
+fn check_saved_inet_matrix(raw: &str, mode: MatrixMode) -> Result<(), String> {
+    let mut template = FixtureSet::from_json(raw).map_err(|e| e.to_string())?;
+    template.cases.retain(|c| c.name == "inet_pton_v4_loopback");
+    assert_eq!(template.cases.len(), 1);
+    let sets = [1, 2, 3].map(|last| {
+        let mut set = template.clone();
+        set.family = format!("inet_{last}");
+        set.cases[0].mode = mode.as_str().into();
+        set.cases[0].inputs["src"] = json!(format!("127.0.0.{last}"));
+        set
+    });
+    let matrix = build_conformance_matrix(&sets, mode, "inet");
+    let report = |m: &ConformanceMatrixReport| {
+        ErrnoEdgeCaseReport::from_inputs(
+            r#"{"symbols":[]}"#,
+            &sets,
+            &serde_json::to_string(m).unwrap(),
+        )
+    };
+    assert_eq!(report(&matrix)?.summary.covered_edge_cases, 3);
+    for field in ["swap", "provider", "mode", "missing"] {
+        let mut changed = matrix.clone();
+        let (first, rest) = changed.cases.split_first_mut().unwrap();
+        match field {
+            "swap" => std::mem::swap(&mut first.host_observation, &mut rest[0].host_observation),
+            "provider" => first.host_observation.as_mut().unwrap().library = "other.so".into(),
+            "mode" => first.runtime_mode = None,
+            "missing" => first.host_observation = None,
+            _ => unreachable!(),
+        }
+        let result = report(&changed)?;
+        assert_eq!(result.rows.len(), 3);
+        for (index, original) in matrix.cases.iter().enumerate() {
+            let row = result
+                .rows
+                .iter()
+                .find(|r| r.trace_id == original.trace_id)
+                .unwrap();
+            let affected = index == 0 || (index == 1 && field == "swap");
+            let kind = if affected {
+                "inconsistent_execution"
+            } else {
+                "covered"
+            };
+            assert_eq!(row.failure_kind, kind, "{field} {}", original.trace_id);
+        }
     }
     Ok(())
 }

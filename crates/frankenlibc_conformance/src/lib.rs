@@ -616,14 +616,17 @@ impl HostObservation {
     pub fn replay(
         function: &str,
         mode: &str,
+        process: Option<&RuntimeModeObservation>,
         inputs: &serde_json::Value,
         recorded: Option<&Self>,
         candidate: Option<ErrorObservation>,
-        impl_output: &str,
-        host_output: &str,
+        (impl_output, host_output): (&str, &str),
     ) -> Result<Option<bool>, String> {
         ensure_supported_mode(mode)?;
         if inet_function(function) {
+            if !process.is_some_and(|p| p.matches(mode)) {
+                return Err(format!("inet ABI mode mismatch for {function}"));
+            }
             let call = recorded.ok_or("missing inet host observation")?;
             let inet = call.inet.as_ref().ok_or("missing inet buffers")?;
             let reference = measure_inet(function, inputs, true)?;
@@ -688,9 +691,6 @@ impl ObservedExecution {
         inputs: &serde_json::Value,
         mode: &str,
     ) -> Result<(), String> {
-        if inet_function(function) && !self.runtime_mode.as_ref().is_some_and(|p| p.matches(mode)) {
-            return Err(format!("inet ABI mode mismatch for {function}"));
-        }
         if matches!(function, "snprintf" | "sprintf") {
             let observed = self.printf.as_ref().ok_or("missing printf effects")?;
             let candidate = &observed.candidate;
@@ -714,11 +714,11 @@ impl ObservedExecution {
         let parity = HostObservation::replay(
             function,
             mode,
+            self.runtime_mode.as_deref(),
             inputs,
             self.host_observation.as_deref(),
             self.observation,
-            &self.run.impl_output,
-            &self.run.host_output,
+            (&self.run.impl_output, &self.run.host_output),
         )?;
         if self.run.observed_host_parity() != parity
             || self.run.host_parity != parity.unwrap_or(false)
@@ -16787,10 +16787,7 @@ fn measure_inet(
                 // SAFETY: each arm below fixes the Linux C signature for the
                 // exact name resolved above. No address comes from a report.
                 Some((address, _)) => unsafe { std::mem::transmute::<*mut c_void, $ty>(*address) },
-                None => {
-                    let entry: $ty = $candidate;
-                    entry
-                }
+                None => $candidate,
             }
         };
     }
@@ -16887,7 +16884,7 @@ fn measure_inet(
             let (ptr, before, after) = inet_errno(host, seed, || unsafe {
                 convert(af, src.0.as_ptr().cast(), output, size)
             });
-            if !ptr.is_null() && ptr != output.cast_const() {
+            if !ptr.is_null() && !std::ptr::eq(ptr, output) {
                 return Err("inet_ntop returned a foreign pointer".into());
             }
             destination.extend_from_slice(&dst[..size as usize]);

@@ -806,22 +806,14 @@ impl VerificationResult {
                 .filter(|bit| Some(*bit) == observed.symbol_parity());
         }
         if HostObservation::required_for(&self.symbol) {
-            if self
-                .host_observation
-                .as_ref()
-                .is_some_and(|o| o.inet.is_some())
-                && !self.runtime_mode.as_deref()?.matches(&self.mode)
-            {
-                return None;
-            }
             let verified = HostObservation::replay(
                 &self.symbol,
                 &self.mode,
+                self.runtime_mode.as_deref(),
                 &self.inputs,
                 self.host_observation.as_deref(),
                 self.errno_check?.observation,
-                &self.actual,
-                output,
+                (&self.actual, output),
             )
             .ok()??;
             return self.host_parity.filter(|&bit| bit == verified);
