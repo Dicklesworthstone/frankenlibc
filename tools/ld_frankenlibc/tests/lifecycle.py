@@ -67,6 +67,33 @@ def capacity(build, root, source, system, candidate, baseline):
     print(f"capacity: {cases} passed (GNU 4, candidate 4)", flush=True)
 
 
+def kernel_refusals(build, root, source, candidate):
+    # The unmodified program just ran under the candidate via PT_INTERP.
+    # Exercise GNU linker output independently of the direct-invocation
+    # mutations. No host interpreter or shell should handle these requests.
+    build("-shared", "-fPIC", "-DBASE", str(source), "-Wl,--filter,libbase.so",
+          "-o", "libfilter.so")
+    build("-fPIE", "-pie", str(source), "-L.", "-lparent", "-lbase",
+          "-Wl,-rpath,$ORIGIN", "-Wl,-E", "-Wl,--dynamic-linker," + str(candidate),
+          "-Wl,--audit,libtrace.so", "-o", "audited")
+    for path, tag in [("libfilter.so", "FILTER"), ("audited", "AUDIT")]:
+        table = subprocess.check_output(["readelf", "-dW", path], cwd=root, text=True)
+        assert f"({tag})" in table, (path, table)
+    def refused(result, reason):
+        assert result.returncode == 127 and not result.stdout, (reason, result)
+        assert result.stderr == b"ld-frankenlibc: " + reason + b"\n", (reason, result)
+        print(f"candidate: kernel: {reason.decode()}: PASS")
+
+    options = dict(cwd=root, capture_output=True, timeout=5, check=False)
+    refused(subprocess.run(["./audited", "x"], env={"MARKER": "yes"}, **options),
+            b"unsupported ELF requirement DT_AUDIT")
+    for env, reason in [
+        ({"LD_PRELOAD": str(root / "libfilter.so")}, b"unsupported ELF requirement DT_FILTER"),
+        ({"LD_AUDIT": "libtrace.so"}, b"unsupported loader request LD_AUDIT"),
+    ]:
+        refused(subprocess.run(["./program", "x"], env={"MARKER": "yes", **env}, **options), reason)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
@@ -116,6 +143,7 @@ def main():
                     assert result.stdout == expected, (
                         str(loader), label, arg, result.stdout, expected, result.stderr)
                     print(f"{loader}: {label}: {result.stdout.decode()}")
+        kernel_refusals(build, Path(tmp), source, candidate)
         capacity(build, Path(tmp), source, system, candidate, baseline)
 
 

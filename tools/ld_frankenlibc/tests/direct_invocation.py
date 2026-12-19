@@ -149,12 +149,14 @@ def unsupported_requirements(loader, program, provider, root):
         target = directory / program.name
         target.write_bytes(with_requirement(program, tag, flag))
         (directory / PROVIDER).write_bytes(with_requirement(provider, tag, flag))
-        for role, path, search in [
-            ("main", target, provider.parent), ("dependency", program, directory),
+        for role, path, search, extra in [
+            ("main", target, provider.parent, {}),
+            ("dependency", program, directory, {}),
+            ("preload", program, provider.parent, {"LD_PRELOAD": str(directory / PROVIDER)}),
         ]:
             for options in [[], ["--list"]]:
                 result = invoke([loader, "--library-path", search, *options, path], root,
-                                environment(path, [], 42, owned=True))
+                                {**environment(path, [], 42, owned=True), **extra})
                 context = (role, name, options)
                 rejected(result, context)
                 assert result.returncode == 127 and not result.stdout, (context, result)
