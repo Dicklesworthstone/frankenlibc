@@ -299,7 +299,35 @@ static int exercise_runtime_log_fork_reopen(void) {
     return 0;
 }
 
-int main(void) {
+/* The PID inventory travels outside the log. A child taking _exit must
+ * remain visible to the verifier even when it emits no records at all. */
+static int quiet_fork(int skip_finalizers) {
+    if (!__frankenlibc_is_runtime_ready || !__frankenlibc_is_runtime_ready() ||
+        !getenv("FRANKENLIBC_LOG"))
+        return 40;
+    if (induce_hardened_bounds_repair() || invalid_signal_is_denied())
+        return 41;
+    pid_t child = fork();
+    if (child < 0)
+        return 42;
+    if (child == 0) {
+        if (skip_finalizers)
+            _exit(0);
+        return 0;
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status))
+        return 43;
+    printf("%ld %ld\n", (long)getpid(), (long)child);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--quiet-fork"))
+        return quiet_fork(0);
+    if (argc == 2 && !strcmp(argv[1], "--quiet-fork-exit"))
+        return quiet_fork(1);
+
     /* This must be the first repair attempt: it proves constructor-time sink
      * setup rather than succeeding because a normal call primed the logger. */
     int repair_rc = exercise_signal_time_repair();

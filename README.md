@@ -160,7 +160,7 @@ Fast exits short-circuit each stage. Performance budget: strict-mode overhead ta
 | Mode | Purpose | Behavior |
 |---|---|---|
 | `strict` (default) | Compatibility-first | Behaves like glibc and repairs nothing. Allocator misuse that fl detects on its own blocks (double free, `free`/`realloc` of a pointer that is not a live block start) aborts with glibc's `malloc_printerr` diagnostic, as glibc does. String and memory copies (`memcpy`, `strcpy`, `memset`, …) are raw copies with no bounds validation in this mode |
-| `hardened` | Safety-first | Validates pointers and bounds, repairs (clamp, truncate, ignore double/foreign free) or denies unsafe patterns, and counts every repair; `FRANKENLIBC_LOG` receives heal and deny records |
+| `hardened` | Safety-first | Validates pointers and bounds on instrumented paths, can repair or deny unsafe patterns, counts healing attempts and supports bounded JSONL logging |
 
 The mode is resolved exactly once per process from `FRANKENLIBC_MODE` via a compare-and-swap state machine (`UNRESOLVED` → `RESOLVING` → `STRICT`/`HARDENED`/`OFF`). After init, the mode is immutable. Reentrant calls during resolution return a passthrough decision so the process can finish bootstrapping.
 
@@ -1157,7 +1157,7 @@ LD_PRELOAD="$FRANKENLIBC_LIB" /bin/echo configured
 | `FRANKENLIBC_THREAD_DELEGATE` | `0` | Set to `1` to select host pthreads in preload mode even if native threads were requested |
 | `FRANKENLIBC_THREAD_STACK_SIZE` | derived from the process stack limit | Default pthread stack size in bytes. Values below 16384 or invalid numbers use the fallback |
 | `FRANKENLIBC_POLICY_TABLE` | unset | Path to a runtime policy table, validated during kernel initialization |
-| `FRANKENLIBC_HEAL_LOG` | enabled | Disable healing event logging with `0`, `false`, `off`, or `no` |
+| `FRANKENLIBC_HEAL_LOG` | enabled | Controls the in-memory healing ring and diagnostic ledger. Set `0`, `false`, `off`, or `no` to disable those mirrors independently of file output |
 | `FRANKENLIBC_HEALING_ACTION_POLICY` | unset (all actions default to `heal`) | Comma/semicolon-separated `<ActionKind\|default>=<heal\|deny\|log_only\|escalate>` per-action healing policy overrides (`ClampSize`, `TruncateWithNull`, `IgnoreDoubleFree`, `IgnoreForeignFree`, `ReallocAsMalloc`, `ReturnSafeDefault`, `UpgradeToSafeVariant`). Parsed atomically; invalid tokens leave slots unchanged |
 | `FRANKENLIBC_OWNED_UNWIND_TRACE` | unset | Presence requests owned unwinder diagnostics on stderr |
 | `FRANKENLIBC_OWNED_UNWIND_JSONL` | unset | Nonempty file path for owned unwinder events |
@@ -1171,7 +1171,7 @@ LD_PRELOAD="$FRANKENLIBC_LIB" /bin/echo configured
 | `FRANKENLIBC_CLOSURE_REEXEC_ACTIVE` | unset | Internal loop guard. The loader sets it to `1` during handoff. Its presence prevents a second handoff. |
 | `FRANKENLIBC_CLOSURE_REEXEC_REQUEST` | unset | On startup refusal, append a `loader_reexec_request` record. The first request exits with code `86` unless the handoff succeeds. Ignored under `AT_SECURE`. |
 | `FRANKENLIBC_CLOSURE_REEXEC_EXEC` | unset | On startup refusal, attempt to run this executable before resolvers or initializers. The loader skips handoff under `AT_SECURE` or if the loop guard is present. |
-| `FRANKENLIBC_LOG` | unset | JSONL file (append-only) receiving one record per heal (`healing_action`, details) and per membrane deny, plus one `exit_summary` record per process with the heal/deny counters. Allowed calls are not logged |
+| `FRANKENLIBC_LOG` | unset | Append JSONL to a regular file. Up to 1,024 ordinary records per process per monotonic second, plus a best-effort `exit_summary` during normal teardown. See [runtime log accounting](#runtime-log-accounting) |
 | `FRANKENLIBC_LIB` | unset | Tooling override for the built interpose library |
 | `FRANKENLIBC_EXTENDED_GATES` | `0` | Enables heavier CI / perf / snapshot gates |
 | `FRANKENLIBC_E2E_SEED` | `42` | Deterministic seed for E2E workflows |
@@ -1734,7 +1734,7 @@ Trust the machine artifact. The most useful canonical files are:
 
 ### Hardened mode does not appear to log anything
 
-Only heals and denials are logged, plus one `exit_summary` line per process, so a clean run writes just the summary. Set a log path explicitly:
+Set a writable regular-file path explicitly. The file can include healing decisions, denials, runtime diagnostics and a final summary. Missing records alone cannot establish that the run was clean.
 
 ```bash
 FRANKENLIBC_LOG=/tmp/franken.jsonl \
@@ -1742,6 +1742,54 @@ FRANKENLIBC_MODE=hardened \
 LD_PRELOAD="$PWD/target/release/libfrankenlibc_abi.so" /bin/echo test
 cat /tmp/franken.jsonl
 ```
+
+### Runtime log accounting
+
+Use an isolated directory containing all the runtime logs for **one private fork tree**.
+Supply every PID from an independent observer such as a test runner, including children
+that emitted no events. For example, for a parent and one child with known PIDs, run
+
+```bash
+python3 scripts/gentoo/analyze-logs.py "$log_directory" --json-only --require-complete \
+  --expected-pid "$parent_pid" --expected-pid "$child_pid"
+```
+
+Read `runtime_accounting.exact` only when `complete` is true. Otherwise `exact` is
+`null` and `--require-complete` exits nonzero. `processes` lists local counter deltas,
+observed rows and issues by PID. No summary means unknown local activity. A quiet
+child with a valid summary can have zero local repairs. The ordinary `events` histogram
+counts visible rows even on incomplete runs.
+
+* **Counter scope.** Flat `exit_summary` counters retain their cumulative values.
+  For `counter_scope=image` the `counter_baseline` values are zero. For `fork` they
+  are the child's inherited copy before reopening the sink, with `counter_parent_pid`
+  identifying its parent. Subtract each field independently, including `seq`. A
+  different thread may have been partway through an update at fork. Sequences order
+  attempts within a PID and include the summary itself. `runtime_log_written_records`
+  counts successful writes before the summary, including runtime diagnostics.
+* **Outcomes.** `total_heals` and the seven action counters count attempts. For
+  `event=repair` the `outcome` distinguishes a repair decision (`repair`), policy
+  refusal (`deny`) and observation (`observe`). A decision cannot prove a later
+  store completed. Separate `event=deny` rows correspond to the ABI `denials` counter.
+* **Loss.** `runtime_log_dropped_records` includes rate limiting (including contention),
+  admission clock failures, formatting failures and failed writes. The
+  `runtime_log_rate_limited_records`, `runtime_log_admission_clock_failures` and
+  `runtime_log_write_failures` subsets explain drops. `runtime_log_short_writes`
+  is already included in write failures. `runtime_log_open_failures` counts failed
+  opens and `healing_log_reentry_drops` counts skipped healing logs separately.
+  Any loss or inconsistent count prevents an exact result. The summary bypasses
+  the rate limit but its own write can fail.
+* **Lifetime.** Threads share one process's counters. Private `fork`, `forkpty` and
+  `daemon` children can reopen a rotated path while the parent keeps the old inode.
+  Include both files (`.jsonl`, `.log` and `.jsonl.pre_fork` are scanned). Failed
+  reopen can leave the inherited descriptor live. Shared file tables (`CLONE_FILES`)
+  do not imply shared counters. Separate processes sharing memory (`CLONE_VM`),
+  `_Fork` and raw clone paths lack a reliable private baseline. Detected ownership
+  mismatches yield `unattributed`. These and legacy summaries cannot certify totals.
+  Successful `exec` replaces the image, and `_exit` and fatal signals can skip
+  finalizers entirely. Exclude exec, PID reuse, shared-VM processes and unobserved
+  lifetimes before supplying the inventory. A PID list alone cannot reveal an
+  earlier silent image or a child omitted by the observer.
 
 ### A drift gate fails after touching symbol classifications
 
@@ -4132,7 +4180,7 @@ Membrane decisions feed three sinks, at different granularities:
 
 1. **Atomic membrane counters** (`metrics.rs`): 14 process-wide totals for validation stages and selected heals, incremented with `Relaxed` ordering. They are not a `(family, decision, profile)` cube; the snapshot exporter accepts family/symbol labels for the emitted row.
 2. **Evidence ledger record** (`runtime_math/evidence.rs`): a record with `(ts_ns, family, decision, latency_ns, healing_action, ptr, size, generation, controller_snapshot_hash, seqno)` for every adverse decision (Repair/Deny) the runtime-math kernel makes, and for one in 16384 of its other decisions (`RuntimeMathKernel::decide`, cadence-gated because recording hashes and publishes into the ring). Calls that never reach the kernel (the release fast paths of hot families) are not recorded. Lock-free MPSC ring buffer.
-3. **`FRANKENLIBC_LOG` JSONL stream**: when set, every heal and every deny is appended to the configured file as one JSON record, plus an `exit_summary` record with the counters when the process exits. Allowed calls are not written. Suitable for `tail -f` or `jq`.
+3. **`FRANKENLIBC_LOG` JSONL stream** supports `tail -f` or `jq` for bounded repair, denial and diagnostic records. Check [runtime log accounting](#runtime-log-accounting) before interpreting totals or a quiet file.
 
 Telemetry hooks available on membrane/runtime-policy paths include:
 

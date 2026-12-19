@@ -11,6 +11,7 @@ COPY scripts/gentoo/build-package.sh /opt/frankenlibc/scripts/gentoo/build-packa
 COPY scripts/gentoo/collect-artifacts.sh /opt/frankenlibc/scripts/gentoo/collect-artifacts.sh
 COPY scripts/gentoo/collect-logs.sh /opt/frankenlibc/scripts/gentoo/collect-logs.sh
 COPY scripts/gentoo/analyze-logs.py /opt/frankenlibc/scripts/gentoo/analyze-logs.py
+COPY scripts/gentoo/log_parser.py scripts/gentoo/log_stats.py /opt/frankenlibc/scripts/gentoo/
 
 RUN set -eux; \
     chmod +x /opt/frankenlibc/scripts/gentoo/frankenlibc-ebuild-hooks.sh /opt/frankenlibc/scripts/gentoo/build-package.sh /opt/frankenlibc/scripts/gentoo/collect-artifacts.sh /opt/frankenlibc/scripts/gentoo/collect-logs.sh /opt/frankenlibc/scripts/gentoo/analyze-logs.py; \

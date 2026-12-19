@@ -28308,7 +28308,12 @@ pub(crate) unsafe fn clone_with_tail(
             tail[1] as usize,
         )
     } {
-        Ok(pid) => pid,
+        Ok(pid) => {
+            if flags & libc::CLONE_VM != 0 && flags & libc::CLONE_THREAD == 0 {
+                frankenlibc_membrane::heal::note_unattributed_runtime_counters();
+            }
+            pid
+        }
         Err(error) => {
             unsafe { set_abi_errno(error) };
             -1

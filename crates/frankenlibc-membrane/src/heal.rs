@@ -217,21 +217,25 @@ static SIGNAL_CONTEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
 
 const RUNTIME_LOG_BUFFER_BYTES: usize = 1024;
 
+/// Keep signal-time records small. Only the final summary needs two counter sets.
+pub type RuntimeLogBuffer = RuntimeLogStorage<RUNTIME_LOG_BUFFER_BYTES>;
+pub type RuntimeLogSummaryBuffer = RuntimeLogStorage<{ runtime_log::MAX_RECORD_BYTES }>;
+
 /// Fixed-capacity JSONL record buffer. Formatting through `core::fmt::Write`
 /// copies only into these stack bytes; it never grows or allocates.
-pub struct RuntimeLogBuffer {
-    bytes: [std::mem::MaybeUninit<u8>; RUNTIME_LOG_BUFFER_BYTES],
+pub struct RuntimeLogStorage<const N: usize> {
+    bytes: [std::mem::MaybeUninit<u8>; N],
     len: usize,
 }
 
-impl RuntimeLogBuffer {
+impl<const N: usize> RuntimeLogStorage<N> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
             // Leaving the backing bytes uninitialized is load-bearing: zeroing
             // a 1 KiB array lowers to this DSO's interposed `memset`, which can
             // enter validation TLS in a signal handler.
-            bytes: [std::mem::MaybeUninit::uninit(); RUNTIME_LOG_BUFFER_BYTES],
+            bytes: [std::mem::MaybeUninit::uninit(); N],
             len: 0,
         }
     }
@@ -248,13 +252,13 @@ impl RuntimeLogBuffer {
     }
 }
 
-impl Default for RuntimeLogBuffer {
+impl<const N: usize> Default for RuntimeLogStorage<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl fmt::Write for RuntimeLogBuffer {
+impl<const N: usize> fmt::Write for RuntimeLogStorage<N> {
     #[allow(unsafe_code)]
     fn write_str(&mut self, value: &str) -> fmt::Result {
         let Some(end) = self.len.checked_add(value.len()) else {
@@ -492,7 +496,7 @@ impl Drop for LogReentryGuard {
 
 /// Policy engine that decides which healing action to apply.
 pub struct HealingPolicy {
-    /// Total heals applied.
+    /// Recorded healing attempts, including denied and observation-only decisions.
     pub total_heals: AtomicU64,
     /// Size clamps applied.
     pub size_clamps: AtomicU64,
@@ -741,7 +745,7 @@ impl HealingPolicy {
 \"safe_defaults\":{},\"variant_upgrades\":{},\"healing_log_reentry_drops\":{},\
 \"runtime_log_written_records\":{},\"runtime_log_dropped_records\":{},\
 \"runtime_log_rate_limited_records\":{},\"runtime_log_admission_clock_failures\":{},\
-\"runtime_log_short_writes\":{},\
+\"runtime_log_short_writes\":{},\"runtime_log_write_failures\":{},\
 \"runtime_log_open_failures\":{}",
             n(&self.total_heals),
             n(&self.size_clamps),
@@ -757,6 +761,7 @@ impl HealingPolicy {
             sink.rate_limited_records,
             sink.admission_clock_failures,
             sink.short_writes,
+            sink.write_failures,
             sink.open_failures,
         )
     }
@@ -984,7 +989,7 @@ impl HealingPolicy {
         };
         // FRANKENLIBC_HEAL_LOG controls only the heap-backed diagnostic
         // ledger/ring. The deployed FRANKENLIBC_LOG sink is independent: when
-        // configured, it must receive every repair even if the mirror is off.
+        // configured, it attempts bounded admission even if the mirror is off.
         let mirror_active = !signal_safe_path && self.healing_logging_active();
         let runtime_sink_active = if signal_safe_path {
             true
@@ -1155,7 +1160,14 @@ pub fn initialize_runtime_log() {
     let _ = crate::config::safety_level();
     global_healing_policy().initialize_action_policy_from_env();
     let _ = heal_logging_env_enabled();
-    let _ = initialize_runtime_log_fd();
+    if initialize_runtime_log_fd() >= 0 {
+        let _ = COUNTER_OWNER.compare_exchange(
+            0,
+            u64::from(runtime_log::process_id()),
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
 }
 
 fn initialize_runtime_log_fd() -> i32 {
@@ -1293,7 +1305,12 @@ fn append_line(file: &std::fs::File, line: &str) {
 /// Process id used in stack-formatted deployed records.
 #[must_use]
 pub fn runtime_log_process_id() -> u32 {
-    runtime_log::process_id()
+    let pid = runtime_log::process_id();
+    let owner = COUNTER_OWNER.load(Ordering::Acquire);
+    if owner != 0 && owner != u64::from(pid) {
+        note_unattributed_runtime_counters();
+    }
+    pid
 }
 
 fn healing_log_level(action: &HealingAction) -> &'static str {
@@ -1476,6 +1493,95 @@ pub fn recommended_healing_for_canonical_class(class_id: u8) -> HealingAction {
 /// Global healing policy instance. Static construction must never enter the
 /// allocator; even first-use repairs can safely access these zeroed counters.
 static GLOBAL_POLICY: HealingPolicy = HealingPolicy::new();
+
+static POLICY_COUNTERS: [(&str, &AtomicU64); 9] = [
+    ("total_heals", &GLOBAL_POLICY.total_heals),
+    ("size_clamps", &GLOBAL_POLICY.size_clamps),
+    ("null_truncations", &GLOBAL_POLICY.null_truncations),
+    ("double_frees", &GLOBAL_POLICY.double_frees),
+    ("foreign_frees", &GLOBAL_POLICY.foreign_frees),
+    ("realloc_as_mallocs", &GLOBAL_POLICY.realloc_as_mallocs),
+    ("safe_defaults", &GLOBAL_POLICY.safe_defaults),
+    ("variant_upgrades", &GLOBAL_POLICY.variant_upgrades),
+    (
+        "healing_log_reentry_drops",
+        &GLOBAL_POLICY.healing_log_reentry_drops,
+    ),
+];
+
+const COUNTER_COUNT: usize = POLICY_COUNTERS.len() + runtime_log::SINK_COUNTERS.len();
+static INHERITED: [AtomicU64; COUNTER_COUNT] = [const { AtomicU64::new(0) }; COUNTER_COUNT];
+static INHERITED_DENIALS: AtomicU64 = AtomicU64::new(0);
+static COUNTER_OWNER: AtomicU64 = AtomicU64::new(0);
+static COUNTER_PARENT: AtomicU64 = AtomicU64::new(0);
+static UNATTRIBUTED: AtomicU8 = AtomicU8::new(0);
+
+fn counters() -> impl Iterator<Item = (&'static str, &'static AtomicU64)> {
+    POLICY_COUNTERS
+        .iter()
+        .chain(&runtime_log::SINK_COUNTERS)
+        .copied()
+}
+
+/// A separate process sharing these counters (or an untracked child) cannot
+/// provide private deltas. This condition sticks through further forks.
+pub fn note_unattributed_runtime_counters() {
+    UNATTRIBUTED.store(1, Ordering::Release);
+}
+
+/// Called once in a private fork child with signals blocked, before reopening
+/// the sink. Read the child's frozen copy, never a pre-fork parent estimate.
+/// A vanished writer may have updated only part of an event. Subtract each
+/// counter independently before checking any cross-counter invariants.
+pub fn snapshot_runtime_counters_in_fork_child(denials: u64) {
+    let parent = COUNTER_OWNER.load(Ordering::Acquire);
+    let child = u64::from(runtime_log::process_id());
+    if parent == 0 || parent == child {
+        note_unattributed_runtime_counters();
+        return;
+    }
+    for ((_, counter), inherited) in counters().zip(&INHERITED) {
+        inherited.store(counter.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    INHERITED_DENIALS.store(denials, Ordering::Relaxed);
+    COUNTER_PARENT.store(parent, Ordering::Relaxed);
+    COUNTER_OWNER.store(child, Ordering::Release);
+}
+
+/// Append attribution for all flat summary counters, which remain cumulative.
+pub fn write_runtime_counter_origin(out: &mut impl fmt::Write) -> fmt::Result {
+    let pid = u64::from(runtime_log_process_id());
+    if pid == 0
+        || COUNTER_OWNER.load(Ordering::Acquire) != pid
+        || UNATTRIBUTED.load(Ordering::Acquire) != 0
+    {
+        return out.write_str(",\"counter_scope\":\"unattributed\"");
+    }
+    write_counter_baseline(
+        out,
+        COUNTER_PARENT.load(Ordering::Relaxed),
+        INHERITED_DENIALS.load(Ordering::Relaxed),
+        &INHERITED,
+    )
+}
+
+fn write_counter_baseline(
+    out: &mut impl fmt::Write,
+    parent: u64,
+    denials: u64,
+    inherited: &[AtomicU64; COUNTER_COUNT],
+) -> fmt::Result {
+    let scope = if parent == 0 { "image" } else { "fork" };
+    write!(
+        out,
+        ",\"counter_scope\":\"{scope}\",\"counter_parent_pid\":{parent},\
+\"counter_baseline\":{{\"denials\":{denials}"
+    )?;
+    for ((name, _), value) in counters().zip(inherited) {
+        write!(out, ",\"{name}\":{}", value.load(Ordering::Relaxed))?;
+    }
+    out.write_str("}")
+}
 
 /// Access the global healing policy.
 #[must_use]
@@ -2102,6 +2208,40 @@ mod tests {
     }
 
     #[test]
+    fn counter_summary_baseline_covers_all_fields_at_full_width() {
+        let fields = GLOBAL_POLICY.counters_json_fields();
+        let totals: Value = serde_json::from_str(&format!("{{{fields}}}")).unwrap();
+        let mut line = RuntimeLogSummaryBuffer::new();
+        let max = u64::MAX;
+        write!(
+            line,
+            "{{\"event\":\"exit_summary\",\"schema_version\":\"{MEMBRANE_SCHEMA_VERSION}\",\
+\"symbol\":\"process\",\"runtime_mode\":\"hardened\",\"seq\":{max},\"pid\":{},\"denials\":{max}",
+            u32::MAX
+        )
+        .unwrap();
+        for field in totals.as_object().unwrap().keys() {
+            write!(line, ",\"{field}\":{max}").unwrap();
+        }
+        let inherited = [const { AtomicU64::new(u64::MAX) }; COUNTER_COUNT];
+        write_counter_baseline(&mut line, 123, max, &inherited).unwrap();
+        line.write_str("}").unwrap();
+        let row: Value = serde_json::from_str(line.as_str()).unwrap();
+        let baseline = &row["counter_baseline"];
+        assert_eq!(row["counter_scope"], "fork");
+        assert_eq!(row["counter_parent_pid"], 123);
+        assert_eq!(baseline["denials"], max);
+        assert_eq!(baseline["seq"], max);
+        assert_eq!(
+            baseline.as_object().unwrap().len(),
+            totals.as_object().unwrap().len() + 2
+        );
+        for field in totals.as_object().unwrap().keys() {
+            assert_eq!(baseline[field], max, "{field}");
+        }
+    }
+
+    #[test]
     fn counter_summary_reports_reentry_and_sink_losses() {
         let policy = HealingPolicy::new();
         let fields = policy.counters_json_fields();
@@ -2113,6 +2253,7 @@ mod tests {
             "runtime_log_rate_limited_records",
             "runtime_log_admission_clock_failures",
             "runtime_log_short_writes",
+            "runtime_log_write_failures",
             "runtime_log_open_failures",
         ] {
             assert!(value[field].as_u64().is_some(), "missing counter {field}");

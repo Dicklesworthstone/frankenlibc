@@ -247,6 +247,12 @@ pub(crate) fn host_fork_fn() -> Option<HostForkFn> {
 /// cached tid. Its own atfork list is not ours (fl implements
 /// pthread_atfork), so no handler runs twice.
 pub(crate) fn clone_for_fork(host_fork: Option<HostForkFn>) -> Result<libc::pid_t, c_int> {
+    // Detect a parent created outside this fork boundary before its child
+    // could mistakenly attribute the inherited prefix to a grandparent.
+    let logging = frankenlibc_membrane::heal::runtime_log_is_configured();
+    if logging {
+        let _ = frankenlibc_membrane::heal::runtime_log_process_id();
+    }
     // Native FrankenLibC threads (both CLONE_SETTLS and shared-TLS) are not
     // registered in glibc NPTL's `stack_used` linked list, so host glibc's
     // `fork()` crashes inside `reclaim_stacks()` dereferencing a null `list`
@@ -273,6 +279,9 @@ pub(crate) fn clone_for_fork(host_fork: Option<HostForkFn>) -> Result<libc::pid_
         _ => raw_syscall::sys_clone_fork(libc::SIGCHLD as usize),
     };
     if result == Ok(0) {
+        if logging {
+            crate::runtime_policy::snapshot_runtime_counters_in_fork_child();
+        }
         // Orphaned once initializers belong to vanished parent threads.
         // Publish the child's generation before fork-guard cleanup or user
         // handlers can need one; _Fork intentionally bypasses this lifecycle.

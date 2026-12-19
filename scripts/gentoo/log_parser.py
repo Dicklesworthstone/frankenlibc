@@ -11,6 +11,22 @@ from typing import Any, Dict, Iterator, List, Optional
 
 
 HEX_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+ACTION_COUNTERS = {
+    "ClampSize": "size_clamps",
+    "TruncateWithNull": "null_truncations",
+    "IgnoreDoubleFree": "double_frees",
+    "IgnoreForeignFree": "foreign_frees",
+    "ReallocAsMalloc": "realloc_as_mallocs",
+    "ReturnSafeDefault": "safe_defaults",
+    "UpgradeToSafeVariant": "variant_upgrades",
+}
+COUNTER_FIELDS = (
+    "seq", "denials", "total_heals", *ACTION_COUNTERS.values(),
+    "healing_log_reentry_drops", "runtime_log_written_records",
+    "runtime_log_dropped_records", "runtime_log_rate_limited_records",
+    "runtime_log_admission_clock_failures", "runtime_log_short_writes",
+    "runtime_log_write_failures", "runtime_log_open_failures",
+)
 
 
 @dataclass
@@ -21,6 +37,52 @@ class ParseError(Exception):
 
     def __str__(self) -> str:
         return f"line {self.line_num}: {self.message}"
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return record
+
+
+def decode_record(line: str) -> dict:
+    """Reject ambiguous fields even within a nested counter_baseline."""
+    payload = json.loads(line, object_pairs_hook=_unique_fields)
+    if not isinstance(payload, dict):
+        raise ValueError("JSON value must be an object")
+    return payload
+
+
+def local_counters(row: dict, line_num: int = 1) -> dict[str, int] | None:
+    """Subtract a private image's inherited prefix. Never infer it from other rows."""
+    scope = row.get("counter_scope")
+    if "counter_scope" not in row or scope == "unattributed":
+        return None
+    parent = row.get("counter_parent_pid")
+    baseline = row.get("counter_baseline")
+    if (scope not in ("image", "fork") or type(parent) is not int
+            or not 0 <= parent < 2**31 or (scope == "image") != (parent == 0)
+            or parent == row["pid"] or not isinstance(baseline, dict)
+            or set(baseline) != set(COUNTER_FIELDS)):
+        raise ParseError(line_num, "invalid counter origin", json.dumps(row))
+    local = {}
+    for field in COUNTER_FIELDS:
+        start, end = baseline[field], row.get(field)
+        if (type(start) is not int or type(end) is not int or not 0 <= start <= end < 2**64
+                or (scope == "image" and start != 0)):
+            raise ParseError(line_num, f"invalid counter interval for {field}", json.dumps(row))
+        local[field] = end - start
+
+    # A fork can freeze a parent writer between its aggregate and subset updates.
+    # Validate relationships only after subtracting the individual counters.
+    classified = (local["runtime_log_rate_limited_records"]
+                  + local["runtime_log_admission_clock_failures"]
+                  + local["runtime_log_write_failures"])
+    if (local["runtime_log_short_writes"] > local["runtime_log_write_failures"]
+            or classified > local["runtime_log_dropped_records"]):
+        raise ParseError(line_num, "invalid local loss subsets", json.dumps(row))
+    return local
 
 
 @dataclass
@@ -59,17 +121,18 @@ class LogParser:
         if not stripped:
             return None
         try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            payload = decode_record(stripped)
+        except ValueError as exc:
             return self._handle_error(ParseError(line_num, f"invalid JSON: {exc}", stripped))
 
         try:
-            entry = self._normalize(payload, line_num)
+            entry = self.parse_record(payload, line_num)
         except ParseError as exc:
             return self._handle_error(exc)
         return entry
 
-    def _normalize(self, payload: Dict[str, Any], line_num: int) -> LogEntry:
+    def parse_record(self, payload: Dict[str, Any], line_num: int = 1) -> LogEntry:
+        """Validate an already decoded record, raising ParseError on invalid input."""
         if not isinstance(payload, dict):
             raise ParseError(line_num, "JSON value must be an object", json.dumps(payload))
 
@@ -116,7 +179,7 @@ class LogParser:
             action = payload.get("healing_action")
         elif is_deny:
             action = "Deny"
-        if action is None and payload.get("event") in {"enable", "disable", "skip"}:
+        if action is None and payload.get("event") in ("enable", "disable", "skip"):
             action = f"hook_{payload['event']}"
 
         args_value = payload.get("details") if is_repair else payload.get("args")
@@ -211,13 +274,15 @@ class LogParser:
                 f"unsupported runtime sink schema_version: {payload['schema_version']}",
                 json.dumps(payload),
             )
-        if payload["runtime_mode"] not in {"strict", "hardened", "off"}:
+        if payload["runtime_mode"] not in ("strict", "hardened", "off"):
             raise ParseError(
                 line_num,
                 f"invalid runtime_mode: {payload['runtime_mode']}",
                 json.dumps(payload),
             )
-        if type(payload["seq"]) is not int or payload["seq"] <= 0:
+        if type(payload["pid"]) is not int or not 0 < payload["pid"] < 2**31:
+            raise ParseError(line_num, f"{event} row invalid pid", json.dumps(payload))
+        if type(payload["seq"]) is not int or not 0 < payload["seq"] < 2**64:
             raise ParseError(
                 line_num,
                 f"{event} row seq must be a positive integer",
@@ -298,6 +363,7 @@ class LogParser:
                     "exit_summary classified losses cannot exceed dropped records",
                     json.dumps(payload),
                 )
+            local_counters(payload, line_num)
 
     def _handle_error(self, error: ParseError) -> Optional[LogEntry]:
         self.errors.append(error)

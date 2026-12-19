@@ -293,7 +293,8 @@ for fixture in spec["fixtures"]:
     break
 sys.path.insert(0, str(root / "scripts/gentoo"))
 
-from log_parser import LogParser  # noqa: E402
+from log_parser import LogParser, local_counters  # noqa: E402
+from log_stats import RuntimeAccounting  # noqa: E402
 from log_validator import LogValidator  # noqa: E402
 
 entries = list(LogParser(strict=True).parse_file(log_path))
@@ -499,6 +500,64 @@ if fixture_name == "fixture_hardened_first_heal":
                 f"{mode} child summary {field} expected {expected}, "
                 f"got {child_summary.get(field)!r}"
             )
+    parent, child = parent_summary["pid"], child_summary["pid"]
+    local = local_counters(child_summary)
+    if (parent_summary.get("counter_scope") != "image"
+            or child_summary.get("counter_parent_pid") != parent or local is None
+            or local["total_heals"] != (2 if mode == "hardened" else 0)
+            or local["denials"] != 2 or local["runtime_log_written_records"] != len(entries) - 1):
+        raise SystemExit(f"{mode} inconsistent fork attribution: {local!r}")
+    accounting = RuntimeAccounting()
+    for entry in all_entries:
+        accounting.record(entry)
+    report = accounting.report([parent, child])
+    if (report["exact"] is not None or report["processes"][child]["issues"]
+            or "runtime_log_dropped_records" not in report["processes"][parent]["issues"]):
+        raise SystemExit(f"{mode} failed to isolate parent suppression: {report!r}")
+PY
+}
+
+validate_quiet_fork() {
+  local mode="$1" bin="$2" case_dir="$3" scenario dir
+  local runner=()
+  read -r -a runner <<< "${FIXTURE_RUNNER}"
+  for scenario in quiet-fork quiet-fork-exit; do
+    dir="${case_dir}/${scenario}"
+    mkdir -p "${dir}" || return 1
+    timeout "${TIMEOUT_SECONDS}" env FRANKENLIBC_MODE="${mode}" \
+      FRANKENLIBC_LOG="${dir}/runtime.jsonl" LD_PRELOAD="${LIB_PATH}" \
+      "${runner[@]}" "${bin}" "--${scenario}" > "${dir}/pids.txt" || return 1
+  done
+  python3 -B - "${ROOT}" "${case_dir}" "${mode}" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+root, case_dir, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+for scenario in ("quiet-fork", "quiet-fork-exit"):
+    directory = case_dir / scenario
+    parent, child = (directory / "pids.txt").read_text().split()
+    result = subprocess.run([
+        sys.executable, "-B", str(root / "scripts/gentoo/analyze-logs.py"), str(directory),
+        "--expected-pid", parent, "--expected-pid", child, "--require-complete", "--json-only",
+    ], stdout=subprocess.PIPE, text=True)
+    report = json.loads(result.stdout)["runtime_accounting"]
+    print(scenario, json.dumps(report, sort_keys=True))
+    processes = report["processes"]
+    if set(processes) != {parent, child} or processes[parent]["issues"]:
+        raise SystemExit(f"{mode} {scenario} invalid parent evidence or PID inventory")
+    if scenario == "quiet-fork":
+        expected = int(mode == "hardened")
+        if (result.returncode or not report["complete"]
+                or processes[child]["parent_pid"] != int(parent)
+                or processes[child]["local"]["total_heals"] or processes[child]["local"]["denials"]
+                or report["exact"] != dict(healing_attempts=expected, repair_decisions=expected,
+                                           policy_denials=0, observations=0, abi_denials=1)):
+            raise SystemExit(f"{mode} quiet child duplicated inherited events")
+    elif (result.returncode != 1 or report["complete"] or report["exact"] is not None
+          or processes[child]["local"] is not None or processes[child]["issues"] != ["missing_summary"]):
+        raise SystemExit(f"{mode} incomplete child lifetime was not detected")
 PY
 }
 
@@ -535,6 +594,9 @@ run_fixture() {
     set -e
     if [[ "${validation_rc}" -ne 0 ]]; then
       rc=86
+    elif [[ "${name}" == fixture_hardened_first_heal ]]; then
+      validate_quiet_fork "${mode}" "${bin}" "${case_dir}" \
+        >> "${case_dir}/runtime_log_validation.txt" 2>&1 || rc=86
     fi
   fi
 

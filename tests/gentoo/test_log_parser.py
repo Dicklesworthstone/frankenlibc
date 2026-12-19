@@ -142,6 +142,132 @@ class LogParserTests(unittest.TestCase):
         )
         self.assertEqual(snapshot["by_mode"], {"hardened": 3})
 
+    def summary(self, pid=10, parent=0, prefix=None, **increments):
+        baseline = dict.fromkeys(self.log_parser.COUNTER_FIELDS, 0)
+        baseline.update(prefix or {})
+        increments.setdefault("seq", 1)
+        return {
+            "schema_version": "1.0", "runtime_mode": "hardened", "symbol": "process",
+            "pid": pid, "event": "exit_summary", "counter_parent_pid": parent,
+            "counter_scope": "fork" if parent else "image", "counter_baseline": baseline,
+            **{name: start + increments.get(name, 0) for name, start in baseline.items()},
+        }
+
+    @staticmethod
+    def repair(pid=10, seq=1, **overrides):
+        return {
+            "schema_version": "1.0", "runtime_mode": "hardened", "symbol": "memcpy",
+            "pid": pid, "seq": seq, "event": "repair", "outcome": "repair",
+            "api_family": "string_memory", "action_policy": "heal",
+            "healing_action": "ClampSize", "errno": 0, "details": {},
+            "signal_context": False, "signal_context_known": True, **overrides,
+        }
+
+    def account(self, rows, expected):
+        parser = self.log_parser.LogParser()
+        accounting = self.log_stats.RuntimeAccounting()
+        for index, row in enumerate(rows, 1):
+            accounting.record(parser.parse_line(json.dumps(row), index))
+        return accounting.report(expected)
+
+    def test_fork_tree_counts_each_decision_once_across_rotated_streams(self):
+        prefix = dict(seq=1, total_heals=1, size_clamps=1, runtime_log_written_records=1)
+        parent = self.summary(seq=2, total_heals=1, size_clamps=1, runtime_log_written_records=1)
+        child = self.summary(11, 10, prefix, seq=4, total_heals=2, size_clamps=2,
+                             denials=1, runtime_log_written_records=3)
+        grandchild = self.summary(12, 11, prefix)
+        denial = self.repair(11, 4, event="deny", outcome="deny", policy_id=0, reason="test")
+        rows = [grandchild, denial, self.repair(11, 3, outcome="observe", action_policy="log_only"),
+                self.repair(11, 2, outcome="deny", action_policy="deny"), child, self.repair(), parent]
+        result = self.account(rows, [10, 11, 12])
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(result["processes"][12]["local"]["total_heals"], 0)
+        self.assertEqual(result["exact"], dict(healing_attempts=3, repair_decisions=1,
+                                              observations=1, policy_denials=1, abi_denials=1))
+        self.assertIsNone(self.account(rows, [10, 11])["exact"])
+        self.assertIsNone(self.account(rows[1:], [10, 11, 12])["exact"])
+
+    def test_fork_while_parent_is_recording_subtracts_partial_prefix(self):
+        parent = self.summary(seq=2, total_heals=1, size_clamps=1, runtime_log_written_records=1)
+        child = self.summary(11, 10, {"total_heals": 1})
+        report = self.account([self.repair(), child, parent], [10, 11])
+        self.assertTrue(report["complete"], report)
+        self.assertEqual(report["exact"]["repair_decisions"], 1)
+        child["counter_baseline"]["total_heals"] = child["total_heals"] = 2
+        self.assertIn("impossible_parent_prefix",
+                      self.account([self.repair(), child, parent], [10, 11])["issues"])
+
+    def test_unknown_lifetime_cannot_look_clean(self):
+        clean = self.summary()
+        self.assertEqual(self.account([clean], [10])["exact"]["healing_attempts"], 0)
+        legacy = {key: value for key, value in clean.items() if not key.startswith("counter_")}
+        for rows, inventory in [
+            ([clean], None), ([clean], [10, 10]), ([clean], [10, 11]), ([], [10]),
+            ([legacy], [10]), ([dict(legacy, counter_scope="unattributed")], [10]),
+            ([clean, clean], [10]), ([clean, self.summary(11)], [10, 11]),
+            ([self.summary(10, 11), self.summary(11, 10)], [10, 11]),
+            ([self.summary(10, 99)], [10]), ([self.summary(seq=2)], [10]),
+            ([self.summary(runtime_log_written_records=1)], [10]),
+            ([self.summary(denials=1)], [10]), ([self.summary(total_heals=1)], [10]),
+        ]:
+            with self.subTest(rows=rows, inventory=inventory):
+                result = self.account(rows, inventory)
+                self.assertFalse(result["complete"])
+                self.assertIsNone(result["exact"])
+        absent = self.account([clean], [10, 11])["processes"][11]
+        self.assertIsNone(absent["local"])
+        self.assertEqual(absent["issues"], ["missing_summary"])
+
+    def test_duplicate_fields_cannot_mask_loss(self):
+        parser = self.log_parser.LogParser()
+        line = json.dumps(self.summary())
+        for field in ('"denials": 0', '"runtime_log_dropped_records": 0'):
+            # The first occurrence is in the inherited prefix, the last in the totals.
+            for index in (line.index(field), line.rindex(field)):
+                ambiguous = line[:index] + field[:-1] + "1, " + line[index:]
+                with self.assertRaisesRegex(self.log_parser.ParseError, "duplicate JSON field"):
+                    parser.parse_line(ambiguous)
+
+    def test_loss_subsets_are_never_added_twice(self):
+        losses = self.summary(runtime_log_dropped_records=4, runtime_log_rate_limited_records=1,
+                              runtime_log_admission_clock_failures=1, runtime_log_write_failures=2,
+                              runtime_log_short_writes=1)
+        result = self.account([losses], [10])
+        self.assertIsNone(result["exact"])
+        self.assertEqual(result["processes"][10]["local"]["runtime_log_dropped_records"], 4)
+        for key in ("runtime_log_open_failures", "healing_log_reentry_drops",
+                    "runtime_log_dropped_records"):
+            self.assertIsNone(self.account([self.summary(**{key: 1})], [10])["exact"])
+        for change in (dict(runtime_log_short_writes=3), dict(runtime_log_dropped_records=3)):
+            with self.assertRaises(self.log_parser.ParseError):
+                self.account([dict(losses, **change)], [10])
+
+    def test_rejects_invalid_origins_and_counter_types(self):
+        row = self.summary(11, 10)
+        for change in [
+            dict(counter_scope="unknown"), dict(counter_parent_pid=11), dict(counter_parent_pid=False),
+            dict(counter_baseline={}), dict(counter_baseline=dict(row["counter_baseline"], denials=1)),
+            dict(total_heals=2**64), dict(size_clamps=True), dict(runtime_log_write_failures=-1),
+            dict(pid="11"), dict(seq=2**64), dict(counter_scope="image"),
+        ]:
+            with self.subTest(change=change), self.assertRaises(self.log_parser.ParseError):
+                self.account([dict(row, **change)], [11])
+        with self.assertRaises(self.log_parser.ParseError):
+            self.account([self.summary(prefix={"total_heals": 1})], [10])
+
+    def test_runtime_evidence_must_match_local_counts_and_sequence(self):
+        end = self.summary(seq=2, total_heals=1, size_clamps=1, runtime_log_written_records=1)
+        row = self.repair()
+        for rows in ([row, row, end], [dict(row, seq=3), end], [dict(row, action_policy="deny"), end],
+                     [dict(row, runtime_mode="strict"), end], [dict(row, healing_action="unknown"), end],
+                     [row, dict(end, size_clamps=0, double_frees=1)]):
+            self.assertIsNone(self.account(rows, [10])["exact"])
+        diagnostic = dict(event="quarantine_depth_transition", pid=10, seq=1,
+                          schema_version="1.0", timestamp="1970-01-01T00:00:00Z")
+        result = self.account([diagnostic, self.summary(seq=2, runtime_log_written_records=1)], [10])
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(result["exact"]["repair_decisions"], 0)
+
     def test_deployed_runtime_sink_rejects_missing_deny_symbol(self) -> None:
         parser = self.log_parser.LogParser(strict=True)
         row = {

@@ -4684,8 +4684,14 @@ pub(crate) fn try_decide_certified_string_pcc(
     .flatten()
 }
 
-/// Membrane denials since process start.
+/// Cumulative membrane denials, including the inherited prefix in a fork child.
 static DENIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn snapshot_runtime_counters_in_fork_child() {
+    frankenlibc_membrane::heal::snapshot_runtime_counters_in_fork_child(
+        DENIALS.load(AtomicOrdering::Relaxed),
+    );
+}
 
 /// Count a denial and append its evidence record to `FRANKENLIBC_LOG` when the
 /// sink is configured. Denials are rare, but an unset sink still avoids record
@@ -4933,7 +4939,7 @@ extern "C" fn runtime_log_summary_at_exit() {
         return;
     }
     let seq = frankenlibc_membrane::heal::next_runtime_log_sequence();
-    let mut line = frankenlibc_membrane::heal::RuntimeLogBuffer::new();
+    let mut line = frankenlibc_membrane::heal::RuntimeLogSummaryBuffer::new();
     let formatted = write!(
         line,
         "{{\"schema_version\":\"{MEMBRANE_SCHEMA_VERSION}\",\"event\":\"exit_summary\",\"seq\":{seq},\
@@ -4945,6 +4951,7 @@ extern "C" fn runtime_log_summary_at_exit() {
     .and_then(|()| {
         frankenlibc_membrane::heal::global_healing_policy().write_counters_json_fields(&mut line)
     })
+    .and_then(|()| frankenlibc_membrane::heal::write_runtime_counter_origin(&mut line))
     .and_then(|()| line.write_str("}"));
     if formatted.is_err() {
         frankenlibc_membrane::heal::note_runtime_log_drop();

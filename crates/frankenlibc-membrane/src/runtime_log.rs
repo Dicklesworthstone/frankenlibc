@@ -20,7 +20,22 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 static ADMISSION_CLOCK_FAILURES: AtomicU64 = AtomicU64::new(0);
 static SHORT_WRITES: AtomicU64 = AtomicU64::new(0);
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static OPEN_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) static SINK_COUNTERS: [(&str, &AtomicU64); 8] = [
+    ("seq", &EVENT_SEQUENCE),
+    ("runtime_log_written_records", &WRITTEN),
+    ("runtime_log_dropped_records", &DROPPED),
+    ("runtime_log_rate_limited_records", &RATE_LIMITED),
+    (
+        "runtime_log_admission_clock_failures",
+        &ADMISSION_CLOCK_FAILURES,
+    ),
+    ("runtime_log_short_writes", &SHORT_WRITES),
+    ("runtime_log_write_failures", &WRITE_FAILURES),
+    ("runtime_log_open_failures", &OPEN_FAILURES),
+];
 /// One process-local namespace for every deployed runtime-log event.  This is
 /// deliberately independent of heal and denial counters: those count semantic
 /// outcomes even when the sink is disabled, while this number orders records
@@ -48,7 +63,7 @@ pub fn next_runtime_log_sequence() -> u64 {
     EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Process-local file-sink counters. A failed sink must not hide lost records.
+/// Cumulative file-sink counters, including any inherited prefix.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeLogSnapshot {
     pub written_records: u64,
@@ -56,23 +71,28 @@ pub struct RuntimeLogSnapshot {
     pub rate_limited_records: u64,
     pub admission_clock_failures: u64,
     pub short_writes: u64,
+    /// Short writes and terminal I/O errors, already included in dropped_records.
+    pub write_failures: u64,
     pub open_failures: u64,
 }
 
 /// Read without allocating, locking, opening files, or formatting messages.
 #[must_use]
 pub fn runtime_log_snapshot() -> RuntimeLogSnapshot {
-    // The two reason counters are published subsets: their writers update
+    // The reason counters are published subsets: their writers update
     // DROPPED first and release the subset counter last. An acquire that
-    // observes either reason therefore also observes its aggregate increment.
+    // observes a reason therefore also observes its aggregate increment.
     let rate_limited_records = RATE_LIMITED.load(Ordering::Acquire);
     let admission_clock_failures = ADMISSION_CLOCK_FAILURES.load(Ordering::Acquire);
+    let short_writes = SHORT_WRITES.load(Ordering::Acquire);
+    let write_failures = WRITE_FAILURES.load(Ordering::Acquire);
     RuntimeLogSnapshot {
         written_records: WRITTEN.load(Ordering::Relaxed),
         dropped_records: DROPPED.load(Ordering::Relaxed),
         rate_limited_records,
         admission_clock_failures,
-        short_writes: SHORT_WRITES.load(Ordering::Relaxed),
+        short_writes,
+        write_failures,
         open_failures: OPEN_FAILURES.load(Ordering::Relaxed),
     }
 }
@@ -271,8 +291,11 @@ pub(super) fn append_fd(fd: i32, line: &str) {
         }
         Err(error) => {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            if matches!(error, WriteFailure::ShortWrite(_)) {
-                SHORT_WRITES.fetch_add(1, Ordering::Relaxed);
+            if !matches!(error, WriteFailure::InvalidRecord) {
+                WRITE_FAILURES.fetch_add(1, Ordering::Release);
+                if matches!(error, WriteFailure::ShortWrite(_)) {
+                    SHORT_WRITES.fetch_add(1, Ordering::Release);
+                }
             }
         }
     }
@@ -713,6 +736,22 @@ mod tests {
             .collect();
         assert_eq!(output.lines().count(), 1600);
         assert_eq!(actual, expected);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn counter_summary_records_failed_write() {
+        use std::os::fd::AsRawFd;
+
+        let file = File::open("/dev/null").unwrap();
+        let before = runtime_log_snapshot();
+        append_fd(file.as_raw_fd(), "{}");
+        let after = runtime_log_snapshot();
+        assert!(after.write_failures > before.write_failures);
+        assert!(after.dropped_records > before.dropped_records);
     }
 
     #[cfg(all(
