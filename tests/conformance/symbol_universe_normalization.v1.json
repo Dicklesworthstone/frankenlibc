@@ -43269,7 +43269,7 @@
       "replacement_complexity": "medium",
       "priority_score": 80,
       "default_stub": false,
-      "strict_semantics": "Compatibility stub; arena manages its own memory, returns 1",
+      "strict_semantics": "Returns 1 only when an idle large mapping is unmapped. Failed mappings remain cached. No brk top chunk, so pad is ignored.",
       "hardened_semantics": "Same as strict",
       "issues": []
     },

@@ -344,9 +344,9 @@
       "spec_section": "GNU malloc_trim zero-pad result class",
       "inputs": {
         "symbol": "malloc_trim",
-        "scenario": "zero_pad_trim_without_rss_capture",
+        "scenario": "zero_pad_trim_idle_mapping_then_empty",
         "expected": "MALLOC_TRIM_RC_1",
-        "oracle_source": "FrankenLibC malloc_trim compatibility replay",
+        "oracle_source": "GNU malloc_trim release followed by an empty trim returning zero",
         "ambient_state_policy": "forbid_allocator_pointer_address_heap_layout_rss_stderr_bytes_or_process_global_counter_capture"
       },
       "expected_output": "symbol=malloc_trim;mode=strict;expected=MALLOC_TRIM_RC_1;actual=MALLOC_TRIM_RC_1;failure_signature=none",
@@ -359,9 +359,9 @@
       "spec_section": "GNU malloc_trim zero-pad result class",
       "inputs": {
         "symbol": "malloc_trim",
-        "scenario": "zero_pad_trim_without_rss_capture",
+        "scenario": "zero_pad_trim_idle_mapping_then_empty",
         "expected": "MALLOC_TRIM_RC_1",
-        "oracle_source": "FrankenLibC malloc_trim compatibility replay",
+        "oracle_source": "GNU malloc_trim release followed by an empty trim returning zero",
         "ambient_state_policy": "forbid_allocator_pointer_address_heap_layout_rss_stderr_bytes_or_process_global_counter_capture"
       },
       "expected_output": "symbol=malloc_trim;mode=hardened;expected=MALLOC_TRIM_RC_1;actual=MALLOC_TRIM_RC_1;failure_signature=none",

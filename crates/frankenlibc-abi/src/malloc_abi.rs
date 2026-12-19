@@ -6483,6 +6483,43 @@ fn arena_large_cache_push(ptr: *mut u8, mapped_len: usize) -> bool {
     false
 }
 
+#[cfg(debug_assertions)]
+static FAIL_TRIM_UNMAP: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn malloc_fail_next_trim_unmap_for_tests(address: usize) {
+    FAIL_TRIM_UNMAP.store(address, Ordering::Release);
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn malloc_idle_cache_for_tests() -> (u32, usize) {
+    (
+        ARENA_LARGE_CACHE_COUNT.load(Ordering::Acquire),
+        ARENA_LARGE_CACHE_BYTES.load(Ordering::Acquire),
+    )
+}
+
+/// Exercise the arena's large-block path without waiting for quarantine eviction.
+/// The returned address is for mapping queries only. The caller never owns it.
+#[cfg(any(debug_assertions, feature = "conformance-testing"))]
+#[doc(hidden)]
+pub fn malloc_cache_idle_mapping_for_tests(size: usize) -> Option<usize> {
+    if !(65536..=ARENA_LARGE_CACHE_MAX_BLOCK).contains(&size) {
+        return None;
+    }
+    // SAFETY: the alignment is a power of two and the size is bounded above.
+    let ptr = unsafe { arena_large_mmap_alloc(size, 4096) };
+    if ptr.is_null() {
+        return None;
+    }
+    let address = ptr as usize;
+    // SAFETY: this is the exact live allocation above and has no other users.
+    unsafe { arena_large_mmap_dealloc(ptr, size) };
+    Some(address)
+}
+
 #[cold]
 unsafe fn arena_large_cache_purge() -> usize {
     let mut freed_bytes = 0usize;
@@ -6506,14 +6543,26 @@ unsafe fn arena_large_cache_purge() -> usize {
         {
             continue;
         }
-        let len = slot.mapped_len.swap(0, Ordering::AcqRel);
-        slot.ptr.store(ARENA_LARGE_CACHE_EMPTY, Ordering::Release);
+        // Keep the slot and its byte reservation until the kernel commits.
+        // Reinserting after a failure could race another push into a full bucket.
+        let len = slot.mapped_len.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        let inject_failure = FAIL_TRIM_UNMAP
+            .compare_exchange(p, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+        #[cfg(not(debug_assertions))]
+        let inject_failure = false;
+        // SAFETY: acquiring BUSY gives us sole ownership of this idle mapping
+        // and the exact mapped length published with its address.
+        if inject_failure || unsafe { raw_syscall::sys_munmap(p as *mut u8, len) }.is_err() {
+            slot.ptr.store(p, Ordering::Release);
+            continue;
+        }
+        slot.mapped_len.store(0, Ordering::Relaxed);
         ARENA_LARGE_CACHE_COUNT.fetch_sub(1, Ordering::Release);
         ARENA_LARGE_CACHE_BYTES.fetch_sub(len, Ordering::Release);
-        if len > 0 {
-            let _ = unsafe { raw_syscall::sys_munmap(p as *mut u8, len) };
-            freed_bytes = freed_bytes.saturating_add(len);
-        }
+        slot.ptr.store(ARENA_LARGE_CACHE_EMPTY, Ordering::Release);
+        freed_bytes += len;
     }
     freed_bytes
 }
@@ -13523,14 +13572,14 @@ pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
 
 /// GNU `malloc_trim` -- release free memory from the allocator back to the OS.
 ///
-/// Returns 1 if memory was released, 0 otherwise.
-/// Since FrankenLibC uses its own arena-based allocator, this is a
-/// compatibility stub that returns 1.
+/// Returns 1 if at least one idle mapping was unmapped, 0 otherwise. Failed
+/// mappings stay cached for reuse or retry. The arena has no trimmable brk
+/// top chunk, so pad does not affect it or the independent whole mappings.
+/// Live blocks, quarantined blocks and small-block superblocks are untouched.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn malloc_trim(_pad: usize) -> c_int {
     // SAFETY: releases only idle cached large mmap blocks owned by our arena cache.
-    let _ = unsafe { arena_large_cache_purge() };
-    1
+    c_int::from(unsafe { arena_large_cache_purge() } != 0)
 }
 
 // ---------------------------------------------------------------------------

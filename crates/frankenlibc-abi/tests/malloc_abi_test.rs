@@ -19,9 +19,9 @@ use frankenlibc_abi::malloc_abi::{
     malloc_segment_owned_for_tests, malloc_segment_retire_for_tests, malloc_stats,
     malloc_stats_init_for_tests, malloc_stats_record_alloc_for_harness,
     malloc_stats_record_free_for_harness, malloc_stats_reset_for_harness,
-    malloc_stats_snapshot_jsonl_for_tests, malloc_swap_reentry_depth_for_tests, malloc_trim,
-    malloc_usable_size, mallopt, memalign, posix_memalign, pvalloc, realloc,
-    signal_runtime_ready_for_tests, take_last_decision_gate_for_tests, valloc,
+    malloc_stats_snapshot_jsonl_for_tests, malloc_swap_reentry_depth_for_tests, malloc_usable_size,
+    mallopt, memalign, posix_memalign, pvalloc, realloc, signal_runtime_ready_for_tests,
+    take_last_decision_gate_for_tests, valloc,
 };
 use frankenlibc_abi::unistd_abi::mprobe;
 use std::collections::HashMap;
@@ -1088,13 +1088,120 @@ fn test_malloc_usable_size_basic() {
 // malloc_trim
 // ---------------------------------------------------------------------------
 
+#[cfg(debug_assertions)]
 #[test]
-fn test_malloc_trim_returns_success() {
-    let _guard = test_lock().lock().expect("test lock poisoned");
-    let rc = unsafe { malloc_trim(0) };
-    assert_eq!(rc, 1, "malloc_trim should return 1");
-    let rc = unsafe { malloc_trim(4096) };
-    assert_eq!(rc, 1);
+fn malloc_trim_tracks_released_mappings() {
+    use frankenlibc_abi::malloc_abi::{
+        malloc_cache_idle_mapping_for_tests as cache, malloc_fail_next_trim_unmap_for_tests,
+        malloc_idle_cache_for_tests as idle, malloc_trim,
+    };
+
+    const CHILD: &str = "FRANKENLIBC_TRIM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for mode in ["strict", "hardened"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "malloc_trim_tracks_released_mappings",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("FRANKENLIBC_MODE", mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+
+    fn mapped_bytes(address: usize, len: usize) -> usize {
+        // SAFETY: sysconf has no pointer arguments.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let mut mapped = 0;
+        for offset in (0..len).step_by(page) {
+            let mut state = 0;
+            // SAFETY: mincore queries a page without dereferencing the supplied
+            // address. One byte suffices for the single-page result.
+            if unsafe { libc::mincore((address + offset) as *mut c_void, page, &mut state) } == 0 {
+                mapped += page;
+            } else {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOMEM)
+                );
+            }
+        }
+        mapped
+    }
+
+    const SMALL: usize = 64 * 1024;
+    const LARGE: usize = 128 * 1024;
+    // SAFETY: the ABI accepts every pad value and takes no pointers.
+    let trim = |pad| unsafe { malloc_trim(pad) };
+    assert_eq!(idle(), (0, 0));
+    assert_eq!(trim(0), 0);
+    let one = cache(SMALL).unwrap();
+    assert_eq!(mapped_bytes(one, SMALL), SMALL);
+    assert_eq!(trim(usize::MAX), 1);
+    assert_eq!(trim(0), 0);
+    assert_eq!(mapped_bytes(one, SMALL), 0);
+    assert_eq!(idle(), (0, 0));
+
+    let retained = cache(SMALL).unwrap();
+    malloc_fail_next_trim_unmap_for_tests(retained);
+    assert_eq!(trim(0), 0);
+    assert_eq!(idle(), (1, SMALL));
+    assert_eq!(mapped_bytes(retained, SMALL), SMALL);
+    assert_eq!(
+        cache(SMALL),
+        Some(retained),
+        "failed mapping must be reusable"
+    );
+    let other = cache(LARGE).unwrap();
+    assert_eq!(idle(), (2, SMALL + LARGE));
+    assert_eq!(mapped_bytes(other, LARGE), LARGE);
+    malloc_fail_next_trim_unmap_for_tests(retained);
+    assert_eq!(trim(4096), 1);
+    assert_eq!(idle(), (1, SMALL));
+    assert_eq!(mapped_bytes(retained, SMALL), SMALL);
+    assert_eq!(mapped_bytes(other, LARGE), 0);
+    assert_eq!(trim(0), 1);
+    assert_eq!(mapped_bytes(retained, SMALL), 0);
+    assert_eq!(idle(), (0, 0));
+    assert_eq!(trim(0), 0);
+
+    signal_runtime_ready_for_tests();
+    // SAFETY: the live region stays on this thread until after both joins.
+    let live = unsafe { malloc(256) }.cast::<u8>();
+    assert!(!live.is_null());
+    // SAFETY: the allocation above contains 256 writable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(live, 256) };
+    bytes.fill(0xa5);
+    trim(0);
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            start.wait();
+            trim(0)
+        });
+        let idle_mapping = cache(LARGE);
+        let before = idle();
+        start.wait();
+        let released = trim(0) + worker.join().unwrap();
+        assert_eq!(before, (1, LARGE));
+        assert_eq!(released, 1);
+        assert_eq!(mapped_bytes(idle_mapping.unwrap(), LARGE), 0);
+    });
+    assert_eq!(idle(), (0, 0));
+    assert_eq!(trim(0), 0);
+    assert_eq!(bytes, &[0xa5; 256]);
+    // SAFETY: the live allocation is no longer borrowed and is freed once.
+    unsafe { free(live.cast()) };
 }
 
 // ---------------------------------------------------------------------------

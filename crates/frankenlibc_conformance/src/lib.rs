@@ -15183,7 +15183,16 @@ fn malloc_membrane_symbol_actual(
             Ok(String::from("MALLOC_STATS_EMITTED"))
         }
         "malloc_trim" => {
-            let rc = unsafe { frankenlibc_abi::malloc_abi::malloc_trim(0) };
+            use frankenlibc_abi::malloc_abi::{malloc_cache_idle_mapping_for_tests, malloc_trim};
+            // SAFETY: trim takes no pointers. Drain previous fixture state, then
+            // measure a known idle mapping followed immediately by an empty trim.
+            unsafe { malloc_trim(0) };
+            malloc_cache_idle_mapping_for_tests(64 * 1024).ok_or("cannot seed malloc_trim")?;
+            // SAFETY: both calls operate only on allocator-owned idle mappings.
+            let (rc, empty) = unsafe { (malloc_trim(0), malloc_trim(0)) };
+            if empty != 0 {
+                return Err(format!("empty malloc_trim returned {empty}"));
+            }
             Ok(format!("MALLOC_TRIM_RC_{rc}"))
         }
         "malloc_usable_size" => {
