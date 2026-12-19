@@ -216,14 +216,28 @@ indirect calls through other functions. It writes a separate report under `targe
 with status 3 on drift, including when `--json-only` prints just the report path.
 
 The files-and-DNS profile has no YP service or NIS+ cold-start store. Its 11 public
-`yp_*` operations, private `__yp_check` probe, 31 NIS XDR codecs and two cold-start
-helpers provide link compatibility only. The ABI report lists their availability and
-export counts under `nis_compatibility`. To check an executable and its application DSOs
+`yp_*` operations, private `__yp_check` probe and two cold-start helpers provide link
+compatibility only. The ABI report separates these from 31 local NIS XDR operations
+under `nis_compatibility`. To check an executable and its application DSOs
 before running them, use `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
 The check reads each supplied dynamic symbol table without loading the objects. It exits
 3 on required imports from these groups and reports weak references separately. The installed
 runtime linker driver and workload checks apply this rule before publishing a program.
 Include each dependency explicitly. The check cannot see later string-based `dlsym` requests.
+
+The NIS wire contract uses [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html)
+and the public GNU rpcsvc record layouts. It requires no server. Integers occupy four
+big-endian bytes. Strings and binary data carry a byte count and pad to a four-byte
+boundary. Responses put the value before the key. A binding carries four address
+bytes and two port bytes in network order. The callback reader `xdr_ypall` consumes
+records until the end marker or a nonzero callback result. It rejects encoding.
+
+Use zero-initialized output records for decode. The decoder stages each record and
+releases partial allocations on failure. Free decoded records with `xdr_free` and
+the matching codec. The caller owns the outer record. The local limits are 1,024
+bytes per YP name, 16 MiB per record, and 4,096 map nodes or callback entries.
+The installed GNU libnsl accepts larger inputs for some variable-length fields.
+Keep required imports blocked pending paired release verification.
 
 Zero explicit `Stub` rows remain in the checked taxonomy snapshot: 11 of the former 14 SunRPC stubs (`clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcudp_enablecache`, `svcunix_create`, `svcunixfd_create`) and all 4 GNU printf-registration APIs (`register_printf_function`, `register_printf_modifier`, `register_printf_specifier`, `register_printf_type`) now carry `Implemented` classifications, while `_authenticate`, `callrpc`, and `clnt_create` carry `WrapsHostLibc` classifications due to interpose host-NSS `dlsym` reachability.
 

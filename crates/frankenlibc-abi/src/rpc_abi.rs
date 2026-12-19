@@ -81,9 +81,9 @@ pub struct Timeval {
 // ===========================================================================
 
 // --- XDR constants ---
-const XDR_ENCODE: c_int = 0;
-const XDR_DECODE: c_int = 1;
-const XDR_FREE: c_int = 2;
+pub(crate) const XDR_ENCODE: c_int = 0;
+pub(crate) const XDR_DECODE: c_int = 1;
+pub(crate) const XDR_FREE: c_int = 2;
 const XDR_TRUE: c_int = 1;
 const XDR_FALSE: c_int = 0;
 
@@ -94,12 +94,30 @@ type XdrProc = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 
 #[repr(C)]
 pub struct Xdr {
-    x_op: c_int,
+    pub(crate) x_op: c_int,
     x_ops: *const XdrOps,
     x_public: *mut c_char,
     x_private: *mut c_void,
     x_base: *mut c_char,
     x_handy: c_uint,
+}
+
+impl Xdr {
+    /// XDR_FREE callers may initialize only the operation field.
+    pub(crate) unsafe fn operation(stream: *mut Self) -> Option<c_int> {
+        if stream.is_null() || !stream.is_aligned() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live ABI handle. Only streams that
+        // actually transfer bytes must have an initialized operations table.
+        unsafe {
+            match (*stream).x_op {
+                XDR_FREE => Some(XDR_FREE),
+                op @ (XDR_ENCODE | XDR_DECODE) if !(*stream).x_ops.is_null() => Some(op),
+                _ => None,
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -1160,7 +1178,7 @@ pub unsafe extern "C" fn xdr_opaque(xdrs: *mut c_void, cp: *mut c_char, cnt: c_u
 /// that pass `maxsize` checks (bd-bhqcn, CVE-2017-17807 / -2020-25645
 /// / -2022-23219 family).
 #[inline]
-fn xdrmem_remaining_bytes(xdrs: *mut c_void) -> Option<c_uint> {
+pub(crate) fn xdrmem_remaining_bytes(xdrs: *mut c_void) -> Option<c_uint> {
     let x = xdrs as *mut Xdr;
     if x.is_null() {
         return None;
