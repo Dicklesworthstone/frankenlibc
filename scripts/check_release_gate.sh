@@ -17,27 +17,31 @@
 # Use a subshell to keep the two replacement reports separate and avoid
 # leaking their paths into any subsequent invocation.
 check_repository_release() (
-  local root="$1" gate option rc runner
+  local root="$1" gate option detail rc runner
   local -a failures=()
   cd "$root" || return 1
-  while read -r gate option; do
-    echo "=== $gate ${option} ==="
+  while read -r gate option detail; do
+    echo "=== $gate ${option}${detail:+ $detail} ==="
     if [[ "$gate" == check_replacement_guard.sh ]]; then
       export FRANKENLIBC_REPLACEMENT_GUARD_REPORT="$PWD/target/conformance/replacement_guard.$option.report.json"
       export FRANKENLIBC_REPLACEMENT_GUARD_LOG="$PWD/target/conformance/replacement_guard.$option.log.jsonl"
     fi
+    if [[ "$gate" == check_claim_reconciliation.sh ]]; then
+      export FLC_CLAIM_RECON_FEATURE_PARITY="${FLC_RELEASE_GATE_FEATURE_PARITY:-$PWD/FEATURE_PARITY.md}"
+    fi
     runner=bash
     if [[ "$gate" == *.py ]]; then runner=python3; fi
-    if "$runner" "scripts/$gate" ${option:+"$option"} </dev/null; then
-      echo "PASS: $gate ${option}"
+    if "$runner" "scripts/$gate" ${option:+"$option"} ${detail:+"$detail"} </dev/null; then
+      echo "PASS: $gate ${option}${detail:+ $detail}"
     else
       rc=$?
-      failures+=("$gate${option:+ $option} (exit $rc)")
+      failures+=("$gate${option:+ $option}${detail:+ $detail} (exit $rc)")
     fi
   done <<'GATES'
 check_closure_gate.sh
 check_evidence_ledger.sh
 check_provenance_dag.py
+check_claim_reconciliation.sh target/conformance/release_claims.json --advancement
 check_packaging.sh
 check_docs_semantic_claims.sh
 check_host_delegation_census.sh

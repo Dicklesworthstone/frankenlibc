@@ -1,11 +1,16 @@
 """Content and cross-file controls for semantic promotion admission."""
 
 import json
+import os
+from pathlib import Path
 import subprocess
+import tempfile
 
 import pytest
 
 import check_provenance_dag as dag
+import claim_reconciliation as claims
+import subsystem_advancement as phase4
 from run_live_differential_promotion import interpose_candidate, providers_match, suite_environments
 from ws8_build import MAX_RELEASE_RSS_KIB
 
@@ -219,3 +224,234 @@ def test_duplicate_fields_and_provider_lookalikes():
     assert providers_match("libc.so.6", candidate, candidate)
     assert not providers_match("libc.so.6", candidate + ".old", candidate)
     assert not providers_match(candidate, candidate, candidate)
+
+
+TABLE = """## Mode-Specific Parity Matrix
+| memory ops | strict | hardened | DONE |
+| string ops | strict | hardened | DONE |
+"""
+
+
+def test_duplicate_roadmap_owner():
+    findings = []
+    claims.check_feature_parity_done_claims(
+        findings, TABLE.replace("DONE", "PLANNED") + "| Memory | a | b | PLANNED |\n", {})
+    assert len(findings) == 1 and "Duplicate" in findings[0]["message"]
+
+
+@pytest.mark.parametrize("change", ["current", "old_total", "wrong_split", "duplicate"])
+def test_checked_snapshot_follows_support_counts(change):
+    root = dag.ROOT
+    contract = dag.parse((root / "tests/conformance/claim_reconciliation_completion_contract.v1.json").read_bytes())
+    paths = contract["source_artifacts"]
+    snapshot, = [line for line in (root / paths["feature_parity"]).read_text().splitlines()
+                 if line.startswith("Reality snapshot:")]
+    if change == "old_total":
+        snapshot = "Reality snapshot: total_exported=4119," + snapshot.split(",", 1)[1]
+    elif change == "wrong_split":
+        fields = snapshot.split(", ")
+        for i, delta in ((1, 1), (3, -1)):
+            name, number = fields[i].split("=")
+            fields[i] = f"{name}={int(number) + delta}"
+        snapshot = ", ".join(fields)
+    elif change == "duplicate":
+        snapshot += "\n" + snapshot
+    # The completion checker requires every referenced artifact under the repo.
+    output = root / "target/conformance"
+    output.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix="claim-snapshot-", dir=output))
+    sample = folder / "snapshot.txt"
+    sample.write_text(snapshot + "\n")
+    paths["feature_parity"] = str(sample.relative_to(root))
+    manifest = folder / "contract.json"
+    manifest.write_text(json.dumps(contract))
+    result = subprocess.run(["bash", root / paths["completion_checker"], manifest, folder],
+                            capture_output=True, text=True, timeout=30)
+    report = dag.parse((folder / "claim_reconciliation_completion_contract.report.json").read_bytes())
+    if change == "current":
+        assert result.returncode == 0 and not report["errors"]
+    else:
+        assert result.returncode == 1
+        assert len(report["errors"]) == 1 and "checked taxonomy snapshot" in report["errors"][0]
+
+
+@pytest.fixture
+def phase4_run(tmp_path, bundle, monkeypatch):
+    """Two independent test contracts. These inputs are never promotion evidence."""
+    root = tmp_path
+    profile = phase4.census.PROFILE_INTERPOSE
+    names = ("strlen", "memcpy")
+    matrix = dict(symbols=[dict(module="string_abi", symbol=s, status="Implemented",
+                                perf_class="strict_hotpath") for s in names])
+    exports = {profile: {phase4.abi_audit.Export(s): {} for s in names}}
+    monkeypatch.setattr(phase4, "declarations", lambda *_: (exports, {}, {profile: []}))
+    monkeypatch.setattr(claims, "REPO_ROOT", root)
+    conformance = root / "tests/conformance"
+    conformance.mkdir(parents=True)
+
+    def write(file, **fields):
+        (conformance / file).write_text(json.dumps(fields))
+
+    write("posix_obligation_matrix.v1.json", obligations=[
+        dict(symbol=s, obligation_id=s, posix_ref="string.h", obligation_kinds=["functional"],
+             test_refs=[f"fixture::{s}::empty::{m}" for m in dag.MODES], artifact_refs=[])
+        for s in names])
+    write("overflow.json", cases=[dict(function="memcpy", name="overflow", mode="hardened",
+                                       expected_output="AB", expected_errno=0)])
+    write("hardened_repair_deny_matrix.v1.json", entries=[
+        dict(symbol="memcpy", policy_id="bounds", decision_path="Repair", healing_action="ClampSize",
+             fixture_case_refs=["tests/conformance/overflow.json#/cases/overflow"])])
+    write("semantic_contract_inventory.v1.json", entries=[])
+    write("support_semantic_overlay.v1.json", audited_entries=[])
+    write("host_delegation_census.v1.json", symbol_census=[])
+    write("hard_parts_truth_table.v1.json", subsystems=[])
+    write("perf_budget_policy.json", regression_policy=dict(max_regression_pct=15),
+          budgets=dict(strict_hotpath=dict(strict_mode_ns=20, hardened_mode_ns=200)))
+    write("perf_baseline_spec.json", regression_detection=dict(max_regression_pct=15),
+          benchmark_suites=dict(suites=[dict(id="string", benchmarks=[dict(name=s) for s in names])]))
+    (root / "workload").write_bytes(b"16-byte test input")
+    write("benchmark_coverage_inventory.v1.json", inventory_rows=[
+        dict(symbol=s, runtime_mode=m, missing_benchmark_reason="none",
+             current_benchmark=dict(mode_aware=True, benchmark_id=f"string/{s}", bench_file="workload"))
+        for s in names for m in dag.MODES])
+
+    env = bundle["build_provenance"]
+    # With FLC_PHASE4_TEST_LIBRARY, inspect a real RCH-built DSO exporting just
+    # unversioned strlen and memcpy. Offline tests replay the readelf table.
+    if path := os.environ.get("FLC_PHASE4_TEST_LIBRARY"):
+        retain(root, env, "elf", Path(path).read_bytes())
+        bundle["candidate_libc_sha256"] = env["elf_sha256"]
+    else:
+        def replay(library):
+            return dag.digest(library), """Class: ELF64
+  Machine: Advanced Micro Devices X86-64
+  Type: DYN
+Symbol table '.dynsym' contains 2 entries:
+Num: Value Size Type Bind Vis Ndx Name
+0: 0000000000001100 33 FUNC GLOBAL DEFAULT 9 strlen
+1: 0000000000001130 104 FUNC GLOBAL DEFAULT 9 memcpy
+"""
+
+        monkeypatch.setattr(phase4.abi_audit, "read_library", replay)
+    with (root / ".git/info/exclude").open("a") as stream:
+        stream.write("\n/Cargo.lock\n")
+    (root / "Cargo.lock").write_bytes(b"test lock")
+    (root / "scripts").mkdir()
+    wrapper = root / "scripts/rch_build_preflight.sh"
+    wrapper.write_bytes(b"test wrapper")
+    head = bundle["source_commit"]
+    elf = env["elf_sha256"]
+    manifest = dict(env, event="interpose_build", status="pass", profile="release",
+                    source_commit=head, target=env["target_triple"], features=[], compiler_exit_code=0,
+                    exit_code=0, codegen_units=1, peak_rss_kib=100, wall_ms=10, artifact_sha256=elf,
+                    artifact_bytes=(root / "elf").stat().st_size, wrapper_sha256=dag.digest(wrapper),
+                    cargo_lock_sha256=dag.digest(root / "Cargo.lock"))
+    retain(root, env, "binary_build_manifest", json.dumps(manifest).encode())
+    common = [dict(symbol=s, mode=m, source_commit=head, artifact_sha256=elf, trace_id="run")
+              for s in names for m in dag.MODES]
+    retain(root, env, "oracle_provider_dladdr", jsonl([
+        dict(r, dladdr_verified=True, candidate_provider_sha256=elf, host_provider_sha256="b" * 64)
+        for r in common]))
+    work, _ = phase4.required_work(root, matrix, exports, {})
+    logs = {}
+    bundle["receipts"]["memcpy"] = bundle["receipts"]["strlen"].copy()
+    for row in common:
+        symbol, mode = row["symbol"], row["mode"]
+        common_case = dict(binding=symbol, mode=mode, status="PASS", executed=True,
+                           workload_sha256=work[symbol]["workload_sha256"])
+        effect = dict(output=0, errno=0)
+        cases = [dict(common_case, id=f"fixture::{symbol}::empty::{mode}", defined=True,
+                      host=effect, candidate=effect.copy())]
+        if (symbol, mode) == ("memcpy", "hardened"):
+            cases.append(dict(common_case, id="tests/conformance/overflow.json#/cases/overflow",
+                              candidate=dict(output="AB", errno=0, policy_id="bounds",
+                                             decision_path="Repair", healing_action="ClampSize")))
+        arm = dict(common_case, ns=[9, 10, 11], cpu="cpu0", trace_id="run",
+                   benchmark_id=f"string/{symbol}", iterations=1)
+        pair = dict(id=arm["benchmark_id"], family="memory" if symbol == "memcpy" else "string",
+                    cpu="cpu0", executed=True, status="PASS", binding=symbol,
+                    candidate=dict(arm, provider_sha256=elf), incumbent=dict(arm, provider_sha256="b" * 64))
+        rec = bundle["receipts"][symbol]
+        rec[mode + "_passed"] = len(cases)
+        logs[symbol, mode] = dict(row, profile=profile, cases=cases, benchmarks=[pair],
+            fixture_id=rec["fixture_id"], oracle=rec["oracle"], errno_match=True, status="PASS",
+            passed=len(cases), failed=0, skipped=0, errors=0,
+            oracle_provider_dladdr_sha256=env["oracle_provider_dladdr_sha256"])
+
+    def reconcile():
+        retain(root, env, "execution_log_jsonl", jsonl(logs.values()))
+        (root / dag.RECEIPTS).write_text(json.dumps(bundle))
+        findings = []
+        report = claims.check_feature_parity_done_claims(
+            findings, TABLE, matrix, detailed=True, candidate=root / "elf")
+        rows = {r["family"]: r for r in report["records"] if r["profile"] == profile} if report else {}
+        return findings, rows
+
+    return logs["memcpy", "hardened"], reconcile
+
+
+def test_benchmark_owner_isolates_family_and_old_build(tmp_path, phase4_run):
+    row, reconcile = phase4_run
+    findings, before = reconcile()
+    assert not findings and {r["status"] for r in before.values()} == {"eligible"}  # exact ties
+    directory = tmp_path / "target/conformance/qualified" / dag.digest(tmp_path / "elf")
+    snapshots = {p: dag.digest(p) for p in directory.glob("*.json")}
+    assert len(snapshots) == 2 and all(p.stem == digest for p, digest in snapshots.items())
+    row["benchmarks"][0]["family"] = "string"
+    findings, after = reconcile()
+    assert [f["field"] for f in findings] == ["memory"]
+    assert after["string"]["status"] == "eligible"
+    assert after["memory"]["status"] == "blocked"
+    assert "owner" in str(after["memory"]["failures"])
+    assert before["memory"]["status"] == "eligible"
+    row["benchmarks"][0]["family"] = "memory"
+    (tmp_path / "Cargo.toml").write_text("[package]\n")
+    findings, after = reconcile()
+    assert "untracked build inputs" in findings[0]["message"]
+    assert after["memory"]["expected"] == ["memcpy"]
+    assert all(record["status"] == "blocked" for record in after.values())
+    assert snapshots == {p: dag.digest(p) for p in directory.glob("*.json")}
+
+
+@pytest.mark.parametrize("change", ["absent", "mixed", "self", "size", "regression", "budget",
+                                    "stale", "policy", "host", "waived", "duplicate", "cpu",
+                                    "mode", "binding", "unexecuted", "control"])
+def test_phase4_rejects_rehashed_bad_detail(phase4_run, change):
+    row, reconcile = phase4_run
+    pair = row["benchmarks"][0]
+    if change == "absent":
+        row["benchmarks"] = []
+    elif change == "mixed":
+        pair["incumbent"]["trace_id"] = "earlier"
+    elif change == "self":
+        pair["incumbent"]["provider_sha256"] = pair["candidate"]["provider_sha256"]
+    elif change == "size":
+        pair["candidate"]["iterations"] = 2
+    elif change == "regression":
+        pair["candidate"]["ns"] = [12, 12, 12]
+    elif change == "budget":
+        pair["candidate"]["ns"] = pair["incumbent"]["ns"] = [201] * 3
+    elif change == "stale":
+        row["cases"][0]["workload_sha256"] = "d" * 64
+    elif change == "policy":
+        row["cases"][1]["candidate"]["healing_action"] = "Allow"
+    elif change == "host":
+        row["cases"][0]["host"]["errno"] = 22
+    elif change == "waived":
+        pair["waived"] = True
+    elif change == "duplicate":
+        row["benchmarks"].append(pair)
+    elif change == "cpu":
+        pair["candidate"]["cpu"] = "cpu1"
+    elif change == "mode":
+        pair["candidate"]["mode"] = "strict"
+    elif change == "binding":
+        row["cases"][0]["binding"] = "strlen"
+    elif change == "unexecuted":
+        pair["incumbent"]["executed"] = False
+    elif change == "control":
+        row["cases"][1]["candidate"]["output"] = "ABC"
+    findings, rows = reconcile()
+    assert [f["field"] for f in findings] == ["memory"]
+    assert rows["string"]["status"] == "eligible"
+    assert rows["memory"]["failures"]["memcpy"]

@@ -17,6 +17,7 @@ Emits deterministic JSON remediation report to stdout.
 Exit codes: 0 = no contradictions, 1 = contradictions found, 2 = artifact missing.
 """
 
+import argparse
 import json
 import os
 import re
@@ -65,7 +66,7 @@ SOURCE_OWNER_MAP = {
 }
 
 CATEGORY_OWNER_MAP = {
-    "done_without_fixture": "bd-w2c3.9",
+    "subsystem_advancement": "bd-reality-202609-lx578q.116",
     "hard_parts_symbol_missing": "bd-1j4.5",
     "hard_parts_symbol_status": "bd-1j4.5",
     "replacement_smoke_claim_contradiction": "bd-w2c3.2.3",
@@ -84,7 +85,7 @@ SOURCE_REMEDIATION_MAP = {
 }
 
 CATEGORY_REMEDIATION_MAP = {
-    "done_without_fixture": "Capture fixture evidence for the claimed DONE family or downgrade the FEATURE_PARITY row.",
+    "subsystem_advancement": "Check the family and profile in subsystem_advancement.records and supply the missing candidate evidence before marking DONE.",
     "replacement_smoke_claim_contradiction": "Align README smoke-readiness prose with replacement_levels.json blockers and current smoke evidence before advancing the replacement-level claim.",
     "smoke_summary_claim_malformed": "Keep the README smoke-status sentence in the canonical checked-artifact format so counts, date, and per-mode status remain machine-checkable.",
     "smoke_summary_claim_stale": "Refresh the README checked-smoke sentence so its run id, absolute date, and per-mode pass/fail/skip counts match tests/conformance/ld_preload_smoke_summary.v1.json.",
@@ -1079,46 +1080,69 @@ def check_readme_smoke_summary_claims(findings, readme_text, smoke_summary):
             })
 
 
-def check_feature_parity_done_claims(findings, fp_text, matrix):
-    """Verify that DONE claims in mode-specific matrix have fixture evidence."""
-    if not fp_text or not matrix:
+def check_feature_parity_done_claims(findings, fp_text, matrix, *, detailed=False, candidate=None):
+    """The staged parity dashboard describes the interpose profile only."""
+    import subsystem_advancement as phase4
+
+    def reject(field, message):
+        findings.append(dict(severity="error", category="subsystem_advancement",
+                             source="FEATURE_PARITY.md", field=field, message=message))
+
+    sections = re.findall(r"^## Mode-Specific Parity Matrix[ \t]*\n(.*?)(?=^## |\Z)",
+                          fp_text, re.M | re.S)
+    if len(sections) != 1:
+        reject("matrix", "Missing or duplicate mode-specific parity matrix")
         return
-
-    # Extract mode-specific matrix rows with DONE status
-    # Pattern: | family | strict desc | hardened desc | DONE |
-    done_families = re.findall(
-        r"\|\s*(\w[\w\s/]*?)\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*DONE\s*\|",
-        fp_text
-    )
-
-    # For each DONE family, check that the family has fixture coverage
-    fixture_dir = REPO_ROOT / "tests" / "conformance" / "fixtures"
-    existing_fixtures = set()
-    if fixture_dir.exists():
-        existing_fixtures = {f.stem for f in fixture_dir.glob("*.json")}
-
-    for family_name, _, _ in done_families:
-        family_name = family_name.strip()
-        # Check if there's any fixture that plausibly covers this family
-        family_key = family_name.lower().replace(" ", "_").replace("/", "_")
-        has_fixture = any(
-            family_key in fx or fx.startswith(family_key.split("_")[0])
-            for fx in existing_fixtures
-        )
-        if not has_fixture:
-            findings.append({
-                "severity": "warning",
-                "category": "done_without_fixture",
-                "source": "FEATURE_PARITY.md",
-                "field": family_name,
-                "message": (
-                    f"Mode-specific matrix claims '{family_name}' is DONE "
-                    f"but no matching fixture found in tests/conformance/fixtures/"
-                ),
-            })
+    claims = {}
+    for line in sections[0].splitlines():
+        if "|" not in line:
+            continue
+        cells = [s.strip().strip("*\x60") for s in line.strip().strip("|").split("|")]
+        if cells[0] == "Family" or set(cells[0]) <= set("-:"):
+            continue
+        if len(cells) != 4 or cells[3] not in {"DONE", "IN_PROGRESS", "PLANNED"}:
+            reject(cells[0], f"Malformed mode-specific parity row {line}")
+            continue
+        label = " ".join(cells[0].lower().split())
+        owner = phase4.LABELS.get(label, label)
+        if owner in claims:
+            reject(owner, f"Duplicate mode-specific family {owner}")
+        claims[owner] = cells[3]
+    if not claims:
+        reject("matrix", "Empty mode-specific parity matrix")
+    done = [name for name, status in claims.items() if status == "DONE"]
+    if not done and not detailed:
+        return
+    try:
+        report = phase4.decisions(REPO_ROOT, matrix, candidate)
+    except phase4.INPUT_ERRORS as exc:
+        reject("evidence", f"Cannot establish Phase 4 evidence: {exc}")
+        return
+    if report["evidence_error"] is not None:
+        reject("evidence", f"Cannot establish Phase 4 evidence: {report['evidence_error']}")
+    current = {r["family"]: r for r in report["records"]
+               if r["profile"] == phase4.census.PROFILE_INTERPOSE}
+    for owner in done:
+        row = current.get(owner)
+        if row is None:
+            reject(owner, f"Unknown family {owner} marked DONE")
+        elif row["status"] != "eligible":
+            reject(owner, f"{owner} marked DONE with {len(row['failures'])} of "
+                   f"{row['denominator']} interpose bindings unqualified and "
+                   f"{len(row['inventory_errors'])} inventory errors")
+    if detailed and not any(f["severity"] in {"critical", "error"} for f in findings):
+        try:
+            phase4.retain_qualified(REPO_ROOT, report)
+        except phase4.INPUT_ERRORS as exc:
+            reject("retention", f"Could not retain qualification: {exc}")
+    return report
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--advancement", action="store_true",
+                        help="report all Phase 4 obligations, including partial families")
+    args = parser.parse_args()
     findings = []
     missing = []
     input_artifacts = [
@@ -1194,7 +1218,10 @@ def main():
     check_readme_claims(findings, readme_text, dict(matrix_counts))
     check_readme_replacement_smoke_claims(findings, readme_text, replacement, smoke_summary)
     check_readme_smoke_summary_claims(findings, readme_text, smoke_summary)
-    check_feature_parity_done_claims(findings, fp_text, matrix)
+    candidate = env_path("FLC_GENTOO_RELEASE_LIBRARY", REPO_ROOT / "target/release/libfrankenlibc_abi.so")
+    advancement = check_feature_parity_done_claims(
+        findings, fp_text, matrix, detailed=args.advancement,
+        candidate=candidate if args.advancement else None)
     enrich_findings(findings)
 
     errors = sum(1 for f in findings if f["severity"] == "error")
@@ -1223,6 +1250,8 @@ def main():
         "findings": findings,
     }
 
+    if advancement is not None:
+        report["subsystem_advancement"] = advancement
     json.dump(report, sys.stdout, indent=2)
     print()
     sys.exit(1 if (errors > 0 or critical > 0) else 0)

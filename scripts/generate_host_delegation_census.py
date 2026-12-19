@@ -5100,21 +5100,19 @@ def verified_promotions(root: Path, path: Path) -> dict[str, dict[str, Any]]:
     return verifier.read_receipts(root, path)
 
 
-def build_semantic_export_surface(
-    root: Path,
-    abi_source_dir: Path,
-    version_script: Path,
-    support: dict[str, Any],
-    inventory: dict[str, Any],
-) -> dict[str, Any]:
-    """Account for declarations, without inferring semantics from their presence.
+@dataclass
+class ExportDeclarations:
+    files: list[Path]
+    modules: dict[str, set[str]]
+    kinds: dict[str, set[str]]
+    profiles: dict[str, set[str]]
+    function_profiles: dict[str, set[str]]
+    counts: dict[str, int]
+    function_counts: dict[str, int]
 
-    Grouping saves repeated unknown/next-action text. Exact symbol membership,
-    profile membership, versions and source modules are recomputed from inputs;
-    a group cannot hide an omitted name or upgrade unknown behavior to parity.
-    Raw declarations outside the two production profiles remain visible as
-    configuration-unqualified candidates, not as observed dynamic exports.
-    """
+
+def scan_export_declarations(root: Path, abi_source_dir: Path) -> ExportDeclarations:
+    """Freeze the per-profile denominator before reading any promotion reports."""
     source_files = sorted(abi_source_dir.rglob("*.rs"))
     if not source_files or not (abi_source_dir / "lib.rs").is_file():
         raise ValueError("semantic export inventory requires the live ABI module root")
@@ -5166,6 +5164,29 @@ def build_semantic_export_surface(
                     function_memberships.setdefault(symbol, set()).add(profile.name)
         profile_counts[profile.name] = len(symbols)
         profile_function_counts[profile.name] = len(function_symbols)
+    return ExportDeclarations(source_files, raw_modules, declaration_kinds, memberships,
+                              function_memberships, profile_counts, profile_function_counts)
+
+
+def build_semantic_export_surface(
+    root: Path,
+    abi_source_dir: Path,
+    version_script: Path,
+    support: dict[str, Any],
+    inventory: dict[str, Any],
+) -> dict[str, Any]:
+    """Account for declarations, without inferring semantics from their presence.
+
+    Grouping saves repeated unknown/next-action text. Exact symbol membership,
+    profile membership, versions and source modules are recomputed from inputs;
+    a group cannot hide an omitted name or upgrade unknown behavior to parity.
+    Raw declarations outside the production profiles remain visible as
+    configuration-unqualified candidates, not as observed dynamic exports.
+    """
+    scan = scan_export_declarations(root, abi_source_dir)
+    source_files, raw_modules, declaration_kinds = scan.files, scan.modules, scan.kinds
+    memberships, function_memberships = scan.profiles, scan.function_profiles
+    profile_counts, profile_function_counts = scan.counts, scan.function_counts
     versions = parse_version_script(version_script.read_text(encoding="utf-8"))
     support_rows = support.get("symbols", [])
     if not versions or not support_rows:

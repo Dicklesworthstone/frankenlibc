@@ -46,6 +46,7 @@ class TestRepositoryRelease(unittest.TestCase):
         "check_closure_gate.sh",
         "check_evidence_ledger.sh",
         "check_provenance_dag.py",
+        "check_claim_reconciliation.sh target/conformance/release_claims.json --advancement",
         "check_packaging.sh",
         "check_docs_semantic_claims.sh",
         "check_host_delegation_census.sh",
@@ -68,7 +69,7 @@ class TestRepositoryRelease(unittest.TestCase):
                     bash "$@"
                 }
                 bash() {
-                    local check="${1#scripts/}${2:+ $2}" failed
+                    local check="${1#scripts/}${2:+ $2}${3:+ $3}" failed
                     echo "called $check"
                     if [[ "$1" == scripts/check_replacement_guard.sh ]]; then
                         echo "report $FRANKENLIBC_REPLACEMENT_GUARD_REPORT"

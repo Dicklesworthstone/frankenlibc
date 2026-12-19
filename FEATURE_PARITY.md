@@ -180,17 +180,24 @@ Current semantic fallback/no-op/bootstrap contracts:
 
 ## Mode-Specific Parity Matrix
 
+These rows describe the x86-64 interpose profile. The mode columns describe the
+intended behavior. A `DONE` row requires defined strict results, hardened effects
+and policy controls, and paired live benchmarks for every required binding on
+the same measured build. Run `bash scripts/check_claim_reconciliation.sh target/conformance/release_claims.json --advancement`
+to see the missing cases and benchmarks. Historical quarantined receipts give
+no credit toward these rows.
+
 | Family | Strict Mode | Hardened Mode | Status |
 |---|---|---|---|
 | memory ops | raw compatibility-first copies on strict hot paths | clamp/truncate only on explicitly membrane-gated hardened paths | IN_PROGRESS |
 | string ops | raw compatibility-first copies on strict hot paths | termination-safe repair on the wired hardened paths | IN_PROGRESS |
-| math ops | strict IEEE-style scalar behavior (no membrane rewrite) | non-finite sanitization only when repair action is selected | DONE |
+| math ops | strict IEEE-style scalar behavior (no membrane rewrite) | non-finite sanitization only when repair action is selected | IN_PROGRESS |
 | allocator boundary | host-glibc parity for defined behavior | temporal/provenance repair policies | IN_PROGRESS |
-| stdio file ops | host-glibc parity for file stream ops | invalid mode repair, buffering fallbacks | DONE |
-| process ops | host-glibc parity for fork/exec/wait | exit status clamping, wait options sanitization | DONE |
-| virtual memory ops | host-glibc parity for mmap/mprotect | invalid prot→PROT_READ, missing visibility→MAP_PRIVATE, invalid msync→MS_ASYNC, unknown madvise→MADV_NORMAL | DONE |
-| pthread sync ops | host-glibc parity for mutex/cond/rwlock | EBUSY destroy→force-unlock+retry, EPERM unlock→silent ignore | DONE |
-| poll ops | host-glibc parity for poll/select | nfds clamping for oversized values | DONE |
+| stdio file ops | host-glibc parity for file stream ops | invalid mode repair, buffering fallbacks | IN_PROGRESS |
+| process ops | host-glibc parity for fork/exec/wait | exit status clamping, wait options sanitization | IN_PROGRESS |
+| virtual memory ops | host-glibc parity for mmap/mprotect | invalid prot→PROT_READ, missing visibility→MAP_PRIVATE, invalid msync→MS_ASYNC, unknown madvise→MADV_NORMAL | IN_PROGRESS |
+| pthread sync ops | host-glibc parity for mutex/cond/rwlock | EBUSY destroy→force-unlock+retry, EPERM unlock→silent ignore | IN_PROGRESS |
+| poll ops | host-glibc parity for poll/select | nfds clamping for oversized values | IN_PROGRESS |
 
 ## Runtime Math Kernel Matrix
 

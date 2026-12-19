@@ -269,6 +269,7 @@ def support_counts(paths: dict[str, pathlib.Path]) -> dict[str, int]:
         "total": counts["total"],
         "Implemented": counts.get("Implemented", 0),
         "RawSyscall": counts.get("RawSyscall", 0),
+        "WrapsHostLibc": counts.get("WrapsHostLibc", 0),
         "GlibcCallThrough": counts.get("GlibcCallThrough", 0),
         "Stub": counts.get("Stub", 0),
     }
@@ -328,16 +329,22 @@ def validate_gate_wrapper(paths: dict[str, pathlib.Path]) -> None:
         require(snippet in gate_text, f"check_claim_reconciliation.sh missing snippet: {snippet}")
 
 
-def validate_docs_and_release_links(paths: dict[str, pathlib.Path]) -> None:
+def validate_docs_and_release_links(paths: dict[str, pathlib.Path], counts: dict[str, int]) -> None:
     readme = read_text(paths["readme"], "readme")
     feature_parity = read_text(paths["feature_parity"], "feature_parity")
     replacement = load_json(paths["replacement_levels"], "replacement_levels")
     release_contract = load_json(paths["release_claim_control_contract"], "release_claim_control_contract")
     release_checker = read_text(paths["release_claim_control_checker"], "release_claim_control_checker")
 
-    require("total_exported=4119" in readme, "README missing checked total_exported claim")
+    expected = (
+        f"Reality snapshot: total_exported={counts['total']}, implemented={counts['Implemented']}, "
+        f"raw_syscall={counts['RawSyscall']}, wraps_host_libc={counts['WrapsHostLibc']}, "
+        f"glibc_call_through={counts['GlibcCallThrough']}, stub={counts['Stub']}."
+    )
+    for label, text in (("README", readme), ("FEATURE_PARITY", feature_parity)):
+        snapshots = [line for line in text.splitlines() if "total_exported=" in line]
+        require(snapshots == [expected], f"{label} must have one checked taxonomy snapshot matching {expected}")
     require("Canonical checked smoke artifact: `tests/conformance/ld_preload_smoke_summary.v1.json`" in readme, "README missing canonical checked smoke line")
-    require("total_exported=4119" in feature_parity, "FEATURE_PARITY missing checked total_exported claim")
     require("claim_reconciliation_clean" in json.dumps(replacement), "replacement_levels missing claim_reconciliation_clean gate")
 
     artifacts = release_contract.get("source_artifacts", {}) if isinstance(release_contract, dict) else {}
@@ -367,7 +374,7 @@ def validate_e2e(section: dict[str, Any], paths: dict[str, pathlib.Path]) -> lis
     validate_rch_commands(section, "e2e_primary")
     report_summary = validate_report(paths, section.get("required_report_contract", {}))
     validate_gate_wrapper(paths)
-    validate_docs_and_release_links(paths)
+    validate_docs_and_release_links(paths, report_summary["ground_truth"])
     return sorted(EXPECTED_E2E_ARTIFACTS), report_summary
 
 

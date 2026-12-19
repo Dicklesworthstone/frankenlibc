@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CANONICAL_REPORT="${FLC_CLAIM_RECON_CANONICAL_REPORT:-$REPO_ROOT/tests/conformance/claim_reconciliation_report.v1.json}"
 REPORT_OUT="${1:-$CANONICAL_REPORT}"
+if (( $# )); then shift; fi
 TMP_REPORT="$(mktemp "${TMPDIR:-/tmp}/claim_reconciliation_report.XXXXXX.json")"
 
 echo "=== Claim Reconciliation Gate (bd-w2c3.10.1) ==="
@@ -19,7 +20,7 @@ cd "$REPO_ROOT"
 mkdir -p "$(dirname "$REPORT_OUT")"
 
 rc=0
-python3 scripts/claim_reconciliation.py > "$TMP_REPORT" || rc=$?
+python3 scripts/claim_reconciliation.py "$@" > "$TMP_REPORT" || rc=$?
 mv "$TMP_REPORT" "$REPORT_OUT"
 
 if [ "$rc" -eq 0 ]; then
@@ -39,6 +40,14 @@ print(f'  GlibcCallThrough: {gt.get(\"GlibcCallThrough\", \"?\")}')
 print(f'  Stub: {gt.get(\"Stub\", \"?\")}')
 s = r.get('summary', {})
 print(f'Findings: {s.get(\"total_findings\", 0)} (errors={s.get(\"errors\", 0)}, warnings={s.get(\"warnings\", 0)})')
+phase = r.get('subsystem_advancement')
+if phase:
+    rows = phase['records']
+    eligible = sum(row['status'] == 'eligible' for row in rows)
+    print(f'Phase 4 eligibility: {eligible}/{len(rows)} family and profile combinations')
+    print(f'Quarantined receipts: {phase[\"quarantined\"]}')
+    for reason in sorted({issue for row in rows for issue in row['inventory_errors']}):
+        print(f'  Blocker: {reason}')
 "
 elif [ "$rc" -eq 1 ]; then
     echo "FAIL: Contradictions detected."
