@@ -215,6 +215,16 @@ code for direct references to `__tls_get_addr`, including GOT operands. It does 
 indirect calls through other functions. It writes a separate report under `target/` and exits
 with status 3 on drift, including when `--json-only` prints just the report path.
 
+The files-and-DNS profile has no YP service or NIS+ cold-start store. Its 11 public
+`yp_*` operations, private `__yp_check` probe, 31 NIS XDR codecs and two cold-start
+helpers provide link compatibility only. The ABI report lists their availability and
+export counts under `nis_compatibility`. To check an executable and its application DSOs
+before running them, use `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
+The check reads each supplied dynamic symbol table without loading the objects. It exits
+3 on required imports from these groups and reports weak references separately. The installed
+runtime linker driver and workload checks apply this rule before publishing a program.
+Include each dependency explicitly. The check cannot see later string-based `dlsym` requests.
+
 Zero explicit `Stub` rows remain in the checked taxonomy snapshot: 11 of the former 14 SunRPC stubs (`clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcudp_enablecache`, `svcunix_create`, `svcunixfd_create`) and all 4 GNU printf-registration APIs (`register_printf_function`, `register_printf_modifier`, `register_printf_specifier`, `register_printf_type`) now carry `Implemented` classifications, while `_authenticate`, `callrpc`, and `clnt_create` carry `WrapsHostLibc` classifications due to interpose host-NSS `dlsym` reachability.
 
 Native RPC code supplies bounded behavior for `_authenticate` (AUTH_NONE/AUTH_SYS), `callrpc`, `clnt_create`, `clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcudp_enablecache`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcunix_create`, and `svcunixfd_create`. The stream service paths support IPv4 and Unix listeners, incremental record decoding, queued nonblocking replies, and callback unwinding. Unix services receive and send kernel credentials, retain the local verifier per transport, and reject received descriptors and credential changes within a record. Listener socket pathnames remain after destruction. Service records are limited to 16 MiB and 4096 fragments; service constructor buffer sizes are hints. `svcfd_create` currently requires a connected stream socket, and `svcunixfd_create` requires a connected Unix stream socket. Full Unix service caller-address compatibility remains unqualified.
@@ -4299,7 +4309,7 @@ Selected project health snapshot:
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
 | Tracked Rust files in `crates/` | 2,957 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 308,066 lines |
+| `crates/frankenlibc-abi/src/` | 142 Rust files, 308,115 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,773 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,374 lines including generated codec tables |
 | Runtime math controllers | 72 modules |

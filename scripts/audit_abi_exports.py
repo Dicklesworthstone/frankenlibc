@@ -51,6 +51,8 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import NamedTuple
 
+from link_standalone import NIS_REQUIREMENT, UNAVAILABLE_NIS, dynamic_symbol_rows, nis_imports
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "crates" / "frankenlibc-abi" / "src"
 DEFINITION = re.compile(r'\s*pub (?:unsafe )?extern "C(?:-unwind)?" fn (\w+)\s*[(<]')
@@ -300,17 +302,8 @@ def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set
     if not (machine and machine[1] in machines and re.search(r"Class:\s+ELF64\b", text)
             and re.search(r"Type:\s+DYN\b", text)):
         raise ValueError("expected an x86-64 or AArch64 ELF64 shared object")
-    table = re.search(r"Symbol table '\.dynsym' contains (\d+) entries:\n[^\n]*\n", text)
-    if not table:
-        raise ValueError("no dynamic symbol table")
-    rows = text[table.end():].split("\n\n", 1)[0].splitlines()
-    if len(rows) != int(table[1]):
-        raise ValueError("incomplete dynamic symbol table")
     result = {}
-    for index, row in enumerate(rows):
-        fields = row.split()
-        if len(fields) < 7 or fields[0] != f"{index}:":
-            raise ValueError(f"invalid dynsym row: {row}")
+    for row, fields in dynamic_symbol_rows(text):
         _, address, size, kind, binding, visibility, section, *names = fields
         if section in {"UND", "ABS"} or binding == "LOCAL":
             continue
@@ -569,6 +562,8 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                 "semantic_status": group["semantic_status"], "semantic_group": group["id"],
                 "libc_map": base_map.get(name, []),
             }
+            if name in NIS_REQUIREMENT:
+                entry.update(capability=NIS_REQUIREMENT[name], operational_status="unavailable")
             if (name, version) in same_address:
                 entry["alias_of"] = same_address[name, version]
             if (name, version) in distinct_address:
@@ -834,6 +829,32 @@ def linkage_changes(before: str, after: str) -> list[str]:
     return changes
 
 
+def nis_coverage(actual, expected):
+    """Count base names once, even when a provider exports multiple versions."""
+    present = {key.name for key in actual}
+    declared = {key.name for key in expected}
+    return {
+        group: {"operational_status": "unavailable", "reviewed": len(names),
+                "expected": len(names & declared), "exported": len(names & present),
+                "symbols": sorted(names & present)}
+        for group, names in UNAVAILABLE_NIS.items()
+    }
+
+
+def audit_consumers(paths):
+    """Check only the supplied files, without loading or running any of them."""
+    reports = []
+    for path in paths:
+        digest, table = read_library(path)
+        if not re.search(r"^\s*Type:\s+(?:EXEC|DYN)\b", table, re.M):
+            raise ValueError(f"{path}: expected a dynamic executable or shared object")
+        imports = nis_imports(table)
+        reports.append({"path": str(path), "sha256": digest, "imports": imports,
+                        "blocked": any(item["required"] for item in imports)})
+    print(json.dumps({"scope": "files_dns_nis_requirements", "consumers": reports}, sort_keys=True))
+    return 3 if any(row["blocked"] for row in reports) else 0
+
+
 def audit_library(library: pathlib.Path, profile: str, json_only: bool,
                   baseline: pathlib.Path | None = None) -> int:
     digest, table = read_library(library)
@@ -860,6 +881,7 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
              "module": owners.get(key.name), **expected.get(key, {})} for key in sorted(actual)]
     report = {
         "schema_version": "abi_audit.v1", "arch": arch, **context, "library_sha256": digest,
+        "nis_compatibility": nis_coverage(actual, expected),
         "version_definitions": sorted(nodes), "exports": rows,
         "missing": [{**key._asdict(), **expected[key]} for key in sorted(expected.keys() - actual.keys())],
         "summary": {"entries": len(actual), "base_names": len({k.name for k in actual}),
@@ -880,6 +902,8 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
         if baseline is not None:
             print(f"Compared with {baseline} sha256={old_digest}: {len(changes)} linkage changes")
         print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
+        for group, counts in report["nis_compatibility"].items():
+            print(f"  {group}: {counts['exported']}/{counts['expected']} exported, operationally unavailable")
         for category, names in drift.items():
             if names:
                 print(f"  {len(names)} {category} base names: {', '.join(names[:8])}")
@@ -895,6 +919,8 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--library", type=pathlib.Path, help="release shared object to inspect")
+    parser.add_argument("--consumer", type=pathlib.Path, action="append",
+                        help="report required and weak NIS imports in an executable or DSO (repeatable)")
     parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
     parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
                         default="interpose")
@@ -902,6 +928,10 @@ def main() -> int:
     parser.add_argument("--deterministic", action="store_true", help="reports always omit timestamps")
     args = parser.parse_args()
     try:
+        if args.consumer:
+            if args.library or args.compare_to or args.profile != "interpose" or args.json_only or args.deterministic:
+                parser.error("--consumer is a separate files/DNS check, use it without library options")
+            return audit_consumers(args.consumer)
         if args.library:
             return audit_library(args.library.resolve(strict=True), args.profile, args.json_only, args.compare_to)
         if args.json_only or args.deterministic or args.profile != "interpose" or args.compare_to:

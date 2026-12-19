@@ -187,6 +187,8 @@ def required_work(root, matrix, profiles, inputs):
             reasons.append("unqualified declaration")
         if name in hosted or support.get("status") not in ("Implemented", "RawSyscall"):
             reasons.append("hosted or unsupported")
+        if name in abi_audit.NIS_REQUIREMENT:
+            reasons.append(f"unavailable capability: {abi_audit.NIS_REQUIREMENT[name]}")
         if any(fnmatchcase(name, pattern) for pattern in patterns):
             reasons.append("open semantic contract")
         if not specs[name]:

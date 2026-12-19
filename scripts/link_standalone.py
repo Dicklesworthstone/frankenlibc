@@ -30,6 +30,67 @@ INTERPRETER_ALIASES = {
     "AArch64": "ld-linux-aarch64.so.1",
 }
 
+# Files and DNS need no NIS provider. Keep local formatting functions such as
+# yperr_string out of this list. These are service requirements, not SONAMEs.
+UNAVAILABLE_NIS = {
+    "yp_service": frozenset("""
+        yp_all yp_bind yp_first yp_get_default_domain yp_maplist yp_master
+        yp_match yp_next yp_order yp_unbind yp_update
+    """.split()),
+    "yp_private": frozenset({"__yp_check"}),
+    "nis_cold_start": frozenset({"readColdStartFile", "writeColdStartFile"}),
+    "nis_xdr": frozenset("""
+        xdr_cback_data xdr_domainname xdr_keydat xdr_mapname xdr_obj_p xdr_peername
+        xdr_valdat xdr_yp_buf xdr_ypall xdr_ypbind_binding xdr_ypbind_resp
+        xdr_ypbind_resptype xdr_ypbind_setdom xdr_ypdelete_args xdr_ypmap_parms
+        xdr_ypmaplist xdr_yppush_status xdr_yppushresp_xfr xdr_ypreq_key
+        xdr_ypreq_nokey xdr_ypreq_xfr xdr_ypresp_all xdr_ypresp_key_val
+        xdr_ypresp_maplist xdr_ypresp_master xdr_ypresp_order xdr_ypresp_val
+        xdr_ypresp_xfr xdr_ypstat xdr_ypupdate_args xdr_ypxfrstat
+    """.split()),
+}
+NIS_REQUIREMENT = {symbol: group for group, names in UNAVAILABLE_NIS.items() for symbol in names}
+
+
+def dynamic_symbol_rows(text):
+    """Read the entire wide GNU readelf table. Never substitute .symtab."""
+    tables = list(re.finditer(r"^Symbol table '\.dynsym' contains (\d+) entr(?:y|ies):\n[^\n]*\n",
+                              text, re.M))
+    if len(tables) != 1:
+        raise ValueError("expected one dynamic symbol table")
+    table, = tables
+    rows = text[table.end():].split("\n\n", 1)[0].splitlines()
+    if not rows or len(rows) != int(table[1]):
+        raise ValueError("incomplete dynamic symbol table")
+    for index, row in enumerate(rows):
+        fields = row.split()
+        if len(fields) < 7 or fields[0] != f"{index}:":
+            raise ValueError(f"invalid dynsym row: {row}")
+        yield row, fields
+
+
+def nis_imports(text):
+    """Inspect imports only. A weak reference does not require the service."""
+    imports = []
+    for row, fields in dynamic_symbol_rows(text):
+        if fields[6] != "UND" or fields[4] == "LOCAL":
+            continue
+        if len(fields) < 8:
+            raise ValueError(f"unnamed dynamic import: {row}")
+        symbol = fields[7]
+        name = symbol.partition("@")[0]
+        if name in NIS_REQUIREMENT:
+            imports.append({"symbol": symbol, "capability": NIS_REQUIREMENT[name],
+                            "required": fields[4] != "WEAK"})
+    return imports
+
+
+def check_nis_requirements(readelf, path):
+    imports = nis_imports(inspect(readelf, "--dyn-syms", "--wide", "--", path))
+    required = sorted(item["symbol"] for item in imports if item["required"])
+    if required:
+        raise ValueError(f"{path}: unavailable NIS requirements: {', '.join(required)}")
+
 
 def build_tool(name, default):
     """Resolve the configured compiler or inspector once, preserving wrapper arguments."""
@@ -142,6 +203,8 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
                 raise ValueError(f"{path}: wrong architecture for {interp}")
             if provider == libc and (name != "libc.so.6" or needed):
                 raise ValueError(f"{path}: expected a freestanding replacement library")
+            if provider != libc:
+                check_nis_requirements(readelf, path)
             # A requester's own RUNPATH skips the parent's inherited RPATH.
             if re.search(r"\((?:RUNPATH|RPATH)\)", table):
                 raise ValueError(f"{path}: DSO search path overrides the installed runtime")
@@ -244,6 +307,7 @@ def main():
         if needed != list(providers):
             parser.error(f"unexpected executable dependencies: {needed}; expected {list(providers)}")
         if args.runtime_dir:
+            check_nis_requirements(readelf, binary)
             search = re.findall(r"\((RUNPATH|RPATH)\).*?\[(.*)\]$", table, re.M)
             if search != [("RPATH", ":".join(map(str, dirs)))]:
                 parser.error(f"unexpected installed runtime search path: {search}")

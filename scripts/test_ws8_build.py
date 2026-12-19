@@ -2114,7 +2114,7 @@ class StandalonePair(unittest.TestCase):
                            input=code, text=True, timeout=30, check=True)
 
         shared(loader, "void entry(void) {}", "-Wl,-e,entry,-soname,ld-frankenlibc.so")
-        shared(library, "void __libc_start_main(void) {}")
+        shared(library, "void __libc_start_main(void) {} int yp_bind(const char *s) { return 3; }")
         for alias in PACKAGED_SONAMES:
             (runtime / alias).symlink_to(library.name)
         arch = os.uname().machine
@@ -2144,6 +2144,48 @@ class StandalonePair(unittest.TestCase):
         self.assertIn("(RPATH)", table)
         self.assertNotIn("(RUNPATH)", table)
         before = digest(binary)
+        # A successful link against a fixed-result provider is insufficient.
+        # Reject the direct dynamic import before replacing the previous PIE.
+        nis_source = self.root / "yp.c"
+        nis_source.write_text('extern int yp_bind(const char *); int main(void) { return yp_bind("local"); }\n')
+        rejected = subprocess.run([*command[:-1], str(nis_source)], text=True, capture_output=True,
+                                  env={**os.environ, "CC": "gcc"}, timeout=60)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("unavailable NIS requirements: yp_bind", rejected.stderr)
+        self.assertEqual(digest(binary), before)
+        # Also refuse a dependency hidden behind an ordinary library export.
+        nis_dso = app / "libmaps.so"
+        shared(nis_dso, 'extern int yp_bind(const char *); int query(void) { return yp_bind("local"); }')
+        with self.assertRaisesRegex(ValueError, "unavailable NIS requirements: yp_bind"):
+            workload_link_inputs("gcc", [source.name], runtime, [nis_dso])
+        lookup = app / "liblookup.so"
+        shared(lookup, """
+            #include <netdb.h>
+            #include <pwd.h>
+            int lookup(struct addrinfo **out) {
+                return getpwnam("local") ? getaddrinfo("localhost", 0, 0, out) : -1;
+            }
+        """)
+        workload_link_inputs("gcc", [source.name], runtime, [lookup])
+        codec = app / "libcodec.so"
+        shared(codec, """
+            extern int xdr_domainname(void *, void *);
+            extern void *readColdStartFile(void);
+            int decode(void *x) { return xdr_domainname(x, readColdStartFile()); }
+        """)
+        audit = [sys.executable, "-B", str(ROOT / "scripts/audit_abi_exports.py"), "--consumer", str(lookup)]
+        accepted = subprocess.run(audit, text=True, capture_output=True, check=True, timeout=30)
+        clean, = json.loads(accepted.stdout)["consumers"]
+        self.assertFalse(clean["blocked"])
+        self.assertEqual(clean["sha256"], digest(lookup))
+        assessment = subprocess.run([*audit, "--consumer", str(nis_dso), "--consumer", str(codec)],
+                                    text=True, capture_output=True, timeout=30)
+        self.assertEqual(assessment.returncode, 3, assessment.stderr)
+        ordinary, yp, xdr = json.loads(assessment.stdout)["consumers"]
+        self.assertEqual(ordinary, clean)
+        self.assertTrue(yp["blocked"] and xdr["blocked"])
+        self.assertEqual(yp["imports"], [{"capability": "yp_service", "required": True, "symbol": "yp_bind"}])
+        self.assertEqual({row["symbol"] for row in xdr["imports"]}, {"xdr_domainname", "readColdStartFile"})
         with self.assertRaisesRegex(ValueError, "undeclared DSOs"):
             link_providers(["readelf"], loader, runtime / "libc.so.6", [consumer])
         other = next(alias for alias in INTERPRETER_ALIASES.values() if alias != native)

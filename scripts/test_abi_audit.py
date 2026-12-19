@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,11 +13,11 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    read_library, release_elf_errors, release_elf_evidence,
+    nis_coverage, read_library, release_elf_errors, release_elf_evidence,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
-from link_standalone import check_arm_loader, executable_entry
+from link_standalone import UNAVAILABLE_NIS, check_arm_loader, executable_entry, nis_imports
 from ws8_build import verify_termios_imports
 
 
@@ -42,6 +43,38 @@ Version needs section '.gnu.version_r' contains 1 entry:
 
 
 class AbiAudit(unittest.TestCase):
+    def test_nis_requirements_distinguish_weak_versioned_and_defined_symbols(self):
+        strong = HEADER.replace("WEAK DEFAULT UND imported", "GLOBAL DEFAULT UND yp_master")
+        for symbol, capability in (("yp_master", "yp_service"), ("__yp_check", "yp_private"),
+                                   ("readColdStartFile", "nis_cold_start"), ("xdr_ypreq_key", "nis_xdr")):
+            with self.subTest(symbol=symbol):
+                table = strong.replace("yp_master", symbol)
+                self.assertEqual(nis_imports(table), [
+                    {"symbol": symbol + "@V2", "capability": capability, "required": True}])
+                self.assertEqual(nis_imports(table.replace("GLOBAL DEFAULT UND", "WEAK DEFAULT UND")), [
+                    {"symbol": symbol + "@V2", "capability": capability, "required": False}])
+        for local in ("getaddrinfo", "yperr_string", "ypbinderr_string", "xdr_string", "yp_master_copy"):
+            self.assertEqual(nis_imports(strong.replace("yp_master", local)), [])
+        self.assertEqual(nis_imports(HEADER.replace("convert", "yp_master")), [])
+        for broken in ("", strong.replace("6 entries", "5 entries"), strong + strong,
+                       strong.replace("1: 0000", "7: 0000")):
+            with self.assertRaises(ValueError):
+                nis_imports(broken)
+
+    def test_nis_inventory_matches_provider_and_counts_names_once(self):
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "crates/frankenlibc-abi/src/unistd_abi.rs").read_text()
+        stubs = re.findall(r"^xdr_stub!\((\w+)\);", source, re.M)
+        services = re.findall(r'^pub unsafe extern "C" fn (yp_\w+)\(', source, re.M)
+        self.assertEqual(len(stubs), 31)
+        self.assertEqual(len(services), 11)
+        self.assertEqual(set(stubs), UNAVAILABLE_NIS["nis_xdr"])
+        self.assertEqual(set(services), UNAVAILABLE_NIS["yp_service"])
+        actual = {Export("yp_bind", "V1"), Export("yp_bind", "V2", True), Export("yperr_string")}
+        report = nis_coverage(actual, actual | {Export("yp_master")})
+        self.assertEqual(report["yp_service"], {"expected": 2, "exported": 1, "reviewed": 11,
+                                                "operational_status": "unavailable", "symbols": ["yp_bind"]})
+
     @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 libgcc symbol versions")
     def test_gcc_consumer_exercises_every_owned_helper_against_host(self):
         work = Path(tempfile.mkdtemp(prefix="gcc-runtime-"))
@@ -456,6 +489,10 @@ Symbol table '.symtab' contains 3 entries:
         for arch in ("x86_64", "aarch64"):
             interpose, _ = expected_exports(arch, "interpose")
             replace, context = expected_exports(arch, "standalone-replace")
+            for profile in (interpose, replace):
+                unavailable = {key.name for key, data in profile.items()
+                               if data.get("operational_status") == "unavailable"}
+                self.assertEqual(unavailable, set().union(*UNAVAILABLE_NIS.values()))
             self.assertIn("FRANKENLIBC_CLOSURE_REEXEC_ACTIVE",
                           context["abi_environment_references"]["tools/ld_frankenlibc/src/lib.rs"])
             for name in ("spawn_valid_fd", "wcsstr_fused", "fd_decimal_into", "x2y2m1_f128"):

@@ -23,7 +23,7 @@ from typing import Any, NamedTuple
 from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
     INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter,
-    installed_runtime, link_providers, pie_command,
+    installed_runtime, link_providers, nis_imports, pie_command,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -2106,7 +2106,7 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
     env = {key: value for key, value in os.environ.items()
            if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
     for is_probe, path in ((True, probe), (False, loader)):
-        run = subprocess.run(["readelf", "-hldW", str(path)], text=True, capture_output=True,
+        run = subprocess.run(["readelf", "-hldW", "--dyn-syms", str(path)], text=True, capture_output=True,
                              env={**env, "LC_ALL": "C"}, timeout=30, check=False)
         if (run.returncode or not re.search(rf"^\s*Machine:\s+{machine}\s*$", run.stdout, re.M)
                 or not re.search(r"^\s*Type:\s+DYN\b", run.stdout, re.M)
@@ -2121,6 +2121,12 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
         if is_probe:
             if require_rpath and "(RUNPATH)" in run.stdout:
                 return False
+            if require_rpath:
+                try:
+                    if any(item["required"] for item in nis_imports(run.stdout)):
+                        return False
+                except ValueError:
+                    return False
             paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", run.stdout, re.M)
             if interpreters != [str(loader)] or needed != list(dependencies) or paths != [search_path]:
                 return False
