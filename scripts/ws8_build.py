@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
-    INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter,
+    INTERPRETER_ALIASES, PACKAGED_SONAMES, check_nis_requirements, dynamic, executable_entry, inspect, inspect_interpreter,
     installed_runtime, link_providers, nis_imports, pie_command,
 )
 
@@ -796,6 +796,7 @@ def interpose_revision(root):
               "tests/conformance/packaging_spec.json", "tests/conformance/replacement_profile.json",
               "tests/conformance/reality_report.v1.json", "tests/conformance/semantic_contract_inventory.v1.json",
               "tests/conformance/runtime_env_inventory.v1.json", "scripts/audit_abi_exports.py",
+              "scripts/link_standalone.py",
               "tests/integration/test_preload_release.py", "scripts/check_membrane_access.py",
               "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
               "scripts/generate_host_delegation_census.py", RUSTC_WRAPPER, COMPILER_DRIVER,
@@ -2053,6 +2054,8 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
     if runtime is not None:
         if (not matches_digest(digest(loader), loader_hash) or not valid_probe_elf(
                 binary, os.uname().machine, loader, dependencies=needed, library_dirs=dirs, require_rpath=True)):
+            # Report the exact imports on rejection without a second readelf on successful links.
+            check_nis_requirements(["readelf"], binary)
             raise ValueError("wrong installed workload ELF or interpreter")
         receipt["ld_so_sha256"] = loader_hash
     if not matches_digest(digest(binary), receipt["object_sha256" if object_only else "executable_sha256"]):

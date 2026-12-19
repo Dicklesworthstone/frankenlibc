@@ -1058,6 +1058,15 @@ class MeasuredInterpose(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncommitted interpose inputs: .*Cargo.lock"):
             verify_interpose_build(run, root=source)
 
+    def test_interpose_replay_rejects_local_changes_to_capability_checks(self):
+        source, run, _ = self.retained_interpose()
+        for name in ("binary_build_manifest.json", "library_build.jsonl"):
+            (run / name).write_text(json.dumps(self.row))
+        self.assertEqual(verify_interpose_build(run, root=source), self.row)
+        (source / "scripts/link_standalone.py").write_text("UNAVAILABLE_NIS = {}\n")
+        with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*link_standalone\.py"):
+            verify_interpose_build(run, root=source)
+
     def test_caller_cli_refuses_unmeasured_library_without_running_pytest(self):
         run = self.library.parent
         for script, args in ((RUSTC_WRAPPER, ["--verify-interpose", run]),
