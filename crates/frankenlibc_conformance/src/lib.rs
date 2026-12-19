@@ -3502,7 +3502,17 @@ fn versioned_libc_symbol(
             || info.dli_fbase != anchor.dli_fbase
             || info.dli_fname.is_null()
             || info.dli_sname.is_null()
-            || CStr::from_ptr(info.dli_sname) != symbol.as_c_str()
+        {
+            return Err(format!("unexpected libc provider for {function}"));
+        }
+        let name = CStr::from_ptr(info.dli_sname);
+        // On LP64 glibc the versioned glob definition shares its address
+        // with glob64. dladdr may return either name for that exact address.
+        if name != symbol.as_c_str()
+            && !(function == "glob"
+                && cfg!(target_pointer_width = "64")
+                && name == c"glob64"
+                && info.dli_saddr == address)
         {
             return Err(format!("unexpected libc provider for {function}"));
         }
@@ -26991,27 +27001,131 @@ fn execute_fnmatch_case(
     Ok(non_host_execution(impl_output))
 }
 
+fn private_glob_root() -> Result<&'static str, String> {
+    // Keep an immutable tree per process. Isolated cases create their own
+    // tree. No chdir, environment changes or enumeration of ambient /tmp.
+    static ROOT: OnceLock<Result<String, String>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let mut template = *b"/tmp/.frankenlibc-glob-XXXXXX\0";
+        // SAFETY: writable, NUL-terminated template with six trailing Xs.
+        let dir = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        if dir.is_null() {
+            return Err(format!("glob mkdtemp: {}", std::io::Error::last_os_error()));
+        }
+        let root = CStr::from_bytes_with_nul(&template)
+            .map_err(|e| e.to_string())?
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let base = std::path::Path::new(root);
+        for name in ["zeta", ".hidden", "alpha"] {
+            std::fs::File::create_new(base.join(name)).map_err(|e| format!("glob {name}: {e}"))?;
+        }
+        std::fs::create_dir(base.join(".empty")).map_err(|e| format!("glob .empty: {e}"))?;
+        Ok(root.to_owned())
+    })
+    .as_deref()
+    .map_err(Clone::clone)
+}
+
+fn glob_paths(root: &str, pattern: &CStr, flags: c_int, host: bool) -> Result<String, String> {
+    // SAFETY: a zeroed glob_t has no owned entries or callbacks. These
+    // calls never request GLOB_APPEND, GLOB_DOOFFS or GLOB_ALTDIRFUNC.
+    let mut result: libc::glob_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the C string outlives the call. Both providers use the
+    // target's glob_t layout and have a writable result object.
+    let rc = unsafe {
+        if host {
+            libc::glob(pattern.as_ptr(), flags, None, &mut result)
+        } else {
+            frankenlibc_abi::string_abi::glob(
+                pattern.as_ptr(),
+                flags,
+                None,
+                std::ptr::from_mut(&mut result).cast(),
+            )
+        }
+    };
+    // Do not hand a corrupt count or offset back to globfree. Even the
+    // populated directory has only four entries, including hidden ones.
+    let count = result.gl_pathc;
+    if count > 4 || result.gl_offs != 0 || (count > 0 && result.gl_pathv.is_null()) {
+        return Err(format!("invalid glob vector, rc={rc} count={count}"));
+    }
+    let paths = (|| -> Result<Vec<String>, String> {
+        let prefix = format!("{root}/");
+        let mut paths = Vec::with_capacity(count);
+        if !result.gl_pathv.is_null() {
+            // SAFETY: glob owns gl_pathc terminated strings and a final
+            // null slot until its matching globfree. Preserve the ABI order.
+            let slots = unsafe { std::slice::from_raw_parts(result.gl_pathv, count + 1) };
+            if !slots[count].is_null() {
+                return Err("glob vector missing null terminator".into());
+            }
+            for &ptr in &slots[..count] {
+                if ptr.is_null() {
+                    return Err("glob vector has a null entry".into());
+                }
+                // SAFETY: this is a non-null glob-owned pathname as above.
+                let path = unsafe { CStr::from_ptr(ptr) };
+                let path = path.to_str().map_err(|e| e.to_string())?;
+                paths.push(
+                    path.strip_prefix(&prefix)
+                        .ok_or("glob returned foreign path")?
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(paths)
+    })();
+    // SAFETY: free exactly once with the originating provider, including
+    // a partial result on an error. All retained names are owned copies.
+    unsafe {
+        if host {
+            libc::globfree(&mut result);
+        } else {
+            frankenlibc_abi::string_abi::globfree(std::ptr::from_mut(&mut result).cast());
+        }
+    }
+    json_fixture_output(serde_json::json!({"paths": paths?, "rc": rc}))
+}
+
 fn execute_glob_case(
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let pattern = parse_string(inputs, "pattern")?;
-    let flags = parse_i32(inputs, "flags").unwrap_or(0);
-    let pattern_c = std::ffi::CString::new(pattern).map_err(|_| "pattern contains NUL")?;
-    let mut pglob: libc::glob_t = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        frankenlibc_abi::string_abi::glob(
-            pattern_c.as_ptr(),
-            flags,
-            None,
-            &mut pglob as *mut _ as *mut c_void,
-        )
-    };
-    if result == 0 {
-        unsafe { frankenlibc_abi::string_abi::globfree(&mut pglob as *mut _ as *mut c_void) };
+    let flags = parse_i32(inputs, "flags")?;
+    if inputs["tree"] != "private"
+        || !matches!(pattern.as_str(), "*" | ".empty/*" | ".missing/*")
+        || !matches!(flags, 0 | libc::GLOB_ERR)
+    {
+        return Err("glob fixtures require a private wildcard and supported flags".into());
     }
-    Ok(non_host_execution(format!("{result}")))
+    let free_version = match std::env::consts::ARCH {
+        "x86_64" => c"GLIBC_2.2.5",
+        "aarch64" => c"GLIBC_2.17",
+        arch => return Err(format!("no versioned glob oracle on {arch}")),
+    };
+    let (entry, library) =
+        versioned_libc_symbol("glob", c"GLIBC_2.27")?.ok_or("missing host glob")?;
+    let (free, _) =
+        versioned_libc_symbol("globfree", free_version)?.ok_or("missing host globfree")?;
+    if !std::ptr::eq(entry.cast_const(), libc::glob as *const c_void)
+        || !std::ptr::eq(free.cast_const(), libc::globfree as *const c_void)
+    {
+        return Err("glob or globfree does not resolve to the host provider".into());
+    }
+    let root = private_glob_root()?;
+    let pattern = CString::new(format!("{root}/{pattern}")).map_err(|e| e.to_string())?;
+    let host_output = glob_paths(root, &pattern, flags, true)?;
+    let impl_output = glob_paths(root, &pattern, flags, false)?;
+    Ok(DifferentialExecution {
+        host_parity: host_output == impl_output,
+        host_output,
+        impl_output,
+        note: Some(format!("glob@GLIBC_2.27 from {library}, private directory")),
+    })
 }
 
 unsafe fn collect_wordexp_words(wordexp: &WordexpResult) -> Vec<String> {
@@ -39455,6 +39569,18 @@ mod tests {
     }
 
     #[test]
+    fn regex_glob_ops_rejects_ambient_paths_and_unowned_callbacks() {
+        for inputs in [
+            serde_json::json!({"pattern":"/tmp/*","flags":0}),
+            serde_json::json!({"tree":"private","pattern":"../*","flags":0}),
+            serde_json::json!({"tree":"private","pattern":"*","flags":0x200}),
+            serde_json::json!({"tree":"private","pattern":"*","flags":null}),
+        ] {
+            assert!(execute_glob_case(&inputs, "strict").is_err());
+        }
+    }
+
+    #[test]
     fn regex_glob_ops_fixture_cases_match_execute_fixture_case() {
         #[derive(Deserialize)]
         struct FixtureCaseLite {
@@ -39498,6 +39624,10 @@ mod tests {
                             case.name
                         )
                     });
+                if case.function == "glob" {
+                    assert_eq!(result.host_output, expected, "{} ({mode})", case.name);
+                    assert!(result.host_parity);
+                }
                 assert_eq!(
                     result.impl_output, expected,
                     "fixture expected_output mismatch for {} in mode {mode}",

@@ -18,6 +18,7 @@ use asupersync_conformance::{Checkpoint, SuiteResult, SuiteTestResult, TestCateg
 use frankenlibc_fixture_exec::execute_observed_fixture_case;
 use serde_json::json;
 
+use crate::conformance_matrix::CaseExecution;
 use crate::diff;
 use crate::fixtures::{FixtureCase, FixtureSet};
 use crate::verify::{
@@ -37,6 +38,29 @@ pub struct OrchestratedRun {
 /// Run a fixture verification campaign deterministically and capture asupersync-style evidence.
 #[must_use]
 pub fn run_fixture_verification(campaign: &str, fixture_sets: &[FixtureSet]) -> OrchestratedRun {
+    run_with_executor(campaign, fixture_sets, "direct", |case, mode| {
+        execute_observed_fixture_case(&case.function, &case.inputs, mode)
+            .map_or_else(CaseExecution::Error, CaseExecution::Completed)
+    })
+}
+
+/// Keep ordering, verdicts and checkpoint capture identical across transports.
+/// The callback supplies the actual child outcome, including timeout or crash.
+#[must_use]
+pub fn run_isolated_verification(
+    campaign: &str,
+    fixture_sets: &[FixtureSet],
+    execute: impl FnMut(&FixtureCase, &str) -> CaseExecution,
+) -> OrchestratedRun {
+    run_with_executor(campaign, fixture_sets, "isolated", execute)
+}
+
+fn run_with_executor(
+    campaign: &str,
+    fixture_sets: &[FixtureSet],
+    route: &str,
+    mut execute: impl FnMut(&FixtureCase, &str) -> CaseExecution,
+) -> OrchestratedRun {
     let suite_start = Instant::now();
     let mut suite = SuiteResult::new(format!("frankenlibc-harness:{campaign}"));
     let mut verification_results = Vec::new();
@@ -61,7 +85,9 @@ pub fn run_fixture_verification(campaign: &str, fixture_sets: &[FixtureSet]) -> 
         for case in cases {
             for exec_mode in case_execution_modes(&case.mode) {
                 let (verification, suite_item) =
-                    run_one_case(campaign, set, case, exec_mode.as_str());
+                    run_one_case(campaign, set, case, &exec_mode, route, || {
+                        execute(case, &exec_mode)
+                    });
 
                 if suite_item.result.passed {
                     suite.passed += 1;
@@ -104,11 +130,105 @@ fn category_for_family(family: &str) -> TestCategory {
     TestCategory::IO
 }
 
+/// Check the projections in dispatch order before the CLI sorts the report.
+/// Timestamps belong to this execution and are never compared across runs.
+pub fn validate_suite_evidence(
+    rows: &[VerificationResult],
+    suite: &SuiteResult,
+    isolated: bool,
+) -> Result<(), String> {
+    use asupersync_conformance::logging::TestEventKind;
+    let route = if isolated { "isolated" } else { "direct" };
+    if rows.len() != suite.results.len() || rows.len() != suite.total {
+        return Err(format!("{route} suite lost or duplicated a case"));
+    }
+    for (row, item) in rows.iter().zip(&suite.results) {
+        let invalid = |field: &str| format!("{}: inconsistent {route} {field}", row.trace_id);
+        if item.test_id != row.trace_id
+            || item.test_name != row.case_name
+            || item.category != category_for_family(&row.family)
+            || item.expected != row.expected
+            || item.result.passed != row.passed
+            || item.result.duration_ms.is_none()
+        {
+            return Err(invalid("suite row"));
+        }
+        let [meta, inputs, outcome] = item.result.checkpoints.as_slice() else {
+            return Err(invalid("checkpoint count"));
+        };
+        if meta.name != "meta"
+            || meta.data["trace_id"] != row.trace_id
+            || meta.data["campaign"] != row.campaign
+            || meta.data["family"] != row.family
+            || meta.data["function"] != row.symbol
+            || meta.data["mode"] != row.mode
+            || meta.data["route"] != route
+            || meta.data["category"] != json!(item.category)
+            || inputs.name != "inputs"
+            || inputs.data["inputs"] != row.inputs
+        {
+            return Err(invalid("checkpoint identity"));
+        }
+        let diagnostic = if row.errno_check.is_some() {
+            if outcome.name != "execution"
+                || outcome.data["impl_output"] != row.actual
+                || outcome.data["errno_check"] != json!(row.errno_check)
+                || outcome.data["host_parity"] != json!(row.host_parity)
+                || outcome.data["host_observation"] != json!(row.host_observation)
+                || outcome.data["printf_check"] != json!(row.printf_check)
+                || outcome.data["first_failing_field"] != json!(row.first_failing_field)
+            {
+                return Err(invalid("execution"));
+            }
+            row.diff
+                .as_ref()
+                .map(|diff| ("fixture.diff", json!({"diff": diff})))
+        } else {
+            let Some((cause, error)) = row.actual.split_once(':') else {
+                return Err(invalid("failure cause"));
+            };
+            if outcome.name != "execution_error"
+                || outcome.data["cause"] != cause
+                || outcome.data["error"] != error
+                || row.passed
+            {
+                return Err(invalid("execution error"));
+            }
+            Some(("fixture.error", json!({"error": error, "diff": row.diff})))
+        };
+        let [phase, events @ ..] = item.events.as_slice() else {
+            return Err(invalid("missing events"));
+        };
+        if phase.kind != TestEventKind::Phase
+            || phase.name != "execute"
+            || events.len() != 3 + usize::from(diagnostic.is_some())
+            || events.iter().any(|e| e.kind != TestEventKind::Checkpoint)
+        {
+            return Err(invalid("event sequence"));
+        }
+        for (event, checkpoint) in events.iter().zip(&item.result.checkpoints) {
+            if event.name != format!("fixture.{}", checkpoint.name)
+                || event.details != checkpoint.data
+            {
+                return Err(invalid(&checkpoint.name));
+            }
+        }
+        if let Some((name, data)) = diagnostic
+            && (events[3].name != name || events[3].details != data)
+        {
+            return Err(invalid(name));
+        }
+    }
+    Ok(())
+}
+
 fn run_one_case(
     campaign: &str,
     set: &FixtureSet,
     case: &FixtureCase,
     exec_mode: &str,
+    route: &str,
+    execute: impl FnOnce() -> CaseExecution,
 ) -> (VerificationResult, SuiteTestResult) {
     let trace_id = case.trace_id(campaign, &set.family, exec_mode);
     let display_case_name = case.display_name(exec_mode);
@@ -118,7 +238,7 @@ fn run_one_case(
 
     let start = Instant::now();
     let evidence = with_test_logger(&logger, || {
-        execute_case_with_evidence(&trace_id, set, case, exec_mode)
+        execute_case_with_evidence(&trace_id, campaign, set, case, exec_mode, route, execute)
     });
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -183,52 +303,46 @@ struct CaseEvidence {
 
 fn execute_case_with_evidence(
     trace_id: &str,
+    campaign: &str,
     set: &FixtureSet,
     case: &FixtureCase,
     exec_mode: &str,
+    route: &str,
+    execute: impl FnOnce() -> CaseExecution,
 ) -> CaseEvidence {
-    // Evidence event stream (asupersync_conformance::logging thread-local).
-    asupersync_conformance::checkpoint(
-        "fixture.meta",
-        json!({
-            "trace_id": trace_id,
-            "campaign": trace_id.split("::").next().unwrap_or(""),
-            "family": &set.family,
-            "function": &case.function,
-            "case": &case.name,
-            "mode": exec_mode,
-            "spec_section": &case.spec_section,
-        }),
-    );
-    asupersync_conformance::checkpoint(
-        "fixture.inputs",
-        json!({
-            "inputs": &case.inputs,
-            "expected_errno": case.expected_errno,
-        }),
-    );
-
-    let mut checkpoints = Vec::new();
-    checkpoints.push(Checkpoint::new(
+    let mut checkpoints = Vec::with_capacity(3);
+    let mut record = |name: &str, data: serde_json::Value| {
+        asupersync_conformance::checkpoint(&format!("fixture.{name}"), data.clone());
+        checkpoints.push(Checkpoint::new(name, data));
+    };
+    record(
         "meta",
         json!({
             "trace_id": trace_id,
+            "campaign": campaign,
+            "route": route,
+            "category": category_for_family(&set.family),
             "family": &set.family,
             "function": &case.function,
             "case": &case.name,
             "mode": exec_mode,
             "spec_section": &case.spec_section,
         }),
-    ));
-    checkpoints.push(Checkpoint::new(
+    );
+    record(
         "inputs",
         json!({
             "inputs": &case.inputs,
             "expected_errno": case.expected_errno,
         }),
-    ));
+    );
 
-    let execution = execute_observed_fixture_case(&case.function, &case.inputs, exec_mode);
+    let execution = match execute().checked(case, exec_mode) {
+        CaseExecution::Completed(observed) => Ok(observed),
+        CaseExecution::Error(error) => Err(("unsupported", error)),
+        CaseExecution::Crash(error) => Err(("crash", error)),
+        CaseExecution::Timeout(error) => Err(("timeout", error)),
+    };
     match execution {
         Ok(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);
@@ -278,9 +392,11 @@ fn execute_case_with_evidence(
             }
 
             let diff_out = check.with_diagnostic(diff_out);
-            checkpoints.push(Checkpoint::new(
+            let first_failing_field = output.first_failure(check, host_parity != Some(false));
+            record(
                 "execution",
                 json!({
+                    "first_failing_field": first_failing_field,
                     "errno_check": check,
                     "host_output": host_parity.map(|_| &report_host_output),
                     "host_observation": observed.host_observation,
@@ -296,7 +412,7 @@ fn execute_case_with_evidence(
                     "notes": notes,
                     "diff": &diff_out,
                 }),
-            ));
+            );
 
             if let Some(diff_text) = diff_out.as_ref() {
                 asupersync_conformance::checkpoint(
@@ -307,7 +423,6 @@ fn execute_case_with_evidence(
                 );
             }
 
-            let first_failing_field = output.first_failure(check, host_parity != Some(false));
             CaseEvidence {
                 actual: report_impl_output,
                 errno_check: Some(check),
@@ -321,16 +436,17 @@ fn execute_case_with_evidence(
                 checkpoints,
             }
         }
-        Err(err) => {
-            let actual = format!("unsupported:{err}");
+        Err((cause, err)) => {
+            let actual = format!("{cause}:{err}");
             let diff_out = Some(diff::render_diff(&case.expected_output, &actual));
 
-            checkpoints.push(Checkpoint::new(
+            record(
                 "execution_error",
                 json!({
+                    "cause": cause,
                     "error": &err,
                 }),
-            ));
+            );
 
             if let Some(diff_text) = diff_out.as_ref() {
                 asupersync_conformance::checkpoint(

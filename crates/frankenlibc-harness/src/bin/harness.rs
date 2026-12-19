@@ -1897,6 +1897,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
+            #[cfg(feature = "asupersync-tooling")]
+            frankenlibc_harness::asupersync_orchestrator::validate_suite_evidence(
+                &results, &suite, isolate,
+            )?;
+
             // Stabilize report ordering for reproducible golden-output hashing.
             results.sort_by(|a, b| {
                 a.family
@@ -5554,12 +5559,40 @@ enum MatrixCaseSubprocessError {
     Error(String),
 }
 
-struct IsolatedFixtureVerificationRun {
-    verification_results: Vec<frankenlibc_harness::verify::VerificationResult>,
-    #[cfg(feature = "asupersync-tooling")]
-    suite: asupersync_conformance::SuiteResult,
+fn isolated_execution(
+    exe: &Path,
+    case: &frankenlibc_harness::FixtureCase,
+    mode: &str,
+    timeout: Duration,
+) -> CaseExecution {
+    match run_conformance_case_subprocess(exe, &case.function, &case.inputs, mode, timeout) {
+        Ok(run) => CaseExecution::Completed(run),
+        Err(MatrixCaseSubprocessError::Timeout(err)) => CaseExecution::Timeout(err),
+        Err(MatrixCaseSubprocessError::Crash(err)) => CaseExecution::Crash(err),
+        Err(MatrixCaseSubprocessError::Error(err)) => CaseExecution::Error(err),
+    }
 }
 
+#[cfg(feature = "asupersync-tooling")]
+fn run_fixture_verification_isolated(
+    campaign: &str,
+    fixture_sets: &[frankenlibc_harness::FixtureSet],
+    exe: &Path,
+    timeout: Duration,
+) -> frankenlibc_harness::asupersync_orchestrator::OrchestratedRun {
+    frankenlibc_harness::asupersync_orchestrator::run_isolated_verification(
+        campaign,
+        fixture_sets,
+        |case, mode| isolated_execution(exe, case, mode, timeout),
+    )
+}
+
+#[cfg(not(feature = "asupersync-tooling"))]
+struct IsolatedFixtureVerificationRun {
+    verification_results: Vec<frankenlibc_harness::verify::VerificationResult>,
+}
+
+#[cfg(not(feature = "asupersync-tooling"))]
 fn run_fixture_verification_isolated(
     campaign: &str,
     fixture_sets: &[frankenlibc_harness::FixtureSet],
@@ -5567,11 +5600,6 @@ fn run_fixture_verification_isolated(
     timeout: Duration,
 ) -> IsolatedFixtureVerificationRun {
     let mut verification_results = Vec::new();
-    #[cfg(feature = "asupersync-tooling")]
-    let mut suite =
-        asupersync_conformance::SuiteResult::new(format!("frankenlibc-harness:{campaign}"));
-
-    let suite_start = Instant::now();
     let mut sets: Vec<&frankenlibc_harness::FixtureSet> = fixture_sets.iter().collect();
     sets.sort_by(|a, b| {
         a.family
@@ -5591,77 +5619,20 @@ fn run_fixture_verification_isolated(
 
         for case in cases {
             for exec_mode in verify_case_execution_modes(&case.mode) {
-                #[cfg(feature = "asupersync-tooling")]
-                let start = Instant::now();
-                let execution = match run_conformance_case_subprocess(
-                    exe,
-                    &case.function,
-                    &case.inputs,
-                    &exec_mode,
-                    timeout,
-                ) {
-                    Ok(run) => CaseExecution::Completed(run),
-                    Err(MatrixCaseSubprocessError::Timeout(err)) => CaseExecution::Timeout(err),
-                    Err(MatrixCaseSubprocessError::Crash(err)) => CaseExecution::Crash(err),
-                    Err(MatrixCaseSubprocessError::Error(err)) => CaseExecution::Error(err),
-                };
-                #[cfg(feature = "asupersync-tooling")]
-                let duration_ms = start.elapsed().as_millis() as u64;
+                let execution = isolated_execution(exe, case, &exec_mode, timeout);
                 let result =
                     verify_result_from_case_execution(campaign, set, case, &exec_mode, execution);
-
-                #[cfg(feature = "asupersync-tooling")]
-                {
-                    use asupersync_conformance::{
-                        SuiteTestResult, TestCategory, TestResult as SuiteTestResultStatus,
-                    };
-
-                    let mut status = if result.passed {
-                        SuiteTestResultStatus::passed()
-                    } else {
-                        SuiteTestResultStatus::failed(
-                            result.diff.clone().unwrap_or_else(|| result.actual.clone()),
-                        )
-                    };
-                    status.duration_ms = Some(duration_ms);
-                    if result.passed {
-                        suite.passed += 1;
-                    } else {
-                        suite.failed += 1;
-                    }
-                    suite.results.push(SuiteTestResult {
-                        test_id: result.trace_id.clone(),
-                        test_name: result.case_name.clone(),
-                        category: TestCategory::IO,
-                        expected: result.expected.clone(),
-                        result: status,
-                        events: Vec::new(),
-                    });
-                }
-
                 verification_results.push(result);
             }
         }
     }
 
-    #[cfg(feature = "asupersync-tooling")]
-    {
-        suite.total = suite.results.len();
-        suite.duration_ms = suite_start.elapsed().as_millis() as u64;
-        IsolatedFixtureVerificationRun {
-            verification_results,
-            suite,
-        }
-    }
-    #[cfg(not(feature = "asupersync-tooling"))]
-    {
-        let _ = suite_start;
-        IsolatedFixtureVerificationRun {
-            verification_results,
-        }
+    IsolatedFixtureVerificationRun {
+        verification_results,
     }
 }
 
+#[cfg(not(feature = "asupersync-tooling"))]
 fn verify_case_execution_modes(mode: &str) -> Vec<String> {
     if mode.eq_ignore_ascii_case("both") {
         return vec![String::from("strict"), String::from("hardened")];
@@ -5669,6 +5640,7 @@ fn verify_case_execution_modes(mode: &str) -> Vec<String> {
     vec![mode.to_string()]
 }
 
+#[cfg(not(feature = "asupersync-tooling"))]
 fn verify_result_from_case_execution(
     campaign: &str,
     set: &frankenlibc_harness::FixtureSet,
@@ -5789,6 +5761,7 @@ fn verify_result_from_case_execution(
     }
 }
 
+#[cfg(not(feature = "asupersync-tooling"))]
 fn verify_synthetic_failure(
     campaign: &str,
     set: &frankenlibc_harness::FixtureSet,

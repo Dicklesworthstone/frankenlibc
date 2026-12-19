@@ -256,6 +256,44 @@ fn regex_glob_ops_case_count_stable() -> Result<(), String> {
 }
 
 #[test]
+fn regex_glob_ops_private_tree_requires_exact_names_and_rc() -> Result<(), String> {
+    use frankenlibc_harness::{FixtureSet, TestRunner};
+    let raw = include_str!("../../../tests/conformance/fixtures/regex_glob_ops.json");
+    for mode in ["strict", "hardened"] {
+        for mutation in ["none", "reverse", "omit", "return"] {
+            let mut source: serde_json::Value =
+                serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let cases = source["cases"].as_array_mut().unwrap();
+            cases.retain(|case| case["function"] == "glob");
+            for case in cases {
+                let expected = &mut case["expected_output"];
+                match mutation {
+                    "reverse" => expected["paths"].as_array_mut().unwrap().reverse(),
+                    "omit" => {
+                        expected["paths"].as_array_mut().unwrap().pop();
+                    }
+                    "return" => expected["rc"] = serde_json::json!(-1),
+                    _ => {}
+                }
+            }
+            let set = FixtureSet::from_json(&source.to_string()).map_err(|e| e.to_string())?;
+            let rows = TestRunner::new("glob", mode).run(&set);
+            assert_eq!(rows.len(), 3);
+            for row in rows {
+                assert_eq!(row.host_parity, Some(true), "{row:?}");
+                let should_pass = match mutation {
+                    "none" => true,
+                    "return" => false,
+                    _ => row.inputs["pattern"] != "*",
+                };
+                assert_eq!(row.passed, should_pass, "{mode} {mutation} {row:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn regex_glob_ops_fixture_executes_with_host_parity_in_both_modes() -> Result<(), String> {
     let fixture = load_fixture("regex_glob_ops")?;
 
@@ -277,6 +315,9 @@ fn regex_glob_ops_fixture_executes_with_host_parity_in_both_modes() -> Result<()
                     .as_ref()
                     .ok_or_else(|| format!("case {} missing expected_output", case.name))?,
             );
+            if case.function == "glob" {
+                assert_eq!(result.host_output, expected, "{} ({mode})", case.name);
+            }
             assert_eq!(
                 result.impl_output, expected,
                 "fixture expected_output mismatch for {} ({mode})",
