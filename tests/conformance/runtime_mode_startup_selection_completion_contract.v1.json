@@ -53,11 +53,19 @@
       "mode->cache->immutable"
     ],
     "harness_bin": [
-      "let startup_frankenlibc_mode = std::env::var(\"FRANKENLIBC_MODE\").ok();",
+      "let environment = std::env::var(\"FRANKENLIBC_MODE\").ok();",
+      "let startup = frankenlibc_fixture_exec::resolve_process_mode();",
       ".env(\"FRANKENLIBC_MODE\", mode)",
-      "runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, child observed {observed_mode}",
+      "self.startup_frankenlibc_mode.as_deref() != Some(mode)",
+      "self.startup_published_mode.as_deref() != Some(mode)",
+      "runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, pid={pid}",
+      "process.pid != pid || process.child.as_ref() != Some(expected) || !process.matches(mode)",
+      "p.mode_matches(process, mode)",
       "\"conformance.runtime_mode_startup\"",
-      "\"mode_source\": if isolate { \"child_process_env\" } else { \"in_process_mode_argument\" }",
+      "\"mode_source\": if process.is_some() { \"child_process_env\" } else { \"unobserved\" }",
+      "\"process_pid\": pid",
+      "\"published_mode\": process.and_then(|p| p.before.as_deref())",
+      "mode_evidence_rejects_stale_or_conflicting_replies_despite_identical_bytes",
       "\"ambient_tz_dependency\": false"
     ],
     "runtime_mode_evidence_checker": [
