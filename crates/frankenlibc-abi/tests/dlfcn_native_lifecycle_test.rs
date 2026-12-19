@@ -304,6 +304,102 @@ fn native_lifecycle_runtime_metadata_ignores_section_headers() {
 }
 
 #[test]
+fn native_lifecycle_rejects_audit_and_filter_before_callbacks() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let loader = Loader::Native;
+    let sink = fixture.sink(loader);
+    let control = fixture.compile(
+        "untagged",
+        r#"
+            extern void event_push(int);
+            __attribute__((constructor)) static void init(void) { event_push(41); }
+            int result(void) { return 42; }
+        "#,
+        &[],
+        &["-Wl,--enable-new-dtags,-rpath,liboptional.so"],
+    );
+    let original = std::fs::read(&control).unwrap();
+    let object = frankenlibc_core::elf::ElfLoader::new(0)
+        .parse(&original)
+        .unwrap();
+    let dynamic = object
+        .program_headers
+        .iter()
+        .find(|header| header.p_type == frankenlibc_core::elf::ProgramType::Dynamic)
+        .unwrap();
+    let start = dynamic.p_offset as usize;
+    let entries = &original[start..start + dynamic.p_filesz as usize];
+    // Reuse the valid string offset in DT_RUNPATH, which the leaf does
+    // not otherwise need. Avoid linker propagation of DT_AUDIT to a parent.
+    let slot = entries
+        .chunks_exact(16)
+        .position(|entry| entry[..8] == 29u64.to_le_bytes())
+        .expect("DT_RUNPATH in the untagged control");
+    let offset = start + slot * 16;
+    for (name, tag, flags) in [
+        ("DT_DEPAUDIT", 0x6fff_fefbu64, 0u64),
+        ("DT_AUDIT", 0x6fff_fefc, 0),
+        ("DT_AUXILIARY", 0x7fff_fffd, 0),
+        ("DT_FILTER", 0x7fff_ffff, 0),
+        ("DF_1_LOADFLTR", 0x6fff_fffb, 0x10),
+        ("DF_1_GLOBAUDIT", 0x6fff_fffb, 0x0100_0000),
+        ("DF_1_WEAKFILTER", 0x6fff_fffb, 0x2000_0000),
+    ] {
+        let mut bytes = original.clone();
+        bytes[offset..offset + 8].copy_from_slice(&tag.to_le_bytes());
+        if flags != 0 {
+            bytes[offset + 8..offset + 16].copy_from_slice(&(flags | 0x20).to_le_bytes());
+        }
+        // Section headers are optional. Admission must inspect PT_DYNAMIC.
+        bytes[40..48].fill(0);
+        bytes[58..64].fill(0);
+        let path = fixture.dir.join(format!("{name}.so"));
+        std::fs::write(&path, bytes).unwrap();
+        assert!(loader.open(&path, libc::RTLD_NOW).is_null(), "{name}");
+        assert_requirement_error(name);
+        assert!(fixture.events(loader, sink).is_empty(), "{name}");
+    }
+
+    // Use a linker-produced filter as a transitive dependency, with another
+    // initializer on the untagged root. Neither may run on a group refusal.
+    let leaf = fixture.compile(
+        "filtered",
+        "extern void event_push(int); __attribute__((constructor)) static void init(void) { event_push(7); }",
+        &[],
+        &["-Wl,--filter=liboptional.so"],
+    );
+    let root = fixture.compile(
+        "root",
+        "extern void event_push(int); __attribute__((constructor)) static void init(void) { event_push(8); }",
+        &[&leaf],
+        &[],
+    );
+    assert!(loader.open(&root, libc::RTLD_NOW).is_null());
+    assert_requirement_error("DT_FILTER");
+    assert!(fixture.events(loader, sink).is_empty());
+    let handle = loader.open(&control, libc::RTLD_NOW);
+    assert!(!handle.is_null());
+    assert_eq!(loader.value(handle, "result"), 42);
+    assert_eq!(fixture.events(loader, sink), [41]);
+    loader.close(handle);
+    loader.close(sink);
+}
+
+fn assert_requirement_error(name: &str) {
+    use frankenlibc_abi::dlfcn_abi::dlerror;
+    // SAFETY: read the thread-local diagnostic before the next loader call.
+    let message = unsafe { dlerror() };
+    assert!(!message.is_null(), "missing diagnostic for {name}");
+    // SAFETY: dlerror returned a non-null NUL-terminated string.
+    let actual = unsafe { std::ffi::CStr::from_ptr(message) };
+    assert_eq!(
+        actual.to_bytes(),
+        format!("unsupported ELF requirement {name}").as_bytes()
+    );
+}
+
+#[test]
 fn native_lifecycle_malformed_dynamic_metadata_cannot_use_sections() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();

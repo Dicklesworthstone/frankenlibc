@@ -105,6 +105,74 @@ def malformed_programs(program, root):
     yield "short-header", path
 
 
+def with_requirement(path, tag, flag):
+    """Keep the original dependency graph and initializer/IFUNC markers."""
+    image = bytearray(path.read_bytes())
+    offset, = struct.unpack_from("<Q", image, 32)
+    stride, count = struct.unpack_from("<HH", image, 54)
+    for pos in range(offset, offset + stride * count, stride):
+        if struct.unpack_from("<I", image, pos)[0] != 2:  # PT_DYNAMIC
+            continue
+        start, _, _, size = struct.unpack_from("<QQQQ", image, pos + 8)
+        name = None
+        for entry in range(start, start + size, 16):
+            kind, value = struct.unpack_from("<QQ", image, entry)
+            if kind in (1, 14):  # valid DT_NEEDED or DT_SONAME string offset
+                name = value
+            if kind == tag and flag:
+                struct.pack_into("<Q", image, entry + 8, value | flag)
+                return image
+            if kind == 0:
+                assert entry + 32 <= start + size and not any(image[entry + 16:entry + 32])
+                assert flag or name is not None
+                struct.pack_into("<QQ", image, entry, tag, flag or name)
+                return image
+    raise AssertionError(f"missing dynamic table terminator in {path}")
+
+
+def unsupported_requirements(loader, program, provider, root):
+    # Use the same executable and dependent DSO that already produced the
+    # expected IFUNC, PREINIT and DSO-INIT events in the positive controls.
+    cases = [
+        ("DT_DEPAUDIT", 0x6ffffefb, 0),
+        ("DT_AUDIT", 0x6ffffefc, 0),
+        ("DT_AUXILIARY", 0x7ffffffd, 0),
+        ("DT_FILTER", 0x7fffffff, 0),
+        ("DF_1_LOADFLTR", 0x6ffffffb, 0x10),
+        ("DF_1_GLOBAUDIT", 0x6ffffffb, 0x01000000),
+        ("DF_1_WEAKFILTER", 0x6ffffffb, 0x20000000),
+    ]
+    count = 0
+    for name, tag, flag in cases:
+        directory = root / name
+        directory.mkdir()
+        target = directory / program.name
+        target.write_bytes(with_requirement(program, tag, flag))
+        (directory / PROVIDER).write_bytes(with_requirement(provider, tag, flag))
+        for role, path, search in [
+            ("main", target, provider.parent), ("dependency", program, directory),
+        ]:
+            for options in [[], ["--list"]]:
+                result = invoke([loader, "--library-path", search, *options, path], root,
+                                environment(path, [], 42, owned=True))
+                context = (role, name, options)
+                rejected(result, context)
+                assert result.returncode == 127 and not result.stdout, (context, result)
+                expected = f"ld-frankenlibc: unsupported ELF requirement {name}\n".encode()
+                assert result.stderr == expected, (context, result.stderr)
+                count += 1
+    env = environment(program, [], 42, owned=True)
+    result = invoke([loader, program], root, {**env, "LD_AUDIT": "audit.so"})
+    rejected(result, "LD_AUDIT")
+    assert result.returncode == 127 and not result.stdout
+    assert result.stderr == b"ld-frankenlibc: unsupported loader request LD_AUDIT\n"
+    for empty in ["", "::"]:
+        result = invoke([loader, "--list", program], root, {**env, "LD_AUDIT": empty})
+        completed(result, ("empty LD_AUDIT", empty))
+        assert PROVIDER.encode() in result.stdout
+    return count + 3
+
+
 def build_targets(cc, source, root):
     programs = root / "programs"
     programs.mkdir()
@@ -243,6 +311,7 @@ def exercise(loader, targets, locations, root, candidate):
     # some malformed ELF metadata as trusted input, so it is not an oracle for
     # requiring a clean diagnostic on every corrupted entry address.
     if candidate:
+        count += unsupported_requirements(loader, program, locations["runpath"] / PROVIDER, root)
         bad = root / "malformed"
         bad.mkdir()
         for case, path in malformed_programs(program, bad):
