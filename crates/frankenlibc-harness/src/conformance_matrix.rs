@@ -224,8 +224,7 @@ impl CaseExecution {
     #[must_use]
     pub fn checked(self, case: &crate::FixtureCase, mode: &str) -> Self {
         if let Self::Completed(observed) = &self
-            && let Err(error) =
-                observed.validate_host_observation(&case.function, &case.inputs, mode)
+            && let Err(error) = crate::verify::validate_live_comparison(case, mode, observed)
         {
             return Self::Error(error);
         }

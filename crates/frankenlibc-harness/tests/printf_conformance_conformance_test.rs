@@ -437,6 +437,151 @@ fn mode_evidence_cli_executes_literal_in_both_modes() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn printf_effects_challenge_literal_and_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use frankenlibc_fixture_exec::ObservedExecution;
+    use frankenlibc_harness::conformance_matrix::{
+        CaseExecution, build_conformance_matrix_with_executor,
+    };
+    use frankenlibc_harness::verify::VerificationResult;
+    use std::io::Write;
+
+    // This is the actual string rendered by both libraries. Its spelling
+    // collides with an old display marker for an unavailable oracle.
+    let literal = "UNSUPPORTED_HOST_ORACLE";
+    let inputs = serde_json::json!({"format": literal, "size": literal.len() + 1});
+    let set = FixtureSet::from_json(
+        &serde_json::json!({
+            "version":"v1", "family":"stdio/printf", "captured_at":"2026-12-19T00:00:00Z",
+            "cases":[{"name":"literal_marker", "function":"snprintf", "mode":"strict",
+                "spec_section":"C11 7.21.6.5", "inputs":inputs, "expected_errno":0,
+                "expected_return":literal.len(), "expected_output":literal}]
+        })
+        .to_string(),
+    )?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args([
+            "conformance-matrix-case",
+            "--function",
+            "snprintf",
+            "--mode",
+            "strict",
+        ])
+        .env("FRANKENLIBC_MODE", "strict")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    child
+        .stdin
+        .take()
+        .ok_or("missing fixture child stdin")?
+        .write_all(&serde_json::to_vec(&inputs)?)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let wire: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(wire["pid"], pid);
+    assert_eq!(wire["startup_mode_matches"], true);
+    let cli: ObservedExecution = serde_json::from_value(wire.get("run").ok_or("no run")?.clone())?;
+    assert_eq!(cli.runtime_mode.as_ref().map(|p| p.pid), Some(pid));
+    // Route verification binds current_exe. Keep the CLI evidence separate
+    // and replay an observation made by this test executable itself.
+    let run =
+        frankenlibc_fixture_exec::execute_observed_fixture_case("snprintf", &inputs, "strict")?;
+    for observation in [&cli, &run] {
+        assert_eq!(observation.run.host_output, literal);
+        assert_eq!(observation.run.impl_output, literal);
+        let printf = observation.printf.as_ref().ok_or("no printf effects")?;
+        let process = observation.runtime_mode.as_ref().ok_or("no process mode")?;
+        assert!(printf.mode_matches(process, "strict"));
+        let host = printf.host.as_ref().ok_or("no host reference")?;
+        assert_eq!(host.stored_bytes.as_deref(), Some(literal.as_bytes()));
+        assert_eq!(printf.symbol_parity(), Some(true));
+    }
+
+    let replay = |observed: &ObservedExecution| {
+        let matrix = build_conformance_matrix_with_executor(
+            std::slice::from_ref(&set),
+            MatrixMode::Strict,
+            "printf_challenge",
+            |_, _, _| CaseExecution::Completed(observed.clone()),
+        );
+        let [row] = matrix.cases.as_slice() else {
+            panic!("expected one matrix row, got {}", matrix.cases.len());
+        };
+        row.clone()
+    };
+    let control = replay(&run);
+    assert!(control.passed, "{control:?}");
+    assert_eq!(control.host_parity, Some(true));
+    let mut changed = run.clone();
+    let first = changed
+        .printf
+        .as_mut()
+        .and_then(|p| p.host.as_mut())
+        .and_then(|h| h.stored_bytes.as_mut())
+        .and_then(|bytes| bytes.first_mut())
+        .ok_or("missing reference byte")?;
+    *first ^= 1;
+    // A stale true bit is inconsistent. Recomputing the dependent bit must
+    // instead expose a real disagreement, with the candidate still correct.
+    let stale = replay(&changed);
+    assert_eq!(stale.error.as_deref(), Some("inconsistent printf effects"));
+    changed.run.host_parity = false;
+    let disagreement = replay(&changed);
+    assert_eq!(disagreement.host_parity, Some(false));
+    assert_eq!(
+        disagreement.first_failing_field,
+        Some(FailureField::HostParity)
+    );
+    assert!(!disagreement.passed);
+    let mut wrong_mode = run.clone();
+    let entry = wrong_mode
+        .printf
+        .as_mut()
+        .and_then(|p| p.abi_entry.as_mut())
+        .ok_or("missing entry")?;
+    entry.mode = Some("hardened".into());
+    let rejected = replay(&wrong_mode);
+    assert_eq!(
+        rejected.error.as_deref(),
+        Some("snprintf ABI mode mismatch: expected strict")
+    );
+    assert!(!rejected.passed && rejected.host_parity.is_none());
+
+    // Independently exercise the verification report reader with identical
+    // display fields, including a missing host and a missing entry witness.
+    let rows = TestRunner::new("printf_challenge", "strict").run(&set);
+    assert_eq!(rows.len(), 1);
+    let original = serde_json::to_value(rows.first().ok_or("no verifier result")?)?;
+    let read = |value| -> Result<Option<bool>, serde_json::Error> {
+        Ok(serde_json::from_value::<VerificationResult>(value)?.observed_host_parity())
+    };
+    assert_eq!(read(original.clone())?, Some(true));
+    for (field, value) in [
+        (
+            "/printf_check/observed/host/stored_bytes/0",
+            serde_json::json!(b'U' ^ 1),
+        ),
+        ("/printf_check/observed/host", serde_json::Value::Null),
+        (
+            "/printf_check/observed/abi_entry/mode",
+            serde_json::json!("hardened"),
+        ),
+        ("/printf_check/observed/abi_entry", serde_json::Value::Null),
+    ] {
+        let mut trial = original.clone();
+        *trial.pointer_mut(field).ok_or("missing challenge field")? = value;
+        assert_eq!(read(trial)?, None, "{field}");
+    }
+    assert_eq!(read(original)?, Some(true));
+    eprintln!(
+        "printf_challenge child={pid} exit={} control={control:?} disagreement={disagreement:?} wrong_mode={rejected:?}",
+        output.status
+    );
+    Ok(())
+}
+
+#[test]
 fn mode_evidence_opposing_child_reports_actual_entry() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     for (ambient, requested) in [("strict", "hardened"), ("hardened", "strict")] {

@@ -84,7 +84,13 @@ struct RunnerCaseEvidence {
 
 fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
     // Fixture cases with mode=both should execute under the runner's active mode.
-    let execution = execute_observed_fixture_case(&case.function, &case.inputs, active_mode);
+    let execution = execute_observed_fixture_case(&case.function, &case.inputs, active_mode)
+        .and_then(|observed| {
+            if matches!(case.function.as_str(), "snprintf" | "sprintf") {
+                crate::verify::validate_live_comparison(case, active_mode, &observed)?;
+            }
+            Ok(observed)
+        });
     match execution {
         Ok(observed) => {
             let check = crate::verify::ErrnoCheck::evaluate(case, observed.observation);

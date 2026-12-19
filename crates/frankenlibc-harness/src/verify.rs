@@ -677,6 +677,29 @@ pub fn printf_mode_matches(
     })
 }
 
+/// Apply the same entry-mode check to live host comparisons and report replay.
+/// Candidate-only fixture models can still run without an ABI comparison.
+pub(crate) fn validate_live_comparison(
+    case: &FixtureCase,
+    mode: &str,
+    run: &frankenlibc_fixture_exec::ObservedExecution,
+) -> Result<(), String> {
+    run.validate_host_observation(&case.function, &case.inputs, mode)?;
+    if let Some(printf) = run.printf.as_deref()
+        && printf.host.is_some()
+        && !printf_mode_matches(
+            run.runtime_mode.as_deref(),
+            printf,
+            &case.function,
+            &case.inputs,
+            mode,
+        )
+    {
+        return Err(format!("snprintf ABI mode mismatch: expected {mode}"));
+    }
+    Ok(())
+}
+
 /// Result of verifying a single fixture case.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationResult {
