@@ -17,6 +17,7 @@ from audit_abi_exports import (
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
+from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import RESTRICTED_NIS, check_arm_loader, executable_entry, nis_imports
 from ws8_build import verify_termios_imports
 
@@ -67,12 +68,16 @@ class AbiAudit(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "crates/frankenlibc-abi/src/unistd_abi.rs").read_text()
         self.assertNotIn("xdr_stub!", source)
-        codecs = re.findall(r"^nis_codec!\((\w+), \w+\);", source, re.M)
-        codecs += re.findall(r'^pub unsafe extern "C" fn (xdr_ypall)\(', source, re.M)
+        wire = RESTRICTED_NIS["nis_xdr"]
+        self.assertEqual(len(wire), 31)
+        check_nis_xdr_dispatch(source, wire, set())
+        with self.assertRaisesRegex(ValueError, "complete reviewed set"):
+            check_nis_xdr_dispatch(source.replace("xdr_cback_data", "xdr_unrelated"), wire, set())
+        for symbol in sorted(wire):
+            with self.subTest(regressed=symbol), self.assertRaisesRegex(ValueError, "regressed to stubs: " + symbol):
+                check_nis_xdr_dispatch(source, wire, {symbol})
         services = re.findall(r'^pub unsafe extern "C" fn (yp_\w+)\(', source, re.M)
-        self.assertEqual(len(codecs), 31)
         self.assertEqual(len(services), 11)
-        self.assertEqual(set(codecs), RESTRICTED_NIS["nis_xdr"])
         self.assertEqual(set(services), RESTRICTED_NIS["yp_service"])
         actual = {Export("yp_bind", "V1"), Export("yp_bind", "V2", True), Export("yperr_string")}
         report = nis_coverage(actual, actual | {Export("yp_master")})

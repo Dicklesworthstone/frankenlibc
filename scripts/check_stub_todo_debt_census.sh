@@ -44,7 +44,7 @@ done
     --check
 )
 
-python3 - "${SUPPORT}" "${PROFILE}" "${ARTIFACT}" "${REPORT}" <<'PY'
+python3 -B - "${SUPPORT}" "${PROFILE}" "${ARTIFACT}" "${REPORT}" <<'PY'
 import json
 import pathlib
 import sys
@@ -254,9 +254,22 @@ action_list_symbols = {
 regressed = action_list_symbols.intersection(set(comment_stub_symbols) | set(hidden_syms))
 if regressed:
     raise SystemExit("FAIL: NSS action-list dispatch regressed to stubs: " + ", ".join(sorted(regressed)))
+# 9913af183 replaced the public NIS XDR stubs. Keep a positive detector
+# control for the old macro and reject a partial rollback of any codec.
+root = support_path.resolve().parent
+sys.path.insert(0, str(root / "scripts"))
+from generate_stub_todo_debt_census import check_nis_xdr_dispatch
+from link_standalone import RESTRICTED_NIS
+
+source = (root / "crates/frankenlibc-abi/src/unistd_abi.rs").read_text(encoding="utf-8")
+try:
+    check_nis_xdr_dispatch(source, RESTRICTED_NIS["nis_xdr"], set(comment_stub_symbols) | set(hidden_syms))
+except ValueError as exc:
+    raise SystemExit(f"FAIL: {exc}") from exc
 required_hidden_stub_reps = {
     "__nss_files_data_open",
-    "xdr_cback_data",
+    "_xdr_ib_request",
+    "_xdr_nis_result",
     "_nss_hesiod_getpwnam_r",
     "_nss_systemd_getpwent_r",
     "__nss_database_lookup",

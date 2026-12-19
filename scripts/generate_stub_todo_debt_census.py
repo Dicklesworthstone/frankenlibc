@@ -112,6 +112,21 @@ CRITICAL_FAMILY_BY_SYMBOL = {
 }
 
 
+def check_nis_xdr_dispatch(source: str, expected: frozenset[str], stubs: set[str]) -> None:
+    """Keep the former NIS macro stubs visible even after the wire implementation landed."""
+    for symbol in sorted(expected):
+        control = MACRO_STUB_RE.match(f"xdr_stub!({symbol});")
+        if not control or control.group(2) != symbol:
+            raise ValueError(f"XDR macro stub detector lost its positive control for {symbol}")
+    regressed = expected.intersection(stubs)
+    if regressed:
+        raise ValueError("NIS XDR dispatch regressed to stubs: " + ", ".join(sorted(regressed)))
+    codecs = re.findall(r"^nis_codec!\((\w+), \w+\);", source, re.M)
+    codecs += re.findall(r'^pub unsafe extern "C" fn (xdr_ypall)\(', source, re.M)
+    if len(codecs) != 31 or set(codecs) != expected:
+        raise ValueError("expected the complete reviewed set of 31 NIS XDR declarations")
+
+
 def _load_json(path: Path) -> Any:
     try:
         decoder = json.JSONDecoder()
