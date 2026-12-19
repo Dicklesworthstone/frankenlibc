@@ -394,6 +394,106 @@ fn cli_writes_markdown_json_and_suite_reports_for_passing_fixtures() -> TestResu
 }
 
 #[test]
+#[cfg(feature = "asupersync-tooling")]
+fn cli_suite_evidence_survives_isolation_and_rejects_mutations() -> TestResult {
+    use asupersync_conformance::{SuiteResult, TestCategory};
+    use frankenlibc_harness::asupersync_orchestrator::validate_suite_evidence;
+    use frankenlibc_harness::verify::VerificationResult;
+
+    let bin = find_harness_binary()?;
+    let root = unique_tmp_dir("suite_evidence")?;
+    let fixtures = root.join("cases");
+    std::fs::create_dir(&fixtures).map_err(|e| e.to_string())?;
+    let mut time =
+        load_json(&workspace_root()?.join("tests/conformance/fixtures/time_clock_wave01.json"))?;
+    let cases = time["cases"].as_array_mut().unwrap();
+    cases.retain(|case| case["function"] == "difftime");
+    assert_eq!(cases.len(), 2);
+    cases.push(serde_json::json!({
+        "function":"unknown_time_operation", "name":"unavailable", "mode":"strict",
+        "inputs":{}, "spec_section":"execution error control", "expected_output":"must fail"
+    }));
+    std::fs::write(fixtures.join("time.json"), time.to_string()).map_err(|e| e.to_string())?;
+
+    let mut projections = Vec::new();
+    for isolated in [false, true] {
+        let report = root.join(format!("verify-{isolated}.md"));
+        let mut cmd = Command::new(&bin);
+        cmd.arg("verify")
+            .arg("--fixture")
+            .arg(&fixtures)
+            .arg("--report")
+            .arg(&report);
+        if isolated {
+            cmd.arg("--isolate");
+        }
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        assert!(!output.status.success(), "unsupported case was accepted");
+        let suite: SuiteResult =
+            serde_json::from_value(load_json(&report.with_extension("suite.json"))?)
+                .map_err(|e| e.to_string())?;
+        let mut rows: Vec<VerificationResult> = serde_json::from_value(
+            load_json(&report.with_extension("json"))?["summary"]["results"].clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!((suite.total, suite.passed, suite.failed), (3, 2, 1));
+        rows.sort_by_key(|r| suite.results.iter().position(|v| v.test_id == r.trace_id));
+        validate_suite_evidence(&rows, &suite, isolated)?;
+        assert!(validate_suite_evidence(&rows, &suite, !isolated).is_err());
+        let mut projection = Vec::new();
+        for item in &suite.results {
+            assert_eq!(item.category, TestCategory::Time);
+            assert_eq!(item.result.checkpoints.len(), 3);
+            let outcome = &item.result.checkpoints[2];
+            assert_eq!(
+                outcome.name,
+                if item.result.passed {
+                    "execution"
+                } else {
+                    "execution_error"
+                }
+            );
+            projection.push((
+                item.test_id.clone(),
+                item.result.passed,
+                outcome.name.clone(),
+            ));
+        }
+        projections.push(projection);
+        for change in [
+            "drop",
+            "duplicate",
+            "label",
+            "checkpoint",
+            "category",
+            "cause",
+        ] {
+            let mut altered = suite.clone();
+            let item = &mut altered.results[0];
+            match change {
+                "drop" => {
+                    item.events.pop();
+                }
+                "duplicate" => item.events.push(item.events[1].clone()),
+                "label" => item.events[2].name = "fixture.meta".into(),
+                "checkpoint" => item.result.checkpoints[1].data["inputs"] = Value::Null,
+                "category" => item.category = TestCategory::IO,
+                "cause" => {
+                    altered.results[2].result.checkpoints[2].data["cause"] = "timeout".into()
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                validate_suite_evidence(&rows, &altered, isolated).is_err(),
+                "{change}"
+            );
+        }
+    }
+    assert_eq!(projections[0], projections[1]);
+    Ok(())
+}
+
+#[test]
 fn cli_empty_fixture_dir_fails_closed() -> TestResult {
     let bin = find_harness_binary()?;
     let dir = unique_tmp_dir("empty")?;
