@@ -94,7 +94,7 @@ type XdrProc = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 
 #[repr(C)]
 pub struct Xdr {
-    pub(crate) x_op: c_int,
+    x_op: c_int,
     x_ops: *const XdrOps,
     x_public: *mut c_char,
     x_private: *mut c_void,

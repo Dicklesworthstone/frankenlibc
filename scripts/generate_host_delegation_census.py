@@ -1641,7 +1641,8 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
         "nss_files_get_by_str_stub",
         "nss_files_get_by_int_stub",
     }
-    unistd_nss_parser_macros = {
+    unistd_typed_macros = {
+        "nis_codec": "nis_xdr::run();",
         "nss_files_parse_netdb": "nss_parse_netdb_line();",
         "nss_files_parse_account": "nss_parse_account_line();",
     }
@@ -1673,7 +1674,7 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
                 *rpc_svc_macros,
                 *unistd_leaf_macros,
                 *unistd_errno_macros,
-                *unistd_nss_parser_macros,
+                *unistd_typed_macros,
             }:
                 line_no = text.count("\n", 0, invocation.start()) + 1
                 raise ValueError(
@@ -1874,7 +1875,7 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
             )
             continue
 
-        if path.name == "unistd_abi.rs" and macro_name in unistd_nss_parser_macros:
+        if path.name == "unistd_abi.rs" and macro_name in unistd_typed_macros:
             line_no = text.count("\n", 0, body_start) + 1
             parts = split_top_level(body)
             if len(parts) != 2:
@@ -1888,7 +1889,7 @@ def parse_generated_macro_functions(path: Path, text: str) -> list[FunctionInfo]
             add_function(
                 name_match.group(1),
                 line_no,
-                unistd_nss_parser_macros[macro_name],
+                unistd_typed_macros[macro_name],
                 exported=True,
             )
             continue

@@ -12363,58 +12363,64 @@ pub unsafe extern "C" fn nis_write_obj(_filename: *const c_char, _obj: *const c_
 }
 
 // ---------------------------------------------------------------------------
-// NIS XDR encoder/decoder stubs + ColdStartFile helpers (closes libnsl xdr_*)
+// NIS wire codecs and unavailable cold-start store
 // ---------------------------------------------------------------------------
-//
-// Each xdr_* function is a (XDR *xdrs, T *p) -> bool_t encoder/decoder.
-// Without a real NIS backend we fail closed with XDR_FALSE (= 0)
-// without touching either the stream or the destination struct.
-// Returning success while decoding nothing would invite callers to
-// trust stale or uninitialized output.
-//
-// We only declare them here as no-mangle stubs so the link-edit
-// resolves cleanly. The *p pointer is not dereferenced.
 
-macro_rules! xdr_stub {
-    ($name:ident) => {
+#[path = "nis_xdr.rs"]
+mod nis_xdr;
+
+macro_rules! nis_codec {
+    ($name:ident, $ty:ident) => {
+        /// # Safety
+        /// Supply a live XDR stream and the matching rpcsvc record. Decode
+        /// requires empty pointer slots. Free only decoder-owned storage.
         #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
-        pub unsafe extern "C" fn $name(_xdrs: *mut c_void, _p: *mut c_void) -> c_int {
-            0 // XDR_FALSE
+        pub unsafe extern "C" fn $name(xdrs: *mut c_void, p: *mut c_void) -> c_int {
+            // SAFETY: each declaration pairs the C entry point with its C layout.
+            unsafe { nis_xdr::run::<nis_xdr::$ty>(xdrs, p) }
         }
     };
 }
 
-xdr_stub!(xdr_cback_data);
-xdr_stub!(xdr_domainname);
-xdr_stub!(xdr_keydat);
-xdr_stub!(xdr_mapname);
-xdr_stub!(xdr_obj_p);
-xdr_stub!(xdr_peername);
-xdr_stub!(xdr_valdat);
-xdr_stub!(xdr_yp_buf);
-xdr_stub!(xdr_ypall);
-xdr_stub!(xdr_ypbind_binding);
-xdr_stub!(xdr_ypbind_resp);
-xdr_stub!(xdr_ypbind_resptype);
-xdr_stub!(xdr_ypbind_setdom);
-xdr_stub!(xdr_ypdelete_args);
-xdr_stub!(xdr_ypmap_parms);
-xdr_stub!(xdr_ypmaplist);
-xdr_stub!(xdr_yppush_status);
-xdr_stub!(xdr_yppushresp_xfr);
-xdr_stub!(xdr_ypreq_key);
-xdr_stub!(xdr_ypreq_nokey);
-xdr_stub!(xdr_ypreq_xfr);
-xdr_stub!(xdr_ypresp_all);
-xdr_stub!(xdr_ypresp_key_val);
-xdr_stub!(xdr_ypresp_maplist);
-xdr_stub!(xdr_ypresp_master);
-xdr_stub!(xdr_ypresp_order);
-xdr_stub!(xdr_ypresp_val);
-xdr_stub!(xdr_ypresp_xfr);
-xdr_stub!(xdr_ypstat);
-xdr_stub!(xdr_ypupdate_args);
-xdr_stub!(xdr_ypxfrstat);
+nis_codec!(xdr_cback_data, Callbacks);
+nis_codec!(xdr_domainname, Name);
+nis_codec!(xdr_keydat, Data);
+nis_codec!(xdr_mapname, Name);
+nis_codec!(xdr_obj_p, ObjectPtr);
+nis_codec!(xdr_peername, Name);
+nis_codec!(xdr_valdat, Data);
+nis_codec!(xdr_yp_buf, Data);
+nis_codec!(xdr_ypbind_binding, Binding);
+nis_codec!(xdr_ypbind_resp, BindResponse);
+nis_codec!(xdr_ypbind_resptype, Word);
+nis_codec!(xdr_ypbind_setdom, SetDomain);
+nis_codec!(xdr_ypdelete_args, Delete);
+nis_codec!(xdr_ypmap_parms, MapParams);
+nis_codec!(xdr_ypmaplist, MapList);
+nis_codec!(xdr_yppush_status, Word);
+nis_codec!(xdr_yppushresp_xfr, Pair);
+nis_codec!(xdr_ypreq_key, KeyRequest);
+nis_codec!(xdr_ypreq_nokey, NoKey);
+nis_codec!(xdr_ypreq_xfr, Transfer);
+nis_codec!(xdr_ypresp_all, All);
+nis_codec!(xdr_ypresp_key_val, KeyValue);
+nis_codec!(xdr_ypresp_maplist, MapResponse);
+nis_codec!(xdr_ypresp_master, Master);
+nis_codec!(xdr_ypresp_order, Pair);
+nis_codec!(xdr_ypresp_val, Value);
+nis_codec!(xdr_ypresp_xfr, Pair);
+nis_codec!(xdr_ypstat, Word);
+nis_codec!(xdr_ypupdate_args, Update);
+nis_codec!(xdr_ypxfrstat, Word);
+
+/// # Safety
+/// Supply a live XDR handle and ypall_callback. Its callback may read the
+/// borrowed key and value until it returns.
+#[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+pub unsafe extern "C" fn xdr_ypall(xdrs: *mut c_void, p: *mut c_void) -> c_int {
+    // SAFETY: the caller retains both handles throughout the callback loop.
+    unsafe { nis_xdr::ypall(xdrs, p) }
+}
 
 /// libnsl `readColdStartFile() -> *mut directory_obj` — would
 /// load a cold-start NIS+ binding. Stub returns NULL.
