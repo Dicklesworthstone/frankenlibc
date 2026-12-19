@@ -14936,11 +14936,11 @@ fn nis_read_obj_returns_null_and_write_obj_returns_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// NIS xdr_* stubs + ColdStartFile helpers
+// NIS XDR and cold-start helpers
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nis_xdr_stubs_return_xdr_false_without_dereferencing() {
+fn nis_xdr_rejects_null_or_misaligned_inputs() {
     use frankenlibc_abi::unistd_abi::{
         xdr_cback_data, xdr_domainname, xdr_keydat, xdr_mapname, xdr_obj_p, xdr_peername,
         xdr_valdat, xdr_yp_buf, xdr_ypall, xdr_ypbind_binding, xdr_ypbind_resp,
@@ -15000,6 +15000,297 @@ fn nis_xdr_stubs_return_xdr_false_without_dereferencing() {
     assert_xdr_false!(xdr_ypstat);
     assert_xdr_false!(xdr_ypupdate_args);
     assert_xdr_false!(xdr_ypxfrstat);
+}
+
+mod nis_xdr {
+    use super::{CStr, CString, c_char, c_int, c_void};
+    use frankenlibc_abi::rpc_abi::{xdr_sizeof, xdrmem_create};
+    use frankenlibc_abi::unistd_abi::*;
+    use std::mem::MaybeUninit;
+
+    type Codec = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    const ENCODE: c_int = 0;
+    const DECODE: c_int = 1;
+    const FREE: c_int = 2;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStream {
+        op: c_int,
+        ops: *const c_void,
+        public: *mut c_char,
+        cursor: *mut c_void,
+        base: *mut c_char,
+        remaining: u32,
+    }
+
+    fn transfer(codec: Codec, mode: c_int, buf: &mut [u8], obj: *mut c_void) -> (c_int, usize) {
+        let mut stream = MemoryStream::default();
+        let raw = std::ptr::addr_of_mut!(stream).cast();
+        // SAFETY: the aligned stream and its entire backing slice live
+        // through the call. Each test supplies the matching record layout.
+        unsafe {
+            xdrmem_create(raw, buf.as_mut_ptr().cast(), buf.len() as u32, mode);
+            let result = codec(raw, obj);
+            (result, stream.cursor as usize - stream.base as usize)
+        }
+    }
+
+    #[cfg(target_env = "gnu")]
+    fn reference(name: &str) -> Codec {
+        static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let handle = *HANDLE.get_or_init(|| {
+            // SAFETY: retain the GNU provider while any symbol can be used.
+            let h = unsafe { libc::dlopen(c"libnsl.so.1".as_ptr(), libc::RTLD_NOW) };
+            assert!(!h.is_null(), "GNU libnsl.so.1 required for NIS comparison");
+            h as usize
+        });
+        let name = CString::new(name).unwrap();
+        let version = if cfg!(target_arch = "aarch64") {
+            c"GLIBC_2.17"
+        } else {
+            c"GLIBC_2.2.5"
+        };
+        // SAFETY: the chosen GNU rpcsvc entry points use the XDR codec ABI.
+        unsafe {
+            let p = libc::dlvsym(handle as *mut c_void, name.as_ptr(), version.as_ptr());
+            assert!(!p.is_null(), "missing {name:?} at {version:?}");
+            std::mem::transmute::<*mut c_void, Codec>(p)
+        }
+    }
+
+    fn wire(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    fn check(name: &str, native: Codec, words: &[u32]) {
+        let expected = wire(words);
+        let n = expected.len();
+        let mut input = expected.clone();
+        let mut record = MaybeUninit::<[u64; 16]>::zeroed();
+        let obj = record.as_mut_ptr().cast();
+        // Every possible short prefix must fail without publishing even
+        // the first field. This includes truncation inside XDR padding.
+        for end in 0..n {
+            let (ok, pos) = transfer(native, DECODE, &mut input[..end], obj);
+            assert_eq!(ok, 0, "{name} accepted prefix {end}/{n}");
+            assert!(pos <= end);
+            // SAFETY: failure leaves the zero-initialized storage unchanged.
+            assert_eq!(unsafe { record.assume_init_ref() }, &[0; 16], "{name}");
+        }
+        #[cfg(target_env = "gnu")]
+        let pairs = [(native, reference(name)), (reference(name), native)];
+        #[cfg(not(target_env = "gnu"))]
+        let pairs = [(native, native)];
+        for (reader, writer) in pairs {
+            let mut record = MaybeUninit::<[u64; 16]>::zeroed();
+            let obj = record.as_mut_ptr().cast();
+            assert_eq!(transfer(reader, DECODE, &mut input, obj), (1, n), "{name}");
+            assert_eq!(input, expected);
+            // SAFETY: the decoder created the record for this exact codec.
+            assert_eq!(unsafe { xdr_sizeof(native as *mut c_void, obj) }, n as u64);
+            let mut output = vec![0xa5; n];
+            assert_eq!(transfer(writer, ENCODE, &mut output, obj), (1, n), "{name}");
+            assert_eq!(output, expected, "{name} changed a field or padding");
+            assert_eq!(transfer(reader, FREE, &mut [], obj), (1, 0), "{name}");
+            if std::ptr::fn_addr_eq(reader, native) {
+                assert_eq!(transfer(reader, FREE, &mut [], obj), (1, 0), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn known_records_cross_decode_encode_and_free() {
+        let (a, b, k, v) = (0x61000000, 0x62000000, 0x6b310000, 0x76000000);
+        let neg = (-2i32) as u32;
+        let object = [1, 1, 2, 1, a, 1, b, 0, 0, 3, 4];
+        macro_rules! case {
+            ($codec:ident, $words:expr) => {
+                check(stringify!($codec), $codec, &$words)
+            };
+        }
+        case!(xdr_domainname, [1, a]);
+        case!(xdr_mapname, [0]);
+        case!(xdr_peername, [1, b]);
+        case!(xdr_keydat, [3, 0x61006200]);
+        case!(xdr_valdat, [1, v]);
+        case!(xdr_yp_buf, [2, k]);
+        case!(xdr_ypbind_binding, [0x11223344, 0x56780000]);
+        case!(xdr_ypbind_resp, [1, 0x11223344, 0x56780000]);
+        case!(xdr_ypbind_resp, [2, 42]);
+        case!(xdr_ypbind_resptype, [1]);
+        case!(xdr_ypbind_setdom, [1, a, 0x11223344, 0x56780000, 2]);
+        case!(xdr_ypdelete_args, [1, a, 2, k]);
+        case!(xdr_ypmap_parms, [1, a, 1, b, 0x80000001, 0]);
+        case!(xdr_ypmaplist, [1, a, 1, 1, b, 0]);
+        case!(xdr_yppush_status, [neg]);
+        case!(xdr_yppushresp_xfr, [42, neg]);
+        case!(xdr_ypreq_key, [1, a, 1, b, 2, k]);
+        case!(xdr_ypreq_nokey, [1, a, 1, b]);
+        case!(xdr_ypreq_xfr, [1, a, 1, b, 0x80000001, 0, 4, 5, 6]);
+        case!(xdr_ypresp_all, [1, 1, 1, v, 2, k]);
+        case!(xdr_ypresp_all, [0]);
+        case!(xdr_ypresp_key_val, [neg, 1, v, 2, k]);
+        case!(xdr_ypresp_maplist, [1, 1, 1, a, 1, 1, b, 0]);
+        case!(xdr_ypresp_maplist, [1, 0]);
+        case!(xdr_ypresp_master, [1, 1, a]);
+        case!(xdr_ypresp_order, [u32::MAX, 42]);
+        case!(xdr_ypresp_val, [1, 1, v]);
+        case!(xdr_ypresp_xfr, [42, neg]);
+        case!(xdr_ypstat, [neg]);
+        case!(xdr_ypupdate_args, [1, a, 2, k, 1, v]);
+        case!(xdr_ypxfrstat, [neg]);
+        case!(xdr_obj_p, [0]);
+        for arm in [
+            &[0][..],
+            &[1],
+            &[2, 0, 1, 1, 1, a, 1, 0, 0, 0, 2, 2, k, 5, 1, 6, 7],
+            &[3, 7, 2, 1, a, 1, b],
+            &[4, 1, a, 2, 58, 1, 1, b, 7, 9, 0],
+            &[5, 1, a, 1, 7, 2, k],
+            &[6, 2, 1, 1, a, 2, k, 1, b],
+            &[7, 2, k],
+            &[9],
+        ] {
+            case!(xdr_obj_p, [&object[..], arm].concat());
+        }
+        case!(xdr_cback_data, [&[2, 0][..], &object, &[0]].concat());
+    }
+
+    #[test]
+    fn invalid_lengths_unions_and_occupied_slots_preserve_destination() {
+        for (codec, bad) in [
+            (xdr_domainname as Codec, 1025),
+            (xdr_keydat, u32::MAX),
+            (xdr_cback_data, 4097),
+            (xdr_ypbind_resp, 3),
+        ] {
+            let mut buf = wire(&[bad]);
+            buf.resize(1050, b'x');
+            let mut out = [0u64; 16];
+            let obj = out.as_mut_ptr().cast();
+            assert_eq!(transfer(codec, DECODE, &mut buf, obj), (0, 4));
+            assert_eq!(out, [0; 16]);
+        }
+        let mut buf = wire(&[1024]);
+        buf.resize(1028, b'x');
+        let mut p: *mut c_char = std::ptr::null_mut();
+        let obj = std::ptr::addr_of_mut!(p).cast();
+        assert_eq!(transfer(xdr_mapname, DECODE, &mut buf, obj), (1, 1028));
+        // SAFETY: the successful decode produces a terminated C string.
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_bytes(), &buf[4..]);
+        let original = p;
+        assert_eq!(transfer(xdr_mapname, DECODE, &mut buf, obj), (0, 0));
+        assert_eq!(p, original);
+        assert_eq!(transfer(xdr_mapname, FREE, &mut [], obj), (1, 0));
+        assert!(p.is_null());
+        let mut long = vec![b'x'; 1026];
+        long[1025] = 0;
+        p = long.as_mut_ptr().cast();
+        assert_eq!(transfer(xdr_mapname, ENCODE, &mut buf, obj).0, 0);
+        assert_eq!(p, long.as_mut_ptr().cast());
+    }
+
+    #[test]
+    fn partial_object_allocation_and_excess_list_depth_fail_atomically() {
+        // A private object has more native bookkeeping than wire bytes.
+        // Its final blob fits the wire exactly but exhausts the shared heap
+        // budget after allocating the object and its four empty strings.
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let mut buf = wire(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 7, (LIMIT - 44) as u32]);
+        buf.resize(LIMIT, 0);
+        let mut out = [0u64; 2];
+        let obj = out.as_mut_ptr().cast();
+        assert_eq!(transfer(xdr_obj_p, DECODE, &mut buf, obj), (0, 44));
+        assert_eq!(out, [0; 2]);
+        // One inline node plus 4095 successors is the inclusive limit.
+        let mut maps = wire(&[0, 1]).repeat(4096);
+        maps.extend(wire(&[0, 0]));
+        assert_eq!(transfer(xdr_ypmaplist, DECODE, &mut maps, obj), (0, 32768));
+        assert_eq!(out, [0; 2]);
+        maps[32767] = 0;
+        assert_eq!(transfer(xdr_ypmaplist, DECODE, &mut maps, obj), (1, 32768));
+        assert_eq!(transfer(xdr_ypmaplist, FREE, &mut [], obj), (1, 0));
+        assert_eq!(out, [0; 2]);
+    }
+
+    #[repr(C)]
+    struct Callback {
+        foreach: unsafe extern "C" fn(
+            c_int,
+            *mut c_char,
+            c_int,
+            *mut c_char,
+            c_int,
+            *mut c_void,
+        ) -> c_int,
+        data: *mut c_void,
+    }
+
+    #[derive(Default)]
+    struct Results {
+        stop: bool,
+        rows: Vec<(c_int, Vec<u8>, Vec<u8>)>,
+    }
+
+    unsafe extern "C" fn collect(
+        status: c_int,
+        key: *mut c_char,
+        kl: c_int,
+        val: *mut c_char,
+        vl: c_int,
+        data: *mut c_void,
+    ) -> c_int {
+        if key.is_null() || val.is_null() || !matches!((kl, vl), (2, 3) | (0, 0)) {
+            return 1;
+        }
+        // SAFETY: these two borrowed fields last until return. data is the
+        // unique Results pointer supplied by the synchronous test.
+        unsafe {
+            let results = &mut *data.cast::<Results>();
+            let key = std::slice::from_raw_parts(key.cast::<u8>(), kl as usize).to_vec();
+            let val = std::slice::from_raw_parts(val.cast::<u8>(), vl as usize).to_vec();
+            results.rows.push((status, key, val));
+            results.stop.into()
+        }
+    }
+
+    #[test]
+    fn ypall_borrows_binary_fields_and_honors_early_stop() {
+        let native = xdr_ypall as Codec;
+        #[cfg(target_env = "gnu")]
+        let codecs = [native, reference("xdr_ypall")];
+        #[cfg(not(target_env = "gnu"))]
+        let codecs = [native];
+        for codec in codecs {
+            for stop in [true, false] {
+                let mut results = Results { stop, rows: vec![] };
+                let mut cb = Callback {
+                    foreach: collect,
+                    data: std::ptr::addr_of_mut!(results).cast(),
+                };
+                let obj = std::ptr::addr_of_mut!(cb).cast();
+                let row = [1, 1, 3, 0x76007800, 2, 0x6b310000];
+                let mut buf = wire(&[&row[..], &row, &[0]].concat());
+                let pos = if stop { 24 } else { 52 };
+                assert_eq!(transfer(codec, DECODE, &mut buf, obj), (1, pos));
+                let expected = (1, b"k1".to_vec(), b"v\0x".to_vec());
+                assert_eq!(results.rows, vec![expected; if stop { 1 } else { 2 }]);
+                results.rows.clear();
+                let mut empty = wire(&[1, 1, 0, 0, 0]);
+                let pos = if stop { 16 } else { 20 };
+                assert_eq!(transfer(codec, DECODE, &mut empty, obj), (1, pos));
+                assert_eq!(results.rows, vec![(1, vec![], vec![])]);
+                if std::ptr::fn_addr_eq(codec, native) {
+                    assert_eq!(transfer(codec, ENCODE, &mut buf, obj), (0, 0));
+                    assert_eq!(transfer(codec, FREE, &mut [], obj), (1, 0));
+                    results.rows.clear();
+                    assert_eq!(transfer(codec, DECODE, &mut buf[..23], obj).0, 0);
+                    assert!(results.rows.is_empty());
+                }
+            }
+        }
+    }
 }
 
 #[test]

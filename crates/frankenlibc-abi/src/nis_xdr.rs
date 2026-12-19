@@ -642,15 +642,29 @@ pub(super) unsafe fn ypall(raw: *mut c_void, callback: *mut c_void) -> c_int {
         // SAFETY: null pointers and zero lengths are the empty KeyValue.
         let mut pair = unsafe { core::mem::zeroed::<KeyValue>() };
         let decoded = pair.visit(&mut s).is_ok();
+        // GNU yp_all supplies a non-null address even for a zero-byte field.
+        // These scratch bytes live just as long as the borrowed decode buffers.
+        let mut empty_key = 0;
+        let mut empty_value = 0;
+        let key: *mut c_char = if pair.key.len == 0 {
+            &mut empty_key
+        } else {
+            pair.key.data
+        };
+        let value: *mut c_char = if pair.value.len == 0 {
+            &mut empty_value
+        } else {
+            pair.value.data
+        };
         // SAFETY: byte counts fit in c_int under MAX_BYTES. The callback
         // borrows both buffers and receives the key first, unlike the wire.
         let stop = decoded
             && unsafe {
                 call(
                     pair.status as c_int,
-                    pair.key.data,
+                    key,
                     pair.key.len as c_int,
-                    pair.value.data,
+                    value,
                     pair.value.len as c_int,
                     context,
                 ) != 0
