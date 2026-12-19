@@ -117,12 +117,23 @@ impl ErrnoCheck {
             "err" | "verr" | "warn" | "vwarn" => Some("errno"),
             _ => None,
         };
+        // inet_pton returns 0 for invalid text without setting errno. Only
+        // -1 (or a null inet_ntop result) selects the errno failure channel.
+        let inet_failure = matches!(
+            (
+                case.function.as_str(),
+                observation.and_then(|o| o.return_value)
+            ),
+            ("inet_pton", Some(-1)) | ("inet_ntop", Some(0))
+        );
         let contract = if matches!(case.function.as_str(), "sprintf" | "snprintf") {
             if case.expectations.expected_errno.is_some() {
                 ErrorContract::Exact
             } else {
                 ErrorContract::Unspecified
             }
+        } else if inet_failure {
+            ErrorContract::Exact
         } else if preserves_errno(&case.function) {
             ErrorContract::Preserved
         } else if input_key.is_some() {
@@ -193,6 +204,17 @@ impl ErrnoCheck {
                     }
                     "dlinfo" if requires_slot && obs.return_value != Some(-1) => {
                         ErrorVerdict::Unavailable
+                    }
+                    "inet_pton" | "inet_ntop" if inet_failure => {
+                        let seed = case
+                            .inputs
+                            .get("preset_errno")
+                            .map_or(Some(0), |v| v.as_i64());
+                        if seed.is_none() || obs.errno_before.map(i64::from) != seed {
+                            ErrorVerdict::Unavailable
+                        } else {
+                            compare_error(obs.errno_after, expected)
+                        }
                     }
                     "__errno_location" | "isatty" => compare_error(obs.errno_after, expected),
                     _ if obs.errno_before != Some(0) || obs.return_value.is_none() => {
@@ -739,7 +761,7 @@ pub struct VerificationResult {
     /// Host-glibc oracle output when the fixture executor reached the host path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_output: Option<String>,
-    /// Checked versioned reference for scalar ctype and stdbit rows.
+    /// Checked versioned reference for ctype, stdbit and inet rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,6 +806,14 @@ impl VerificationResult {
                 .filter(|bit| Some(*bit) == observed.symbol_parity());
         }
         if HostObservation::required_for(&self.symbol) {
+            if self
+                .host_observation
+                .as_ref()
+                .is_some_and(|o| o.inet.is_some())
+                && !self.runtime_mode.as_deref()?.matches(&self.mode)
+            {
+                return None;
+            }
             let verified = HostObservation::replay(
                 &self.symbol,
                 &self.mode,

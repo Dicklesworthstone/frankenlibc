@@ -99,10 +99,6 @@ unsafe extern "C" {
     fn host_strcasecmp(s1: *const c_char, s2: *const c_char) -> c_int;
     #[link_name = "strcasestr"]
     fn host_strcasestr(haystack: *const c_char, needle: *const c_char) -> *mut c_char;
-    // arpa/inet.h
-    fn inet_addr(cp: *const c_char) -> u32;
-    fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int;
-    fn inet_ntop(af: c_int, src: *const c_void, dst: *mut c_char, size: u32) -> *const c_char;
     fn wordexp(words: *const c_char, pwordexp: *mut c_void, flags: c_int) -> c_int;
     fn wordfree(pwordexp: *mut c_void);
     fn ssignal(sig: c_int, action: libc::sighandler_t) -> libc::sighandler_t;
@@ -582,7 +578,7 @@ pub struct PrintfRoute {
     pub truncated: bool,
 }
 
-/// A versioned scalar libc call. The wire values must carry both signed
+/// A versioned libc call. The wire values must carry both signed
 /// EOF (-1) and the entire unsigned long long domain without rounding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostObservation {
@@ -592,12 +588,27 @@ pub struct HostObservation {
     pub mode: String,
     pub input: i128,
     pub result: i128,
+    /// For address conversions, input is the address family. For byte order
+    /// it is the unsigned operand. An ntop return is 0 (NULL) or 1 (dst).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inet: Option<InetObservation>,
+}
+
+/// Snapshots are taken in distinct buffers. The ABI return and errno live
+/// in ErrorObservation, separately from the independently replayed host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InetObservation {
+    pub source: Vec<u8>,
+    pub host_destination: Vec<u8>,
+    pub candidate_destination: Vec<u8>,
+    pub host_errno_before: i32,
+    pub host_errno_after: i32,
 }
 
 impl HostObservation {
     #[must_use]
     pub fn required_for(function: &str) -> bool {
-        function.starts_with("stdc_") || ctype_entry(function).is_some()
+        function.starts_with("stdc_") || ctype_entry(function).is_some() || inet_function(function)
     }
 
     /// Repeat the pure host call from the independently recorded fixture input.
@@ -612,6 +623,24 @@ impl HostObservation {
         host_output: &str,
     ) -> Result<Option<bool>, String> {
         ensure_supported_mode(mode)?;
+        if inet_function(function) {
+            let call = recorded.ok_or("missing inet host observation")?;
+            let inet = call.inet.as_ref().ok_or("missing inet buffers")?;
+            let reference = measure_inet(function, inputs, true)?;
+            let candidate = candidate.ok_or("missing inet ABI observation")?;
+            if reference.effects.output(function)? != host_output
+                || reference.effects.destination.len() != inet.candidate_destination.len()
+                || reference.effects.before != candidate.errno_before.ok_or("missing errno seed")?
+                || reference.host_record(function, mode, &inet.candidate_destination)? != *call
+            {
+                return Err(format!("invalid versioned reference for {function}"));
+            }
+            let actual = InetSample::from_record(function, candidate, inet)?;
+            if actual.output(function)? != impl_output {
+                return Err(format!("inconsistent ABI output for {function}"));
+            }
+            return Ok(Some(reference.effects == actual));
+        }
         let invalid = || format!("invalid scalar observation for {function}");
         let raw = candidate
             .filter(|obs| {
@@ -659,6 +688,9 @@ impl ObservedExecution {
         inputs: &serde_json::Value,
         mode: &str,
     ) -> Result<(), String> {
+        if inet_function(function) && !self.runtime_mode.as_ref().is_some_and(|p| p.matches(mode)) {
+            return Err(format!("inet ABI mode mismatch for {function}"));
+        }
         if matches!(function, "snprintf" | "sprintf") {
             let observed = self.printf.as_ref().ok_or("missing printf effects")?;
             let candidate = &observed.candidate;
@@ -757,7 +789,7 @@ fn reset_abi_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
-/// GNU strerror, ctype, stdbit and these finite entry points preserve the caller's
+/// GNU strerror, ctype, stdbit, successful inet calls and these finite entry points preserve the caller's
 /// slot in our profile, even for an unknown message or a domain NaN.
 /// The long-double fixtures exercise only the local f64 mapping.
 #[must_use]
@@ -1544,13 +1576,7 @@ fn execute_with_reference(
             execute_math_finite_special_wave03_case(function, inputs, mode)
         }
         // inet
-        "htons" => execute_inet_byteorder16_case("htons", inputs, mode),
-        "ntohs" => execute_inet_byteorder16_case("ntohs", inputs, mode),
-        "htonl" => execute_inet_byteorder32_case("htonl", inputs, mode),
-        "ntohl" => execute_inet_byteorder32_case("ntohl", inputs, mode),
-        "inet_addr" => execute_inet_addr_case(inputs, mode),
-        "inet_pton" => execute_inet_pton_case(inputs, mode),
-        "inet_ntop" => execute_inet_ntop_case(inputs, mode),
+        name if inet_function(name) => execute_inet_case(name, inputs, mode, host_observation),
         // mntent
         "getmntent_r" => execute_mntent_getmntent_r_case(inputs, mode),
         "hasmntopt" => execute_mntent_hasmntopt_case(inputs, mode),
@@ -3525,6 +3551,7 @@ fn host_stdbit(
         mode: mode.to_string(),
         input: i128::from(input),
         result: i128::from(result),
+        inet: None,
     })))
 }
 
@@ -3564,13 +3591,22 @@ fn versioned_libc_symbol(
             return Err(format!("unexpected libc provider for {function}"));
         }
         let name = CStr::from_ptr(info.dli_sname);
-        // On LP64 glibc the versioned glob definition shares its address
-        // with glob64. dladdr may return either name for that exact address.
+        // dladdr can choose either name of a same-address pair. Check the
+        // exact versioned address for the byte-order aliases as well.
+        let alias = match function {
+            "glob" if cfg!(target_pointer_width = "64") => Some(c"glob64"),
+            "htons" => Some(c"ntohs"),
+            "ntohs" => Some(c"htons"),
+            "htonl" => Some(c"ntohl"),
+            "ntohl" => Some(c"htonl"),
+            _ => None,
+        };
         if name != symbol.as_c_str()
-            && !(function == "glob"
-                && cfg!(target_pointer_width = "64")
-                && name == c"glob64"
-                && info.dli_saddr == address)
+            && !(alias == Some(name)
+                && info.dli_saddr == address
+                && (function == "glob"
+                    || libc::dlvsym(libc::RTLD_DEFAULT, name.as_ptr(), version.as_ptr())
+                        == address))
         {
             return Err(format!("unexpected libc provider for {function}"));
         }
@@ -15780,6 +15816,7 @@ fn host_ctype(function: &str, c: c_int, mode: &str) -> Result<Box<HostObservatio
         mode: mode.to_string(),
         input: i128::from(c),
         result: i128::from(raw),
+        inet: None,
     }))
 }
 
@@ -16609,165 +16646,305 @@ fn parse_u32(inputs: &serde_json::Value, key: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("missing u32 field '{key}'"))
 }
 
-fn execute_inet_byteorder16_case(
-    func: &str,
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    let v = parse_u16(inputs, "v")?;
-
-    let impl_result = match func {
-        "htons" => frankenlibc_core::inet::htons(v),
-        "ntohs" => frankenlibc_core::inet::ntohs(v),
-        _ => return Err(format!("unsupported inet16 function: {func}")),
-    };
-    let impl_output = impl_result.to_string();
-
-    let host_result = match func {
-        "htons" => libc::htons(v),
-        "ntohs" => libc::ntohs(v),
-        _ => 0,
-    };
-    let host_output = host_result.to_string();
-    let host_parity = host_output == impl_output;
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note: None,
-    })
+fn inet_function(name: &str) -> bool {
+    matches!(
+        name,
+        "htons" | "ntohs" | "htonl" | "ntohl" | "inet_addr" | "inet_pton" | "inet_ntop"
+    )
 }
 
-fn execute_inet_byteorder32_case(
-    func: &str,
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    let v = parse_u32(inputs, "v")?;
-
-    let impl_result = match func {
-        "htonl" => frankenlibc_core::inet::htonl(v),
-        "ntohl" => frankenlibc_core::inet::ntohl(v),
-        _ => return Err(format!("unsupported inet32 function: {func}")),
-    };
-    let impl_output = impl_result.to_string();
-
-    let host_result = match func {
-        "htonl" => libc::htonl(v),
-        "ntohl" => libc::ntohl(v),
-        _ => 0,
-    };
-    let host_output = host_result.to_string();
-    let host_parity = host_output == impl_output;
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note: None,
-    })
-}
-
-fn execute_inet_addr_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    let s = parse_string(inputs, "s")?;
-
-    let impl_result = frankenlibc_core::inet::inet_addr(s.as_bytes());
-    let impl_output = impl_result.to_string();
-
-    let c_str = CString::new(s.as_bytes()).map_err(|e| format!("CString error: {e}"))?;
-    let host_result = unsafe { inet_addr(c_str.as_ptr()) };
-    let host_output = host_result.to_string();
-    let host_parity = host_output == impl_output;
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note: None,
-    })
-}
-
-fn execute_inet_pton_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    let af = parse_i32(inputs, "af")?;
-    let src = parse_string(inputs, "src")?;
-
-    // Implementation
-    let buf_size = if af == 2 { 4 } else { 16 };
-    let mut impl_dst = vec![0u8; buf_size];
-    let impl_result = frankenlibc_core::inet::inet_pton(af, src.as_bytes(), &mut impl_dst);
-    let impl_output = impl_result.to_string();
-
-    // Host
-    let c_str = CString::new(src.as_bytes()).map_err(|e| format!("CString error: {e}"))?;
-    let mut host_dst = vec![0u8; buf_size];
-    let host_result = unsafe {
-        inet_pton(
-            af as c_int,
-            c_str.as_ptr(),
-            host_dst.as_mut_ptr() as *mut c_void,
-        )
-    };
-    let host_output = host_result.to_string();
-    let host_parity = host_output == impl_output;
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note: None,
-    })
-}
-
-fn execute_inet_ntop_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    ensure_supported_mode(mode)?;
-    let af = parse_i32(inputs, "af")?;
-    let src = parse_u8_vec(inputs, "src")?;
-
-    // Implementation
-    let impl_result = frankenlibc_core::inet::inet_ntop(af, &src);
-    let impl_output = match impl_result {
-        Some(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| String::from("INVALID_UTF8")),
-        None => String::from("NULL"),
-    };
-
-    // Host
-    let buf_size: usize = if af == 2 { 16 } else { 46 };
-    let mut host_buf = vec![0u8; buf_size];
-    let host_ptr = unsafe {
-        inet_ntop(
-            af as c_int,
-            src.as_ptr() as *const c_void,
-            host_buf.as_mut_ptr() as *mut c_char,
-            buf_size as u32,
-        )
-    };
-    let host_output = if host_ptr.is_null() {
-        String::from("NULL")
+fn inet_version() -> &'static CStr {
+    if cfg!(target_arch = "aarch64") {
+        c"GLIBC_2.17"
     } else {
-        let len = host_buf.iter().position(|&b| b == 0).unwrap_or(buf_size);
-        String::from_utf8_lossy(&host_buf[..len]).into_owned()
-    };
-    let host_parity = host_output == impl_output;
+        c"GLIBC_2.2.5"
+    }
+}
 
+#[derive(PartialEq, Eq)]
+struct InetSample {
+    result: i64,
+    destination: Vec<u8>,
+    before: i32,
+    after: i32,
+}
+
+impl InetSample {
+    fn channel(function: &str, result: i64) -> ErrorChannel {
+        match (function, result) {
+            ("inet_pton", -1) | ("inet_ntop", 0) => ErrorChannel::Errno,
+            _ => ErrorChannel::Preserved,
+        }
+    }
+
+    fn output(&self, function: &str) -> Result<String, String> {
+        if function != "inet_ntop" {
+            return Ok(self.result.to_string());
+        }
+        match self.result {
+            0 => Ok("NULL".into()),
+            1 => CStr::from_bytes_until_nul(&self.destination)
+                .map_err(|_| "unterminated inet_ntop output")?
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|e| e.to_string()),
+            _ => Err("inet_ntop returned a foreign pointer".into()),
+        }
+    }
+
+    fn from_record(
+        function: &str,
+        abi: ErrorObservation,
+        inet: &InetObservation,
+    ) -> Result<Self, String> {
+        let result = abi.return_value.ok_or("missing inet return")?;
+        if abi.provider != ErrorProvider::FrankenlibcAbi
+            || abi.channel != Self::channel(function, result)
+            || abi.thread_id.is_none_or(|tid| tid <= 0)
+        {
+            return Err("invalid inet ABI observation".into());
+        }
+        Ok(Self {
+            result,
+            destination: inet.candidate_destination.clone(),
+            before: abi.errno_before.ok_or("missing inet errno before")?,
+            after: abi.errno_after.ok_or("missing inet errno after")?,
+        })
+    }
+}
+
+struct InetCall {
+    library: Option<String>,
+    input: i128,
+    source: Vec<u8>,
+    effects: InetSample,
+}
+
+impl InetCall {
+    fn host_record(
+        &self,
+        function: &str,
+        mode: &str,
+        candidate_destination: &[u8],
+    ) -> Result<HostObservation, String> {
+        Ok(HostObservation {
+            library: self.library.clone().ok_or("missing inet provider")?,
+            symbol_version: inet_version().to_string_lossy().into_owned(),
+            symbol: function.to_owned(),
+            mode: mode.to_owned(),
+            input: self.input,
+            result: self.effects.result.into(),
+            inet: Some(InetObservation {
+                source: self.source.clone(),
+                host_destination: self.effects.destination.clone(),
+                candidate_destination: candidate_destination.to_vec(),
+                host_errno_before: self.effects.before,
+                host_errno_after: self.effects.after,
+            }),
+        })
+    }
+}
+
+// Neither dlvsym nor buffer construction is inside the errno measurement.
+fn inet_errno<T>(host: bool, seed: i32, call: impl FnOnce() -> T) -> (T, i32, i32) {
+    // SAFETY: both accessors return the calling thread's writable errno slot.
+    // The operation is synchronous and the caller's slot is restored before formatting.
+    unsafe {
+        let slot = if host {
+            libc::__errno_location()
+        } else {
+            frankenlibc_abi::errno_abi::__errno_location()
+        };
+        let saved = slot.read_volatile();
+        slot.write_volatile(seed);
+        let before = slot.read_volatile();
+        let result = call();
+        let after = slot.read_volatile();
+        slot.write_volatile(saved);
+        (result, before, after)
+    }
+}
+
+fn measure_inet(
+    function: &str,
+    inputs: &serde_json::Value,
+    host: bool,
+) -> Result<InetCall, String> {
+    use frankenlibc_abi::inet_abi as abi;
+    let seed = if inputs.get("preset_errno").is_some() {
+        parse_i32(inputs, "preset_errno")?
+    } else {
+        0
+    };
+    let provider = if host {
+        Some(versioned_libc_symbol(function, inet_version())?.ok_or("missing inet symbol")?)
+    } else {
+        None
+    };
+    macro_rules! entry {
+        ($ty:ty, $candidate:expr) => {
+            match &provider {
+                // SAFETY: each arm below fixes the Linux C signature for the
+                // exact name resolved above. No address comes from a report.
+                Some((address, _)) => unsafe { std::mem::transmute::<*mut c_void, $ty>(*address) },
+                None => {
+                    let entry: $ty = $candidate;
+                    entry
+                }
+            }
+        };
+    }
+    #[repr(align(4))]
+    struct Address([u8; 16]);
+
+    let input;
+    let mut source = Vec::new();
+    let mut destination = Vec::new();
+    let (result, before, after) = match function {
+        "htons" | "ntohs" => {
+            type Convert = unsafe extern "C" fn(u16) -> u16;
+            let convert = entry!(
+                Convert,
+                if function == "htons" {
+                    abi::htons
+                } else {
+                    abi::ntohs
+                }
+            );
+            let v = parse_u16(inputs, "v")?;
+            input = i128::from(v);
+            // SAFETY: every u16 is a valid operand.
+            inet_errno(host, seed, || i64::from(unsafe { convert(v) }))
+        }
+        "htonl" | "ntohl" => {
+            type Convert = unsafe extern "C" fn(u32) -> u32;
+            let convert = entry!(
+                Convert,
+                if function == "htonl" {
+                    abi::htonl
+                } else {
+                    abi::ntohl
+                }
+            );
+            let v = parse_u32(inputs, "v")?;
+            input = i128::from(v);
+            // SAFETY: every u32 is a valid operand.
+            inet_errno(host, seed, || i64::from(unsafe { convert(v) }))
+        }
+        "inet_addr" => {
+            let convert = entry!(unsafe extern "C" fn(*const c_char) -> u32, abi::inet_addr);
+            let text = CString::new(parse_string(inputs, "s")?).map_err(|e| e.to_string())?;
+            input = i128::from(libc::AF_INET);
+            source = text.as_bytes().to_vec();
+            // SAFETY: text owns the NUL-terminated input for this call.
+            inet_errno(host, seed, || i64::from(unsafe { convert(text.as_ptr()) }))
+        }
+        "inet_pton" => {
+            type Parse = unsafe extern "C" fn(c_int, *const c_char, *mut c_void) -> c_int;
+            let convert = entry!(Parse, abi::inet_pton);
+            let af = parse_i32(inputs, "af")?;
+            let text = CString::new(parse_string(inputs, "src")?).map_err(|e| e.to_string())?;
+            input = i128::from(af);
+            source = text.as_bytes().to_vec();
+            let mut dst = Address([0xa5; 16]);
+            // SAFETY: the aligned output holds either family and is disjoint from text.
+            let sample = inet_errno(host, seed, || unsafe {
+                i64::from(convert(af, text.as_ptr(), dst.0.as_mut_ptr().cast()))
+            });
+            let len = if af == libc::AF_INET { 4 } else { 16 };
+            destination.extend_from_slice(&dst.0[..len]);
+            sample
+        }
+        "inet_ntop" => {
+            type Format =
+                unsafe extern "C" fn(c_int, *const c_void, *mut c_char, u32) -> *const c_char;
+            let convert = entry!(Format, abi::inet_ntop);
+            let af = parse_i32(inputs, "af")?;
+            input = i128::from(af);
+            source = parse_u8_vec(inputs, "src")?;
+            let (width, default_size) = if af == libc::AF_INET {
+                (4, 16)
+            } else {
+                (16, 46)
+            };
+            if source.len() != width {
+                return Err(format!("inet_ntop requires {width} input bytes"));
+            }
+            let size = if inputs.get("size").is_some() {
+                parse_u32(inputs, "size")?
+            } else {
+                default_size
+            };
+            if size > 46 {
+                return Err("inet_ntop fixture capacity exceeds 46".into());
+            }
+            let mut src = Address([0; 16]);
+            src.0[..width].copy_from_slice(&source);
+            let mut dst = [0xa5u8; 46];
+            let output = dst.as_mut_ptr().cast::<c_char>();
+            // SAFETY: the source has the required width and alignment. The
+            // nonoverlapping output buffer owns at least size bytes.
+            let (ptr, before, after) = inet_errno(host, seed, || unsafe {
+                convert(af, src.0.as_ptr().cast(), output, size)
+            });
+            if !ptr.is_null() && ptr != output.cast_const() {
+                return Err("inet_ntop returned a foreign pointer".into());
+            }
+            destination.extend_from_slice(&dst[..size as usize]);
+            (i64::from(!ptr.is_null()), before, after)
+        }
+        _ => return Err(format!("unknown inet function: {function}")),
+    };
+    Ok(InetCall {
+        library: provider.map(|(_, library)| library),
+        input,
+        source,
+        effects: InetSample {
+            result,
+            destination,
+            before,
+            after,
+        },
+    })
+}
+
+fn execute_inet_case(
+    function: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+    observation: &mut Option<Box<HostObservation>>,
+) -> Result<DifferentialExecution, String> {
+    ensure_supported_mode(mode)?;
+    if resolve_process_mode() != Some(mode) {
+        return Err(format!(
+            "run {function} in a process with FRANKENLIBC_MODE={mode}"
+        ));
+    }
+    let host = measure_inet(function, inputs, true)?;
+    let actual = measure_inet(function, inputs, false)?.effects;
+    record_error(ErrorObservation {
+        provider: ErrorProvider::FrankenlibcAbi,
+        channel: InetSample::channel(function, actual.result),
+        thread_id: Some(observation_tid()),
+        return_value: Some(actual.result),
+        errno_before: Some(actual.before),
+        errno_after: Some(actual.after),
+    });
+    *observation = Some(Box::new(host.host_record(
+        function,
+        mode,
+        &actual.destination,
+    )?));
+    let host_parity = actual == host.effects;
     Ok(DifferentialExecution {
-        host_output,
-        impl_output,
+        host_output: host.effects.output(function)?,
+        impl_output: actual.output(function)?,
         host_parity,
-        note: None,
+        note: (!host_parity).then(|| format!(
+            "{function} mismatch: host rc={} errno={} bytes={:?}, ABI rc={} errno={} bytes={:?}",
+            host.effects.result, host.effects.after, host.effects.destination,
+            actual.result, actual.after, actual.destination,
+        )),
     })
 }
 
@@ -34627,13 +34804,21 @@ mod tests {
     // of the same test, leaving all assertions (including stdin payload)
     // in the path that actually executes the fixture.
     fn fresh_process_partition() -> bool {
+        fresh_process_partition_in(None)
+    }
+
+    fn fresh_process_partition_in(mode: Option<&str>) -> bool {
         const CHILD: &str = "FRANKENLIBC_FIXTURE_COLD_TEST";
         let current = std::thread::current();
         let name = current.name().expect("named libtest thread");
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return true;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        if let Some(mode) = mode {
+            command.env("FRANKENLIBC_MODE", mode);
+        }
+        let output = command
             .args(["--exact", name, "--test-threads=1"])
             .env(CHILD, name)
             .output()
@@ -36351,13 +36536,20 @@ mod tests {
         let fixture: FixtureSetLite =
             serde_json::from_str(raw).expect("inet_ops fixture should parse");
 
+        let mode = resolve_process_mode().expect("published ABI mode");
+        let other = if mode == "strict" {
+            "hardened"
+        } else {
+            "strict"
+        };
+        let child = fresh_process_partition_in(Some(other));
+        if child {
+            assert_eq!(std::env::var("FRANKENLIBC_MODE").unwrap(), mode);
+        }
+        let mut executed = 0;
         for case in fixture.cases {
-            let modes = if case.mode == "both" {
-                vec!["strict", "hardened"]
-            } else {
-                vec![case.mode.as_str()]
-            };
-            for mode in modes {
+            if case.mode == "both" || case.mode == mode {
+                executed += 1;
                 let result = execute_fixture_case(&case.function, &case.inputs, mode)
                     .unwrap_or_else(|err| {
                         panic!(
@@ -36370,8 +36562,10 @@ mod tests {
                     "fixture expected_output mismatch for {} ({mode})",
                     case.name
                 );
+                assert!(result.host_parity, "{} ({mode})", case.name);
             }
         }
+        assert!(executed > 0);
     }
 
     #[test]
@@ -39392,9 +39586,11 @@ mod tests {
         let inputs = serde_json::json!({ "s": "127.0.0.1" });
         let result =
             execute_fixture_case("inet_addr", &inputs, "strict").expect("inet_addr should succeed");
-        // Known divergence: frankenlibc uses from_be_bytes (host-order value),
-        // glibc returns network-order u32. Bug tracked separately.
-        assert!(!result.impl_output.is_empty());
+        assert_eq!(
+            result.impl_output,
+            u32::from_ne_bytes([127, 0, 0, 1]).to_string()
+        );
+        assert!(result.host_parity);
     }
 
     #[test]

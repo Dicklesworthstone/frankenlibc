@@ -3,7 +3,14 @@
 //! Validates POSIX arpa/inet.h functions: htons, htonl, ntohs, ntohl, inet_addr, inet_pton, inet_ntop.
 //! Run: cargo test -p frankenlibc-harness --test inet_ops_conformance_test
 
+use frankenlibc_fixture_exec::{ErrorChannel, ObservedExecution, execute_observed_fixture_case};
+use frankenlibc_harness::conformance_matrix::{
+    CaseExecution, MatrixMode, build_conformance_matrix, build_conformance_matrix_with_executor,
+};
+use frankenlibc_harness::verify::{ErrnoCheck, ErrorVerdict, FailureField};
+use frankenlibc_harness::{FixtureSet, TestRunner};
 use serde::Deserialize;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -52,15 +59,9 @@ struct FixtureCase {
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(default)]
-    run: Option<DifferentialExecution>,
+    run: Option<ObservedExecution>,
     #[serde(default)]
     error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DifferentialExecution {
-    impl_output: String,
-    host_parity: bool,
 }
 
 fn load_fixture(name: &str) -> Result<FixtureFile, String> {
@@ -75,8 +76,9 @@ fn execute_case_via_harness(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
-) -> Result<DifferentialExecution, String> {
+) -> Result<ObservedExecution, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("FRANKENLIBC_MODE", mode)
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
@@ -97,6 +99,7 @@ fn execute_case_via_harness(
             .map_err(|err| format!("failed to write subprocess stdin: {err}"))?;
     }
 
+    let child_id = child.id();
     let output = child
         .wait_with_output()
         .map_err(|err| format!("failed to wait on harness subprocess: {err}"))?;
@@ -112,9 +115,14 @@ fn execute_case_via_harness(
     let envelope: MatrixCaseEnvelope = serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("invalid harness subprocess payload: {err}"))?;
     match envelope.kind.as_str() {
-        "ok" => envelope
-            .run
-            .ok_or_else(|| String::from("missing run payload from harness subprocess")),
+        "ok" => {
+            let run = envelope.run.ok_or("missing child result")?;
+            let process = run.runtime_mode.as_deref().ok_or("missing child mode")?;
+            assert_eq!(process.pid, child_id);
+            assert_eq!(process.environment.as_deref(), Some(mode));
+            run.validate_host_observation(function, inputs, mode)?;
+            Ok(run)
+        }
         "error" => Err(envelope
             .error
             .unwrap_or_else(|| String::from("missing error payload from harness subprocess"))),
@@ -420,17 +428,220 @@ fn inet_ops_fixture_executes_via_isolated_harness() -> Result<(), String> {
                     )
                 })?;
             assert_eq!(
-                result.impl_output, expected_output,
+                result.run.impl_output, expected_output,
                 "fixture expected_output mismatch for {} ({mode})",
                 case.name
             );
             assert!(
-                result.host_parity,
+                result.run.host_parity,
                 "executor reported parity failure for {} ({mode})",
                 case.name
             );
+            let error = result.observation.ok_or("no ABI error measurement")?;
+            assert_eq!(error.errno_after, Some(case.expected_errno));
+            let host = result.host_observation.ok_or("no host measurement")?;
+            let inet = host.inet.ok_or("no inet effects")?;
+            assert_eq!(inet.host_destination, inet.candidate_destination);
+            match case.name.as_str() {
+                "inet_pton_v4_loopback" => assert_eq!(inet.host_destination, [127, 0, 0, 1]),
+                "inet_pton_v4_invalid" => assert_eq!(inet.host_destination, [0xa5; 4]),
+                "inet_pton_v6_loopback" => {
+                    assert_eq!(inet.host_destination, 1u128.to_be_bytes());
+                }
+                _ => {}
+            }
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn inet_replay_rejects_substituted_results_even_with_equal_return_codes() -> Result<(), String> {
+    let inputs = json!({"af": 2, "src": "127.0.0.1", "preset_errno": 77});
+    let valid = execute_case_via_harness("inet_pton", &inputs, "strict")?;
+    let verify =
+        |row: &ObservedExecution| row.validate_host_observation("inet_pton", &inputs, "strict");
+    let mut wrong = valid.clone();
+    wrong.host_observation = None;
+    assert!(verify(&wrong).is_err());
+    for field in [
+        "library",
+        "version",
+        "source",
+        "host",
+        "candidate",
+        "both",
+        "errno",
+        "mode",
+    ] {
+        let mut row = valid.clone();
+        let call = row.host_observation.as_mut().unwrap();
+        let bytes = call.inet.as_mut().unwrap();
+        match field {
+            "library" => call.library = "libfrankenlibc_abi.so".into(),
+            "version" => call.symbol_version = "GLIBC_0".into(),
+            "source" => bytes.source[0] = b'9',
+            "host" => bytes.host_destination[0] ^= 1,
+            "candidate" => bytes.candidate_destination[0] ^= 1,
+            "both" => {
+                bytes.candidate_destination[0] ^= 1;
+                bytes
+                    .host_destination
+                    .clone_from(&bytes.candidate_destination);
+            }
+            "errno" => row.observation.as_mut().unwrap().errno_after = Some(0),
+            "mode" => row.runtime_mode.as_mut().unwrap().before = Some("hardened".into()),
+            _ => unreachable!(),
+        }
+        assert!(verify(&row).is_err(), "{field}");
+    }
+    let other = json!({"af": 2, "src": "127.0.0.2", "preset_errno": 77});
+    let swapped = execute_case_via_harness("inet_pton", &other, "strict")?;
+    assert_eq!(swapped.run.impl_output, valid.run.impl_output);
+    assert!(verify(&swapped).is_err());
+    let order = execute_case_via_harness("htons", &json!({"v": 80}), "strict")?;
+    assert!(
+        order
+            .validate_host_observation("ntohs", &json!({"v": 80}), "strict")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn inet_direct_isolated_and_matrix_agree_in_each_process_mode() -> Result<(), String> {
+    const CHILD: &str = "FRANKENLIBC_INET_TEST_MODE";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["strict", "hardened"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "inet_direct_isolated_and_matrix_agree_in_each_process_mode",
+                ])
+                .env(CHILD, mode)
+                .env("FRANKENLIBC_MODE", mode)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    };
+    let selected = MatrixMode::from_str_loose(&mode).unwrap();
+    let raw = include_str!("../../../tests/conformance/fixtures/inet_ops.json");
+    let runner = TestRunner::new("inet", &mode);
+    for seed in [0, 77] {
+        let mut fixture: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let cases = fixture["cases"].as_array_mut().unwrap();
+        for case in cases.iter_mut() {
+            case["inputs"]["preset_errno"] = json!(seed);
+            case["expected_errno"] = json!(seed);
+        }
+        for (name, function, args, expected, errno) in [
+            (
+                "bad_af",
+                "inet_pton",
+                json!({"af": -1, "src": "127.0.0.1"}),
+                "-1",
+                97, // Linux EAFNOSUPPORT
+            ),
+            (
+                "short",
+                "inet_ntop",
+                json!({"af": 2, "src": [127,0,0,1], "size": 9}),
+                "NULL",
+                28, // Linux ENOSPC
+            ),
+            (
+                "exact",
+                "inet_ntop",
+                json!({"af": 2, "src": [127,0,0,1], "size": 10}),
+                "127.0.0.1",
+                seed,
+            ),
+            (
+                "v6",
+                "inet_ntop",
+                json!({"af": 10, "src": 1u128.to_be_bytes()}),
+                "::1",
+                seed,
+            ),
+        ] {
+            let mut case = json!({"name": name, "function": function, "inputs": args, "mode": "both",
+                "expected_output": expected, "expected_errno": errno, "spec_section": "POSIX inet"});
+            case["inputs"]["preset_errno"] = json!(seed);
+            cases.push(case);
+        }
+        let set = FixtureSet::from_json(&fixture.to_string()).map_err(|e| e.to_string())?;
+        let direct = runner.run(&set);
+        assert_eq!(direct.len(), set.cases.len());
+        let matrix = build_conformance_matrix_with_executor(
+            std::slice::from_ref(&set),
+            selected,
+            "inet",
+            |name, inputs, mode| match execute_case_via_harness(name, inputs, mode) {
+                Ok(row) => CaseExecution::Completed(row),
+                Err(error) => CaseExecution::Error(error),
+            },
+        );
+        assert_eq!(matrix.cases.len(), direct.len());
+        for (case, row) in set.cases.iter().zip(&direct) {
+            assert!(row.passed, "{row:?}");
+            assert_eq!(row.observed_host_parity(), Some(true));
+            let isolated = matrix
+                .cases
+                .iter()
+                .find(|r| r.trace_id == row.trace_id)
+                .unwrap();
+            assert!(isolated.passed, "{isolated:?}");
+            assert_eq!(isolated.host_observation, row.host_observation);
+            assert_eq!(isolated.host_parity, Some(true));
+            let check = isolated.errno_check.unwrap();
+            assert_eq!(check.verdict, ErrorVerdict::Matched);
+            let observed = check.observation.unwrap();
+            assert_eq!(observed.errno_before, Some(seed));
+            assert_eq!(observed.errno_after, Some(case.expected_errno));
+            assert_eq!(
+                observed.channel,
+                if matches!(case.name.as_str(), "bad_af" | "short") {
+                    ErrorChannel::Errno
+                } else {
+                    ErrorChannel::Preserved
+                }
+            );
+        }
+
+        // Change just the expectation, leaving every operand intact.
+        fixture["cases"][0]["expected_errno"] = json!(seed + 1);
+        let changed = FixtureSet::from_json(&fixture.to_string()).map_err(|e| e.to_string())?;
+        let bad = runner.run(&changed);
+        assert_eq!(bad.iter().filter(|row| !row.passed).count(), 1);
+        assert_eq!(bad[0].first_failing_field, Some(FailureField::Errno));
+        let only = &changed.cases[0];
+        let child = execute_case_via_harness(&only.function, &only.inputs, &mode)?;
+        assert_eq!(
+            ErrnoCheck::evaluate(only, child.observation).verdict,
+            ErrorVerdict::Mismatch
+        );
+        let replay = build_conformance_matrix(&[changed], selected, "inet");
+        assert_eq!(replay.summary.failed, 1);
+        assert_eq!(replay.summary.errors, 0);
+        let failed = replay.cases.iter().find(|r| !r.passed).unwrap();
+        assert_eq!(failed.trace_id, bad[0].trace_id);
+        assert_eq!(failed.first_failing_field, Some(FailureField::Errno));
+    }
+    for (name, bad) in [
+        ("htons", json!({"v": 65536})),
+        ("inet_ntop", json!({"af": 2, "src": [127]})),
+        ("inet_ntop", json!({"af": 10, "src": [0,0,0,0]})),
+        ("inet_pton", json!({"af": 2, "src": "x\0y"})),
+    ] {
+        assert!(execute_observed_fixture_case(name, &bad, &mode).is_err());
+    }
     Ok(())
 }
