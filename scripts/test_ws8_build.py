@@ -1063,7 +1063,7 @@ class MeasuredInterpose(unittest.TestCase):
         for name in ("binary_build_manifest.json", "library_build.jsonl"):
             (run / name).write_text(json.dumps(self.row))
         self.assertEqual(verify_interpose_build(run, root=source), self.row)
-        (source / "scripts/link_standalone.py").write_text("UNAVAILABLE_NIS = {}\n")
+        (source / "scripts/link_standalone.py").write_text("RESTRICTED_NIS = {}\n")
         with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*link_standalone\.py"):
             verify_interpose_build(run, root=source)
 
@@ -2193,8 +2193,12 @@ class StandalonePair(unittest.TestCase):
         ordinary, yp, xdr = json.loads(assessment.stdout)["consumers"]
         self.assertEqual(ordinary, clean)
         self.assertTrue(yp["blocked"] and xdr["blocked"])
-        self.assertEqual(yp["imports"], [{"capability": "yp_service", "required": True, "symbol": "yp_bind"}])
-        self.assertEqual({row["symbol"] for row in xdr["imports"]}, {"xdr_domainname", "readColdStartFile"})
+        self.assertEqual(yp["imports"], [{"capability": "yp_service", "required": True,
+                                         "operational_status": "unavailable", "symbol": "yp_bind"}])
+        self.assertEqual({row["symbol"]: row["operational_status"] for row in xdr["imports"]},
+                         {"xdr_domainname": "unverified", "readColdStartFile": "unavailable"})
+        with self.assertRaisesRegex(ValueError, "unverified NIS requirements: xdr_domainname"):
+            workload_link_inputs("gcc", [source.name], runtime, [codec])
         with self.assertRaisesRegex(ValueError, "undeclared DSOs"):
             link_providers(["readelf"], loader, runtime / "libc.so.6", [consumer])
         other = next(alias for alias in INTERPRETER_ALIASES.values() if alias != native)

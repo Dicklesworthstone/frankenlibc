@@ -31,8 +31,9 @@ INTERPRETER_ALIASES = {
 }
 
 # Files and DNS need no NIS provider. Keep local formatting functions such as
-# yperr_string out of this list. These are service requirements, not SONAMEs.
-UNAVAILABLE_NIS = {
+# yperr_string out of this list. Required wire imports remain blocked until
+# the paired release artifacts have passed the linked consumer checks.
+RESTRICTED_NIS = {
     "yp_service": frozenset("""
         yp_all yp_bind yp_first yp_get_default_domain yp_maplist yp_master
         yp_match yp_next yp_order yp_unbind yp_update
@@ -49,7 +50,13 @@ UNAVAILABLE_NIS = {
         xdr_ypresp_xfr xdr_ypstat xdr_ypupdate_args xdr_ypxfrstat
     """.split()),
 }
-NIS_REQUIREMENT = {symbol: group for group, names in UNAVAILABLE_NIS.items() for symbol in names}
+NIS_REQUIREMENT = {symbol: group for group, names in RESTRICTED_NIS.items() for symbol in names}
+NIS_STATUS = {
+    "yp_service": "unavailable",
+    "yp_private": "unavailable",
+    "nis_cold_start": "unavailable",
+    "nis_xdr": "unverified",
+}
 
 
 def dynamic_symbol_rows(text):
@@ -80,16 +87,22 @@ def nis_imports(text):
         symbol = fields[7]
         name = symbol.partition("@")[0]
         if name in NIS_REQUIREMENT:
-            imports.append({"symbol": symbol, "capability": NIS_REQUIREMENT[name],
+            group = NIS_REQUIREMENT[name]
+            imports.append({"symbol": symbol, "capability": group, "operational_status": NIS_STATUS[group],
                             "required": fields[4] != "WEAK"})
     return imports
 
 
 def check_nis_requirements(readelf, path):
     imports = nis_imports(inspect(readelf, "--dyn-syms", "--wide", "--", path))
-    required = sorted(item["symbol"] for item in imports if item["required"])
-    if required:
-        raise ValueError(f"{path}: unavailable NIS requirements: {', '.join(required)}")
+    failures = []
+    for status in sorted(set(NIS_STATUS.values())):
+        required = sorted(item["symbol"] for item in imports
+                          if item["required"] and item["operational_status"] == status)
+        if required:
+            failures.append(f"{status} NIS requirements: {', '.join(required)}")
+    if failures:
+        raise ValueError(f"{path}: {'; '.join(failures)}")
 
 
 def build_tool(name, default):

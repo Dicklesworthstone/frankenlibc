@@ -37968,8 +37968,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS+ callback-data XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a counted array of up to 4096 optional NIS+ objects within the shared record budget",
+      "hardened_semantics": "Same bounded NIS+ callback array and staged decode",
       "default_stub": false
     },
     {
@@ -38002,8 +38002,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS domain-name XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a YP domain string of up to 1024 bytes",
+      "hardened_semantics": "Same bounded domain string and staged decode",
       "default_stub": false
     },
     {
@@ -38081,8 +38081,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS key-data XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free counted binary keys within a 16 MiB XDR record",
+      "hardened_semantics": "Same bounded key bytes and staged decode",
       "default_stub": false
     },
     {
@@ -38105,8 +38105,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS map-name XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a YP map string of up to 1024 bytes",
+      "hardened_semantics": "Same bounded map string and staged decode",
       "default_stub": false
     },
     {
@@ -38124,8 +38124,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS+ object-pointer XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a presence flag and optional NIS+ object with a tagged payload",
+      "hardened_semantics": "Same bounded object traversal and staged decode",
       "default_stub": false
     },
     {
@@ -38143,8 +38143,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS peer-name XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a YP peer string of up to 1024 bytes",
+      "hardened_semantics": "Same bounded peer string and staged decode",
       "default_stub": false
     },
     {
@@ -38277,8 +38277,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS value-data XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free counted binary values within a 16 MiB XDR record",
+      "hardened_semantics": "Same bounded value bytes and staged decode",
       "default_stub": false
     },
     {
@@ -38301,8 +38301,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS yp buffer XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free counted YP update bytes within a 16 MiB XDR record",
+      "hardened_semantics": "Same bounded buffer and staged decode",
       "default_stub": false
     },
     {
@@ -38310,8 +38310,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS yp_all callback XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Decode up to 4096 entries into borrowed key and value callbacks, stopping on nonzero return. Reject encoding. Free retains caller callback state",
+      "hardened_semantics": "Same bounded callback reader and per-entry cleanup",
       "default_stub": false
     },
     {
@@ -38319,8 +38319,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS ypbind binding XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer a network-order IPv4 address and separately padded two-byte port as XDR opaque fields",
+      "hardened_semantics": "Same fixed binding layout and staged decode",
       "default_stub": false
     },
     {
@@ -38328,8 +38328,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS ypbind response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer a YP binding or error word selected by the response tag. Reject unknown tags",
+      "hardened_semantics": "Same tagged binding response and staged decode",
       "default_stub": false
     },
     {
@@ -38337,8 +38337,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS ypbind response-type XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer the YP binding response enum as one big-endian XDR word",
+      "hardened_semantics": "Same four-byte enum and staged decode",
       "default_stub": false
     },
     {
@@ -38346,8 +38346,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS ypbind set-domain XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a domain string, network-order binding and version word",
+      "hardened_semantics": "Same bounded set-domain record and staged decode",
       "default_stub": false
     },
     {
@@ -38355,8 +38355,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS update delete-args XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a map string followed by a counted deletion key",
+      "hardened_semantics": "Same bounded deletion record and staged decode",
       "default_stub": false
     },
     {
@@ -38364,8 +38364,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS map-params XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free domain, map, order number and owner in YP wire order",
+      "hardened_semantics": "Same bounded map parameters and staged decode",
       "default_stub": false
     },
     {
@@ -38373,8 +38373,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS map-list XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Iteratively encode, decode and free up to 4096 map nodes including the inline head",
+      "hardened_semantics": "Same bounded map traversal and staged decode",
       "default_stub": false
     },
     {
@@ -38382,8 +38382,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS yppush status XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer the YP push status enum as one big-endian XDR word",
+      "hardened_semantics": "Same four-byte enum and staged decode",
       "default_stub": false
     },
     {
@@ -38391,8 +38391,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS yppush transfer response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer the YP push transaction identifier and status as two XDR words",
+      "hardened_semantics": "Same push response and staged decode",
       "default_stub": false
     },
     {
@@ -38400,8 +38400,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS key-request XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free domain, map and counted binary key with XDR padding",
+      "hardened_semantics": "Same bounded key request and staged decode",
       "default_stub": false
     },
     {
@@ -38409,8 +38409,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS no-key request XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a domain string followed by a map string",
+      "hardened_semantics": "Same bounded request and staged decode",
       "default_stub": false
     },
     {
@@ -38418,8 +38418,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS transfer-request XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free map parameters, transaction identifier, protocol and port",
+      "hardened_semantics": "Same bounded transfer request and staged decode",
       "default_stub": false
     },
     {
@@ -38427,8 +38427,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS all-record response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a continuation flag and optional YP key-value response",
+      "hardened_semantics": "Same bounded continuation record and staged decode",
       "default_stub": false
     },
     {
@@ -38436,8 +38436,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS key-value response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free YP status followed by counted value then counted key",
+      "hardened_semantics": "Same bounded value-first response and staged decode",
       "default_stub": false
     },
     {
@@ -38445,8 +38445,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS map-list response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free YP status followed by an optional list of up to 4096 maps",
+      "hardened_semantics": "Same bounded map-list response and staged decode",
       "default_stub": false
     },
     {
@@ -38454,8 +38454,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS master response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free YP status followed by a server name",
+      "hardened_semantics": "Same bounded server response and staged decode",
       "default_stub": false
     },
     {
@@ -38463,8 +38463,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS order response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer YP status and map order number as two XDR words",
+      "hardened_semantics": "Same order response and staged decode",
       "default_stub": false
     },
     {
@@ -38472,8 +38472,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS value response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free YP status followed by a counted binary value",
+      "hardened_semantics": "Same bounded value response and staged decode",
       "default_stub": false
     },
     {
@@ -38481,8 +38481,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS transfer response XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer the YP transaction identifier and transfer status as two XDR words",
+      "hardened_semantics": "Same transfer response and staged decode",
       "default_stub": false
     },
     {
@@ -38490,8 +38490,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS status XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer YP status as one big-endian XDR word including negative enum values",
+      "hardened_semantics": "Same four-byte status and staged decode",
       "default_stub": false
     },
     {
@@ -38499,8 +38499,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS update-args XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Encode, decode and free a map string followed by counted key and update data",
+      "hardened_semantics": "Same bounded update request and staged decode",
       "default_stub": false
     },
     {
@@ -38508,8 +38508,8 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS transfer-status XDR helper fails closed with XDR_FALSE and does not dereference stream or object pointers",
-      "hardened_semantics": "Same fail-closed XDR_FALSE no-dereference contract",
+      "strict_semantics": "Transfer YP transfer status as one big-endian XDR word including negative enum values",
+      "hardened_semantics": "Same four-byte transfer status and staged decode",
       "default_stub": false
     },
     {

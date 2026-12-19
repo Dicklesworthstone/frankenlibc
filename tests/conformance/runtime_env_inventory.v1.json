@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 422,
+          "line": 428,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 496,
+          "line": 505,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -1567,7 +1567,7 @@
           "snippet": "\"FRANKENLIBC_GROUP_PATH\","
         },
         {
-          "line": 17661,
+          "line": 17952,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -8076,7 +8076,7 @@
       "access_count": 7,
       "accesses": [
         {
-          "line": 24428,
+          "line": 24434,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -8937,7 +8937,7 @@
           "snippet": "let _guard = EnvVarGuard::set(\"FRANKENLIBC_PASSWD_PATH\", path_str);"
         },
         {
-          "line": 17667,
+          "line": 17958,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -10635,7 +10635,7 @@
           "snippet": "const SERVICES_PATH_ENV: &str = \"FRANKENLIBC_SERVICES_PATH\";"
         },
         {
-          "line": 23560,
+          "line": 23566,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -10795,7 +10795,7 @@
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_SHADOW_PATH\").unwrap();"
         },
         {
-          "line": 17673,
+          "line": 17964,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -11018,7 +11018,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2336,
+          "line": 2340,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -12125,7 +12125,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2336,
+          "line": 2340,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",

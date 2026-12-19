@@ -17,7 +17,7 @@ from audit_abi_exports import (
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
-from link_standalone import UNAVAILABLE_NIS, check_arm_loader, executable_entry, nis_imports
+from link_standalone import RESTRICTED_NIS, check_arm_loader, executable_entry, nis_imports
 from ws8_build import verify_termios_imports
 
 
@@ -49,10 +49,12 @@ class AbiAudit(unittest.TestCase):
                                    ("readColdStartFile", "nis_cold_start"), ("xdr_ypreq_key", "nis_xdr")):
             with self.subTest(symbol=symbol):
                 table = strong.replace("yp_master", symbol)
+                status = "unverified" if capability == "nis_xdr" else "unavailable"
+                item = {"symbol": symbol + "@V2", "capability": capability, "operational_status": status}
                 self.assertEqual(nis_imports(table), [
-                    {"symbol": symbol + "@V2", "capability": capability, "required": True}])
+                    {**item, "required": True}])
                 self.assertEqual(nis_imports(table.replace("GLOBAL DEFAULT UND", "WEAK DEFAULT UND")), [
-                    {"symbol": symbol + "@V2", "capability": capability, "required": False}])
+                    {**item, "required": False}])
         for local in ("getaddrinfo", "yperr_string", "ypbinderr_string", "xdr_string", "yp_master_copy"):
             self.assertEqual(nis_imports(strong.replace("yp_master", local)), [])
         self.assertEqual(nis_imports(HEADER.replace("convert", "yp_master")), [])
@@ -64,14 +66,18 @@ class AbiAudit(unittest.TestCase):
     def test_nis_inventory_matches_provider_and_counts_names_once(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "crates/frankenlibc-abi/src/unistd_abi.rs").read_text()
-        stubs = re.findall(r"^xdr_stub!\((\w+)\);", source, re.M)
+        self.assertNotIn("xdr_stub!", source)
+        codecs = re.findall(r"^nis_codec!\((\w+), \w+\);", source, re.M)
+        codecs += re.findall(r'^pub unsafe extern "C" fn (xdr_ypall)\(', source, re.M)
         services = re.findall(r'^pub unsafe extern "C" fn (yp_\w+)\(', source, re.M)
-        self.assertEqual(len(stubs), 31)
+        self.assertEqual(len(codecs), 31)
         self.assertEqual(len(services), 11)
-        self.assertEqual(set(stubs), UNAVAILABLE_NIS["nis_xdr"])
-        self.assertEqual(set(services), UNAVAILABLE_NIS["yp_service"])
+        self.assertEqual(set(codecs), RESTRICTED_NIS["nis_xdr"])
+        self.assertEqual(set(services), RESTRICTED_NIS["yp_service"])
         actual = {Export("yp_bind", "V1"), Export("yp_bind", "V2", True), Export("yperr_string")}
         report = nis_coverage(actual, actual | {Export("yp_master")})
+        self.assertEqual(report["nis_xdr"]["operational_status"], "unverified")
+        self.assertEqual(report["nis_cold_start"]["operational_status"], "unavailable")
         self.assertEqual(report["yp_service"], {"expected": 2, "exported": 1, "reviewed": 11,
                                                 "operational_status": "unavailable", "symbols": ["yp_bind"]})
 
@@ -492,7 +498,10 @@ Symbol table '.symtab' contains 3 entries:
             for profile in (interpose, replace):
                 unavailable = {key.name for key, data in profile.items()
                                if data.get("operational_status") == "unavailable"}
-                self.assertEqual(unavailable, set().union(*UNAVAILABLE_NIS.values()))
+                unverified = {key.name for key, data in profile.items()
+                              if data.get("operational_status") == "unverified"}
+                self.assertEqual(unverified, RESTRICTED_NIS["nis_xdr"])
+                self.assertEqual(unavailable, set().union(*RESTRICTED_NIS.values()) - unverified)
             self.assertIn("FRANKENLIBC_CLOSURE_REEXEC_ACTIVE",
                           context["abi_environment_references"]["tools/ld_frankenlibc/src/lib.rs"])
             for name in ("spawn_valid_fd", "wcsstr_fused", "fd_decimal_into", "x2y2m1_f128"):

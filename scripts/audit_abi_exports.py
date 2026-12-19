@@ -51,7 +51,7 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import NamedTuple
 
-from link_standalone import NIS_REQUIREMENT, UNAVAILABLE_NIS, dynamic_symbol_rows, nis_imports
+from link_standalone import NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, dynamic_symbol_rows, nis_imports
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "crates" / "frankenlibc-abi" / "src"
@@ -563,7 +563,8 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                 "libc_map": base_map.get(name, []),
             }
             if name in NIS_REQUIREMENT:
-                entry.update(capability=NIS_REQUIREMENT[name], operational_status="unavailable")
+                capability = NIS_REQUIREMENT[name]
+                entry.update(capability=capability, operational_status=NIS_STATUS[capability])
             if (name, version) in same_address:
                 entry["alias_of"] = same_address[name, version]
             if (name, version) in distinct_address:
@@ -834,10 +835,10 @@ def nis_coverage(actual, expected):
     present = {key.name for key in actual}
     declared = {key.name for key in expected}
     return {
-        group: {"operational_status": "unavailable", "reviewed": len(names),
+        group: {"operational_status": NIS_STATUS[group], "reviewed": len(names),
                 "expected": len(names & declared), "exported": len(names & present),
                 "symbols": sorted(names & present)}
-        for group, names in UNAVAILABLE_NIS.items()
+        for group, names in RESTRICTED_NIS.items()
     }
 
 
@@ -903,7 +904,8 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
             print(f"Compared with {baseline} sha256={old_digest}: {len(changes)} linkage changes")
         print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
         for group, counts in report["nis_compatibility"].items():
-            print(f"  {group}: {counts['exported']}/{counts['expected']} exported, operationally unavailable")
+            print(f"  {group}: {counts['exported']}/{counts['expected']} exported, "
+                  f"operational status {counts['operational_status']}")
         for category, names in drift.items():
             if names:
                 print(f"  {len(names)} {category} base names: {', '.join(names[:8])}")
