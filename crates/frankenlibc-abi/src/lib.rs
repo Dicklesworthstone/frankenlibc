@@ -62,6 +62,14 @@ pub(crate) mod host_resolve;
 pub mod htm_fast_path;
 mod membrane_state;
 mod owned_tls_cache;
+// Exercise the interpreter handoff without exporting pthread or glibc
+// entrypoints into the test runner. The production reader lives in pthread_abi.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod pthread_startup_tls;
 mod runtime_policy;
 /// Address-derived slab ownership test (bd-e0y02p).
 ///
@@ -71,6 +79,12 @@ mod runtime_policy;
 /// would never compile (bd-0z7a1y). Not yet reachable from `malloc`/`free` --
 /// the ownership test is measured before the allocator is rewired.
 pub mod slab_region;
+
+#[cfg(all(
+    any(feature = "standalone", all(test, target_os = "linux")),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod startup_tls_resolver;
 
 #[cfg(feature = "conformance-testing")]
 pub use runtime_policy::conformance_testing;

@@ -63,6 +63,7 @@ static STARTUP_AUXV: AtomicUsize = AtomicUsize::new(0);
 // - note type 3: `startup_map_v1` getter returning the immutable startup list
 // - note type 4: logical auxv getter, including a directly invoked program
 // Note-relative displacements are resolved at link time without dynamic relocs.
+#[cfg(not(test))]
 core::arch::global_asm!(
     ".pushsection .note.frankenlibc.tls,\"aR\",%note",
     ".balign 4",

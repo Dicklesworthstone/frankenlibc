@@ -11747,8 +11747,7 @@ fn host_tls_get_addr() -> Option<HostTlsGetAddr> {
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[path = "startup_tls_resolver.rs"]
-mod startup_tls_resolver;
+use crate::startup_tls_resolver;
 
 #[cfg(all(
     feature = "standalone",

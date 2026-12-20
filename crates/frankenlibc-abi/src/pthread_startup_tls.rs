@@ -6,6 +6,8 @@ use core::{mem::size_of, ptr, slice};
 use frankenlibc_core::pthread::thread::StaticTlsModule;
 use libc::{EINVAL, Elf64_Ehdr, Elf64_Phdr};
 
+use crate::startup_tls_resolver::{StartupMapObject, startup_map_provider};
+
 const OWNER: &[u8] = b"FrankenLibC\0";
 const NOTE_TYPE: u32 = 1;
 const RECORD_WORDS: usize = 6;
@@ -89,9 +91,8 @@ pub(super) unsafe fn modules(
         // Direct invocation preserves GNU's AT_BASE=0 contract. The loader
         // still installs its noninterposed startup-map getter before any
         // relocation callbacks, so discover that getter's exact provider.
-        let Some((provider, head)) =
-            (unsafe { crate::glibc_internal_abi::owned_startup_map_provider() })
-        else {
+        // SAFETY: only the owned interpreter can install the getter.
+        let Some((provider, head)) = (unsafe { startup_map_provider() }) else {
             return Ok(None);
         };
         // SAFETY: the installed getter owns immutable, process-lifetime
@@ -126,7 +127,7 @@ pub(super) unsafe fn modules(
 /// valid startup objects may have holes or omit mapped file headers entirely.
 unsafe fn provider_modules(
     provider: usize,
-    head: *const crate::glibc_internal_abi::StartupMapObject,
+    head: *const StartupMapObject,
     out: &mut [StaticTlsModule],
 ) -> Result<Option<usize>, i32> {
     // SAFETY: the owned getter publishes immutable, process-lifetime nodes.
@@ -235,7 +236,6 @@ unsafe fn modules_from_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glibc_internal_abi::StartupMapObject;
 
     #[repr(C)]
     struct Image {
@@ -298,6 +298,18 @@ mod tests {
             memsz: 0,
             align: 1,
             first_byte_offset: 0,
+        }
+    }
+
+    #[test]
+    fn foreign_interpreter_has_no_owned_handoff() {
+        assert!(StartupMapObject::published().is_none());
+        // SAFETY: libtest has no handoff notes. The readers must leave the
+        // host's TLS and auxiliary vector alone when their slots are empty.
+        unsafe {
+            assert_eq!(modules(0, &mut []), Ok(None));
+            assert!(crate::startup_tls_resolver::resolve(&[1, 0]).is_null());
+            assert!(crate::startup_tls_resolver::startup_auxv().is_none());
         }
     }
 
