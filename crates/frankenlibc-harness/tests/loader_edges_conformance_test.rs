@@ -3,7 +3,14 @@
 //! Validates ELF loader edge cases: dlopen, dlsym, dlclose, dladdr, dlinfo.
 //! Run: cargo test -p frankenlibc-harness --test loader_edges_conformance_test
 
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::{
+    ErrorChannel, HostReference, ObservedExecution, execute_observed_fixture_case,
+};
+use frankenlibc_harness::conformance_matrix::{
+    CaseExecution, ConformanceMatrixReport, MatrixMode, build_conformance_matrix_with_executor,
+};
+use frankenlibc_harness::report::ErrnoEdgeCaseReport;
+use frankenlibc_harness::{FixtureSet, TestRunner};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -203,79 +210,97 @@ fn expected_output_to_string(value: &serde_json::Value) -> String {
     }
 }
 
-/// Returns true when the fixture case's note marks its outcome as
-/// POSIX "implementation-defined" or undefined behavior. For those
-/// cases we still assert `impl_output == expected_output` (FrankenLibC
-/// picks a deterministic answer) but we do NOT require host libc to
-/// agree — glibc may legally return a different value.
-fn case_note_indicates_impl_defined(note: &str) -> bool {
-    let lower = note.to_ascii_lowercase();
-    lower.contains("implementation-defined")
-        || lower.contains("undefined behavior")
-        || lower.starts_with("hardened:")
-}
-
-/// Cases with an outstanding implementation gap in frankenlibc. The
-/// harness-matrix path records the gap rather than failing so the
-/// dispatch/packaging coverage stays green; the underlying gap is
-/// tracked in its own bead.
-const KNOWN_IMPL_GAPS: &[(&str, &str)] = &[];
-
-fn case_is_known_impl_gap(name: &str) -> Option<&'static str> {
-    KNOWN_IMPL_GAPS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, bead)| *bead)
+fn check_result(case: &FixtureCase, mode: &str, row: &ObservedExecution) -> Result<(), String> {
+    row.validate_host_observation(&case.function, &case.inputs, mode)?;
+    let expected = case
+        .expected_output
+        .as_ref()
+        .map(expected_output_to_string)
+        .ok_or_else(|| format!("case {} missing expected_output", case.name))?;
+    assert_eq!(row.run.impl_output, expected, "{} ({mode})", case.name);
+    if case.function == "dlclose" && case.inputs["handle"] == "already_closed_handle" {
+        assert_eq!(row.symbol_host_parity(), None);
+        assert_eq!(
+            HostReference::from_output(&row.run.host_output),
+            HostReference::CandidateOnly
+        );
+        assert_eq!(
+            row.observation.unwrap().channel,
+            ErrorChannel::Dlerror { pending: false }
+        );
+        assert!(
+            row.run
+                .note
+                .as_deref()
+                .is_some_and(|s| s.contains("policy"))
+        );
+    } else {
+        assert_eq!(
+            row.symbol_host_parity(),
+            Some(true),
+            "{} ({mode}): {row:?}",
+            case.name
+        );
+    }
+    Ok(())
 }
 
 #[test]
 fn loader_edges_fixture_cases_match_execute_fixture_case() -> Result<(), String> {
-    // In-process oracle: dispatches each case through the shared
-    // `frankenlibc_fixture_exec` helper. Cases with a tracked
-    // implementation gap (see KNOWN_IMPL_GAPS) are skipped here and
-    // logged so dispatch coverage still runs.
-    let fixture = load_fixture("loader_edges")?;
-
-    for case in &fixture.cases {
-        if let Some(bead) = case_is_known_impl_gap(&case.name) {
-            eprintln!("skip {} — tracked implementation gap ({bead})", case.name);
-            continue;
-        }
-        let expected_output = case
-            .expected_output
-            .as_ref()
-            .map(expected_output_to_string)
-            .ok_or_else(|| format!("case {} missing expected_output", case.name))?;
-        let modes: &[&str] = if case.mode.eq_ignore_ascii_case("both") {
-            &["strict", "hardened"]
-        } else {
-            &[case.mode.as_str()]
-        };
-
-        for mode in modes {
-            let result =
-                execute_fixture_case(&case.function, &case.inputs, mode).map_err(|err| {
-                    format!(
-                        "fixture case {} ({mode}) failed to execute: {err}",
-                        case.name
-                    )
-                })?;
-            assert_eq!(
-                result.impl_output, expected_output,
-                "fixture expected_output mismatch for {} ({mode})",
-                case.name
-            );
+    // The ABI policy is process-wide. Run each mode in a pristine test process.
+    const CHILD: &str = "FRANKENLIBC_LOADER_EDGES_TEST_MODE";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["strict", "hardened"] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "loader_edges_fixture_cases_match_execute_fixture_case",
+                ])
+                .env(CHILD, mode)
+                .env("FRANKENLIBC_MODE", mode)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let stdout = String::from_utf8_lossy(&child.stdout);
             assert!(
-                result.host_parity
-                    || result.host_output == "UB"
-                    || case_note_indicates_impl_defined(&case.note),
-                "defined host behavior diverged for {} ({mode}): host={}, impl={}, note={:?}",
-                case.name,
-                result.host_output,
-                result.impl_output,
-                case.note
+                child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&child.stderr)
             );
         }
+        return Ok(());
+    };
+    let fixture = load_fixture("loader_edges")?;
+    for case in &fixture.cases {
+        if case.mode == mode || case.mode == "both" {
+            let row = execute_observed_fixture_case(&case.function, &case.inputs, &mode)?;
+            check_result(case, &mode, &row)?;
+        }
+    }
+    // Both execution orders must retain the successful one-close control.
+    let mut sets = Vec::new();
+    for file in ["loader_edges", "dlfcn_ops"] {
+        let path = repo_root()?.join(format!("tests/conformance/fixtures/{file}.json"));
+        let mut set = FixtureSet::from_file(&path).map_err(|e| e.to_string())?;
+        set.cases
+            .retain(|c| c.function == "dlclose" && c.mode == mode);
+        assert_eq!(set.cases.len(), 1);
+        sets.push(set);
+    }
+    let runner = TestRunner::new("loader", &mode);
+    for _ in 0..2 {
+        for set in &sets {
+            let mut row = runner.run(set).pop().unwrap();
+            assert!(row.passed, "{row:?}");
+            if set.family == "loader_edges" {
+                assert_eq!(row.observed_host_parity(), None);
+                row.host_parity = Some(true);
+                row.host_output = Some("0".into());
+                assert_eq!(row.observed_host_parity(), None);
+            } else {
+                assert_eq!(row.observed_host_parity(), Some(true));
+            }
+        }
+        sets.reverse();
     }
     Ok(())
 }
@@ -293,24 +318,18 @@ fn loader_edges_fixture_cases_match_execute_fixture_case() -> Result<(), String>
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(default)]
-    run: Option<DifferentialExecution>,
+    run: Option<ObservedExecution>,
     #[serde(default)]
     error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DifferentialExecution {
-    host_output: String,
-    impl_output: String,
-    host_parity: bool,
 }
 
 fn execute_case_via_harness(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
-) -> Result<DifferentialExecution, String> {
+) -> Result<ObservedExecution, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("FRANKENLIBC_MODE", mode)
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
@@ -331,6 +350,7 @@ fn execute_case_via_harness(
             .map_err(|err| format!("failed to write subprocess stdin: {err}"))?;
     }
 
+    let child_id = child.id();
     let output = child
         .wait_with_output()
         .map_err(|err| format!("failed to wait on harness subprocess: {err}"))?;
@@ -346,9 +366,14 @@ fn execute_case_via_harness(
     let envelope: MatrixCaseEnvelope = serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("invalid harness subprocess payload: {err}"))?;
     match envelope.kind.as_str() {
-        "ok" => envelope
-            .run
-            .ok_or_else(|| String::from("missing run payload from harness subprocess")),
+        "ok" => {
+            let row = envelope.run.ok_or("missing child result")?;
+            let process = row.runtime_mode.as_deref().ok_or("missing child mode")?;
+            assert_eq!(process.pid, child_id);
+            assert!(process.matches(mode));
+            row.validate_host_observation(function, inputs, mode)?;
+            Ok(row)
+        }
         "error" => Err(envelope
             .error
             .unwrap_or_else(|| String::from("missing error payload from harness subprocess"))),
@@ -361,15 +386,6 @@ fn loader_edges_fixture_executes_with_host_parity_via_harness_matrix() -> Result
     let fixture = load_fixture("loader_edges")?;
 
     for case in &fixture.cases {
-        if let Some(bead) = case_is_known_impl_gap(&case.name) {
-            eprintln!("skip {} — tracked implementation gap ({bead})", case.name);
-            continue;
-        }
-        let expected_output = case
-            .expected_output
-            .as_ref()
-            .map(expected_output_to_string)
-            .ok_or_else(|| format!("case {} missing expected_output", case.name))?;
         let modes: &[&str] = if case.mode.eq_ignore_ascii_case("both") {
             &["strict", "hardened"]
         } else {
@@ -384,22 +400,51 @@ fn loader_edges_fixture_executes_with_host_parity_via_harness_matrix() -> Result
                         case.name
                     )
                 })?;
-            assert!(
-                result.host_parity
-                    || result.host_output == "UB"
-                    || case_note_indicates_impl_defined(&case.note),
-                "loader_edges case {} ({mode}) lost host parity via harness: host_output={}, impl_output={}, note={:?}",
-                case.name,
-                result.host_output,
-                result.impl_output,
-                case.note
-            );
-            assert_eq!(
-                result.impl_output, expected_output,
-                "loader_edges case {} ({mode}) mismatched fixture output via harness",
-                case.name
-            );
+            check_result(case, mode, &result)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn dlclose_policy_rows_survive_the_matrix_without_claiming_host_parity() -> Result<(), String> {
+    let path = repo_root()?.join("tests/conformance/fixtures/loader_edges.json");
+    let mut set = FixtureSet::from_file(&path).map_err(|e| e.to_string())?;
+    set.cases.retain(|case| case.function == "dlclose");
+    let sets = [set];
+    let mut matrix = build_conformance_matrix_with_executor(
+        &sets,
+        MatrixMode::Both,
+        "loader",
+        |name, inputs, mode| match execute_case_via_harness(name, inputs, mode) {
+            Ok(row) => CaseExecution::Completed(row),
+            Err(error) => CaseExecution::Error(error),
+        },
+    );
+    assert_eq!(matrix.cases.len(), 2);
+    for mode in ["strict", "hardened"] {
+        let row = matrix.cases.iter().find(|r| r.mode == mode).unwrap();
+        assert!(row.passed, "{row:?}");
+        assert_eq!(row.host_parity, None);
+        assert_eq!(row.host_output.as_deref(), Some("SKIP"));
+    }
+    let report = |m: &ConformanceMatrixReport| {
+        ErrnoEdgeCaseReport::from_inputs(
+            r#"{"symbols":[]}"#,
+            &sets,
+            &serde_json::to_string(m).unwrap(),
+        )
+    };
+    assert_eq!(report(&matrix)?.summary.covered_edge_cases, 2);
+    matrix.cases[0].host_output = Some("0".into());
+    matrix.cases[0].host_parity = Some(true);
+    let forged = report(&matrix)?;
+    assert_eq!(forged.summary.covered_edge_cases, 1);
+    let affected = forged
+        .rows
+        .iter()
+        .find(|r| r.trace_id == matrix.cases[0].trace_id)
+        .unwrap();
+    assert_eq!(affected.failure_kind, "inconsistent_execution");
     Ok(())
 }

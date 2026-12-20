@@ -761,7 +761,7 @@ pub struct VerificationResult {
     /// Host-glibc oracle output when the fixture executor reached the host path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_output: Option<String>,
-    /// Checked versioned reference for ctype, stdbit and inet rows.
+    /// Checked versioned reference for ctype, stdbit, inet and wide memory rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_observation: Option<Box<frankenlibc_fixture_exec::HostObservation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -805,7 +805,7 @@ impl VerificationResult {
                 .host_parity
                 .filter(|bit| Some(*bit) == observed.symbol_parity());
         }
-        if HostObservation::required_for(&self.symbol) {
+        if HostObservation::requires_validation(&self.symbol, &self.inputs) {
             let verified = HostObservation::replay(
                 &self.symbol,
                 &self.mode,

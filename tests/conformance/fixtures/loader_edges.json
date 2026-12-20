@@ -32,7 +32,7 @@
       "expected_output": 0,
       "expected_errno": 0,
       "mode": "strict",
-      "note": "Double dlclose is implementation-defined; typically returns error"
+      "note": "FrankenLibC policy for its permanent main-program handle. The first close ends the host reference, so no second host call is compared."
     },
     {
       "name": "dladdr_valid_address_strict",
@@ -72,7 +72,7 @@
       "expected_output": 0,
       "expected_errno": 0,
       "mode": "hardened",
-      "note": "Hardened: detects double-close, emits repair evidence instead of UB"
+      "note": "FrankenLibC policy for its permanent main-program handle. Check the return and dlerror in hardened mode without reusing a closed host reference."
     }
   ]
 }

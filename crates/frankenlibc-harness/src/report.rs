@@ -2446,7 +2446,7 @@ fn host_observation_consistent(
             && row.host_parity == observed.symbol_parity()
             && (!observed.bounded_sprintf || row.host_output.is_none());
     }
-    if !HostObservation::required_for(&case.function) {
+    if !HostObservation::requires_validation(&case.function, &case.inputs) {
         return row.host_observation.is_none();
     }
     let Some(host_output) = row.host_output.as_deref() else {

@@ -446,6 +446,10 @@ pub enum ErrorChannel {
     Input,
     Preserved,
     DirectReturn,
+    /// Loader errors are consumed with dlerror immediately after the call.
+    Dlerror {
+        pending: bool,
+    },
     Unspecified,
 }
 
@@ -619,7 +623,15 @@ impl HostObservation {
             || wmem_function(function)
     }
 
-    /// Repeat the pure host call from the independently recorded fixture input.
+    /// A repeated close has a local policy result only. Revalidate this
+    /// absence too, so old or substituted rows cannot supply a parity bit.
+    #[must_use]
+    pub fn requires_validation(function: &str, inputs: &serde_json::Value) -> bool {
+        Self::required_for(function) || (function == "dlclose" && inputs["handle"] != "self_handle")
+    }
+
+    /// Repeat a pure host call from the independently recorded fixture input
+    /// or check why the fixture admits no host comparison.
     /// Neither a library path nor a symbol version from a report is loaded.
     pub fn replay(
         function: &str,
@@ -631,6 +643,27 @@ impl HostObservation {
         (impl_output, host_output): (&str, &str),
     ) -> Result<Option<bool>, String> {
         ensure_supported_mode(mode)?;
+        if function == "dlclose" {
+            let abi = candidate.ok_or("missing dlclose observation")?;
+            let rc = abi
+                .return_value
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or("missing dlclose return")?;
+            if inputs["handle"] != "already_closed_handle"
+                || !process.is_some_and(|p| p.matches(mode))
+                || recorded.is_some()
+                || host_output != "SKIP"
+                || abi.provider != ErrorProvider::FrankenlibcAbi
+                || abi.thread_id.is_none_or(|tid| tid <= 0)
+                || abi.errno_before.is_some()
+                || abi.errno_after.is_some()
+                || abi.channel != (ErrorChannel::Dlerror { pending: rc != 0 })
+                || impl_output != rc.to_string()
+            {
+                return Err("invalid repeated dlclose evidence".into());
+            }
+            return Ok(None);
+        }
         if wmem_function(function) {
             if !process.is_some_and(|p| p.matches(mode)) {
                 return Err(format!("wide memory ABI mode mismatch for {function}"));
@@ -748,7 +781,7 @@ impl ObservedExecution {
         } else if self.printf.is_some() {
             return Err(format!("unexpected printf effects for {function}"));
         }
-        if !HostObservation::required_for(function) {
+        if !HostObservation::requires_validation(function, inputs) {
             return if self.host_observation.is_none() {
                 Ok(())
             } else {
@@ -17453,62 +17486,66 @@ fn execute_dlclose_case(
     ensure_supported_mode(mode)?;
     let handle_kind = parse_string(inputs, "handle")?;
 
-    let (impl_output, host_output) = match handle_kind.as_str() {
-        "self_handle" => {
-            clear_impl_dlerror();
-            let impl_handle = run_impl_dlopen(None, libc::RTLD_NOW)?;
-            let impl_rc = if impl_handle.is_null() {
-                -1
-            } else {
-                // SAFETY: run_impl_dlopen returned a non-null handle from this process.
-                unsafe { frankenlibc_abi::dlfcn_abi::dlclose(impl_handle) }
-            };
-
-            clear_host_dlerror();
-            let host_handle = run_host_dlopen(None, libc::RTLD_NOW)?;
-            let host_rc = if host_handle.is_null() {
-                -1
-            } else {
-                // SAFETY: run_host_dlopen returned a non-null host handle from this process.
-                unsafe { libc::dlclose(host_handle) }
-            };
-
-            (impl_rc.to_string(), host_rc.to_string())
-        }
-        "already_closed_handle" => {
-            clear_impl_dlerror();
-            let impl_handle = run_impl_dlopen(None, libc::RTLD_NOW)?;
-            let impl_rc = if impl_handle.is_null() {
-                -1
-            } else {
-                unsafe {
-                    let _ = frankenlibc_abi::dlfcn_abi::dlclose(impl_handle);
-                    frankenlibc_abi::dlfcn_abi::dlclose(impl_handle)
-                }
-            };
-
-            clear_host_dlerror();
-            let host_handle = run_host_dlopen(None, libc::RTLD_NOW)?;
-            let host_rc = if host_handle.is_null() {
-                -1
-            } else {
-                unsafe {
-                    let _ = libc::dlclose(host_handle);
-                    libc::dlclose(host_handle)
-                }
-            };
-
-            (impl_rc.to_string(), host_rc.to_string())
-        }
+    let repeat = match handle_kind.as_str() {
+        "self_handle" => false,
+        "already_closed_handle" => true,
         other => return Err(format!("unsupported dlclose handle alias: {other}")),
     };
+    if repeat && resolve_process_mode() != Some(mode) {
+        return Err(format!("repeated dlclose requires FRANKENLIBC_MODE={mode}"));
+    }
 
-    let host_parity = host_output == impl_output;
+    clear_impl_dlerror();
+    let handle = run_impl_dlopen(None, libc::RTLD_NOW)?;
+    if handle.is_null() {
+        return Err("ABI dlopen(NULL) failed before dlclose".into());
+    }
+    // SAFETY: the successful ABI open above owns a main-program reference.
+    let first = unsafe { frankenlibc_abi::dlfcn_abi::dlclose(handle) };
+    if repeat {
+        // SAFETY: dlerror consumes only the calling thread's loader state.
+        let failed = !unsafe { frankenlibc_abi::dlfcn_abi::dlerror() }.is_null();
+        if first != 0 || failed {
+            return Err("initial ABI dlclose failed before repeated close".into());
+        }
+        // SAFETY: FrankenLibC returns its permanent main-program sentinel
+        // for dlopen(NULL). Its close path recognizes the sentinel by value.
+        // A host handle, in contrast, may have been retired or reused.
+        let rc = unsafe { frankenlibc_abi::dlfcn_abi::dlclose(handle) };
+        // SAFETY: inspect the thread-local error before any other loader call.
+        let pending = !unsafe { frankenlibc_abi::dlfcn_abi::dlerror() }.is_null();
+        record_error(ErrorObservation {
+            provider: ErrorProvider::FrankenlibcAbi,
+            channel: ErrorChannel::Dlerror { pending },
+            thread_id: Some(observation_tid()),
+            return_value: Some(rc.into()),
+            errno_before: None,
+            errno_after: None,
+        });
+        return Ok(DifferentialExecution {
+            impl_output: rc.to_string(),
+            host_output: "SKIP".into(),
+            host_parity: false,
+            note: Some(
+                "FrankenLibC main-handle policy only. A host handle can be reused after close."
+                    .into(),
+            ),
+        });
+    }
+
+    clear_host_dlerror();
+    let host_handle = run_host_dlopen(None, libc::RTLD_NOW)?;
+    if host_handle.is_null() {
+        return Err("host dlopen(NULL) failed before dlclose".into());
+    }
+    // SAFETY: close this successful host open exactly once.
+    let host_rc = unsafe { libc::dlclose(host_handle) };
+    let host_parity = host_rc == first;
     let note = (!host_parity).then(|| String::from("dlclose return-code mismatch"));
 
     Ok(DifferentialExecution {
-        host_output,
-        impl_output,
+        host_output: host_rc.to_string(),
+        impl_output: first.to_string(),
         host_parity,
         note,
     })
@@ -39193,35 +39230,57 @@ mod tests {
     }
 
     #[test]
-    fn execute_dlclose_case_hardened_double_close_exposes_host_divergence() {
-        let _mode_guard = frankenlibc_abi::conformance_testing::set_hardened_mode();
-        let result = execute_fixture_case(
-            "dlclose",
-            &serde_json::json!({
-                "handle": "already_closed_handle"
-            }),
-            "hardened",
-        )
-        .expect("hardened dlclose double-close should execute");
-
-        assert_eq!(result.impl_output, "0");
-        assert!(
-            matches!(result.host_output.as_str(), "0" | "-1"),
-            "host output should stay within implementation-defined dlclose shapes, got {}",
-            result.host_output
+    fn execute_dlclose_case_hardened_double_close_has_no_host_oracle() {
+        if !fresh_process_partition_in(Some("hardened")) {
+            return;
+        }
+        let inputs = serde_json::json!({"handle": "already_closed_handle"});
+        let mut row = execute_observed_fixture_case("dlclose", &inputs, "hardened").unwrap();
+        let validate =
+            |r: &ObservedExecution| r.validate_host_observation("dlclose", &inputs, "hardened");
+        validate(&row).unwrap();
+        assert_eq!(row.run.impl_output, "0");
+        assert_eq!(row.symbol_host_parity(), None);
+        assert_eq!(
+            row.observation.unwrap().channel,
+            ErrorChannel::Dlerror { pending: false }
         );
-        assert_eq!(result.host_parity, result.host_output == "0");
-        if result.host_parity {
-            assert!(
-                result.note.is_none(),
-                "matching host output should not emit mismatch note"
-            );
-        } else {
-            let note = result.note.unwrap_or_default();
-            assert!(
-                note.contains("dlclose return-code mismatch"),
-                "expected mismatch note for divergent host behavior, got {note:?}"
-            );
+        let mut forged = row.clone();
+        forged.run.host_output = "0".into();
+        forged.run.host_parity = true;
+        assert!(validate(&forged).is_err());
+        row.observation.as_mut().unwrap().channel = ErrorChannel::Dlerror { pending: true };
+        assert!(validate(&row).is_err());
+    }
+
+    #[test]
+    fn dlclose_policy_keeps_live_handle_controls_usable() {
+        if !fresh_process_partition_in(Some("strict")) {
+            return;
+        }
+        let inputs = serde_json::json!({"handle": "already_closed_handle"});
+        // Check fresh opens on both sides before and after the policy case.
+        // Each live control owns exactly one reference through lookup and close.
+        for repeat in [false, true] {
+            if repeat {
+                let row = execute_observed_fixture_case("dlclose", &inputs, "strict").unwrap();
+                row.validate_host_observation("dlclose", &inputs, "strict")
+                    .unwrap();
+                assert_eq!(row.run.impl_output, "0");
+                assert_eq!(row.symbol_host_parity(), None);
+            }
+            let candidate = run_impl_dlopen(None, libc::RTLD_NOW).unwrap();
+            let host = run_host_dlopen(None, libc::RTLD_NOW).unwrap();
+            assert!(!candidate.is_null() && !host.is_null());
+            // SAFETY: each provider receives only its own live main handle
+            // and the symbol is a static NUL-terminated string.
+            unsafe {
+                let symbol = c"memcpy".as_ptr();
+                assert!(!frankenlibc_abi::dlfcn_abi::dlsym(candidate, symbol).is_null());
+                assert!(!libc::dlsym(host, symbol).is_null());
+                assert_eq!(frankenlibc_abi::dlfcn_abi::dlclose(candidate), 0);
+                assert_eq!(libc::dlclose(host), 0);
+            }
         }
     }
 
