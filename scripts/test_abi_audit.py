@@ -5,7 +5,9 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +15,7 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    companion_errors, nis_coverage, provider_abi, read_library, release_elf_errors, release_elf_evidence,
+    companion_errors, image_configuration, nis_coverage, provider_abi, read_library, release_elf_errors, release_elf_evidence,
     version_needs,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
@@ -45,6 +47,137 @@ Version definition section '.gnu.version_d' contains 2 entries:
 Version needs section '.gnu.version_r' contains 1 entry:
   0000: Name: V2 Flags: none Version: 2
 """
+
+
+class ImageAudit(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix="abi-image-"))
+
+    def image(self, policy="hosts: files\n", *, hosts=True, resolver=None):
+        root = Path(tempfile.mkdtemp(dir=self.work))
+        etc = root / "etc"
+        etc.mkdir()
+        if policy is not None:
+            (etc / "nsswitch.conf").write_text(policy)
+        if hosts:
+            (etc / "hosts").write_text("192.0.2.81 image-test.invalid\n")
+        if resolver is not None:
+            (etc / "resolv.conf").write_text(resolver)
+        (root / "usr/lib/locale").mkdir(parents=True)
+        return root
+
+    def test_selects_configured_sources_only(self):
+        root = self.image("hosts: stale\nhosts: files [ !UNAVAIL = return ] # dns\n")
+        result = image_configuration(root, ["C", "POSIX", "C.UTF-8", "C.utf8"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["hosts_policy"], "files [ !UNAVAIL = return ]")
+        self.assertEqual(set(result["files_sha256"]), {"etc/nsswitch.conf", "etc/hosts"})
+        self.assertEqual(set(result["locales"].values()), {"builtin"})
+        self.assertEqual(len(result["locales"]), 4)
+        dns = self.image("hosts: dns", hosts=False, resolver="nameserver ::1\nnameserver 127.0.0.53\n")
+        result = image_configuration(dns, None)
+        self.assertFalse(result["blocked"])
+        self.assertEqual(result["nameservers"], ["::1", "127.0.0.53"])
+        self.assertNotIn("etc/hosts", result["files_sha256"])
+        self.assertEqual(result["locales"], {"C.UTF-8": "builtin"})
+
+    def test_missing_and_unavailable_sources_remain_visible(self):
+        for policy, resolver, expected in (
+            (None, None, "missing image file etc/resolv.conf"),
+            ("hosts: dns", "# nameserver ::1", "no explicit nameserver"),
+            ("hosts: dns", "nameserver invalid\nnameserver 127.0.0.1", "invalid nameserver"),
+            ("hosts: files remote [UNAVAIL=continue]", None, "libnss_remote.so.2"),
+            ("hosts: files [SUCCESS=merge] dns", None, "unsupported hosts merge"),
+            ("hosts: files [unknown=return]", None, "invalid hosts status"),
+            ("hosts: files [NOTFOUND=return", None, "invalid hosts policy"),
+            ("hosts:", None, "empty hosts policy"),
+        ):
+            with self.subTest(policy=policy, resolver=resolver):
+                result = image_configuration(self.image(policy, resolver=resolver), None)
+                self.assertTrue(result["blocked"])
+                self.assertIn(expected, " ".join(result["errors"]))
+        missing = self.image("hosts: files absent", hosts=False)
+        self.assertEqual(set(image_configuration(missing, None)["errors"]),
+                         {"missing image file etc/hosts", "unsupported hosts module libnss_absent.so.2"})
+
+    def test_no_audit_host_fallback(self):
+        root = self.image(hosts=False)
+        (root / "etc/hosts").symlink_to("/etc/hosts")
+        report = image_configuration(root, ["en_US.UTF-8"])
+        self.assertTrue(report["blocked"])
+        self.assertNotIn("etc/hosts", report["files_sha256"])
+        self.assertIn("etc/hosts resolves outside image", report["errors"])
+        self.assertEqual(report["locales"]["en_US.UTF-8"], "unsupported")
+        with self.assertRaisesRegex(ValueError, "invalid locale name"):
+            image_configuration(root, ["../../other"])
+
+    def archive(self, name):
+        # Package existing GNU category files under a test-only name. No
+        # locale source compilation or changes to the system archive.
+        root = self.image()
+        source = self.work / name
+        shutil.copytree("/usr/lib/locale/C.utf8", source)
+        subprocess.run(["localedef", f"--prefix={root}", "--add-to-archive", source],
+                       check=True, capture_output=True, timeout=15)
+        archive = root / "usr/lib/locale/locale-archive"
+        listing = subprocess.check_output(["localedef", "--list-archive", archive], text=True, timeout=10)
+        self.assertEqual(listing.splitlines(), [name])
+        return root, archive
+
+    def test_distinct_image_archives_and_unpacked_data(self):
+        first, one = self.archive("qt_QT.utf8")
+        second, two = self.archive("qz_QZ.utf8")
+        for root, path, present, absent in ((first, one, "qt_QT.UTF-8", "qz_QZ.UTF-8"),
+                                             (second, two, "qz_QZ.UTF-8", "qt_QT.UTF-8")):
+            ok = image_configuration(root, [present])
+            self.assertFalse(ok["blocked"], ok)
+            self.assertEqual(ok["locales"], {present: "archive"})
+            self.assertEqual(ok["files_sha256"]["usr/lib/locale/locale-archive"],
+                             hashlib.sha256(path.read_bytes()).hexdigest())
+            wrong = image_configuration(root, [present, absent])
+            self.assertTrue(wrong["blocked"])
+            self.assertEqual(wrong["locales"], {present: "archive", absent: "unsupported"})
+        root = self.image()
+        shutil.copytree(self.work / "qt_QT.utf8", root / "usr/lib/locale/qt_QT.utf8")
+        result = image_configuration(root, ["qt_QT.UTF-8"])
+        self.assertFalse(result["blocked"], result)
+        self.assertEqual(result["locales"], {"qt_QT.UTF-8": "directory"})
+        self.assertEqual(len(result["files_sha256"]), 14)
+
+    def test_rejects_bad_archive_before_reading_category_data(self):
+        _, archive = self.archive("qt_QT.utf8")
+        data = archive.read_bytes()
+        records = struct.unpack_from("<I", data, 32)[0]
+        ctype = struct.unpack_from("<I", data, records + 4)[0]
+        for offset, expected in ((0, "archive format"), (16, "archive tables"),
+                                 (records + 4, "truncated LC_CTYPE"), (ctype, "unsupported LC_CTYPE"),
+                                 (ctype + 4, "unsupported LC_CTYPE"), (ctype + 8, "invalid LC_CTYPE item offset")):
+            with self.subTest(offset=offset):
+                root = self.image()
+                broken = bytearray(data)
+                struct.pack_into("<I", broken, offset, 0xffffffff)
+                (root / "usr/lib/locale/locale-archive").write_bytes(broken)
+                result = image_configuration(root, ["qt_QT.UTF-8"])
+                self.assertTrue(result["blocked"])
+                self.assertIn(expected, " ".join(result["errors"]))
+                self.assertFalse(image_configuration(root, ["C"])["blocked"])
+
+    def test_configuration_alone_can_block_a_consumer(self):
+        # Distro files are controls for the audit, never candidate evidence.
+        libc = next(line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        command = [sys.executable, "-B", str(Path(__file__).with_name("audit_abi_exports.py")),
+                   "--frankenos-runtime", libc, "--consumer", "/usr/bin/locale"]
+        for root, expected in ((self.image(), 0), (self.image("hosts: remote"), 3)):
+            run = subprocess.run([*command, "--image-root", root], capture_output=True, timeout=15)
+            self.assertEqual(run.returncode, expected, run.stderr)
+            try:
+                result = json.loads(run.stdout)
+            except json.JSONDecodeError as error:
+                self.fail(f"invalid audit response for {root}: {error}, stderr={run.stderr!r}")
+            self.assertFalse(result["consumers"][0]["blocked"])
+            self.assertEqual(result["image"]["blocked"], expected == 3)
+            self.assertEqual(result["blocked"], expected == 3)
 
 
 class AbiAudit(unittest.TestCase):

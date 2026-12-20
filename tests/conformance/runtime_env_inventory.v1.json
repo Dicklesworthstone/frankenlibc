@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 501,
+          "line": 634,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 578,
+          "line": 711,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",

@@ -225,14 +225,14 @@ from these groups or unsupported standalone audit and filter requirements. It re
 imports separately. The installed linker driver and workload checks enforce both rules.
 Include each dependency explicitly. The check cannot see later string-based `dlsym` requests.
 
-For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so` to compare versioned
-imports with the actual replacement file. Pass image libraries such as `libcrypt.so.1`,
-`libstdc++.so.6` and `libgcc_s.so.1` as additional `--consumer` files when needed. The check
-uses the ELF version index to select the named provider, checks the AArch64 variant calling
-convention, and reports missing versions, symbols and explicitly required NSS modules in
-`companion_errors`. Exit 3 means at least one file is blocked. This checks ELF metadata only.
-Run the release ABI audit separately and test the installed image with its actual search paths,
-name-service configuration and locale data.
+For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so` and pass image libraries such as
+`libcrypt.so.1`, `libstdc++.so.6` and `libgcc_s.so.1` as additional `--consumer` files. The audit checks
+each versioned import against its named provider, including AArch64 variant calling conventions.
+See `companion_errors` for missing versions, incompatible symbols and explicitly required NSS modules.
+Add `--image-root ./rootfs --locale en_US.UTF-8` to check files and DNS sources and compiled locale data.
+Repeat `--locale` as needed. The default is `C.UTF-8`. External hosts modules and DNS without an explicit
+nameserver block this profile. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales` and
+`image.files_sha256`. These checks are offline. Run the release ABI audit and live image tests separately.
 
 The NIS wire contract uses [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html)
 and the public GNU rpcsvc record layouts. It requires no server. Integers occupy four
