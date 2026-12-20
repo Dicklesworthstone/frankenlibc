@@ -4,6 +4,8 @@ The capacity case loads 520 real DSOs, including a few static TLS modules, in a
 dependency chain. It verifies every constructor, function call, destructor and
 debugger-list entry in kernel and direct invocation, with duplicate preloads.
 An optional --baseline loader must reject the old fixed object capacity.
+Supply --runtime to compare dl_iterate_phdr, startup TLS and reopening the
+last DSO with GNU libc using the same dependency chain.
 """
 import argparse
 import os
@@ -15,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 
-def capacity(build, root, source, system, candidate, baseline):
+def capacity(build, root, source, system, candidate, baseline, runtime):
     count = 520
     print(f"Building {count} distinct dependency-chain DSOs", flush=True)
     for index in reversed(range(count)):
@@ -65,6 +67,31 @@ def capacity(build, root, source, system, candidate, baseline):
                 "baseline capacity rejection", result.returncode, result.stdout, result.stderr)
         print(f"baseline: capacity {count}: clean rejection observed", flush=True)
     print(f"capacity: {cases} passed (GNU 4, candidate 4)", flush=True)
+    if runtime:
+        # Use the same CRT and executable source for the two libc implementations.
+        # Require a basename DT_NEEDED so a missing candidate cannot use host libc.
+        crt = source.parents[2] / "crt" / "start.S"
+        program = root / "capacity-runtime"
+        for label, loader, name, flags in (
+            ("GNU", system, "libc.so.6", []),
+            ("candidate", candidate, runtime.name,
+             [f"-L{runtime.parent}", f"-Wl,-rpath,{runtime.parent}"]),
+        ):
+            build("-fPIE", "-pie", "-ffreestanding", "-O1", "-DGRAPH_RUNTIME",
+                  f"-DGRAPH_COUNT={count}", f"-DGRAPH_LAST={count - 1}", str(crt),
+                  str(source), "-L.", "-lcapacity-0", *flags, f"-l:{name}",
+                  "-Wl,-rpath,$ORIGIN", "-Wl,-rpath-link,.", "-Wl,-E",
+                  "-Wl,--dynamic-linker," + str(loader), "-o", str(program))
+            dynamic = subprocess.check_output(["readelf", "-dW", program], text=True)
+            assert re.findall(r"\(NEEDED\).*?\[([^]]+)\]", dynamic) == [
+                "libcapacity-0.so", name], dynamic
+            for direct in (False, True):
+                command = [str(loader), str(program), "x"] if direct else [str(program), "x"]
+                result = subprocess.run(command, cwd=root, env={"MARKER": "yes"},
+                                        capture_output=True, timeout=20, check=False)
+                assert result.returncode == 0 and result.stdout == b"capacity-abi:PASS\n" and not result.stderr, (
+                    label, direct, result.returncode, result.stdout, result.stderr)
+                print(f"{label}: ABI capacity {count} direct={direct}: PASS", flush=True)
 
 
 def companion_versions(build, root, source, system, candidate):
@@ -146,9 +173,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--runtime", type=Path, help="standalone libfrankenlibc_replace.so")
     args = parser.parse_args()
     candidate = args.candidate.resolve(strict=True)
     baseline = args.baseline.resolve(strict=True) if args.baseline else None
+    runtime = args.runtime.resolve(strict=True) if args.runtime else None
+    if runtime and runtime.name == "libc.so.6":
+        parser.error("--runtime requires a distinct replacement filename")
     headers = subprocess.check_output(["readelf", "-lW", sys.executable], text=True)
     system = re.search(r"Requesting program interpreter: ([^\]]+)", headers).group(1)
     source = Path(__file__).with_suffix(".c").resolve()
@@ -193,7 +224,7 @@ def main():
                     print(f"{loader}: {label}: {result.stdout.decode()}")
         companion_versions(build, Path(tmp), source, system, candidate)
         kernel_refusals(build, Path(tmp), source, candidate)
-        capacity(build, Path(tmp), source, system, candidate, baseline)
+        capacity(build, Path(tmp), source, system, candidate, baseline, runtime)
 
 
 if __name__ == "__main__":

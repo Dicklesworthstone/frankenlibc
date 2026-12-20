@@ -1,5 +1,11 @@
 /* Built as a freestanding executable and its DT_NEEDED objects. */
 #if defined(GRAPH_COUNT)
+#if defined(GRAPH_RUNTIME)
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
+#include <unistd.h>
+#endif
 #include <link.h>
 #include <stdint.h>
 
@@ -8,12 +14,13 @@
 
 #if defined(GRAPH_INDEX)
 extern void graph_record(unsigned int, int);
-#if GRAPH_INDEX % 128 == 0
+#define GRAPH_HAS_TLS (GRAPH_INDEX % 128 == 0 || GRAPH_INDEX + 1 == GRAPH_COUNT)
+#if GRAPH_HAS_TLS
 static __thread unsigned int module_tls = GRAPH_INDEX + 17;
 #endif
 
 __attribute__((constructor)) static void graph_init(void) {
-#if GRAPH_INDEX % 128 == 0
+#if GRAPH_HAS_TLS
     if (module_tls != GRAPH_INDEX + 17) graph_record(GRAPH_INDEX, -1);
     ++module_tls;
 #endif
@@ -21,7 +28,7 @@ __attribute__((constructor)) static void graph_init(void) {
 }
 
 __attribute__((destructor)) static void graph_fini(void) {
-#if GRAPH_INDEX % 128 == 0
+#if GRAPH_HAS_TLS
     if (module_tls != GRAPH_INDEX + 18) graph_record(GRAPH_INDEX, -1);
 #endif
     graph_record(GRAPH_INDEX, 2);
@@ -32,7 +39,7 @@ extern unsigned int JOIN(graph_value_, GRAPH_NEXT)(void);
 #endif
 
 unsigned int JOIN(graph_value_, GRAPH_INDEX)(void) {
-#if GRAPH_INDEX % 128 == 0
+#if GRAPH_HAS_TLS
     if (module_tls != GRAPH_INDEX + 18) return 0x80000000u;
 #endif
     return GRAPH_INDEX + 1u
@@ -74,7 +81,12 @@ static int graph_map(void) {
     unsigned int count = 0, modules = 0;
     struct link_map *previous = 0;
     for (struct link_map *map = debug->r_map; map; map = map->l_next) {
-        if (++count > GRAPH_COUNT + 3 || map->l_prev != previous ||
+#if defined(GRAPH_RUNTIME)
+        const unsigned int extra = 4; /* executable, vDSO, interpreter and libc */
+#else
+        const unsigned int extra = 3;
+#endif
+        if (++count > GRAPH_COUNT + extra || map->l_prev != previous ||
             !map->l_name || !map->l_ld) return 46;
         previous = map;
         const char *name = map->l_name;
@@ -106,6 +118,45 @@ static void graph_preinit(int argc, char **argv, char **envp) {
 __attribute__((section(".preinit_array"), used))
 static void (*const graph_early)(int, char **, char **) = graph_preinit;
 
+#if defined(GRAPH_RUNTIME)
+/* Compare the runtime's entire public traversal with the loader's map,
+ * then reopen the last DSO through the ABI. A prefix cannot pass. */
+#define STRING_INNER(x) #x
+#define STRING(x) STRING_INNER(x)
+static struct link_map *expected;
+static unsigned int map_size, found_tail;
+
+static int visit(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)data;
+    if (!expected || size < sizeof(*info) || info->dlpi_addr != expected->l_addr ||
+        info->dlpi_adds != map_size || !info->dlpi_phdr || !info->dlpi_phnum) return 53;
+    if (strstr(info->dlpi_name, "libcapacity-" STRING(GRAPH_LAST) ".so")) {
+        if (!info->dlpi_tls_modid) return 54;
+        ++found_tail;
+    }
+    expected = expected->l_next;
+    return 0;
+}
+
+int main(void) {
+    entered = 1;
+    if (status) return status;
+    if (!early || initialized != GRAPH_COUNT || finalized ||
+        graph_value_0() != GRAPH_COUNT * (GRAPH_COUNT + 1u) / 2u) return 55;
+    for (struct link_map *p = first_map; p; p = p->l_next) ++map_size;
+    expected = first_map;
+    int result = dl_iterate_phdr(visit, 0);
+    if (result) return result;
+    if (expected || found_tail != 1) return 56;
+    void *tail = dlopen("libcapacity-" STRING(GRAPH_LAST) ".so", RTLD_NOW | RTLD_NOLOAD);
+    if (!tail) return 57;
+    unsigned int (*fn)(void) = dlsym(tail, "graph_value_" STRING(GRAPH_LAST));
+    if (!fn || fn() != GRAPH_COUNT || dlclose(tail)) return 58;
+    if (status) return status;
+    static const char message[] = "capacity-abi:PASS\n";
+    return write(1, message, sizeof(message) - 1) == sizeof(message) - 1 ? 0 : 59;
+}
+#else
 void at_entry(void (*rtld_fini)(void)) {
     if (!early || initialized != GRAPH_COUNT || finalized || !rtld_fini ||
         graph_value_0() != GRAPH_COUNT * (GRAPH_COUNT + 1u) / 2u) status = 51;
@@ -145,6 +196,7 @@ void at_entry(void (*rtld_fini)(void)) {
 __asm__(".text\n.global _start\n_start:\n xor %ebp,%ebp\n mov %rdx,%rdi\n call at_entry\n ud2");
 #elif defined(__aarch64__)
 __asm__(".text\n.global _start\n_start:\n bl at_entry\n brk #0");
+#endif
 #endif
 #endif
 #else

@@ -6966,7 +6966,7 @@
           "snippet": "python_output=$(FRANKENLIBC_MODE=strict LD_PRELOAD=\"${LIB_PATH}\" python3 -c \"print(2+2)\" 2>&1)"
         },
         {
-          "line": 362,
+          "line": 364,
           "operation": "reference",
           "path": "scripts/check_ucr10_standalone_abi_loader.sh",
           "scope": "scripts",
