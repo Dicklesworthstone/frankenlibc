@@ -40,10 +40,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -939,7 +941,211 @@ def companion_errors(table, target, providers):
     return sorted(errors)
 
 
-def audit_consumers(paths, runtime=None):
+def hosts_sources(config):
+    """Inspect the effective hosts line, including status clauses, without loading modules."""
+    policy = b"files dns"
+    for line in config.split(b"\n"):
+        key, sep, value = line.partition(b"#")[0].partition(b":")
+        if sep and key.strip() == b"hosts":
+            policy = value.strip()
+    sources = []
+    # Match the grammar in frankenlibc-core/src/addrinfo/hosts_policy.rs.
+    # A merge action is unsupported for host lookups.
+    action = re.compile(rb"\s*!?\s*(success|notfound|unavail|tryagain)\s*=\s*(return|continue|merge)\b",
+                        re.IGNORECASE)
+    for part in re.finditer(rb"\[[^]]*\]|[^\s\[\]]+|[\[\]]", policy):
+        token = part[0]
+        if re.fullmatch(rb"[A-Za-z0-9_-]+", token):
+            sources.append(token.decode("ascii"))
+        elif sources and token.startswith(b"[") and token.endswith(b"]") and token[1:-1].strip():
+            end = len(token) - 1
+            cursor = 1
+            while cursor < end:
+                match = action.match(token, cursor)
+                if not match:
+                    raise ValueError("invalid hosts status clause")
+                if match[2].lower() == b"merge":
+                    raise ValueError("unsupported hosts merge action")
+                cursor = match.end()
+                while cursor < end and token[cursor:cursor + 1].isspace():
+                    cursor += 1
+        else:
+            raise ValueError("invalid hosts policy")
+    if not sources:
+        raise ValueError("empty hosts policy")
+    return policy.decode("ascii"), sources
+
+
+LOCALE_FILES = ("LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY",
+                "LC_MESSAGES/SYS_LC_MESSAGES", None, "LC_PAPER", "LC_NAME", "LC_ADDRESS",
+                "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION")
+
+
+def locale_spellings(name):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", name):
+        raise ValueError("invalid locale name")
+    base, dot, suffix = name.partition(".")
+    code, sep, modifier = suffix.partition("@")
+    normalized = re.sub("[^a-z0-9]", "", code.lower())
+    if normalized.isdigit():
+        normalized = "iso" + normalized
+    return tuple(dict.fromkeys((name, base + dot + normalized + sep + modifier)))
+
+
+def archive_records(data, spellings):
+    """Locate only the requested records in the little-endian LocaleArchive layout."""
+    if len(data) < 56:
+        raise ValueError("truncated locale archive header")
+    magic, _, table, used, slots, strings, size, capacity, records, count, limit = struct.unpack_from("<11I", data)
+    stride = 4 + 8 * len(LOCALE_FILES)
+    if magic != 0xde020109:
+        raise ValueError("unsupported locale archive format")
+    if (used > slots or size > capacity or count > limit or table < 56
+            or table + slots * 12 > strings or strings + capacity > records
+            or records + count * stride > len(data)):
+        raise ValueError("invalid locale archive tables")
+    wanted = {name.encode("ascii"): name for name in spellings}
+    found = {}
+    occupied = 0
+    for at in range(table, table + slots * 12, 12):
+        _, start, record = struct.unpack_from("<III", data, at)
+        if not start:
+            continue
+        occupied += 1
+        if not strings <= start < strings + size:
+            raise ValueError("invalid locale archive name offset")
+        end = data.find(b"\0", start, strings + size)
+        if end < 0:
+            raise ValueError("unterminated locale archive name")
+        name = wanted.get(data[start:end])
+        if name is None:
+            continue
+        if (name in found or not records <= record < records + count * stride
+                or (record - records) % stride):
+            raise ValueError(f"invalid locale record for {name}")
+        found[name] = record
+    if occupied != used:
+        raise ValueError("inconsistent locale archive name count")
+    return found
+
+
+def check_category(data, category, start, length):
+    # CategoryBlob::parse in frankenlibc-core/src/locale/data.rs. LC_ALL is
+    # a shared storage range, not a thirteenth category.
+    label = LOCALE_FILES[category]
+    if length < 8 or start + length > len(data):
+        raise ValueError(f"truncated {label}")
+    magic, items = struct.unpack_from("<II", data, start)
+    expected = {0: 0x20090720, 3: 0x20051017}.get(category, 0x20031115 ^ category)
+    table_end = 8 + items * 4
+    if magic != expected or not items or table_end > length:
+        raise ValueError(f"unsupported {label} data")
+    offsets = memoryview(data)[start + 8:start + table_end]
+    if any(not table_end <= entry < length for entry, in struct.iter_unpack("<I", offsets)):
+        raise ValueError(f"invalid {label} item offset")
+
+
+def image_hosts(read, report, errors):
+    policy, sources = hosts_sources(read("etc/nsswitch.conf", optional=True) or b"")
+    report["hosts_policy"] = policy
+    for source in dict.fromkeys(sources):
+        if source not in ("files", "dns"):
+            errors.append(f"unsupported hosts module libnss_{source}.so.2")
+    if "files" in sources:
+        try:
+            read("etc/hosts")
+        except ValueError as error:
+            errors.append(str(error))
+    if "dns" in sources:
+        servers = []
+        for line in read("etc/resolv.conf").split(b"\n"):
+            words = line.split()
+            if words[:1] == [b"nameserver"]:
+                try:
+                    servers.append(str(ipaddress.ip_address(words[1].decode("ascii"))))
+                except (IndexError, ValueError):
+                    errors.append("invalid nameserver in etc/resolv.conf")
+                if len(servers) == 3:  # frankenlibc_core::resolv::config::MAX_NAMESERVERS
+                    break
+        report["nameservers"] = servers
+        if not servers:
+            errors.append("no explicit nameserver in etc/resolv.conf")
+
+
+def image_locales(read, locales, sources, errors):
+    named = {}
+    for name in dict.fromkeys(locales or ["C.UTF-8"]):
+        if name in ("C", "POSIX", "C.UTF-8", "C.utf8"):
+            sources[name] = "builtin"
+        else:
+            named[name] = locale_spellings(name)
+    if not named:
+        return
+    try:
+        archive = read("usr/lib/locale/locale-archive", optional=True)
+        spellings = {s for names in named.values() for s in names}
+        records = archive_records(archive, spellings) if archive is not None else {}
+    except ValueError as error:
+        errors.append(str(error))
+        sources.update(dict.fromkeys(named, "unsupported"))
+        return
+    for name, spellings in named.items():
+        record = next((records[s] for s in spellings if s in records), None)
+        try:
+            for category, label in enumerate(LOCALE_FILES):
+                if label is None:
+                    continue
+                if record is not None:
+                    start, length = struct.unpack_from("<II", archive, record + 4 + category * 8)
+                    check_category(archive, category, start, length)
+                else:
+                    for spelling in spellings:
+                        data = read(f"usr/lib/locale/{spelling}/{label}", optional=True)
+                        if data is not None:
+                            check_category(data, category, 0, len(data))
+                            break
+                    else:
+                        raise ValueError(f"missing {label}")
+            sources[name] = "archive" if record is not None else "directory"
+        except ValueError as error:
+            errors.append(f"{name}: {error}")
+            sources[name] = "unsupported"
+
+
+def image_configuration(root, locales):
+    """Inspect image inputs only. Never read a missing file from the audit host."""
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("image root must be a directory")
+    hashes, errors = {}, []
+    report = {"files_sha256": hashes, "errors": errors, "locales": {}}
+
+    def read(relative, *, optional=False):
+        try:
+            supplied = root / relative
+            path = supplied.resolve(strict=False)
+            if not path.is_relative_to(root):
+                raise ValueError(f"{relative} resolves outside image")
+            if optional and not path.exists() and not supplied.is_symlink():
+                return None
+            if not path.is_file():
+                raise ValueError(f"missing image file {relative}")
+            data = path.read_bytes()
+        except (OSError, RuntimeError) as error:
+            raise ValueError(f"unreadable image file {relative}") from error
+        hashes[relative] = hashlib.sha256(data).hexdigest()
+        return data
+
+    try:
+        image_hosts(read, report, errors)
+    except ValueError as error:
+        errors.append(str(error))
+    image_locales(read, locales, report["locales"], errors)
+    report["blocked"] = bool(errors)
+    return report
+
+
+def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     """Check only the supplied files, without loading or running any of them."""
     reports = []
     result = {"scope": "standalone_loader_and_nis_requirements", "consumers": reports}
@@ -979,8 +1185,13 @@ def audit_consumers(paths, runtime=None):
         if runtime:
             report["companion_errors"] = errors
         reports.append(report)
+    blocked = any(row["blocked"] for row in reports)
+    if image_root is not None:
+        result["image"] = image_configuration(image_root, locales)
+        blocked = blocked or result["image"]["blocked"]
+        result["blocked"] = blocked
     print(json.dumps(result, sort_keys=True))
-    return 3 if any(row["blocked"] for row in reports) else 0
+    return 3 if blocked else 0
 
 
 def audit_library(library: pathlib.Path, profile: str, json_only: bool,
@@ -1054,6 +1265,9 @@ def main() -> int:
                         help="check standalone loader requirements and NIS imports in an executable or DSO (repeatable)")
     parser.add_argument("--frankenos-runtime", type=pathlib.Path,
                         help="also check --consumer versioned imports against this runtime and supplied image DSOs")
+    parser.add_argument("--image-root", type=pathlib.Path,
+                        help="also check the image's hosts policy, resolver configuration and locale data")
+    parser.add_argument("--locale", action="append", help="required image locale (repeatable, default C.UTF-8)")
     parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
     parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
                         default="interpose")
@@ -1061,10 +1275,14 @@ def main() -> int:
     parser.add_argument("--deterministic", action="store_true", help="reports always omit timestamps")
     args = parser.parse_args()
     try:
+        if args.locale and not args.image_root:
+            parser.error("--locale requires --image-root")
+        if args.image_root and not args.frankenos_runtime:
+            parser.error("--image-root requires --frankenos-runtime")
         if args.consumer:
             if args.library or args.compare_to or args.profile != "interpose" or args.json_only or args.deterministic:
                 parser.error("use --consumer without library options")
-            return audit_consumers(args.consumer, args.frankenos_runtime)
+            return audit_consumers(args.consumer, args.frankenos_runtime, args.image_root, args.locale)
         if args.frankenos_runtime:
             parser.error("--frankenos-runtime requires --consumer")
         if args.library:
