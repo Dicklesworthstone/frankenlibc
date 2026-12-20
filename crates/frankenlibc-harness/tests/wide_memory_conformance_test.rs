@@ -10,8 +10,18 @@
 //!
 //! Run: cargo test -p frankenlibc-harness --test wide_memory_conformance_test
 
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::{
+    ErrorChannel, ErrorProvider, ObservedExecution, execute_fixture_case,
+};
+use frankenlibc_harness::conformance_matrix::{
+    CaseExecution, ConformanceMatrixReport, MatrixMode, build_conformance_matrix,
+    build_conformance_matrix_with_executor,
+};
+use frankenlibc_harness::report::ErrnoEdgeCaseReport;
+use frankenlibc_harness::verify::{ErrnoCheck, ErrorVerdict, FailureField};
+use frankenlibc_harness::{FixtureSet, TestRunner};
 use serde::Deserialize;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -72,24 +82,18 @@ fn load_fixture(name: &str) -> Result<FixtureFile, String> {
 struct MatrixCaseEnvelope {
     kind: String,
     #[serde(default)]
-    run: Option<DifferentialExecution>,
+    run: Option<ObservedExecution>,
     #[serde(default)]
     error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DifferentialExecution {
-    impl_output: String,
-    host_output: String,
-    host_parity: bool,
 }
 
 fn execute_case_via_harness(
     function: &str,
     inputs: &serde_json::Value,
     mode: &str,
-) -> Result<DifferentialExecution, String> {
+) -> Result<ObservedExecution, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("FRANKENLIBC_MODE", mode)
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
@@ -110,6 +114,7 @@ fn execute_case_via_harness(
             .map_err(|err| format!("failed to write subprocess stdin: {err}"))?;
     }
 
+    let child_id = child.id();
     let output = child
         .wait_with_output()
         .map_err(|err| format!("failed to wait on harness subprocess: {err}"))?;
@@ -125,9 +130,14 @@ fn execute_case_via_harness(
     let envelope: MatrixCaseEnvelope = serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("invalid harness subprocess payload: {err}"))?;
     match envelope.kind.as_str() {
-        "ok" => envelope
-            .run
-            .ok_or_else(|| String::from("missing run payload from harness subprocess")),
+        "ok" => {
+            let result = envelope.run.ok_or("missing wide memory child result")?;
+            let process = result.runtime_mode.as_deref().ok_or("missing child mode")?;
+            assert_eq!(process.pid, child_id);
+            assert_eq!(process.environment.as_deref(), Some(mode));
+            result.validate_host_observation(function, inputs, mode)?;
+            Ok(result)
+        }
         "error" => Err(envelope
             .error
             .unwrap_or_else(|| String::from("missing error payload from harness subprocess"))),
@@ -301,11 +311,9 @@ fn wide_memory_fixture_cases_match_execute_fixture_case() -> Result<(), String> 
                 case.name
             );
             assert!(
-                result.host_parity || result.host_output == "UB",
+                result.host_parity,
                 "defined host behavior diverged for {} ({mode}): host={}, impl={}",
-                case.name,
-                result.host_output,
-                result.impl_output
+                case.name, result.host_output, result.impl_output
             );
         }
     }
@@ -340,19 +348,251 @@ fn wide_memory_fixture_executes_with_host_parity_via_harness_matrix() -> Result<
                     )
                 })?;
             assert!(
-                result.host_parity || result.host_output == "UB",
+                result.run.host_parity,
                 "wide_memory case {} ({mode}) lost host parity via harness: host_output={}, impl_output={}",
-                case.name,
-                result.host_output,
-                result.impl_output
+                case.name, result.run.host_output, result.run.impl_output
             );
             assert_eq!(
-                result.impl_output, expected_output,
+                result.run.impl_output, expected_output,
                 "wide_memory case {} ({mode}) mismatched fixture output via harness",
                 case.name
             );
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn wmem_replay_binds_the_call_and_its_complete_destination() -> Result<(), String> {
+    let inputs = json!({"src": [11, 12, 13], "dst_len": 4, "n": 2, "preset_errno": 77});
+    let valid = execute_case_via_harness("wmemcpy", &inputs, "strict")?;
+    let verify =
+        |row: &ObservedExecution| row.validate_host_observation("wmemcpy", &inputs, "strict");
+    assert_eq!(valid.run.impl_output, "[11, 12, 0, 0]");
+    assert_eq!(valid.observation.unwrap().return_value, Some(1));
+    for field in [
+        "library",
+        "version",
+        "symbol",
+        "provider",
+        "mode",
+        "count",
+        "source",
+        "return",
+        "seed",
+        "errno",
+        "host_errno",
+        "tail",
+        "copied",
+        "missing",
+    ] {
+        let mut row = valid.clone();
+        let call = row.host_observation.as_mut().unwrap();
+        let data = call.wmem.as_mut().unwrap();
+        let abi = row.observation.as_mut().unwrap();
+        match field {
+            "library" => call.library = "libfrankenlibc_abi.so".into(),
+            "version" => call.symbol_version = "GLIBC_0".into(),
+            "symbol" => call.symbol = "wmemmove".into(),
+            "provider" => abi.provider = ErrorProvider::RustCore,
+            "mode" => row.runtime_mode.as_mut().unwrap().before = Some("hardened".into()),
+            "count" => call.input += 1,
+            "source" => data.source[2] ^= 1,
+            "return" => abi.return_value = Some(0),
+            "seed" => abi.errno_before = Some(0),
+            "errno" => abi.errno_after = Some(0),
+            "host_errno" => data.host_errno_after = 0,
+            "tail" => data.candidate_destination[3] = 9,
+            "copied" => {
+                data.candidate_destination[0] = 9;
+                data.host_destination
+                    .clone_from(&data.candidate_destination);
+                row.run.impl_output = "[9, 12, 0, 0]".into();
+                row.run.host_output.clone_from(&row.run.impl_output);
+            }
+            "missing" => row.host_observation = None,
+            _ => unreachable!(),
+        }
+        assert!(verify(&row).is_err(), "{field}");
+    }
+
+    // A real disagreement is reportable, even if both destinations look right.
+    let mut mismatch = valid;
+    mismatch.observation.as_mut().unwrap().return_value = Some(0);
+    mismatch.run.host_parity = false;
+    verify(&mismatch)?;
+    assert_eq!(mismatch.symbol_host_parity(), Some(false));
+    Ok(())
+}
+
+fn wide_sets(mode: &str, seed: i32) -> Result<Vec<FixtureSet>, String> {
+    let mut sets = Vec::new();
+    for file in ["wide_string", "wide_memory"] {
+        let path = repo_root()?.join(format!("tests/conformance/fixtures/{file}.json"));
+        let mut set = FixtureSet::from_file(&path).map_err(|e| e.to_string())?;
+        set.cases.retain(|case| {
+            case.function.starts_with("wmem") && (case.mode == "both" || case.mode == mode)
+        });
+        for case in &mut set.cases {
+            case.mode = mode.into();
+            case.inputs["preset_errno"] = json!(seed);
+            case.expected_errno = seed;
+            case.expectations.expected_errno = Some(seed);
+        }
+        if !set.cases.is_empty() {
+            sets.push(set);
+        }
+    }
+    Ok(sets)
+}
+
+#[test]
+fn wmem_direct_and_isolated_matrix_replay_both_errno_seeds() -> Result<(), String> {
+    const CHILD: &str = "FRANKENLIBC_WMEM_TEST_MODE";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["strict", "hardened"] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wmem_direct_and_isolated_matrix_replay_both_errno_seeds",
+                ])
+                .env(CHILD, mode)
+                .env("FRANKENLIBC_MODE", mode)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+        return Ok(());
+    };
+    let selected = MatrixMode::from_str_loose(&mode).unwrap();
+    let runner = TestRunner::new("wmem", &mode);
+    for seed in [0, 77] {
+        let mut sets = wide_sets(&mode, seed)?;
+        let direct: Vec<_> = sets.iter().flat_map(|set| runner.run(set)).collect();
+        assert!(direct.len() >= if mode == "strict" { 19 } else { 13 });
+        let matrix = build_conformance_matrix_with_executor(
+            &sets,
+            selected,
+            "wmem",
+            |name, inputs, mode| match execute_case_via_harness(name, inputs, mode) {
+                Ok(row) => CaseExecution::Completed(row),
+                Err(error) => CaseExecution::Error(error),
+            },
+        );
+        assert_eq!(matrix.cases.len(), direct.len());
+        for row in &direct {
+            assert!(row.passed, "{row:?}");
+            assert_eq!(row.observed_host_parity(), Some(true));
+            let child = matrix
+                .cases
+                .iter()
+                .find(|c| c.trace_id == row.trace_id)
+                .unwrap();
+            assert!(child.passed, "{child:?}");
+            assert_eq!(child.host_parity, Some(true));
+            assert_eq!(child.host_observation, row.host_observation);
+            let call = child.host_observation.as_deref().unwrap();
+            assert_eq!(call.symbol, row.symbol);
+            let data = call.wmem.as_ref().unwrap();
+            assert_eq!(data.host_destination, data.candidate_destination);
+            assert_eq!(
+                (data.host_errno_before, data.host_errno_after),
+                (seed, seed)
+            );
+            for check in [row.errno_check.unwrap(), child.errno_check.unwrap()] {
+                assert_eq!(check.verdict, ErrorVerdict::Matched);
+                let abi = check.observation.unwrap();
+                assert_eq!(abi.channel, ErrorChannel::Preserved);
+                assert_eq!(abi.errno_before, Some(seed));
+                assert_eq!(abi.errno_after, Some(seed));
+            }
+        }
+        if mode == "strict" && seed != 0 {
+            check_same_named_comparisons(&sets, &matrix)?;
+        }
+
+        let case = &mut sets[0].cases[0];
+        case.expected_errno += 1;
+        case.expectations.expected_errno = Some(case.expected_errno);
+        let child = execute_case_via_harness(&case.function, &case.inputs, &mode)?;
+        assert_eq!(
+            ErrnoCheck::evaluate(case, child.observation).verdict,
+            ErrorVerdict::Mismatch
+        );
+        let bad = runner.run(&sets[0]);
+        assert_eq!(bad.iter().filter(|row| !row.passed).count(), 1);
+        assert_eq!(bad[0].first_failing_field, Some(FailureField::Errno));
+        let replay = build_conformance_matrix(&sets, selected, "wmem");
+        assert_eq!(replay.summary.failed, 1);
+        assert_eq!(replay.summary.errors, 0);
+        let failure = replay.cases.iter().find(|row| !row.passed).unwrap();
+        assert_eq!(failure.trace_id, bad[0].trace_id);
+        assert_eq!(failure.first_failing_field, Some(FailureField::Errno));
+    }
+    Ok(())
+}
+
+fn check_same_named_comparisons(
+    sets: &[FixtureSet],
+    matrix: &ConformanceMatrixReport,
+) -> Result<(), String> {
+    // Both families contain wmemcmp_equal with identical returns and errno.
+    // The source arrays distinguish the calls.
+    let indices: Vec<_> = matrix
+        .cases
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.case_name == "wmemcmp_equal")
+        .map(|(i, _)| i)
+        .collect();
+    let [a, b] = indices[..] else {
+        return Err("missing paired wmemcmp_equal".into());
+    };
+    assert_ne!(matrix.cases[a].family, matrix.cases[b].family);
+    assert_eq!(matrix.cases[a].actual_output, matrix.cases[b].actual_output);
+    let report = |m: &ConformanceMatrixReport| {
+        ErrnoEdgeCaseReport::from_inputs(
+            r#"{"symbols":[]}"#,
+            sets,
+            &serde_json::to_string(m).unwrap(),
+        )
+    };
+    let valid = report(matrix)?;
+    assert_eq!(
+        valid.summary.covered_edge_cases as usize,
+        matrix.cases.len()
+    );
+    for swap in [false, true] {
+        let mut changed = matrix.clone();
+        if swap {
+            let (left, right) = changed.cases.split_at_mut(b);
+            std::mem::swap(
+                &mut left[a].host_observation,
+                &mut right[0].host_observation,
+            );
+        } else {
+            changed.cases[a].host_observation.as_mut().unwrap().library = "other.so".into();
+        }
+        let rows = report(&changed)?.rows;
+        for (index, original) in matrix.cases.iter().enumerate() {
+            let saved = rows
+                .iter()
+                .find(|r| r.trace_id == original.trace_id)
+                .unwrap();
+            let affected = index == a || (swap && index == b);
+            let expected = if affected {
+                "inconsistent_execution"
+            } else {
+                "covered"
+            };
+            assert_eq!(saved.failure_kind, expected, "{}", original.trace_id);
+        }
+    }
     Ok(())
 }
