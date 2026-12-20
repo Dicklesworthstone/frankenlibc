@@ -6475,7 +6475,7 @@ fn emit_conformance_matrix_logs(
         let startup_trace_id = format!(
             "{}::runtime-mode-startup::{}",
             sanitize_trace_component(campaign),
-            sanitize_trace_component(&active_mode)
+            sanitize_trace_component(active_mode)
         );
         emitter.emit_entry(
             LogEntry::new(

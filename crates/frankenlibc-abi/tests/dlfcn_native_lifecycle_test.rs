@@ -330,10 +330,12 @@ fn native_lifecycle_rejects_audit_and_filter_before_callbacks() {
         .unwrap();
     let start = dynamic.p_offset as usize;
     let entries = &original[start..start + dynamic.p_filesz as usize];
+    let (entries, trailing) = entries.as_chunks::<16>();
+    assert!(trailing.is_empty(), "truncated ELF64 dynamic entry");
     // Reuse the valid string offset in DT_RUNPATH, which the leaf does
     // not otherwise need. Avoid linker propagation of DT_AUDIT to a parent.
     let slot = entries
-        .chunks_exact(16)
+        .iter()
         .position(|entry| entry[..8] == 29u64.to_le_bytes())
         .expect("DT_RUNPATH in the untagged control");
     let offset = start + slot * 16;

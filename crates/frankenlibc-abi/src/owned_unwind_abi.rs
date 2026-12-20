@@ -342,6 +342,9 @@ pub struct OwnedLandingPadInstallInput {
     pub general_register_1: usize,
 }
 
+/// A frame borrowed from this unwinder for a single callback. Its layout is
+/// private to this implementation. A context from another unwinder cannot be
+/// passed to these accessors, even if it uses the same opaque C type.
 #[repr(C)]
 pub struct UnwindContext {
     ip: UnwindWord,
@@ -359,6 +362,9 @@ pub struct UnwindContext {
     ip_before_insn: bool,
 }
 
+/// The language runtime supplies a live, aligned, writable exception header
+/// whose storage and cleanup function must survive propagation. The unwinder
+/// has exclusive use of the private words, including across cleanup calls.
 #[repr(C, align(16))]
 pub struct UnwindException {
     pub exception_class: UnwindExceptionClass,
@@ -603,6 +609,9 @@ static FRAME_REGISTRY: Mutex<FrameRegistry> = Mutex::new(FrameRegistry {
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// If present, `trace` must accept `trace_argument` for every frame, return
+/// without unwinding and discard each context before returning.
 pub unsafe extern "C" fn _Unwind_Backtrace(
     trace: UnwindTraceFn,
     trace_argument: *mut c_void,
@@ -1057,6 +1066,10 @@ fn owned_backtrace_from_frame_pointer(
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `exception` must be a live header that the caller may destroy.
+/// Its cleanup callback, if present, must accept this exception and may free
+/// its storage. No outstanding unwind or handler may still need it.
 pub unsafe extern "C" fn _Unwind_DeleteException(exception: *mut UnwindException) {
     if exception.is_null() {
         return;
@@ -1082,6 +1095,8 @@ pub(crate) unsafe fn owned_get_cfa_raw(ctx: *mut c_void) -> UnwindWord {
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
 pub unsafe extern "C" fn _Unwind_GetDataRelBase(ctx: *mut UnwindContext) -> UnwindWord {
     if ctx.is_null() {
         return 0;
@@ -1093,6 +1108,9 @@ pub unsafe extern "C" fn _Unwind_GetDataRelBase(ctx: *mut UnwindContext) -> Unwi
 
 #[cfg(any(test, debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
+/// Out-of-range register indices return zero.
 pub unsafe extern "C" fn _Unwind_GetGR(ctx: *mut UnwindContext, index: c_int) -> UnwindWord {
     let Ok(index) = usize::try_from(index) else {
         return 0;
@@ -1106,6 +1124,8 @@ pub unsafe extern "C" fn _Unwind_GetGR(ctx: *mut UnwindContext, index: c_int) ->
 }
 
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
 pub unsafe extern "C" fn _Unwind_GetCFA(ctx: *mut UnwindContext) -> UnwindWord {
     if ctx.is_null() {
         return 0;
@@ -1117,6 +1137,8 @@ pub unsafe extern "C" fn _Unwind_GetCFA(ctx: *mut UnwindContext) -> UnwindWord {
 }
 
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
 pub unsafe extern "C" fn _Unwind_GetIP(ctx: *mut UnwindContext) -> UnwindWord {
     if ctx.is_null() {
         return 0;
@@ -1128,6 +1150,10 @@ pub unsafe extern "C" fn _Unwind_GetIP(ctx: *mut UnwindContext) -> UnwindWord {
 
 #[cfg(any(test, debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
+/// Even when `ctx` is null, a non-null `ip_before_insn` must point to separate,
+/// aligned, writable storage for one `c_int`.
 pub unsafe extern "C" fn _Unwind_GetIPInfo(
     ctx: *mut UnwindContext,
     ip_before_insn: *mut c_int,
@@ -1150,6 +1176,9 @@ pub unsafe extern "C" fn _Unwind_GetIPInfo(
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
+/// The returned data is borrowed from the image containing the frame.
 pub unsafe extern "C" fn _Unwind_GetLanguageSpecificData(ctx: *mut UnwindContext) -> *mut c_void {
     if ctx.is_null() {
         return std::ptr::null_mut();
@@ -1160,6 +1189,8 @@ pub unsafe extern "C" fn _Unwind_GetLanguageSpecificData(ctx: *mut UnwindContext
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
 pub unsafe extern "C" fn _Unwind_GetRegionStart(ctx: *mut UnwindContext) -> UnwindWord {
     if ctx.is_null() {
         return 0;
@@ -1170,6 +1201,8 @@ pub unsafe extern "C" fn _Unwind_GetRegionStart(ctx: *mut UnwindContext) -> Unwi
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be a readable [`UnwindContext`] for the current callback.
 pub unsafe extern "C" fn _Unwind_GetTextRelBase(ctx: *mut UnwindContext) -> UnwindWord {
     if ctx.is_null() {
         return 0;
@@ -1219,6 +1252,9 @@ core::arch::global_asm!(
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Supply a live [`UnwindException`] that is free to begin propagation.
+/// All frames crossed must permit unwinding.
 pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
     exception: *mut UnwindException,
 ) -> UnwindReasonCode {
@@ -1228,6 +1264,9 @@ pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Resume only from a cleanup with the original live exception, its private
+/// words intact and any forced-unwind callback and argument still valid.
 pub unsafe extern "C-unwind" fn _Unwind_Resume(exception: *mut UnwindException) -> ! {
     core::arch::naked_asm!("jmp __frankenlibc_owned_resume_capture");
 }
@@ -1235,6 +1274,10 @@ pub unsafe extern "C-unwind" fn _Unwind_Resume(exception: *mut UnwindException) 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Pass the live exception from this unwinder with its private words intact.
+/// Forced unwinds require [`_Unwind_Resume`]'s callback lifetime guarantees.
+/// Ordinary rethrows must satisfy [`_Unwind_RaiseException`]'s requirements.
 pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
     exception: *mut UnwindException,
 ) -> UnwindReasonCode {
@@ -1244,6 +1287,10 @@ pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Supply a live [`UnwindException`] and frames that permit forced unwinding.
+/// Keep `stop` and its argument valid through all resumptions. The callback
+/// may use each frame context only during that invocation.
 pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
     exception: *mut UnwindException,
     stop: Option<UnwindStopFn>,
@@ -1255,6 +1302,9 @@ pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// If present, `trace` must accept `argument` for every frame, return
+/// without unwinding and discard each context before returning.
 pub unsafe extern "C" fn _Unwind_Backtrace(
     trace: UnwindTraceFn,
     argument: *mut c_void,
@@ -1307,6 +1357,9 @@ core::arch::global_asm!(
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Supply a live [`UnwindException`] that is free to begin propagation.
+/// All frames crossed must permit unwinding.
 pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
     _exception: *mut UnwindException,
 ) -> UnwindReasonCode {
@@ -1316,6 +1369,9 @@ pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Resume only from a cleanup with the original live exception, its private
+/// words intact and any forced-unwind callback and argument still valid.
 pub unsafe extern "C-unwind" fn _Unwind_Resume(_exception: *mut UnwindException) -> ! {
     core::arch::naked_asm!("hint #34", "b __frankenlibc_owned_resume_capture");
 }
@@ -1323,6 +1379,10 @@ pub unsafe extern "C-unwind" fn _Unwind_Resume(_exception: *mut UnwindException)
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Pass the live exception from this unwinder with its private words intact.
+/// Forced unwinds require [`_Unwind_Resume`]'s callback lifetime guarantees.
+/// Ordinary rethrows must satisfy [`_Unwind_RaiseException`]'s requirements.
 pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
     _exception: *mut UnwindException,
 ) -> UnwindReasonCode {
@@ -1332,6 +1392,10 @@ pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Supply a live [`UnwindException`] and frames that permit forced unwinding.
+/// Keep the stop callback and argument valid through all resumptions. The
+/// callback may use each frame context only during that invocation.
 pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
     _exception: *mut UnwindException,
     _stop: Option<UnwindStopFn>,
@@ -1343,6 +1407,9 @@ pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// If present, the trace callback must accept its argument for every frame,
+/// return without unwinding and discard each context before returning.
 pub unsafe extern "C" fn _Unwind_Backtrace(
     _trace: UnwindTraceFn,
     _argument: *mut c_void,
@@ -1352,6 +1419,9 @@ pub unsafe extern "C" fn _Unwind_Backtrace(
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// The ABI requires a live [`UnwindException`]. This target returns a fatal
+/// search error without reading the header.
 pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
     _exception: *mut UnwindException,
 ) -> UnwindReasonCode {
@@ -1445,6 +1515,9 @@ extern "C-unwind" fn __frankenlibc_owned_forced_unwind_from_cursor(
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Call only from a cleanup with its original exception. This target aborts
+/// because it cannot resume propagation.
 pub unsafe extern "C-unwind" fn _Unwind_Resume(_exception: *mut UnwindException) -> ! {
     std::process::abort()
 }
@@ -1474,6 +1547,9 @@ fn owned_resume(exception: *mut UnwindException, cursor: UnwindCursor) -> ! {
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Pass the live exception with its private words intact. This target
+/// returns a fatal search error without reading the header.
 pub unsafe extern "C-unwind" fn _Unwind_Resume_or_Rethrow(
     _exception: *mut UnwindException,
 ) -> UnwindReasonCode {
@@ -1495,6 +1571,9 @@ unsafe extern "C-unwind" fn __frankenlibc_owned_rethrow_from_cursor(
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// The ABI requires a live [`UnwindException`] and a valid stop callback and
+/// argument. This target returns an error without invoking the callback.
 pub unsafe extern "C-unwind" fn _Unwind_ForcedUnwind(
     _exception: *mut UnwindException,
     _stop: Option<UnwindStopFn>,
@@ -1536,6 +1615,9 @@ unsafe extern "C-unwind" fn __frankenlibc_owned_forced_from_cursor(
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be the current personality's exclusively writable
+/// phase-two context. The register value must match the landing pad's ABI.
 pub unsafe extern "C" fn _Unwind_SetGR(
     ctx: *mut UnwindContext,
     index: c_int,
@@ -1553,6 +1635,9 @@ pub unsafe extern "C" fn _Unwind_SetGR(
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `ctx` must be the current personality's exclusively writable
+/// phase-two context. `new_value` must identify a valid landing pad for it.
 pub unsafe extern "C" fn _Unwind_SetIP(ctx: *mut UnwindContext, new_value: UnwindWord) {
     if ctx.is_null() {
         return;
@@ -1583,24 +1668,36 @@ pub(crate) unsafe fn deregister_owned_frame(fde: *mut c_void) {
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// A non-null `fde` must start a valid, zero-terminated `.eh_frame` table.
+/// Keep it and its indirect references readable and stable until deregistration.
 pub unsafe extern "C" fn __register_frame(fde: *mut c_void) {
     register_frame(fde as usize, 0);
 }
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// `fde` has the same lifetime and format requirements as [`__register_frame`].
+/// The caller owns `object`, which is stored as an opaque token for deregistration.
 pub unsafe extern "C" fn __register_frame_info(fde: *mut c_void, object: *mut c_void) {
     register_frame(fde as usize, object as usize);
 }
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// The caller must own any registration identified by `fde`. Keep the table
+/// mapped until removal completes and its code live while frames still use it.
 pub unsafe extern "C" fn __deregister_frame(fde: *mut c_void) {
     deregister_frame(fde as usize);
 }
 
 #[cfg(any(debug_assertions, feature = "owned-unwind-stub"))]
 #[cfg_attr(feature = "owned-unwind-stub", unsafe(no_mangle))]
+/// # Safety
+/// Follow [`__deregister_frame`]'s removal rules. The returned token may be
+/// null and carries only the access rights of the original `object` pointer.
 pub unsafe extern "C" fn __deregister_frame_info(fde: *mut c_void) -> *mut c_void {
     deregister_frame(fde as usize)
         .map(|object| object as *mut c_void)
