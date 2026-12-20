@@ -892,19 +892,12 @@ fn current_thread_pointer() -> usize {
 
 #[cfg(all(feature = "standalone", target_arch = "x86_64"))]
 fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
-    let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-    if head.is_null() || tp == 0 {
+    if tp == 0 {
         return None;
     }
-    let mut cur = head;
     let mut max_neg = 0usize;
     let mut max_align = 64usize;
-    for _ in 0..514 {
-        if cur.is_null() {
-            break;
-        }
-        // SAFETY: `ld-frankenlibc` publishes immutable process-lifetime `StartupMapObject` nodes.
-        let obj = unsafe { &*cur };
+    for obj in crate::glibc_internal_abi::StartupMapObject::published()? {
         if obj.tls_modid != 0 {
             let pair = [obj.tls_modid, 0usize];
             let block = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) } as usize;
@@ -923,7 +916,6 @@ fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
                 }
             }
         }
-        cur = obj.next;
     }
     let mask = max_align - 1;
     Some((max_neg + mask) & !mask)
@@ -931,19 +923,12 @@ fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
 
 #[cfg(all(feature = "standalone", target_arch = "aarch64"))]
 fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
-    let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-    if head.is_null() || tp == 0 {
+    if tp == 0 {
         return None;
     }
-    let mut cur = head;
     // Variant I TCB header occupies `[tp .. tp + 16)`.
     let mut max_pos = 16usize;
-    for _ in 0..514 {
-        if cur.is_null() {
-            break;
-        }
-        // SAFETY: `ld-frankenlibc` publishes immutable process-lifetime `StartupMapObject` nodes.
-        let obj = unsafe { &*cur };
+    for obj in crate::glibc_internal_abi::StartupMapObject::published()? {
         if obj.tls_modid != 0 {
             let pair = [obj.tls_modid, 0usize];
             let block = unsafe { crate::glibc_internal_abi::resolve_startup_tls(&pair) } as usize;
@@ -960,7 +945,6 @@ fn compute_startup_tcb_offset(tp: usize) -> Option<usize> {
                 max_pos = max_pos.max((block - tp).saturating_add(memsz));
             }
         }
-        cur = obj.next;
     }
     Some((max_pos + 15) & !15)
 }

@@ -126,15 +126,13 @@ pub(super) unsafe fn modules(
 /// valid startup objects may have holes or omit mapped file headers entirely.
 unsafe fn provider_modules(
     provider: usize,
-    mut head: *const crate::glibc_internal_abi::StartupMapObject,
+    head: *const crate::glibc_internal_abi::StartupMapObject,
     out: &mut [StaticTlsModule],
 ) -> Result<Option<usize>, i32> {
-    if head.is_null() {
-        return Err(libc::EAGAIN);
-    }
-    for _ in 0..4096 {
-        // SAFETY: the owned getter publishes these records for process life.
-        let object = unsafe { &*head };
+    // SAFETY: the owned getter publishes immutable, process-lifetime nodes.
+    let head = unsafe { head.as_ref() }.ok_or(libc::EAGAIN)?;
+    // SAFETY: the same lifetime guarantee applies to each successor.
+    for object in unsafe { head.iter() } {
         if object.phdr.is_null()
             || !object.phdr.is_aligned()
             || object.phnum == 0
@@ -164,12 +162,8 @@ unsafe fn provider_modules(
                 .map(Some)
                 .ok_or(EINVAL);
         }
-        head = object.next;
-        if head.is_null() {
-            return Err(EINVAL);
-        }
     }
-    // Bound a corrupt/cyclic map without allocating during thread bootstrap.
+    // The getter was absent or the chain was malformed.
     Err(EINVAL)
 }
 
@@ -314,8 +308,9 @@ mod tests {
         // A fake note in the main executable must not override the owned
         // interpreter. It would fail the module-ID contract if inspected.
         foreign.table[1] = 99;
-        let actual_record = object(&actual);
+        let mut actual_record = object(&actual);
         let mut first = object(&foreign);
+        actual_record.prev = ptr::from_ref(&first);
         first.next = ptr::from_ref(&actual_record);
         let mut modules = [empty_module(); 2];
         // SAFETY: both records, PHDRs, notes and templates remain live.
@@ -393,6 +388,37 @@ mod tests {
             unsafe { provider_modules(provider, ptr::from_ref(&record), &mut modules) },
             Err(EINVAL)
         );
+    }
+
+    #[test]
+    fn direct_invocation_finds_provider_beyond_old_map_limits() {
+        let foreign = image();
+        let actual = image();
+        let mut records: Vec<_> = (0..4096).map(|_| object(&foreign)).collect();
+        records.push(object(&actual));
+        let base = records.as_mut_ptr();
+        for i in 1..records.len() {
+            records[i - 1].next = base.wrapping_add(i);
+            records[i].prev = base.wrapping_add(i - 1);
+        }
+        let provider = actual.code.as_ptr() as usize;
+        let mut modules = [empty_module(); 2];
+        // SAFETY: all records, headers and templates are live, and the vector
+        // has its final size before any link is installed.
+        let found = unsafe { provider_modules(provider, base, &mut modules) };
+        assert_eq!(found, Ok(Some(2)));
+        assert_eq!(modules[1].image, actual.template[4..].as_ptr());
+
+        // A cycle starting partway down the chain must not repeat any node.
+        records[519].next = base.wrapping_add(513);
+        // SAFETY: the back edge still points into the live, fixed vector.
+        let objects = unsafe { records[0].iter() };
+        assert_eq!(objects.take(521).count(), 520);
+        records[519].next = base.wrapping_add(520);
+        records[520].prev = ptr::null();
+        // SAFETY: the bad backlink is only compared, never dereferenced.
+        let broken = unsafe { provider_modules(provider, base, &mut modules) };
+        assert_eq!(broken, Err(EINVAL));
     }
 
     #[test]

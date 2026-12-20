@@ -21,6 +21,38 @@ pub(crate) struct StartupMapObject {
     pub(crate) tls_offset: isize,
 }
 
+impl StartupMapObject {
+    /// Walk the published list without allocation, including in signal handlers.
+    pub(crate) fn published() -> Option<impl Iterator<Item = &'static Self> + Clone> {
+        // SAFETY: the owned getter publishes immutable, process-lifetime nodes
+        // with release/acquire ordering. Before publication it returns null.
+        let head = unsafe { startup_map_head().as_ref() }?;
+        // SAFETY: every successor belongs to that same published list.
+        Some(unsafe { head.iter() })
+    }
+
+    /// # Safety
+    /// All non-null next pointers must refer to readable records that remain
+    /// immutable for the lifetime of the borrow, even in a malformed chain.
+    pub(crate) unsafe fn iter(&self) -> impl Iterator<Item = &Self> + Clone {
+        let mut current = core::ptr::from_ref(self);
+        let mut previous = core::ptr::null();
+        core::iter::from_fn(move || {
+            // SAFETY: the caller guarantees the lifetime of reachable nodes.
+            let node = unsafe { current.as_ref() }?;
+            // The first repeated node in a cycle would need two different
+            // predecessors. Check before yielding it, including at the head.
+            if node.prev != previous {
+                current = core::ptr::null();
+                return None;
+            }
+            previous = current;
+            current = node.next;
+            Some(node)
+        })
+    }
+}
+
 static RESOLVER: AtomicUsize = AtomicUsize::new(0);
 static STARTUP_MAP: AtomicUsize = AtomicUsize::new(0);
 static STARTUP_AUXV: AtomicUsize = AtomicUsize::new(0);

@@ -2319,36 +2319,20 @@ pub(crate) struct StandalonePhdrObject {
     pub(crate) phdrs: Vec<libc::Elf64_Phdr>,
 }
 
-/// Maximum entries walked in an owned `ld-frankenlibc` `startup_map_v1` list
-/// (`MAX_OBJECTS + 2` for main + dependencies + vDSO + interpreter).
 #[cfg(all(
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-const OWNED_STARTUP_MAP_MAX: usize = 512 + 2;
+use crate::glibc_internal_abi::StartupMapObject;
 
 #[cfg(all(
     feature = "standalone",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn owned_startup_map_ptr_for_key(
-    base: usize,
-    dynamic: usize,
-) -> Option<*const crate::glibc_internal_abi::StartupMapObject> {
-    let mut cur = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-    for _ in 0..OWNED_STARTUP_MAP_MAX {
-        if cur.is_null() {
-            break;
-        }
-        // SAFETY: `ld-frankenlibc` publishes static, immutable `StartupMapObject`
-        // records in `OBJECTS` before running any relocation/constructor callback.
-        let obj = unsafe { &*cur };
-        if obj.addr == base && (dynamic == 0 || obj.ld as usize == dynamic) {
-            return Some(cur);
-        }
-        cur = obj.next;
-    }
-    None
+fn owned_startup_map_ptr_for_key(base: usize, dynamic: usize) -> Option<*const StartupMapObject> {
+    StartupMapObject::published()?
+        .find(|obj| obj.addr == base && (dynamic == 0 || obj.ld as usize == dynamic))
+        .map(core::ptr::from_ref)
 }
 
 #[cfg(all(
@@ -2383,23 +2367,9 @@ unsafe extern "C-unwind" fn standalone_dl_iterate_phdr(
     // startup DSO).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-        if !head.is_null() {
-            let mut adds = 0u64;
-            let mut cur = head;
-            for _ in 0..OWNED_STARTUP_MAP_MAX {
-                if cur.is_null() {
-                    break;
-                }
-                adds += 1;
-                cur = unsafe { (*cur).next };
-            }
-            cur = head;
-            for _ in 0..OWNED_STARTUP_MAP_MAX {
-                if cur.is_null() {
-                    break;
-                }
-                let obj = unsafe { &*cur };
+        if let Some(objects) = StartupMapObject::published() {
+            let adds = objects.clone().count();
+            for obj in objects {
                 if !obj.phdr.is_null() && obj.phnum <= STANDALONE_DL_ITERATE_MAX_PHDRS {
                     let tls_data = if obj.tls_modid != 0 {
                         let pair = [obj.tls_modid, 0usize];
@@ -2428,7 +2398,6 @@ unsafe extern "C-unwind" fn standalone_dl_iterate_phdr(
                         return rc;
                     }
                 }
-                cur = obj.next;
             }
             return 0;
         }
@@ -2478,13 +2447,8 @@ pub(crate) unsafe fn standalone_find_object(
     // async-signal-safe even inside signal handlers.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let mut cur = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-        if !cur.is_null() {
-            for _ in 0..OWNED_STARTUP_MAP_MAX {
-                if cur.is_null() {
-                    break;
-                }
-                let obj = unsafe { &*cur };
+        if let Some(objects) = StartupMapObject::published() {
+            for obj in objects {
                 if !obj.phdr.is_null() && obj.phnum <= STANDALONE_DL_ITERATE_MAX_PHDRS {
                     let phdrs = unsafe { core::slice::from_raw_parts(obj.phdr, obj.phnum) };
                     let mut min_start = usize::MAX;
@@ -2516,7 +2480,7 @@ pub(crate) unsafe fn standalone_find_object(
                             dlfo_flags: 0,
                             dlfo_map_start: min_start as *mut c_void,
                             dlfo_map_end: max_end as *mut c_void,
-                            dlfo_link_map: cur.cast_mut().cast::<c_void>(),
+                            dlfo_link_map: core::ptr::from_ref(obj).cast_mut().cast::<c_void>(),
                             dlfo_eh_frame: eh_frame,
                             dlfo_sframe: std::ptr::null_mut(),
                             __dlfo_reserved: [0u64; 6],
@@ -2525,7 +2489,6 @@ pub(crate) unsafe fn standalone_find_object(
                         return true;
                     }
                 }
-                cur = obj.next;
             }
             return false;
         }
@@ -2598,22 +2561,14 @@ pub(crate) fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-        if !head.is_null() {
+        if let Some(map) = StartupMapObject::published() {
             let mut objects = Vec::new();
-            let mut cur = head;
-            for _ in 0..OWNED_STARTUP_MAP_MAX {
-                if cur.is_null() {
-                    break;
-                }
-                // SAFETY: `ld-frankenlibc` publishes immutable `StartupMapObject`
-                // records before running any relocation/constructor callback.
-                let map_obj = unsafe { &*cur };
+            for map_obj in map {
                 if !map_obj.phdr.is_null()
                     && map_obj.phnum > 0
                     && map_obj.phnum <= STANDALONE_DL_ITERATE_MAX_PHDRS
                 {
-                    let name = if cur == head {
+                    let name = if map_obj.prev.is_null() {
                         vec![0]
                     } else if !map_obj.name.is_null() {
                         // SAFETY: `ld-frankenlibc` publishes NUL-terminated immutable C strings
@@ -2644,7 +2599,6 @@ pub(crate) fn standalone_phdr_objects() -> Vec<StandalonePhdrObject> {
                         phdrs,
                     });
                 }
-                cur = map_obj.next;
             }
             if !objects.is_empty() {
                 return objects;
@@ -3259,16 +3213,13 @@ fn standalone_link_map_key_for_handle(handle: *mut c_void) -> Option<(usize, usi
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let mut cur = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-        for _ in 0..OWNED_STARTUP_MAP_MAX {
-            if cur.is_null() {
-                break;
-            }
-            if cur as usize == target {
-                let obj = unsafe { &*cur };
+        if let Some(objects) = StartupMapObject::published() {
+            for obj in objects {
+                if core::ptr::from_ref(obj) as usize != target {
+                    continue;
+                }
                 return Some((obj.addr, obj.ld as usize));
             }
-            cur = unsafe { (*cur).next };
         }
     }
     let cache = STANDALONE_DLADDR_LINK_MAPS
@@ -3298,22 +3249,18 @@ pub(crate) fn standalone_startup_object_by_link_map(
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let target = handle as usize;
-        if target != 0 {
-            let head = unsafe { crate::glibc_internal_abi::owned_startup_map_head() };
-            let mut cur = head;
-            for _ in 0..OWNED_STARTUP_MAP_MAX {
-                if cur.is_null() {
-                    break;
-                }
-                if cur as usize == target {
-                    let map_obj = unsafe { &*cur };
+        if target != 0
+            && let Some(objects) = StartupMapObject::published()
+        {
+            for map_obj in objects {
+                if core::ptr::from_ref(map_obj) as usize == target {
                     if map_obj.phdr.is_null()
                         || map_obj.phnum == 0
                         || map_obj.phnum > STANDALONE_DL_ITERATE_MAX_PHDRS
                     {
                         return None;
                     }
-                    let is_main = cur == head;
+                    let is_main = map_obj.prev.is_null();
                     let name_bytes = if map_obj.name.is_null() {
                         &[][..]
                     } else {
@@ -3365,7 +3312,6 @@ pub(crate) fn standalone_startup_object_by_link_map(
                         is_main,
                     });
                 }
-                cur = unsafe { (*cur).next };
             }
         }
     }
