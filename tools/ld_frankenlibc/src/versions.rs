@@ -144,7 +144,10 @@ impl Versions {
         strtab: *const u8,
         tags: Tags,
     ) -> Self {
-        if tags.symbols == 0
+        // Even an unversioned requester needs a bounded view of its
+        // dynamic strings for DT_NEEDED during dependency discovery.
+        if tags.strsz == 0
+            && tags.symbols == 0
             && tags.definitions == 0
             && tags.needs == 0
             && tags.definition_count == 0
@@ -225,16 +228,15 @@ impl Versions {
         }
     }
 
+    pub(super) fn dynamic_string(&self, offset: usize) -> Option<&'static [u8]> {
+        let tail = self.strings.get(offset..)?;
+        let end = tail.iter().position(|&v| v == 0)?;
+        Some(&tail[..end])
+    }
+
     fn string(&self, offset: u32) -> &'static [u8] {
-        let tail = self
-            .strings
-            .get(offset as usize..)
-            .unwrap_or_else(|| malformed());
-        let end = tail
-            .iter()
-            .position(|&v| v == 0)
-            .unwrap_or_else(|| malformed());
-        &tail[..end]
+        self.dynamic_string(offset as usize)
+            .unwrap_or_else(|| malformed())
     }
 
     fn for_each_version(&self, mut visit: impl FnMut(u16, u32, u32, Option<&'static [u8]>, bool)) {

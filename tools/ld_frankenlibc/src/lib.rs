@@ -811,6 +811,14 @@ const MAX_STATIC_TLS_MODULES: usize = 128;
 const STATIC_TLS_SURPLUS: usize = 4096;
 const MAX_PATH_BUF: usize = 4096;
 
+// One entry per DT_NEEDED. Multiple names may select the same inode, but
+// each requester's VERNEED table still uses its original dependency names.
+#[derive(Clone, Copy)]
+struct StartupDependency {
+    name: &'static [u8],
+    object: usize,
+}
+
 #[derive(Clone, Copy)]
 struct LoadedObj {
     active: bool,
@@ -842,7 +850,7 @@ struct LoadedObj {
     rpath_off: usize,
     runpath_off: usize,
     needed_count: usize,
-    dependencies: *mut usize,
+    dependencies: *mut StartupDependency,
     parent: usize,
     identity: Option<(u64, u64)>,
     relro_start: usize,
@@ -1048,12 +1056,17 @@ impl LoadedObj {
         self.name_len = name.len();
     }
 
-    unsafe fn dynamic_string(&self, off: usize) -> Option<&[u8]> {
-        if off == usize::MAX || self.strtab.is_null() {
+    // The string bytes live in the mapped ELF image, independent of the
+    // movable descriptor in the startup vector.
+    fn dynamic_string(&self, off: usize) -> Option<&'static [u8]> {
+        if off == usize::MAX {
             return None;
         }
-        let start = self.strtab.add(off);
-        Some(core::slice::from_raw_parts(start, cstr_len(start)))
+        Some(
+            self.versions
+                .dynamic_string(off)
+                .unwrap_or_else(|| fail(b"invalid ELF dynamic string")),
+        )
     }
 
     fn matches_name(&self, name: &[u8]) -> bool {
@@ -2817,7 +2830,7 @@ unsafe fn initialization_order(objs: &[LoadedObj], order: &mut [usize]) -> usize
                 depth -= 1;
             } else {
                 stack[depth - 1].1 = next + 1;
-                let child = *objs[index].dependencies.add(next);
+                let child = (*objs[index].dependencies.add(next)).object;
                 if !visited[child] {
                     visited[child] = true;
                     stack[depth] = (child, 0);
@@ -3280,9 +3293,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 scan += 1;
                 continue;
             }
-            // Dynamic tags remain mapped until exit. Keep only the resolved
-            // object index of each edge, including repeated names and aliases.
-            objects[scan].dependencies = startup_array::<usize>(n_needed);
+            objects[scan].dependencies = startup_array::<StartupDependency>(n_needed);
             let mut tag = objects[scan].dyn_ptr;
             let mut n = 0;
             while n < n_needed {
@@ -3294,8 +3305,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                 if entry.d_tag != DT_NEEDED {
                     continue;
                 }
-                let p = objects[scan].strtab.add(entry.d_val as usize);
-                let soname = core::slice::from_raw_parts(p, cstr_len(p));
+                let soname = objects[scan]
+                    .dynamic_string(entry.d_val as usize)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| fail(b"invalid DT_NEEDED name"));
                 let index =
                     load_startup_object(soname, &mut objects, &mut paths, scan, &search, false)
                         .unwrap_or_else(|error| {
@@ -3306,7 +3319,10 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
                             sys_write_stderr(b"\n");
                             sys_exit_group(127)
                         });
-                objects[scan].dependencies.add(n).write(index);
+                objects[scan].dependencies.add(n).write(StartupDependency {
+                    name: soname,
+                    object: index,
+                });
                 n += 1;
             }
             scan += 1;
@@ -3323,6 +3339,16 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
 
     for obj in &objs[..obj_count] {
         obj.versions.check_requirements(|library| {
+            // Prefer the actual provider of this dependency. Its retained
+            // load name and SONAME can both differ from the requested alias.
+            for index in 0..obj.needed_count {
+                // SAFETY: discovery filled every edge before this pass and
+                // the edge mappings live through initialization_order.
+                let edge = unsafe { &*obj.dependencies.add(index) };
+                if edge.name == library {
+                    return Some(objs[edge.object].versions);
+                }
+            }
             objs[..obj_count]
                 .iter()
                 .find(|obj| obj.matches_name(library))
@@ -3362,7 +3388,7 @@ unsafe extern "C" fn ld_bootstrap(sp: *const usize) -> usize {
             syscall3(
                 sysnr::MUNMAP,
                 obj.dependencies as usize,
-                obj.needed_count * core::mem::size_of::<usize>(),
+                obj.needed_count * core::mem::size_of::<StartupDependency>(),
                 0,
             );
         }
