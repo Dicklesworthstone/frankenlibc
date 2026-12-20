@@ -71,16 +71,6 @@ unsafe extern "C" {
     fn wcschr(wcs: *const libc::wchar_t, wc: libc::wchar_t) -> *mut libc::wchar_t;
     fn wcsrchr(wcs: *const libc::wchar_t, wc: libc::wchar_t) -> *mut libc::wchar_t;
     fn wcsstr(haystack: *const libc::wchar_t, needle: *const libc::wchar_t) -> *mut libc::wchar_t;
-    fn wmemcpy(dest: *mut libc::wchar_t, src: *const libc::wchar_t, n: usize)
-    -> *mut libc::wchar_t;
-    fn wmemmove(
-        dest: *mut libc::wchar_t,
-        src: *const libc::wchar_t,
-        n: usize,
-    ) -> *mut libc::wchar_t;
-    fn wmemset(dest: *mut libc::wchar_t, wc: libc::wchar_t, n: usize) -> *mut libc::wchar_t;
-    fn wmemcmp(s1: *const libc::wchar_t, s2: *const libc::wchar_t, n: usize) -> i32;
-    fn wmemchr(s: *const libc::wchar_t, wc: libc::wchar_t, n: usize) -> *mut libc::wchar_t;
     fn wcsncat(dest: *mut libc::wchar_t, src: *const libc::wchar_t, n: usize)
     -> *mut libc::wchar_t;
     fn wcsspn(s: *const libc::wchar_t, accept: *const libc::wchar_t) -> usize;
@@ -592,6 +582,21 @@ pub struct HostObservation {
     /// it is the unsigned operand. An ntop return is 0 (NULL) or 1 (dst).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inet: Option<InetObservation>,
+    /// For wmem*, input is the element count. Searches return -1 for NULL
+    /// or an element offset. Writers return 1 for dst and 0 otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmem: Option<WideMemoryObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WideMemoryObservation {
+    pub source: Vec<u32>,
+    pub second_source: Vec<u32>,
+    pub character: Option<u32>,
+    pub host_destination: Vec<u32>,
+    pub candidate_destination: Vec<u32>,
+    pub host_errno_before: i32,
+    pub host_errno_after: i32,
 }
 
 /// Snapshots are taken in distinct buffers. The ABI return and errno live
@@ -608,7 +613,10 @@ pub struct InetObservation {
 impl HostObservation {
     #[must_use]
     pub fn required_for(function: &str) -> bool {
-        function.starts_with("stdc_") || ctype_entry(function).is_some() || inet_function(function)
+        function.starts_with("stdc_")
+            || ctype_entry(function).is_some()
+            || inet_function(function)
+            || wmem_function(function)
     }
 
     /// Repeat the pure host call from the independently recorded fixture input.
@@ -623,6 +631,42 @@ impl HostObservation {
         (impl_output, host_output): (&str, &str),
     ) -> Result<Option<bool>, String> {
         ensure_supported_mode(mode)?;
+        if wmem_function(function) {
+            if !process.is_some_and(|p| p.matches(mode)) {
+                return Err(format!("wide memory ABI mode mismatch for {function}"));
+            }
+            let call = recorded.ok_or("missing wide memory reference")?;
+            let buffers = call.wmem.as_ref().ok_or("missing wide memory buffers")?;
+            let reference = measure_wmem(function, inputs, true)?;
+            let abi = candidate.ok_or("missing wide memory ABI observation")?;
+            if abi.provider != ErrorProvider::FrankenlibcAbi
+                || abi.channel != ErrorChannel::Preserved
+                || abi.thread_id.is_none_or(|tid| tid <= 0)
+                || abi.errno_before != Some(reference.before)
+                || buffers.candidate_destination.len() != reference.destination.len()
+                || reference.host_record(function, mode, &buffers.candidate_destination)? != *call
+                || reference.output(function)? != host_output
+            {
+                return Err(format!("invalid wide memory observation for {function}"));
+            }
+            let result = abi.return_value.ok_or("missing wide memory return")?;
+            let after = abi.errno_after.ok_or("missing wide memory errno")?;
+            if wmem_output(
+                function,
+                result,
+                reference.n,
+                &buffers.candidate_destination,
+            )? != impl_output
+            {
+                return Err(format!("inconsistent ABI output for {function}"));
+            }
+            return Ok(Some(reference.agrees(
+                function,
+                result,
+                after,
+                &buffers.candidate_destination,
+            )));
+        }
         if inet_function(function) {
             if !process.is_some_and(|p| p.matches(mode)) {
                 return Err(format!("inet ABI mode mismatch for {function}"));
@@ -789,7 +833,7 @@ fn reset_abi_errno() {
     unsafe { frankenlibc_abi::errno_abi::set_abi_errno(0) };
 }
 
-/// GNU strerror, ctype, stdbit, successful inet calls and these finite entry points preserve the caller's
+/// GNU strerror, ctype, stdbit, wmem*, successful inet calls and these finite entry points preserve the caller's
 /// slot in our profile, even for an unknown message or a domain NaN.
 /// The long-double fixtures exercise only the local f64 mapping.
 #[must_use]
@@ -1122,11 +1166,7 @@ fn execute_with_reference(
         "wcschr" => execute_wcschr_case(inputs, mode),
         "wcsrchr" => execute_wcsrchr_case(inputs, mode),
         "wcsstr" => execute_wcsstr_case(inputs, mode),
-        "wmemcpy" => execute_wmemcpy_case(inputs, mode),
-        "wmemmove" => execute_wmemmove_case(inputs, mode),
-        "wmemset" => execute_wmemset_case(inputs, mode),
-        "wmemcmp" => execute_wmemcmp_case(inputs, mode),
-        "wmemchr" => execute_wmemchr_case(inputs, mode),
+        name if wmem_function(name) => execute_wmem_case(name, inputs, mode, host_observation),
         "wcsncat" => execute_wcsncat_case(inputs, mode),
         "wcsspn" => execute_wcsspn_case(inputs, mode),
         "wcscspn" => execute_wcscspn_case(inputs, mode),
@@ -3552,6 +3592,7 @@ fn host_stdbit(
         input: i128::from(input),
         result: i128::from(result),
         inet: None,
+        wmem: None,
     })))
 }
 
@@ -3586,29 +3627,46 @@ fn versioned_libc_symbol(
         if info.dli_fbase.is_null()
             || info.dli_fbase != anchor.dli_fbase
             || info.dli_fname.is_null()
-            || info.dli_sname.is_null()
         {
             return Err(format!("unexpected libc provider for {function}"));
         }
-        let name = CStr::from_ptr(info.dli_sname);
-        // dladdr can choose either name of a same-address pair. Check the
-        // exact versioned address for the byte-order aliases as well.
-        let alias = match function {
-            "glob" if cfg!(target_pointer_width = "64") => Some(c"glob64"),
-            "htons" => Some(c"ntohs"),
-            "ntohs" => Some(c"htons"),
-            "htonl" => Some(c"ntohl"),
-            "ntohl" => Some(c"htonl"),
-            _ => None,
-        };
-        if name != symbol.as_c_str()
-            && !(alias == Some(name)
-                && info.dli_saddr == address
-                && (function == "glob"
-                    || libc::dlvsym(libc::RTLD_DEFAULT, name.as_ptr(), version.as_ptr())
-                        == address))
-        {
-            return Err(format!("unexpected libc provider for {function}"));
+        // glibc IFUNCs such as wmemcmp resolve to private implementations
+        // with no dladdr name. Verify the exact versioned address through
+        // the already-loaded libc as well as the process-wide lookup.
+        if wmem_function(function) {
+            let handle = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_NOW);
+            if handle.is_null() {
+                return Err("cannot verify loaded libc.so.6".into());
+            }
+            let direct = libc::dlvsym(handle, symbol.as_ptr(), version.as_ptr());
+            libc::dlclose(handle);
+            if direct != address {
+                return Err(format!("unexpected libc address for {function}"));
+            }
+        } else {
+            if info.dli_sname.is_null() {
+                return Err(format!("missing libc symbol name for {function}"));
+            }
+            let name = CStr::from_ptr(info.dli_sname);
+            // dladdr can choose either name of a same-address pair. Check the
+            // exact versioned address for the byte-order aliases as well.
+            let alias = match function {
+                "glob" if cfg!(target_pointer_width = "64") => Some(c"glob64"),
+                "htons" => Some(c"ntohs"),
+                "ntohs" => Some(c"htons"),
+                "htonl" => Some(c"ntohl"),
+                "ntohl" => Some(c"htonl"),
+                _ => None,
+            };
+            if name != symbol.as_c_str()
+                && !(alias == Some(name)
+                    && info.dli_saddr == address
+                    && (function == "glob"
+                        || libc::dlvsym(libc::RTLD_DEFAULT, name.as_ptr(), version.as_ptr())
+                            == address))
+            {
+                return Err(format!("unexpected libc provider for {function}"));
+            }
         }
         CStr::from_ptr(info.dli_fname)
             .to_string_lossy()
@@ -14540,188 +14598,268 @@ fn execute_wcsstr_case(
     })
 }
 
-fn run_host_wmemcpy(src: &[u32], dst_len: usize, n: usize) -> Result<Vec<u32>, String> {
-    let src_wide = to_wchar_vec(src)?;
-    let mut dst_wide = vec![0 as libc::wchar_t; dst_len];
-    let copy_len = n.min(src_wide.len()).min(dst_wide.len());
-    if copy_len > 0 {
-        unsafe {
-            wmemcpy(dst_wide.as_mut_ptr(), src_wide.as_ptr(), copy_len);
-        }
-    }
-    Ok(from_wchar_vec(&dst_wide))
+fn wmem_function(name: &str) -> bool {
+    matches!(
+        name,
+        "wmemcpy" | "wmemmove" | "wmemset" | "wmemcmp" | "wmemchr"
+    )
 }
 
-fn execute_wmemcpy_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let src = parse_u32_vec(inputs, "src")?;
-    let dst_len = parse_usize(inputs, "dst_len")?;
-    let n = parse_usize(inputs, "n")?;
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let mut impl_dst = vec![0u32; dst_len];
-    frankenlibc_core::string::wide::wmemmove(&mut impl_dst, &src, n);
-    let impl_output = format!("{impl_dst:?}");
-    let host_output = format!("{:?}", run_host_wmemcpy(&src, dst_len, n)?);
-
-    Ok(DifferentialExecution {
-        host_parity: host_output == impl_output,
-        host_output,
-        impl_output,
-        note: None,
-    })
+struct WideMemoryCall {
+    library: Option<String>,
+    n: usize,
+    source: Vec<u32>,
+    second_source: Vec<u32>,
+    character: Option<u32>,
+    destination: Vec<u32>,
+    result: i64,
+    before: i32,
+    after: i32,
 }
 
-fn run_host_wmemmove(src: &[u32], dst_len: usize, n: usize) -> Result<Vec<u32>, String> {
-    let src_wide = to_wchar_vec(src)?;
-    let mut dst_wide = vec![0 as libc::wchar_t; dst_len];
-    let copy_len = n.min(src_wide.len()).min(dst_wide.len());
-    if copy_len > 0 {
-        unsafe {
-            wmemmove(dst_wide.as_mut_ptr(), src_wide.as_ptr(), copy_len);
-        }
-    }
-    Ok(from_wchar_vec(&dst_wide))
-}
-
-fn execute_wmemmove_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let src = parse_u32_vec(inputs, "src")?;
-    let dst_len = parse_usize(inputs, "dst_len")?;
-    let n = parse_usize(inputs, "n")?;
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let mut impl_dst = vec![0u32; dst_len];
-    frankenlibc_core::string::wide::wmemmove(&mut impl_dst, &src, n);
-    let impl_output = format!("{impl_dst:?}");
-    let host_output = format!("{:?}", run_host_wmemmove(&src, dst_len, n)?);
-
-    Ok(DifferentialExecution {
-        host_parity: host_output == impl_output,
-        host_output,
-        impl_output,
-        note: None,
-    })
-}
-
-fn run_host_wmemset(dst_len: usize, c: u32, n: usize) -> Result<Vec<u32>, String> {
-    let mut dst_wide = vec![0 as libc::wchar_t; dst_len];
-    let fill_len = n.min(dst_wide.len());
-    if fill_len > 0 {
-        unsafe {
-            wmemset(dst_wide.as_mut_ptr(), c as libc::wchar_t, fill_len);
-        }
-    }
-    Ok(from_wchar_vec(&dst_wide))
-}
-
-fn execute_wmemset_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let dst_len = parse_usize(inputs, "dst_len")?;
-    let c = parse_usize(inputs, "c")? as u32;
-    let n = parse_usize(inputs, "n")?;
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
+impl WideMemoryCall {
+    fn host_record(
+        &self,
+        function: &str,
+        mode: &str,
+        candidate_destination: &[u32],
+    ) -> Result<HostObservation, String> {
+        Ok(HostObservation {
+            library: self.library.clone().ok_or("missing wide memory provider")?,
+            symbol_version: baseline_glibc_version().to_string_lossy().into_owned(),
+            symbol: function.to_owned(),
+            mode: mode.to_owned(),
+            input: self.n as i128,
+            result: self.result.into(),
+            inet: None,
+            wmem: Some(WideMemoryObservation {
+                source: self.source.clone(),
+                second_source: self.second_source.clone(),
+                character: self.character,
+                host_destination: self.destination.clone(),
+                candidate_destination: candidate_destination.to_vec(),
+                host_errno_before: self.before,
+                host_errno_after: self.after,
+            }),
+        })
     }
 
-    let mut impl_dst = vec![0u32; dst_len];
-    frankenlibc_core::string::wide::wmemset(&mut impl_dst, c, n);
-    let impl_output = format!("{impl_dst:?}");
-    let host_output = format!("{:?}", run_host_wmemset(dst_len, c, n)?);
-
-    Ok(DifferentialExecution {
-        host_parity: host_output == impl_output,
-        host_output,
-        impl_output,
-        note: None,
-    })
-}
-
-fn run_host_wmemcmp(s1: &[u32], s2: &[u32], n: usize) -> Result<i32, String> {
-    let s1_wide = to_wchar_vec(s1)?;
-    let s2_wide = to_wchar_vec(s2)?;
-    let cmp_len = n.min(s1_wide.len()).min(s2_wide.len());
-    if cmp_len == 0 {
-        return Ok(0);
-    }
-    unsafe { Ok(wmemcmp(s1_wide.as_ptr(), s2_wide.as_ptr(), cmp_len).signum()) }
-}
-
-fn execute_wmemcmp_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let s1 = parse_u32_vec(inputs, "s1")?;
-    let s2 = parse_u32_vec(inputs, "s2")?;
-    let n = parse_usize(inputs, "n")?;
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
+    fn output(&self, function: &str) -> Result<String, String> {
+        wmem_output(function, self.result, self.n, &self.destination)
     }
 
-    let impl_output = frankenlibc_core::string::wide::wmemcmp(&s1, &s2, n).to_string();
-    let host_output = run_host_wmemcmp(&s1, &s2, n)?.to_string();
-    Ok(DifferentialExecution {
-        host_parity: host_output == impl_output,
-        host_output,
-        impl_output,
-        note: None,
-    })
-}
-
-fn run_host_wmemchr(s: &[u32], c: u32, n: usize) -> Result<Option<usize>, String> {
-    let s_wide = to_wchar_vec(s)?;
-    let scan_len = n.min(s_wide.len());
-    if scan_len == 0 {
-        return Ok(None);
-    }
-    unsafe {
-        let ptr = wmemchr(s_wide.as_ptr(), c as libc::wchar_t, scan_len);
-        if ptr.is_null() {
-            Ok(None)
+    fn agrees(&self, function: &str, result: i64, after: i32, destination: &[u32]) -> bool {
+        // Keep the raw C int for replay. Only its sign is specified for wmemcmp.
+        let same_return = if function == "wmemcmp" {
+            self.result.signum() == result.signum()
         } else {
-            pointer_offset_in_wchars(s_wide.as_ptr(), ptr).map(Some)
-        }
+            self.result == result
+        };
+        same_return && self.after == after && self.destination == destination
     }
 }
 
-fn execute_wmemchr_case(
+fn wmem_output(
+    function: &str,
+    result: i64,
+    n: usize,
+    destination: &[u32],
+) -> Result<String, String> {
+    match function {
+        "wmemcmp" if i32::try_from(result).is_ok() => Ok(result.signum().to_string()),
+        "wmemchr" if result == -1 => Ok("None".into()),
+        "wmemchr" if usize::try_from(result).is_ok_and(|i| i < n) => Ok(format!("Some({result})")),
+        "wmemcpy" | "wmemmove" | "wmemset" if matches!(result, 0 | 1) => {
+            Ok(format!("{destination:?}"))
+        }
+        _ => Err(format!("invalid {function} return: {result}")),
+    }
+}
+
+fn measure_wmem(
+    function: &str,
     inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let s = parse_u32_vec(inputs, "s")?;
-    let c = parse_usize(inputs, "c")? as u32;
-    let n = parse_usize(inputs, "n")?;
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
+    host: bool,
+) -> Result<WideMemoryCall, String> {
+    use frankenlibc_abi::wchar_abi as abi;
+
+    let n = usize::try_from(parse_u64(inputs, "n")?).map_err(|_| "invalid wmem count")?;
+    let seed = if inputs.get("preset_errno").is_some() {
+        parse_i32(inputs, "preset_errno")?
+    } else {
+        0
+    };
+    // Out-of-bounds requests have no defined host oracle. Never shorten
+    // them to produce a comparison, even if the requested mode heals.
+    let read = |key| {
+        let words = parse_u32_vec(inputs, key)?;
+        if n > words.len() {
+            return Err(format!("{function}: n exceeds {key} length"));
+        }
+        Ok(words)
+    };
+    let dst_len = match function {
+        "wmemcpy" | "wmemmove" | "wmemset" => {
+            let len =
+                usize::try_from(parse_u64(inputs, "dst_len")?).map_err(|_| "invalid dst_len")?;
+            if n > len {
+                return Err(format!("{function}: n exceeds dst_len"));
+            }
+            // Bound allocation driven by a single scalar in a replayed fixture.
+            if len > 1024 * 1024 {
+                return Err("wide memory fixture exceeds 1 Miword destination limit".into());
+            }
+            len
+        }
+        _ => 0,
+    };
+    let provider = if host {
+        Some(
+            versioned_libc_symbol(function, baseline_glibc_version())?
+                .ok_or("missing wmem symbol")?,
+        )
+    } else {
+        None
+    };
+    macro_rules! entry {
+        ($ty:ty, $candidate:expr) => {
+            match &provider {
+                // SAFETY: each arm fixes the symbol and C signature. Linux
+                // wchar_t uses the same 32-bit representation as the ABI.
+                Some((address, _)) => unsafe { std::mem::transmute::<*mut c_void, $ty>(*address) },
+                None => $candidate,
+            }
+        };
     }
 
-    let impl_output = format!("{:?}", frankenlibc_core::string::wide::wmemchr(&s, c, n));
-    let host_output = format!("{:?}", run_host_wmemchr(&s, c, n)?);
+    // Provide real, disjoint storage even for zero-length calls. Derive
+    // nonempty input pointers from the full allocation.
+    let base = |words: &[u32]| {
+        if words.is_empty() {
+            std::ptr::from_ref(&0u32)
+        } else {
+            words.as_ptr()
+        }
+    };
+    let mut destination = vec![0u32; dst_len.max(1)];
+    let dst = destination.as_mut_ptr();
+    let mut source = Vec::new();
+    let mut second_source = Vec::new();
+    let mut character = None;
+    let (result, before, after) = match function {
+        "wmemcpy" | "wmemmove" => {
+            type Copy = unsafe extern "C" fn(*mut u32, *const u32, usize) -> *mut u32;
+            let copy = entry!(
+                Copy,
+                if function == "wmemcpy" {
+                    abi::wmemcpy
+                } else {
+                    abi::wmemmove
+                }
+            );
+            source = read("src")?;
+            let src = base(&source);
+            // SAFETY: src and dst are disjoint and both have n elements.
+            let (ptr, before, after) = measure_errno(host, seed, || unsafe { copy(dst, src, n) });
+            (i64::from(ptr == dst), before, after)
+        }
+        "wmemset" => {
+            type Fill = unsafe extern "C" fn(*mut u32, u32, usize) -> *mut u32;
+            let fill = entry!(Fill, abi::wmemset);
+            let c = parse_u32(inputs, "c")?;
+            character = Some(c);
+            // SAFETY: dst is writable for n elements.
+            let (ptr, before, after) = measure_errno(host, seed, || unsafe { fill(dst, c, n) });
+            (i64::from(ptr == dst), before, after)
+        }
+        "wmemcmp" => {
+            type Compare = unsafe extern "C" fn(*const u32, *const u32, usize) -> i32;
+            let compare = entry!(Compare, abi::wmemcmp);
+            source = read("s1")?;
+            second_source = read("s2")?;
+            let a = base(&source);
+            let b = base(&second_source);
+            // SAFETY: both sources are readable for n elements.
+            let (rc, before, after) = measure_errno(host, seed, || unsafe { compare(a, b, n) });
+            (i64::from(rc), before, after)
+        }
+        "wmemchr" => {
+            type Find = unsafe extern "C" fn(*const u32, u32, usize) -> *mut u32;
+            let find = entry!(Find, abi::wmemchr);
+            source = read("s")?;
+            let src = base(&source);
+            let c = parse_u32(inputs, "c")?;
+            character = Some(c);
+            // SAFETY: src is readable for n elements. Check the returned
+            // address without assuming it belongs to the source allocation.
+            let (ptr, before, after) = measure_errno(host, seed, || unsafe { find(src, c, n) });
+            let offset = if ptr.is_null() {
+                -1
+            } else {
+                let width = std::mem::size_of::<u32>();
+                let delta = ptr.addr().wrapping_sub(source.as_ptr().addr());
+                if !delta.is_multiple_of(width) || delta / width >= n {
+                    return Err("wmemchr returned a foreign pointer".into());
+                }
+                (delta / width) as i64
+            };
+            (offset, before, after)
+        }
+        _ => return Err(format!("unsupported wide memory operation: {function}")),
+    };
+    destination.truncate(dst_len);
+    Ok(WideMemoryCall {
+        library: provider.map(|(_, library)| library),
+        n,
+        source,
+        second_source,
+        character,
+        destination,
+        result,
+        before,
+        after,
+    })
+}
+
+fn execute_wmem_case(
+    function: &str,
+    inputs: &serde_json::Value,
+    mode: &str,
+    observation: &mut Option<Box<HostObservation>>,
+) -> Result<DifferentialExecution, String> {
+    ensure_supported_mode(mode)?;
+    if resolve_process_mode() != Some(mode) {
+        return Err(format!(
+            "run {function} in a process with FRANKENLIBC_MODE={mode}"
+        ));
+    }
+    let host = measure_wmem(function, inputs, true)?;
+    let actual = measure_wmem(function, inputs, false)?;
+    record_error(ErrorObservation {
+        provider: ErrorProvider::FrankenlibcAbi,
+        channel: ErrorChannel::Preserved,
+        thread_id: Some(observation_tid()),
+        return_value: Some(actual.result),
+        errno_before: Some(actual.before),
+        errno_after: Some(actual.after),
+    });
+    *observation = Some(Box::new(host.host_record(
+        function,
+        mode,
+        &actual.destination,
+    )?));
+    let host_parity = actual.before == host.before
+        && host.agrees(function, actual.result, actual.after, &actual.destination);
     Ok(DifferentialExecution {
-        host_parity: host_output == impl_output,
-        host_output,
-        impl_output,
-        note: None,
+        host_output: host.output(function)?,
+        impl_output: actual.output(function)?,
+        host_parity,
+        note: (!host_parity).then(|| {
+            format!(
+                "{function} mismatch: host rc={} errno={}, ABI rc={} errno={}",
+                host.result, host.after, actual.result, actual.after
+            )
+        }),
     })
 }
 
@@ -15817,6 +15955,7 @@ fn host_ctype(function: &str, c: c_int, mode: &str) -> Result<Box<HostObservatio
         input: i128::from(c),
         result: i128::from(raw),
         inet: None,
+        wmem: None,
     }))
 }
 
@@ -16653,7 +16792,7 @@ fn inet_function(name: &str) -> bool {
     )
 }
 
-fn inet_version() -> &'static CStr {
+fn baseline_glibc_version() -> &'static CStr {
     if cfg!(target_arch = "aarch64") {
         c"GLIBC_2.17"
     } else {
@@ -16729,11 +16868,12 @@ impl InetCall {
     ) -> Result<HostObservation, String> {
         Ok(HostObservation {
             library: self.library.clone().ok_or("missing inet provider")?,
-            symbol_version: inet_version().to_string_lossy().into_owned(),
+            symbol_version: baseline_glibc_version().to_string_lossy().into_owned(),
             symbol: function.to_owned(),
             mode: mode.to_owned(),
             input: self.input,
             result: self.effects.result.into(),
+            wmem: None,
             inet: Some(InetObservation {
                 source: self.source.clone(),
                 host_destination: self.effects.destination.clone(),
@@ -16746,7 +16886,7 @@ impl InetCall {
 }
 
 // Neither dlvsym nor buffer construction is inside the errno measurement.
-fn inet_errno<T>(host: bool, seed: i32, call: impl FnOnce() -> T) -> (T, i32, i32) {
+fn measure_errno<T>(host: bool, seed: i32, call: impl FnOnce() -> T) -> (T, i32, i32) {
     // SAFETY: both accessors return the calling thread's writable errno slot.
     // The operation is synchronous and the caller's slot is restored before formatting.
     unsafe {
@@ -16777,7 +16917,10 @@ fn measure_inet(
         0
     };
     let provider = if host {
-        Some(versioned_libc_symbol(function, inet_version())?.ok_or("missing inet symbol")?)
+        Some(
+            versioned_libc_symbol(function, baseline_glibc_version())?
+                .ok_or("missing inet symbol")?,
+        )
     } else {
         None
     };
@@ -16811,7 +16954,7 @@ fn measure_inet(
             let v = parse_u16(inputs, "v")?;
             input = i128::from(v);
             // SAFETY: every u16 is a valid operand.
-            inet_errno(host, seed, || i64::from(unsafe { convert(v) }))
+            measure_errno(host, seed, || i64::from(unsafe { convert(v) }))
         }
         "htonl" | "ntohl" => {
             type Convert = unsafe extern "C" fn(u32) -> u32;
@@ -16826,7 +16969,7 @@ fn measure_inet(
             let v = parse_u32(inputs, "v")?;
             input = i128::from(v);
             // SAFETY: every u32 is a valid operand.
-            inet_errno(host, seed, || i64::from(unsafe { convert(v) }))
+            measure_errno(host, seed, || i64::from(unsafe { convert(v) }))
         }
         "inet_addr" => {
             let convert = entry!(unsafe extern "C" fn(*const c_char) -> u32, abi::inet_addr);
@@ -16834,7 +16977,7 @@ fn measure_inet(
             input = i128::from(libc::AF_INET);
             source = text.as_bytes().to_vec();
             // SAFETY: text owns the NUL-terminated input for this call.
-            inet_errno(host, seed, || i64::from(unsafe { convert(text.as_ptr()) }))
+            measure_errno(host, seed, || i64::from(unsafe { convert(text.as_ptr()) }))
         }
         "inet_pton" => {
             type Parse = unsafe extern "C" fn(c_int, *const c_char, *mut c_void) -> c_int;
@@ -16845,7 +16988,7 @@ fn measure_inet(
             source = text.as_bytes().to_vec();
             let mut dst = Address([0xa5; 16]);
             // SAFETY: the aligned output holds either family and is disjoint from text.
-            let sample = inet_errno(host, seed, || unsafe {
+            let sample = measure_errno(host, seed, || unsafe {
                 i64::from(convert(af, text.as_ptr(), dst.0.as_mut_ptr().cast()))
             });
             let len = if af == libc::AF_INET { 4 } else { 16 };
@@ -16881,7 +17024,7 @@ fn measure_inet(
             let output = dst.as_mut_ptr().cast::<c_char>();
             // SAFETY: the source has the required width and alignment. The
             // nonoverlapping output buffer owns at least size bytes.
-            let (ptr, before, after) = inet_errno(host, seed, || unsafe {
+            let (ptr, before, after) = measure_errno(host, seed, || unsafe {
                 convert(af, src.0.as_ptr().cast(), output, size)
             });
             if !ptr.is_null() && !std::ptr::eq(ptr, output) {
@@ -39457,13 +39600,74 @@ mod tests {
     }
 
     #[test]
+    fn wmem_zero_length_and_signed_units_replay() -> Result<(), String> {
+        use serde_json::json;
+        let mode = resolve_process_mode().ok_or("missing mode")?;
+        for (function, mut inputs, expected, rc) in [
+            ("wmemcpy", json!({"src": [], "n": 0, "dst_len": 0}), "[]", 1),
+            (
+                "wmemmove",
+                json!({"src": [], "n": 0, "dst_len": 1}),
+                "[0]",
+                1,
+            ),
+            ("wmemset", json!({"c": 1, "n": 0, "dst_len": 0}), "[]", 1),
+            ("wmemchr", json!({"s": [], "n": 0, "c": 0}), "None", -1),
+            ("wmemcmp", json!({"s1": [], "s2": [], "n": 0}), "0", 0),
+            (
+                "wmemcmp",
+                json!({"s1": [0, u32::MAX], "s2": [0, 1], "n": 2}),
+                "-1",
+                -1,
+            ),
+            (
+                "wmemchr",
+                json!({"s": [0, u32::MAX], "c": u32::MAX, "n": 2}),
+                "Some(1)",
+                1,
+            ),
+        ] {
+            inputs["preset_errno"] = json!(77);
+            let observed = execute_observed_fixture_case(function, &inputs, mode)?;
+            observed.validate_host_observation(function, &inputs, mode)?;
+            assert_eq!(observed.symbol_host_parity(), Some(true));
+            assert_eq!(observed.run.impl_output, expected);
+            let error = observed.observation.unwrap();
+            assert_eq!(error.return_value, Some(rc));
+            assert_eq!(
+                (error.errno_before, error.errno_after),
+                (Some(77), Some(77))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wmem_rejects_short_buffers_and_unrepresentable_operands() {
+        use serde_json::json;
+        let mode = resolve_process_mode().unwrap();
+        for (function, inputs) in [
+            ("wmemcpy", json!({"src": [1], "dst_len": 2, "n": 2})),
+            ("wmemmove", json!({"src": [1], "dst_len": 0, "n": 1})),
+            ("wmemset", json!({"c": 0, "dst_len": 1, "n": 2})),
+            ("wmemset", json!({"c": 1, "dst_len": u64::MAX, "n": 0})),
+            ("wmemchr", json!({"s": [1], "c": 1, "n": 2})),
+            ("wmemchr", json!({"s": [1], "c": 4294967296u64, "n": 1})),
+            ("wmemcmp", json!({"s1": [1], "s2": [], "n": 1})),
+            ("wmemcmp", json!({"s1": [], "s2": [1], "n": 1})),
+        ] {
+            assert!(execute_observed_fixture_case(function, &inputs, mode).is_err());
+        }
+    }
+
+    #[test]
     fn execute_wmemchr_case_reports_wchar_index_for_host_diff() {
         let inputs = serde_json::json!({
             "s": [1, 2, 3, 4],
             "c": 3,
             "n": 4
         });
-        let result = execute_fixture_case("wmemchr", &inputs, "strict")
+        let result = execute_fixture_case("wmemchr", &inputs, resolve_process_mode().unwrap())
             .expect("wmemchr execution should succeed");
         assert_eq!(result.host_output, "Some(2)");
         assert_eq!(result.impl_output, "Some(2)");
