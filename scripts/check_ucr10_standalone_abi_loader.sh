@@ -201,6 +201,8 @@ if missing:
         "run_standalone_consumer_hardened", "build_version_controls",
         "matching_symbol_version_invokes_constructor_main_target",
         "negative_wrong_symbol_version_fails_before_invocation",
+        "build_image_companion_controls", "image_companion_startup",
+        "image_companion_late_load", "image_companion_wrong_version",
     ):
         add_case(name, "pass", "missing prerequisite", "unrun", None, 0,
                  {"blocked_by": "artifact_preflight"})
@@ -404,16 +406,42 @@ int target_fn(void) { mark("T"); return 77; }
 """,
         encoding="utf-8",
     )
-    builds = {}
-    for directory, version in ((good_dir, "VER_GOOD"), (wrong_dir, "VER_BAD")):
-        version_map = directory / "prov.map"
-        version_map.write_text(version + " { global: target_fn; local: *; };\n", encoding="utf-8")
-        builds[version] = run_cmd([
-            cc, "-std=gnu11", "-O2", "-fPIC", "-shared", "-nostdlib",
-            str(provider), f"-Wl,-soname,libucr10_ver.so,--version-script,{version_map}",
-            "-o", str(directory / "libucr10_ver.so"),
-        ])
+    def build_providers(soname):
+        steps = {}
+        for directory, version in ((good_dir, "VER_GOOD"), (wrong_dir, "VER_BAD")):
+            version_map = directory / f"{soname}.map"
+            version_map.write_text(version + " { global: target_fn; local: *; };\n", encoding="utf-8")
+            steps[version] = run_cmd([
+                cc, "-std=gnu11", "-O2", "-fPIC", "-shared", "-nostdlib",
+                str(provider), f"-Wl,-soname,{soname},--version-script,{version_map}",
+                "-o", str(directory / soname),
+            ])
+        return steps
 
+    def check_build(case, steps):
+        errors = {name: r["stderr"][-400:] for name, r in steps.items() if r["exit_code"] != 0}
+        add_case(case, "providers and consumers linked",
+                 f"failed_steps={list(errors)}", "fail" if errors else "pass",
+                 next((r["exit_code"] for r in steps.values() if r["exit_code"] != 0), 0),
+                 sum(r["duration_ms"] for r in steps.values()), errors)
+        return case if errors else None
+
+    def check_markers(case, blocker, binary, library, runtime, code, markers, stderr, *args):
+        expected = f"exit={code} markers={markers!r} stderr={stderr!r}"
+        if blocker:
+            add_case(case, expected, "version control build failed", "unrun", None, 0,
+                     {"blocked_by": blocker})
+            return
+        result = run_cmd([
+            str(interp_path), "--library-path", f"{library.parent}:{runtime}", str(binary), *map(str, args),
+        ])
+        observed = f"exit={result['exit_code']} markers={result['stdout']!r} stderr={result['stderr']!r}"
+        ok = (result["exit_code"], result["stdout"], result["stderr"]) == (code, markers, stderr)
+        add_case(case, expected, observed, "pass" if ok else "fail", result["exit_code"],
+                 result["duration_ms"], {"provider_sha256": sha256_file(library),
+                                         "consumer_sha256": sha256_file(binary)})
+
+    builds = build_providers("libucr10_ver.so")
     ver_consumer_c = work / "ver_consumer.c"
     ver_consumer_bin = work / "ver_consumer"
     ver_consumer_c.write_text(
@@ -440,30 +468,80 @@ int main(void) {
         "-o", str(ver_consumer_bin),
         "--", str(ver_consumer_obj),
     ])
-    errors = {name: result["stderr"][-400:] for name, result in builds.items() if result["exit_code"] != 0}
-    add_case("build_version_controls", "both providers and consumer linked",
-             f"failed_steps={list(errors)}", "fail" if errors else "pass",
-             next((r["exit_code"] for r in builds.values() if r["exit_code"] != 0), 0),
-             sum(r["duration_ms"] for r in builds.values()), errors)
-
+    blocker = check_build("build_version_controls", builds)
     diagnostic = "ld-frankenlibc: missing version VER_GOOD in libucr10_ver.so\n"
     for case, directory, code, markers, stderr in (
         ("matching_symbol_version_invokes_constructor_main_target", good_dir, 0, "CMT", ""),
         ("negative_wrong_symbol_version_fails_before_invocation", wrong_dir, 127, "", diagnostic),
     ):
-        expected = f"exit={code} markers={markers!r} stderr={stderr!r}"
-        if errors:
-            add_case(case, expected, "version control build failed", "unrun", None, 0,
-                     {"blocked_by": "build_version_controls"})
-            continue
-        result = run_cmd([
-            str(interp_path), "--library-path", f"{directory}:{libc_path.parent}", str(ver_consumer_bin),
+        check_markers(case, blocker, ver_consumer_bin, directory / "libucr10_ver.so",
+                      libc_path.parent, code, markers, stderr)
+
+    # 6. A separate image provider must retain its own handle and versions.
+    # Use an isolated directory so a WS8 link beside the input cannot
+    # accidentally supply the missing provider in the NOLOAD control.
+    runtime = work / "runtime"
+    runtime.mkdir()
+    replacement = runtime / libc_path.name
+    shutil.copy2(libc_path, replacement)
+    alias = runtime / "libcrypt.so.2"
+    alias.symlink_to(replacement.name)
+    companion = "libcrypt.so.1"
+    image_c = work / "image.c"
+    image_c.write_text(
+        """
+#include <frankenlibc/standalone.h>
+#if STARTUP
+extern int target_fn(void);
+#endif
+int main(int argc, char **argv) {
+    if (argc != 3 || write(STDOUT_FILENO, "M", 1) != 1) return 1;
+    int probe = RTLD_NOW | RTLD_NOLOAD;
+    void *self = dlopen(NULL, RTLD_NOW);
+    if (!self || dlopen(argv[2], probe) != self || dlopen("libcrypt.so.2", probe) != self)
+        return 2;
+    void *handle = dlopen("libcrypt.so.1", probe);
+#if STARTUP
+    if (!handle || handle == self || dlopen(argv[1], probe) != handle) return 3;
+#else
+    if (handle) return 4;
+    (void)dlerror();
+    handle = dlopen(argv[1], RTLD_NOW);
+    if (!handle || handle == self || dlopen("libcrypt.so.1", probe) != handle) return 5;
+#endif
+    void *fn = dlvsym(handle, "target_fn", "VER_GOOD");
+    if (!fn || dlsym(handle, "target_fn") != fn) return 6;
+    (void)dlerror();
+    if (dlvsym(handle, "target_fn", "VER_BAD") || !dlerror()) return 7;
+#if STARTUP
+    if (fn != (void *)target_fn) return 8;
+#endif
+    return ((int (*)(void))fn)() == 77 ? 0 : 9;
+}
+""",
+        encoding="utf-8",
+    )
+    builds = build_providers(companion)
+    for name, startup in (("startup", True), ("late_load", False)):
+        obj = work / f"{name}.o"
+        builds[f"compile_{name}"] = run_cmd([
+            cc, "-std=gnu11", "-O2", "-fPIE", "-nostdinc", "-isystem", gcc_inc,
+            "-I", str(include_dir), f"-DSTARTUP={int(startup)}", "-c", str(image_c), "-o", str(obj),
         ])
-        observed = f"exit={result['exit_code']} markers={result['stdout']!r} stderr={result['stderr']!r}"
-        ok = (result["exit_code"], result["stdout"], result["stderr"]) == (code, markers, stderr)
-        add_case(case, expected, observed, "pass" if ok else "fail", result["exit_code"],
-                 result["duration_ms"], {"provider_sha256": sha256_file(directory / "libucr10_ver.so"),
-                                         "consumer_sha256": sha256_file(ver_consumer_bin)})
+        builds[f"link_{name}"] = run_cmd([
+            "python3", str(link_driver), "--interpreter", str(interp_path), "--libc", str(replacement),
+            *(["--library", str(good_dir / companion)] if startup else []),
+            "-o", str(work / name), "--", str(obj),
+        ])
+    blocker = check_build("build_image_companion_controls", builds)
+    for case, binary, directory, code, markers, stderr in (
+        ("image_companion_startup", "startup", good_dir, 0, "CMT", ""),
+        ("image_companion_late_load", "late_load", good_dir, 0, "MCT", ""),
+        ("image_companion_wrong_version", "startup", wrong_dir, 127, "",
+         f"ld-frankenlibc: missing version VER_GOOD in {companion}\n"),
+    ):
+        check_markers(case, blocker, work / binary, directory / companion, runtime,
+                      code, markers, stderr, directory / companion, alias)
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
