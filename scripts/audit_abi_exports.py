@@ -52,7 +52,8 @@ from dataclasses import replace
 from typing import NamedTuple
 
 from link_standalone import (
-    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, dynamic_symbol_rows, nis_imports,
+    INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
+    dynamic_symbol_rows, identity, nis_imports,
     unsupported_loader_requirements,
 )
 
@@ -292,10 +293,12 @@ class Export(NamedTuple):
     kind: str = "FUNC"
     binding: str = "GLOBAL"
     visibility: str = "DEFAULT"
+    variant_pcs: bool = False
 
     def label(self) -> str:
         suffix = ("@@" if self.default else "@") + self.version if self.version else ""
-        return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}"
+        pcs = " [VARIANT_PCS]" if self.variant_pcs else ""
+        return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}{pcs}"
 
 
 def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set[str]]:
@@ -306,14 +309,16 @@ def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set
             and re.search(r"Type:\s+DYN\b", text)):
         raise ValueError("expected an x86-64 or AArch64 ELF64 shared object")
     result = {}
-    for row, fields in dynamic_symbol_rows(text):
+    for row, fields, variant_pcs in dynamic_symbol_rows(text):
         _, address, size, kind, binding, visibility, section, *names = fields
+        if variant_pcs and machine[1] != "AArch64":
+            raise ValueError(f"unexpected variant PCS symbol: {row}")
         if section in {"UND", "ABS"} or binding == "LOCAL":
             continue
         name = re.fullmatch(r"(\w+)(?:(@@?)([\w.]+))?", " ".join(names))
         if not name or not section.isdecimal():
             raise ValueError(f"unrecognized dynamic definition: {row}")
-        key = Export(name[1], name[3] or "", name[2] == "@@", kind, binding, visibility)
+        key = Export(name[1], name[3] or "", name[2] == "@@", kind, binding, visibility, variant_pcs)
         if key in result:
             raise ValueError(f"duplicate dynamic definition: {key.label()}")
         result[key] = int(size, 0)
@@ -845,19 +850,136 @@ def nis_coverage(actual, expected):
     }
 
 
-def audit_consumers(paths):
+def version_needs(table):
+    """Map each GNU version index to the named provider in VERNEED."""
+    section = table.partition("Version needs section")[2]
+    if not section:
+        if "(VERNEED)" in table or "(VERNEEDNUM)" in table:
+            raise ValueError("unreadable version needs")
+        return {}
+    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
+    entries = re.split(r"\bVersion:\s+1\s+File:\s+", section)[1:]
+    if not count or len(entries) != int(count[1]):
+        raise ValueError("incomplete version needs section")
+    needs = {}
+    for entry in entries:
+        header = re.match(r"(\S+)\s+Cnt:\s+(\d+)", entry)
+        rows = re.findall(r"Name:\s+(\S+)\s+Flags:\s+(\S+)\s+Version:\s+(\d+)", entry)
+        if not header or not rows or len(rows) != int(header[2]):
+            raise ValueError("incomplete version requirements")
+        for name, flags, index in rows:
+            if flags not in ("none", "WEAK") or int(index) < 2 or index in needs:
+                raise ValueError(f"invalid version requirement for {header[1]}: {name}")
+            needs[index] = (header[1], name, flags == "WEAK")
+    return needs
+
+
+IMAGE_SONAMES = {"libcrypt.so.1", "libcrypt.so.2", "libgcc_s.so.1", "libstdc++.so.6",
+                 "libc++.so.1", "libc++abi.so.1", "libunwind.so.1", "libunwind.so.8"}
+
+
+class ProviderAbi(NamedTuple):
+    versions: set[str]
+    symbols: dict[tuple[str, str], set[tuple[str, bool]]]
+
+
+def provider_abi(table):
+    """Keep the version definitions and public dynamic symbols of one supplied DSO."""
+    _, exports, _ = parse_elf(table)
+    symbols = defaultdict(set)
+    for key in exports:
+        if key.visibility in ("DEFAULT", "PROTECTED"):
+            symbols[key.name, key.version].add((key.kind, key.variant_pcs))
+            if key.default:
+                symbols[key.name, ""].add((key.kind, key.variant_pcs))
+    return ProviderAbi({row[0] for row in version_graph(table)}, symbols)
+
+
+def companion_errors(table, target, providers):
+    """Check named version imports without consulting the build host's loader."""
+    if identity(table) != target:
+        return ["consumer architecture differs from runtime"]
+    errors = set()
+    needed = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", table))
+    for name in needed:
+        if name in IMAGE_SONAMES and name not in providers:
+            errors.add(f"missing image provider {name}")
+        if name.startswith("libnss_"):
+            errors.add(f"unsupported name service module {name}")
+        if name.startswith("ld-linux") and name != INTERPRETER_ALIASES[target[2]]:
+            errors.add(f"wrong interpreter dependency {name}")
+    needs = version_needs(table)
+    for library, version, weak in needs.values():
+        if library not in needed:
+            errors.add(f"version requirement without DT_NEEDED for {library}")
+        if not weak and library in providers and version not in providers[library].versions:
+            errors.add(f"{library}: missing version {version}")
+    for row, fields, variant in dynamic_symbol_rows(table):
+        if fields[6] != "UND" or fields[4] in ("LOCAL", "WEAK"):
+            continue
+        if len(fields) < 8:
+            raise ValueError(f"unnamed dynamic import: {row}")
+        symbol = fields[7]
+        name, _, version = symbol.partition("@")
+        if version:
+            index = re.fullmatch(r"\((\d+)\)", fields[8]) if len(fields) == 9 else None
+            if not index or index[1] not in needs or needs[index[1]][1] != version:
+                raise ValueError(f"unattributed versioned import: {row}")
+            library = needs[index[1]][0]
+        elif name.startswith("_ZGV") and "libmvec.so.1" in needed:
+            library = "libmvec.so.1"
+        else:
+            continue
+        if library not in providers:
+            continue
+        definitions = providers[library].symbols.get((name, version), ())
+        if not any(pcs == variant and (fields[3] in ("NOTYPE", kind) or
+                                       (fields[3] == "FUNC" and kind == "IFUNC")) for kind, pcs in definitions):
+            errors.add(f"{library}: missing or incompatible {symbol}")
+    return sorted(errors)
+
+
+def audit_consumers(paths, runtime=None):
     """Check only the supplied files, without loading or running any of them."""
     reports = []
+    result = {"scope": "standalone_loader_and_nis_requirements", "consumers": reports}
+    inputs = []
+    providers = {}
+    if runtime:
+        runtime_hash, table = read_library(runtime)
+        target = identity(table)
+        if target[:2] != ("ELF64", "2's complement, little endian") or target[2] not in INTERPRETER_ALIASES:
+            raise ValueError(f"unsupported runtime architecture {target}")
+        if unsupported := unsupported_loader_requirements(table):
+            raise ValueError(f"{runtime}: unsupported ELF requirements: {', '.join(unsupported)}")
+        runtime_names = re.findall(r"\(SONAME\).*?\[(.*?)\]", table)
+        if any(name in IMAGE_SONAMES for name in runtime_names):
+            raise ValueError(f"{runtime}: an image provider cannot be the replacement runtime")
+        abi = provider_abi(table)
+        providers = dict.fromkeys((*LIBC_SONAMES, "libmvec.so.1"), abi)
+        result.update(scope="frankenos_versioned_companions", runtime_sha256=runtime_hash, machine=target[2])
     for path in paths:
         digest, table = read_library(path)
         if not re.search(r"^\s*Type:\s+(?:EXEC|DYN)\b", table, re.M):
             raise ValueError(f"{path}: expected a dynamic executable or shared object")
+        inputs.append((path, digest, table))
+        if runtime and identity(table) == target:
+            for name in re.findall(r"\(SONAME\).*?\[(.*?)\]", table):
+                if name in IMAGE_SONAMES:
+                    if name in providers or digest == runtime_hash:
+                        raise ValueError(f"{path}: duplicate or substituted image provider {name}")
+                    providers[name] = provider_abi(table)
+    for path, digest, table in inputs:
         imports = nis_imports(table)
         unsupported = unsupported_loader_requirements(table)
-        reports.append({"path": str(path), "sha256": digest, "imports": imports,
-                        "unsupported_loader_requirements": unsupported,
-                        "blocked": bool(unsupported) or any(item["required"] for item in imports)})
-    print(json.dumps({"scope": "standalone_loader_and_nis_requirements", "consumers": reports}, sort_keys=True))
+        errors = companion_errors(table, target, providers) if runtime else []
+        report = {"path": str(path), "sha256": digest, "imports": imports,
+                  "unsupported_loader_requirements": unsupported,
+                  "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}
+        if runtime:
+            report["companion_errors"] = errors
+        reports.append(report)
+    print(json.dumps(result, sort_keys=True))
     return 3 if any(row["blocked"] for row in reports) else 0
 
 
@@ -930,6 +1052,8 @@ def main() -> int:
     parser.add_argument("--library", type=pathlib.Path, help="release shared object to inspect")
     parser.add_argument("--consumer", type=pathlib.Path, action="append",
                         help="check standalone loader requirements and NIS imports in an executable or DSO (repeatable)")
+    parser.add_argument("--frankenos-runtime", type=pathlib.Path,
+                        help="also check --consumer versioned imports against this runtime and supplied image DSOs")
     parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
     parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],
                         default="interpose")
@@ -940,7 +1064,9 @@ def main() -> int:
         if args.consumer:
             if args.library or args.compare_to or args.profile != "interpose" or args.json_only or args.deterministic:
                 parser.error("use --consumer without library options")
-            return audit_consumers(args.consumer)
+            return audit_consumers(args.consumer, args.frankenos_runtime)
+        if args.frankenos_runtime:
+            parser.error("--frankenos-runtime requires --consumer")
         if args.library:
             return audit_library(args.library.resolve(strict=True), args.profile, args.json_only, args.compare_to)
         if args.json_only or args.deterministic or args.profile != "interpose" or args.compare_to:

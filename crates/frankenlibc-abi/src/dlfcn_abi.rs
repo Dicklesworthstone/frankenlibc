@@ -4618,7 +4618,9 @@ const STANDALONE_OWNED_RUNTIME_SONAMES: &[&str] = &[
     "libfrankenlibc.so.0",
     "libfrankenlibc_replace.so",
     "libfrankenlibc_abi.so",
+    #[cfg(target_arch = "x86_64")]
     "ld-linux-x86-64.so.2",
+    #[cfg(target_arch = "aarch64")]
     "ld-linux-aarch64.so.1",
 ];
 

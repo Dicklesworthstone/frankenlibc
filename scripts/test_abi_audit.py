@@ -13,13 +13,14 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    nis_coverage, read_library, release_elf_errors, release_elf_evidence,
+    companion_errors, nis_coverage, provider_abi, read_library, release_elf_errors, release_elf_evidence,
+    version_needs,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
-    RESTRICTED_NIS, check_arm_loader, dynamic, executable_entry, nis_imports,
+    RESTRICTED_NIS, check_arm_loader, dynamic, executable_entry, identity, nis_imports,
     unsupported_loader_requirements,
 )
 from ws8_build import verify_termios_imports
@@ -47,6 +48,51 @@ Version needs section '.gnu.version_r' contains 1 entry:
 
 
 class AbiAudit(unittest.TestCase):
+    def test_companion_imports_use_named_versions_and_calling_convention(self):
+        arm = HEADER.replace("Advanced Micro Devices X86-64", "AArch64").replace(
+            "  Class: ELF64", "  Class: ELF64\n  Data: 2's complement, little endian")
+        symbol = "_ZGVnN2v_cos"
+        provider = arm.replace("convert", symbol).replace("DEFAULT 1", "DEFAULT [VARIANT_PCS] 1")
+        consumer = arm.partition("Version definition section")[0].replace(
+            "WEAK DEFAULT UND imported@V2 (2)", f"GLOBAL DEFAULT [VARIANT_PCS] UND {symbol}@V1 (4)")
+        consumer += """ 0x0000000000000001 (NEEDED) Shared library: [libmvec.so.1]
+ 0x0000000000000001 (NEEDED) Shared library: [libcrypt.so.1]
+Version needs section '.gnu.version_r' contains 2 entries:
+  000000: Version: 1  File: libcrypt.so.1  Cnt: 1
+  0x0010:   Name: V1  Flags: none  Version: 3
+  0x0020: Version: 1  File: libmvec.so.1  Cnt: 1
+  0x0030:   Name: V1  Flags: none  Version: 4
+"""
+        target = identity(provider)
+        vector = provider_abi(provider)
+        plain = provider_abi(provider.replace("[VARIANT_PCS] ", ""))
+        providers = {"libmvec.so.1": vector, "libcrypt.so.1": plain}
+        self.assertEqual(companion_errors(consumer, target, providers), [])
+        self.assertEqual(companion_errors(consumer, target, {"libmvec.so.1": vector}),
+                         ["missing image provider libcrypt.so.1"])
+        # A definition in the wrong DSO, even with the same version string,
+        # cannot satisfy the version index assigned to libmvec.
+        wrong = {"libmvec.so.1": plain, "libcrypt.so.1": vector}
+        self.assertEqual(companion_errors(consumer, target, wrong),
+                         [f"libmvec.so.1: missing or incompatible {symbol}@V1"])
+        self.assertEqual(companion_errors(consumer.replace("V1 (4)", "V1 (3)"), target, wrong), [])
+        self.assertEqual(companion_errors(consumer.replace("GLOBAL DEFAULT [VARIANT_PCS] UND",
+                                                           "WEAK DEFAULT [VARIANT_PCS] UND"), target, wrong), [])
+        no_version = {**providers, "libmvec.so.1": vector._replace(versions=set())}
+        self.assertEqual(companion_errors(consumer, target, no_version),
+                         ["libmvec.so.1: missing version V1"])
+        self.assertEqual(companion_errors(consumer.replace("AArch64", "Advanced Micro Devices X86-64"),
+                                          target, providers), ["consumer architecture differs from runtime"])
+        self.assertEqual(companion_errors(consumer.replace("libcrypt.so.1", "libnss_remote.so.2"),
+                                          target, providers), ["unsupported name service module libnss_remote.so.2"])
+        self.assertTrue(linkage_changes(provider, provider.replace("[VARIANT_PCS] ", "")))
+        for bad in (consumer.replace("Cnt: 1", "Cnt: 2"), consumer.replace("Version: 4", "Version: 3"),
+                    consumer.replace("2 entries:", "3 entries:"), " 0x6ffffffe (VERNEED) 0x10"):
+            with self.assertRaises(ValueError):
+                version_needs(bad)
+        with self.assertRaisesRegex(ValueError, "unattributed"):
+            companion_errors(consumer.replace("V1 (4)", "V1 (6)"), target, providers)
+
     def test_unsupported_loader_requirements(self):
         ordinary = """ 0x0000000000000001 (NEEDED) Shared library: [libFILTER.so]
  0x000000000000000e (SONAME) Library soname: [GLOBAUDIT]

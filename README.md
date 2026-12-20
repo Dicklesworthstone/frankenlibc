@@ -225,6 +225,15 @@ from these groups or unsupported standalone audit and filter requirements. It re
 imports separately. The installed linker driver and workload checks enforce both rules.
 Include each dependency explicitly. The check cannot see later string-based `dlsym` requests.
 
+For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so` to compare versioned
+imports with the actual replacement file. Pass image libraries such as `libcrypt.so.1`,
+`libstdc++.so.6` and `libgcc_s.so.1` as additional `--consumer` files when needed. The check
+uses the ELF version index to select the named provider, checks the AArch64 variant calling
+convention, and reports missing versions, symbols and explicitly required NSS modules in
+`companion_errors`. Exit 3 means at least one file is blocked. This checks ELF metadata only.
+Run the release ABI audit separately and test the installed image with its actual search paths,
+name-service configuration and locale data.
+
 The NIS wire contract uses [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html)
 and the public GNU rpcsvc record layouts. It requires no server. Integers occupy four
 big-endian bytes. Strings and binary data carry a byte count and pad to a four-byte
@@ -3567,7 +3576,9 @@ python3 scripts/link_standalone.py --runtime-dir /opt/fl/usr/lib/frankenlibc \
     --library /opt/app/lib/libsqlite3.so.0 -o query -- query.c -O2
 ```
 
-Supply each application library with a separate `--library`. For C++ set `CC=g++` and include `libstdc++.so.6`. The driver checks that the package's runtime aliases, including `libm.so.6` and `libgcc_s.so.1`, resolve to the installed replacement. The replacement must supply the symbol versions imported by the application libraries. An older package with unversioned exports can fail this link even if its loader runs an existing binary.
+Supply each application library with a separate `--library`. For C++ set `CC=g++` and include `libstdc++.so.6`. The driver checks that the package's runtime aliases resolve to the installed replacement. The replacement must supply the symbol versions imported by the application libraries. An older package with unversioned exports can fail this link even if its loader runs an existing binary.
+
+The package and AArch64 test directory link `libc.so.6`, `libm.so.6`, `libpthread.so.0`, `libdl.so.2`, `librt.so.1`, `libutil.so.1`, `libanl.so.1` and `libresolv.so.2` to one file. Startup checks the version requested through each name even when it maps the shared file only once. The self-contained WS8 tests also alias `libmvec.so.1`, `libgcc_s.so.1` and `libcrypt.so.1`. The FrankenOS image must supply its own compiler runtime, unwinder, C++ library and libcrypt. The WS8 links for those providers cannot qualify that image.
 
 The executable embeds absolute paths, with the runtime directory first in the inherited ELF `RPATH`. Link in the final installation location and relink after moving the files. This mode rejects libraries with their own `RPATH` or `RUNPATH`. The separate `--interpreter` and `--libc` options still require explicit providers for every dependency.
 

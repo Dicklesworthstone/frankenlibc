@@ -14,6 +14,7 @@
  *   5. Native stdio (fopen / fprintf / fflush / fclose / fgets / snprintf)
  *   6. Versioned dlopen + dlvsym (UCR10_V1, UCR10_V2, default dlsym)
  *   7. Negative control: dlvsym with wrong version fails before invocation
+ *   8. Companion library handles share versioned addresses with the runtime
  */
 
 #include <frankenlibc/standalone.h>
@@ -75,7 +76,10 @@ static int verify_no_host_glibc_in_maps(void) {
             saw_loader = 1;
         }
         if (strstr(line, "/libc.so.6") != NULL || strstr(line, "ld-linux-") != NULL ||
-            strstr(line, "libpthread.so.0") != NULL) {
+            strstr(line, "libpthread.so.0") != NULL || strstr(line, "/libm.so.6") != NULL ||
+            strstr(line, "/librt.so.1") != NULL || strstr(line, "/libdl.so.2") != NULL ||
+            strstr(line, "/libutil.so.1") != NULL || strstr(line, "/libanl.so.1") != NULL ||
+            strstr(line, "/libresolv.so.2") != NULL) {
             fprintf(stderr, "FAIL: host glibc mapping detected: %s", line);
             saw_host_libc = 1;
         }
@@ -92,6 +96,57 @@ static int verify_no_host_glibc_in_maps(void) {
     return 0;
 }
 
+static int verify_companion_handles(void) {
+#if defined(__aarch64__)
+    const char *baseline = "GLIBC_2.17";
+    const char *parser = "GLIBC_2.17";
+    const char *foreign = "ld-linux-x86-64.so.2";
+#elif defined(__x86_64__)
+    const char *baseline = "GLIBC_2.2.5";
+    const char *parser = "GLIBC_2.9";
+    const char *foreign = "ld-linux-aarch64.so.1";
+#else
+#error Unsupported standalone interpreter architecture
+#endif
+    const struct {
+        const char *name, *symbol, *version;
+    } cases[] = {
+        {"libm.so.6", "cos", baseline},
+        {"libpthread.so.0", "pthread_create", "GLIBC_2.34"},
+        {"libdl.so.2", "dlopen", "GLIBC_2.34"},
+        {"librt.so.1", "clock_gettime", "GLIBC_2.17"},
+        {"libutil.so.1", "logwtmp", baseline},
+        {"libanl.so.1", "getaddrinfo_a", baseline},
+        {"libresolv.so.2", "ns_initparse", parser},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        void *handle = dlopen(cases[i].name, RTLD_NOW | RTLD_NOLOAD);
+        if (!handle) {
+            fprintf(stderr, "FAIL: missing companion %s\n", cases[i].name);
+            return 1;
+        }
+        void *expected = dlsym(RTLD_DEFAULT, cases[i].symbol);
+        void *plain = dlsym(handle, cases[i].symbol);
+        void *versioned = dlvsym(handle, cases[i].symbol, cases[i].version);
+        (void)dlerror();
+        void *wrong = dlvsym(handle, cases[i].symbol, "GLIBC_99.0");
+        int refused = !wrong && dlerror() != NULL;
+        if (!expected || plain != expected || versioned != expected || !refused) {
+            fprintf(stderr, "FAIL: %s %s@%s default=%p plain=%p versioned=%p refused=%d\n",
+                    cases[i].name, cases[i].symbol, cases[i].version, expected, plain, versioned, refused);
+            dlclose(handle);
+            return 2;
+        }
+        if (dlclose(handle) != 0) return 3;
+    }
+    if (dlopen(foreign, RTLD_NOW | RTLD_NOLOAD) != NULL) {
+        fprintf(stderr, "FAIL: accepted foreign interpreter alias %s\n", foreign);
+        return 4;
+    }
+    (void)dlerror();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <plugin.so> <stdio-tmp-file>\n",
@@ -105,6 +160,10 @@ int main(int argc, char **argv) {
     int map_rc = verify_no_host_glibc_in_maps();
     if (map_rc != 0) {
         return 10 + map_rc;
+    }
+    int companion_rc = verify_companion_handles();
+    if (companion_rc != 0) {
+        return 60 + companion_rc;
     }
 
     /* 2. Allocator lifecycle check. */

@@ -3578,10 +3578,7 @@ fn is_implicit_libc_basename(base: &[u8]) -> bool {
 }
 
 fn is_implicit_interp_basename(base: &[u8]) -> bool {
-    matches!(
-        base,
-        b"ld-frankenlibc.so" | b"ld-linux-x86-64.so.2" | b"ld-linux-aarch64.so.1"
-    )
+    base == b"ld-frankenlibc.so" || is_platform_interpreter_alias(base)
 }
 
 fn is_implicit_vdso_basename(base: &[u8]) -> bool {
