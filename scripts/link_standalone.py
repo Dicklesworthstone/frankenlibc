@@ -21,8 +21,11 @@ import shutil
 import subprocess
 import tempfile
 
-PACKAGED_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
-                    "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1")
+LIBC_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+                "libutil.so.1", "libanl.so.1", "libresolv.so.2")
+# The self-contained WS8 package also exercises its own unwinder and crypt.
+# These two providers belong to the image in the FrankenOS profile.
+PACKAGED_SONAMES = (*LIBC_SONAMES, "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1")
 # The loader resolves the native interpreter name in memory (matches_name
 # in tools/ld_frankenlibc). No host ld-linux file belongs in the search path.
 INTERPRETER_ALIASES = {
@@ -73,13 +76,20 @@ def dynamic_symbol_rows(text):
         fields = row.split()
         if len(fields) < 7 or fields[0] != f"{index}:":
             raise ValueError(f"invalid dynsym row: {row}")
-        yield row, fields
+        # On AArch64 readelf inserts the variant calling convention between
+        # Vis and Ndx for definitions and imports alike.
+        variant_pcs = fields[6] == "[VARIANT_PCS]"
+        if variant_pcs:
+            if len(fields) < 9:
+                raise ValueError(f"incomplete variant PCS symbol: {row}")
+            fields = fields[:6] + fields[7:]
+        yield row, fields, variant_pcs
 
 
 def nis_imports(text):
     """Inspect imports only. A weak reference does not require the service."""
     imports = []
-    for row, fields in dynamic_symbol_rows(text):
+    for row, fields, _ in dynamic_symbol_rows(text):
         if fields[6] != "UND" or fields[4] == "LOCAL":
             continue
         if len(fields) < 8:

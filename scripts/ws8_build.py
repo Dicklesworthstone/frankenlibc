@@ -27,7 +27,8 @@ from link_standalone import (
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
+ELF_MACHINES = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
+HOST_LIBRARY = re.compile(r"^(?:lib(?:c|pthread|dl|m|rt|util|anl|resolv|gcc_s|crypt|mvec)[.-]|ld-linux|ld-musl)")
 REQUIRED_PROVIDERS = {"malloc", "free", "calloc", "realloc", "strlen", "memcpy", "memmove", "strcmp", "snprintf",
                       "__frankenlibc_healing_action_count", "__frankenlibc_is_runtime_ready"}
 REQUIRED_CHECKS = {
@@ -1908,7 +1909,7 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
         raise ValueError("missing_worker_measurement")
     metrics = worker_record(metrics_path.read_bytes(), "worker_measurement")
     check_standalone_metrics(metrics, build, arch, event="library_build", status="built")
-    machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
+    machine = ELF_MACHINES[arch]
     _, sonames = inspect_interpreter(["readelf"], ld, machine=machine)
     if sonames != ["ld-frankenlibc.so"]:
         raise ValueError("unexpected worker interpreter SONAME")
@@ -2102,7 +2103,7 @@ def build_workload_pair(source, obj, host, installed, runtime, *flags, libs=()):
 def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",), library_dirs=None,
                     require_rpath=False):
     """Check PT_INTERP, library search order and dependencies before execution."""
-    machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
+    machine = ELF_MACHINES[arch]
     directories = (loader.parent,) if library_dirs is None else library_dirs
     if not directories or any(not directory.is_absolute() or ":" in str(directory) for directory in directories):
         return False
@@ -2170,6 +2171,7 @@ def dependency_issues(result, directory, app_lib):
         return ["loader_list_failed"]
     issues = []
     seen = set()
+    machine = ELF_MACHINES.get(os.uname().machine)
     runtime = (directory / "libfrankenlibc_replace.so").resolve()
     for line in result["stdout"].splitlines():
         name, sep, resolved = line.strip().partition(" => ")
@@ -2177,7 +2179,7 @@ def dependency_issues(result, directory, app_lib):
             issues.append(line or "empty_resolution")
             continue
         seen.add(name)
-        if name.startswith("ld-linux") and resolved == "ld-frankenlibc.so":
+        if name == INTERPRETER_ALIASES.get(machine) and resolved == "ld-frankenlibc.so":
             continue
         path = pathlib.Path(resolved)
         expected = runtime if name in PACKAGED_SONAMES else app_lib / name
@@ -2573,8 +2575,7 @@ def verify_installed_runtime(prefix, work, library_sha, loader_sha, *, sqlite=Tr
     library, loader = installed_pair(prefix, library_sha, loader_sha)
     directory = library.parent
     arch, _, _ = link_providers(["readelf"], loader, directory / "libc.so.6", [], packaged=True)
-    native = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}
-    if arch[2] != native.get(os.uname().machine):
+    if arch[2] != ELF_MACHINES.get(os.uname().machine):
         raise ValueError(f"wrong packaged ELF architecture: {arch[2]}")
     for path in (library, loader):
         for flags in ([], ["-D"]):

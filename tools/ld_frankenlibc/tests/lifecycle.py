@@ -67,6 +67,53 @@ def capacity(build, root, source, system, candidate, baseline):
     print(f"capacity: {cases} passed (GNU 4, candidate 4)", flush=True)
 
 
+def companion_versions(build, root, source, system, candidate):
+    # Link against separate objects, then expose one inode at all three names.
+    # The versioned import must come from a secondary name. --list checks
+    # VERNEED before relocation could independently detect a missing symbol.
+    names = ("libutil.so.1", "libanl.so.1", "libresolv.so.2")
+    for role in ("base", "parent"):
+        build("-c", "-fPIC", "-D" + role.upper(), str(source), "-o", role + ".o")
+    for name in names[:-1]:
+        build("-shared", "base.o", "-Wl,-soname," + name, "-o", name)
+    for version in ("V1", "V2"):
+        (root / f"{version}.map").write_text(f"COMPANION_{version} {{ global: parent; }};\n")
+    build("-shared", "parent.o", "-Wl,-soname," + names[-1],
+          "-Wl,--version-script=V2.map", "-o", names[-1])
+    build("-fPIE", "-pie", str(source), "-L.", "-Wl,--no-as-needed",
+          *("-l:" + name for name in names), "-Wl,-E", "-Wl,--dynamic-linker," + str(candidate),
+          "-o", "companions")
+    table = subprocess.check_output(["readelf", "-dVW", "companions"], cwd=root, text=True)
+    assert re.findall(r"\(NEEDED\).*?\[(.*?)\]", table) == list(names), table
+    assert re.search(r"File: libresolv\.so\.2\s+Cnt: 1\s+0x\w+:\s+Name: COMPANION_V2\b", table), table
+    for version in ("V2", "V1"):
+        directory = root / version
+        directory.mkdir()
+        build("-shared", "base.o", "parent.o", "-Wl,-soname,libcombined.so",
+              "-Wl,-init,legacy_init,-fini,legacy_fini", f"-Wl,--version-script={version}.map",
+              "-o", str(directory / "libcombined.so"))
+        for name in names:
+            (directory / name).symlink_to("libcombined.so")
+        for label, command in [("GNU", [system]), ("kernel", []), ("direct", [candidate]),
+                               ("list", [candidate, "--list"])]:
+            result = subprocess.run([*command, "./companions", "x"], cwd=root,
+                                    env={"MARKER": "yes", "LD_LIBRARY_PATH": str(directory)},
+                                    capture_output=True, timeout=5, check=False)
+            context = (version, label, result)
+            if version == "V2":
+                assert result.returncode == 0 and not result.stderr, context
+                if label == "list":
+                    assert result.stdout.count(b" => ") == 1, context
+                else:
+                    assert result.stdout == b"PBCDM", context
+            elif label == "GNU":
+                assert result.returncode > 0 and not result.stdout and b"COMPANION_V2" in result.stderr, context
+            else:
+                assert result.returncode == 127 and not result.stdout, context
+                assert result.stderr == b"ld-frankenlibc: missing version COMPANION_V2 in libresolv.so.2\n", context
+            print(f"{label}: companion {version}: PASS")
+
+
 def kernel_refusals(build, root, source, candidate):
     # The unmodified program just ran under the candidate via PT_INTERP.
     # Exercise GNU linker output independently of the direct-invocation
@@ -79,6 +126,7 @@ def kernel_refusals(build, root, source, candidate):
     for path, tag in [("libfilter.so", "FILTER"), ("audited", "AUDIT")]:
         table = subprocess.check_output(["readelf", "-dW", path], cwd=root, text=True)
         assert f"({tag})" in table, (path, table)
+
     def refused(result, reason):
         assert result.returncode == 127 and not result.stdout, (reason, result)
         assert result.stderr == b"ld-frankenlibc: " + reason + b"\n", (reason, result)
@@ -143,6 +191,7 @@ def main():
                     assert result.stdout == expected, (
                         str(loader), label, arg, result.stdout, expected, result.stderr)
                     print(f"{loader}: {label}: {result.stdout.decode()}")
+        companion_versions(build, Path(tmp), source, system, candidate)
         kernel_refusals(build, Path(tmp), source, candidate)
         capacity(build, Path(tmp), source, system, candidate, baseline)
 

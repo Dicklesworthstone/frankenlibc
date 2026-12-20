@@ -64,6 +64,9 @@ import time
 from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root / "scripts"))
+from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES
+
 interpose_so = Path(sys.argv[2]).resolve()
 standalone_so = Path(sys.argv[3]).resolve()
 ld_so = Path(sys.argv[4]).resolve()
@@ -192,20 +195,11 @@ shutil.copy2(ld_so, st_ld)
 os.chmod(st_ld, 0o755)
 shutil.copy2(standalone_so, st_libc)
 os.chmod(st_libc, 0o755)
-for soname in (
-    "libc.so.6",
-    "libm.so.6",
-    "libpthread.so.0",
-    "libdl.so.2",
-    "librt.so.1",
-    "libgcc_s.so.1",
-    "libcrypt.so.1",
-    "libmvec.so.1",
-):
+for soname in PACKAGED_SONAMES:
     link = st_lib / soname
     if not link.is_symlink() or link.readlink() != Path("libfrankenlibc_replace.so"):
         link.symlink_to("libfrankenlibc_replace.so")
-ld_alias = st_lib / "ld-linux-aarch64.so.1"
+ld_alias = st_lib / INTERPRETER_ALIASES["AArch64"]
 if not ld_alias.is_symlink() or ld_alias.readlink() != Path("ld-frankenlibc.so"):
     ld_alias.symlink_to("ld-frankenlibc.so")
 

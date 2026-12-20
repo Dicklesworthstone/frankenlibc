@@ -2014,6 +2014,7 @@ class StandalonePair(unittest.TestCase):
 
     def test_installed_runtime_requires_every_alias_to_resolve_to_the_same_file(self):
         names = {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+                 "libutil.so.1", "libanl.so.1", "libresolv.so.2",
                  "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1"}
         self.assertEqual(set(PACKAGED_SONAMES), names)
         for missing in [None, *sorted(names)]:
@@ -2129,9 +2130,10 @@ class StandalonePair(unittest.TestCase):
         arch = os.uname().machine
         native = "ld-linux-x86-64.so.2" if arch == "x86_64" else "ld-linux-aarch64.so.1"
         consumer = app / "libconsumer.so"
-        shared(consumer, "int query(void) { return 7; }", "-l:libm.so.6", "-l:libgcc_s.so.1", "-l:" + native)
+        companions = ("libm.so.6", "libgcc_s.so.1", "libutil.so.1", "libanl.so.1", "libresolv.so.2", native)
+        shared(consumer, "int query(void) { return 7; }", *("-l:" + alias for alias in companions))
         needed = subprocess.check_output(["readelf", "-dW", consumer], text=True, timeout=10)
-        for name in ("libm.so.6", "libgcc_s.so.1", native):
+        for name in companions:
             self.assertIn(f"[{name}]", needed)
         source = self.root / "application.c"
         source.write_text("extern int query(void); int main(void) { return query(); }\n")
@@ -2140,7 +2142,7 @@ class StandalonePair(unittest.TestCase):
         self.assertEqual(interpreter, loader)
         self.assertEqual(direct, ("libconsumer.so", "libc.so.6"))
         self.assertEqual(directories, [runtime, app])
-        for alias in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"):
+        for alias in ("libc.so.6", *companions[:-1]):
             self.assertEqual(inputs[alias].resolve(), library)
         self.assertEqual(link.count("-Wl,-rpath-link,."), 1)
         self.assertEqual([link[i + 2] for i, flag in enumerate(link) if flag == "-rpath"], list(map(str, directories)))
@@ -2320,8 +2322,9 @@ class StandalonePair(unittest.TestCase):
                         library + loader + loader, library + loader.replace("3000-", "1800-")):
             with self.subTest(maps=invalid):
                 self.assertTrue(mapping_issues(invalid, self.root))
-        host = "5000-6000 r-xp 00000000 00:00 0 /lib/libc.so.6\n"
-        self.assertEqual(mapping_issues(library + loader + host, self.root), ["/lib/libc.so.6"])
+        for name in PACKAGED_SONAMES:
+            host = f"5000-6000 r-xp 00000000 00:00 0 /lib/{name}\n"
+            self.assertEqual(mapping_issues(library + loader + host, self.root), [f"/lib/{name}"])
 
     def test_installed_probe_requires_both_mappings_and_each_requested_observation(self):
         # A real ELF and the system loader provide independent addresses. These
@@ -2402,12 +2405,20 @@ class StandalonePair(unittest.TestCase):
         alias = self.root / "libc.so.6"
         alias.symlink_to(self.library.name)
         libc_line = f"libc.so.6 => {alias}\n"
-        valid = f"{libc_line}libexample.so => {plugin}\nld-linux-x86-64.so.2 => ld-frankenlibc.so\n"
+        native = "ld-linux-aarch64.so.1" if os.uname().machine == "aarch64" else "ld-linux-x86-64.so.2"
+        valid = f"{libc_line}libexample.so => {plugin}\n{native} => ld-frankenlibc.so\n"
 
         def issues(stdout, code=0):
             return dependency_issues(dict(stdout=stdout, exit_code=code), self.root, app)
 
         self.assertEqual(issues(valid), [])
+        for companion in ("libanl.so.1", "libresolv.so.2", "libutil.so.1"):
+            (self.root / companion).symlink_to(self.library.name)
+            (app / companion).write_bytes(b"foreign")
+            self.assertEqual(issues(valid + f"{companion} => {self.root / companion}\n"), [])
+            self.assertTrue(issues(valid + f"{companion} => {app / companion}\n"))
+        for wrong in (set(INTERPRETER_ALIASES.values()) - {native}) | {"ld-linux-unrecognized.so.1"}:
+            self.assertTrue(issues(valid.replace(native, wrong)))
         self.assertTrue(issues(valid, 1))
         for bad in ("", valid + libc_line, f"libexample.so => {plugin}", f"libc.so.6 => {plugin}",
                     libc_line + "missing", libc_line + "libm.so.6 => not found",
