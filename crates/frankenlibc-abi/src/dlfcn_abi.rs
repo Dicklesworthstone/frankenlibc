@@ -4612,8 +4612,6 @@ const STANDALONE_OWNED_RUNTIME_SONAMES: &[&str] = &[
     "libutil.so.1",
     "libresolv.so.2",
     "libanl.so.1",
-    "libcrypt.so.1",
-    "libcrypt.so.2",
     "libfrankenlibc.so",
     "libfrankenlibc.so.0",
     "libfrankenlibc_replace.so",
@@ -4624,9 +4622,55 @@ const STANDALONE_OWNED_RUNTIME_SONAMES: &[&str] = &[
     "ld-linux-aarch64.so.1",
 ];
 
+/// An image may supply a separate libxcrypt. Only the self-contained package
+/// installs a link to the replacement itself. A bare name can use that link
+/// beside the runtime unless a distinct startup object owns the name.
+#[cfg(feature = "standalone")]
+fn standalone_runtime_link(name: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    if crate::malloc_abi::signal_handler_context_now().unwrap_or(true) {
+        return false;
+    }
+    let self_addr = standalone_runtime_link as *const () as usize;
+    let objects = standalone_phdr_objects();
+    let Some(runtime) = objects
+        .iter()
+        .find(|obj| standalone_object_contains_range(obj, self_addr, 1))
+    else {
+        return false;
+    };
+    if name.contains('/') {
+        return standalone_object_matches_soname_or_basename(runtime, name.as_bytes());
+    }
+    if objects.iter().any(|obj| {
+        obj.base != runtime.base
+            && standalone_object_matches_soname_or_basename(obj, name.as_bytes())
+    }) {
+        return false;
+    }
+    let path = runtime.name.strip_suffix(b"\0").unwrap_or(&runtime.name);
+    let path = Path::new(std::ffi::OsStr::from_bytes(path));
+    path.is_absolute()
+        && standalone_object_matches_soname_or_basename(
+            runtime,
+            path.with_file_name(name).as_os_str().as_bytes(),
+        )
+}
+
 #[cfg(feature = "standalone")]
 pub(crate) fn standalone_is_owned_runtime_soname(name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
+    if matches!(base, "libcrypt.so.1" | "libcrypt.so.2") {
+        // SAFETY: this thread owns its errno cell. File identity probes
+        // can set errno even when a subsequent image lookup succeeds.
+        let saved = unsafe { *crate::errno_abi::__errno_location() };
+        let owned = standalone_runtime_link(name);
+        // SAFETY: restore the same thread's cell before returning to C.
+        unsafe { crate::errno_abi::set_abi_errno(saved) };
+        return owned;
+    }
     STANDALONE_OWNED_RUNTIME_SONAMES.contains(&base)
 }
 
@@ -4713,7 +4757,13 @@ fn standalone_is_host_runtime_soname(name: &[u8]) -> bool {
             false
         }
     };
+    // Interposition reconciles libxcrypt exports with the host loader.
+    // A standalone image's own provider must remain visible to lookup.
+    let host_crypt = !cfg!(feature = "standalone")
+        && (matches!(base, b"libcrypt.so.1" | b"libcrypt.so.2")
+            || (base.starts_with(b"libcrypt-") && base.ends_with(b".so")));
     is_libmvec
+        || host_crypt
         || base == b"ld-frankenlibc"
         || base.starts_with(b"ld-frankenlibc.")
         || matches!(
@@ -4726,8 +4776,6 @@ fn standalone_is_host_runtime_soname(name: &[u8]) -> bool {
                 | b"libutil.so.1"
                 | b"libresolv.so.2"
                 | b"libanl.so.1"
-                | b"libcrypt.so.1"
-                | b"libcrypt.so.2"
                 | b"ld-linux-x86-64.so.2"
                 | b"ld-linux-aarch64.so.1"
         )
@@ -4740,7 +4788,6 @@ fn standalone_is_host_runtime_soname(name: &[u8]) -> bool {
                 || base.starts_with(b"libutil-")
                 || base.starts_with(b"libresolv-")
                 || base.starts_with(b"libanl-")
-                || base.starts_with(b"libcrypt-")
                 || base.starts_with(b"ld-")))
 }
 
