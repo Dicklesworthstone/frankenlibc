@@ -99,10 +99,39 @@ CODEGEN_INPUTS = {
 CODEGEN_UNITS = (1, 4, 8, 16)
 
 
-def release_workers(daemon, db, now, requested):
+def build_disk_headroom(capabilities):
+    """Return bytes available for growth on the tightest reserved filesystem.
+
+    RCH omits the ledger when there are no active reservations. Each row
+    already aggregates the live budgets and largest floor on one filesystem.
+    """
+    if not isinstance(capabilities, dict):
+        raise ValueError("missing_build_disk_capabilities")
+    ledger = capabilities.get("build_disk_reservations_v1", [])
+    if not isinstance(ledger, list):
+        raise ValueError("invalid_build_disk_reservations")
+    limits = []
+    for entry in ledger:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid_build_disk_reservations")
+        values = [entry.get(key) for key in ("free_bytes", "reserved_bytes", "floor_bytes")]
+        if any(type(value) is not int or value < 0 for value in values):
+            raise ValueError("invalid_build_disk_reservations")
+        free, reserved, floor = values
+        limits.append(max(0, free - reserved - floor))
+    return min(limits, default=None)
+
+
+def release_workers(daemon, db, now, requested, reports):
     """Use RCH's absolute memory sample. Its pressure percentage includes swap and dirty pages."""
     if daemon["admission"]["admission_closed"] is not False:
         raise ValueError("rch_admission_closed")
+    capabilities = {}
+    for report in reports:
+        name = report["id"]
+        if name in capabilities:
+            raise ValueError("duplicate_worker_capabilities")
+        capabilities[name] = report.get("capabilities")
     rows = []
     seen = set()
     for worker in daemon["workers"]:
@@ -130,6 +159,14 @@ def release_workers(daemon, db, now, requested):
             "WHERE worker_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1", (name,)
         ).fetchone()
         stamp, ram = sample or (None, None)
+        # RCH accounts for reservations separately from the physical sbh ratio.
+        # Record both even when a different threshold blocks the worker.
+        try:
+            headroom = build_disk_headroom(capabilities.get(name))
+            capacity_error = None
+        except ValueError as exc:
+            headroom = None
+            capacity_error = str(exc)
         if worker["status"] != "healthy" or worker.get("circuit_state") != "closed":
             reason = "unhealthy"
         elif type(used) is not int or type(slots) is not int or used < 0 or slots < 0:
@@ -148,9 +185,14 @@ def release_workers(daemon, db, now, requested):
             reason = "insufficient_ram"
         elif worker.get("pressure_state") != "healthy":
             reason = "worker_pressure"
+        elif capacity_error:
+            reason = capacity_error
+        elif headroom is not None and headroom < MIN_DISK_GIB * 2**30:
+            reason = "insufficient_unreserved_build_disk"
         else:
             reason = "eligible"
         rows.append({"worker_id": name, "reason": reason, "available_mib": ram,
+                     "build_disk_headroom_bytes": headroom,
                      "disk_free_gib": disk, "disk_free_ratio": ratio, "sample_time": stamp})
     return rows
 
@@ -196,6 +238,10 @@ def release_preflight(arch, trace, commit):
             ["rch", "--json", "status", "--workers"], timeout=15, text=True))
         if status["success"] is not True:
             raise ValueError("rch_status_failed")
+        capabilities = json.loads(subprocess.check_output(
+            ["rch", "--json", "workers", "capabilities"], timeout=15, text=True))
+        if capabilities["success"] is not True:
+            raise ValueError("rch_capabilities_failed")
         # RCH's daemon persists these snapshots in its platform data directory.
         data = (pathlib.Path.home() / "Library/Application Support/com.rch.rch" if os.uname().sysname == "Darwin"
                 else pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share") / "rch")
@@ -203,7 +249,8 @@ def release_preflight(arch, trace, commit):
         requested = os.environ.get("RCH_WORKER") or os.environ.get("RCH_WORKERS") or ""
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             rows = release_workers(status["data"]["daemon"], db, int(time.time()),
-                                   {name.strip() for name in requested.split(",") if name.strip()})
+                                   {name.strip() for name in requested.split(",") if name.strip()},
+                                   capabilities["data"]["workers"])
         row.update(candidates=rows, reason="no_eligible_worker")
         best = select_release_worker(rows)
         if best:

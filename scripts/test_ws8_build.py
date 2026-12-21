@@ -165,12 +165,62 @@ class ReleasePreflight(unittest.TestCase):
                        "pressure_telemetry_fresh": True, "pressure_build_disk_free_gb": 20,
                        "pressure_disk_free_ratio": 0.20}
         self.daemon = {"admission": {"admission_closed": False}, "workers": [self.worker]}
+        self.reports = [{"id": "builder", "capabilities": {}}]
 
     def sample(self, stamp, ram):
         self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, 'builder', ?, ?)", (stamp, ram))
 
     def reason(self, now=200):
-        return release_workers(self.daemon, self.db, now, set())[0]["reason"]
+        return release_workers(self.daemon, self.db, now, set(), self.reports)[0]["reason"]
+
+    def test_tightest_reserved_filesystem_must_cover_growth_after_its_own_floor(self):
+        self.sample(200, 32768)
+        gib = 2**30
+        self.worker.update(pressure_build_disk_free_gb=134, pressure_disk_free_ratio=0.15)
+        ledger = []
+        self.reports[0]["capabilities"]["build_disk_reservations_v1"] = ledger
+        self.assertEqual(self.reason(), "eligible")
+        ledger.append(dict(free_bytes=134 * gib, reserved_bytes=114 * gib, floor_bytes=10 * gib))
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports)
+        self.assertEqual(rows[0]["build_disk_headroom_bytes"], 10 * gib)
+        self.assertEqual(rows[0]["disk_free_gib"], 134)
+        self.assertEqual(rows[0]["reason"], "insufficient_unreserved_build_disk")
+        self.assertIsNone(select_release_worker(rows))
+        ledger[0]["reserved_bytes"] = 104 * gib
+        ledger.append(dict(free_bytes=42 * gib, reserved_bytes=12 * gib, floor_bytes=10 * gib))
+        self.assertEqual(self.reason(), "eligible")
+        ledger[1]["free_bytes"] -= 1
+        self.assertEqual(self.reason(), "insufficient_unreserved_build_disk")
+        ledger[1]["reserved_bytes"] = 100*gib
+        self.assertEqual(self.reason(), "insufficient_unreserved_build_disk")
+
+    def test_reservations_follow_worker_identity_and_allow_an_idle_alternative(self):
+        self.sample(200, 32768)
+        self.worker.update(pressure_build_disk_free_gb=128, pressure_disk_free_ratio=0.5)
+        self.daemon["workers"].append(dict(self.worker, id="idle", pressure_disk_free_ratio=0.25))
+        self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, 'idle', 200, 32768)")
+        self.reports.insert(0, {"id": "idle", "capabilities": {}})
+        self.reports[1]["capabilities"]["build_disk_reservations_v1"] = [
+            dict(free_bytes=128 << 30, reserved_bytes=103 << 30, floor_bytes=10 << 30)]
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports)
+        self.assertEqual(select_release_worker(rows)["worker_id"], "idle")
+        pinned = release_workers(self.daemon, self.db, 200, {"builder"}, self.reports)
+        self.assertIsNone(select_release_worker(pinned))
+
+    def test_missing_ambiguous_or_malformed_capacity_cannot_qualify(self):
+        self.sample(200, 32768)
+        report = self.reports.pop()
+        self.assertEqual(self.reason(), "missing_build_disk_capabilities")
+        self.reports.extend([report, report])
+        with self.assertRaisesRegex(ValueError, "duplicate_worker_capabilities"):
+            self.reason()
+        self.reports.pop()
+        valid = dict(free_bytes=128 << 30, reserved_bytes=0, floor_bytes=0)
+        for ledger in (None, {}, [None], [{}], [dict(valid, free_bytes="128")],
+                       [dict(valid, reserved_bytes=False)], [dict(valid, floor_bytes=-1)]):
+            with self.subTest(ledger=ledger):
+                report["capabilities"]["build_disk_reservations_v1"] = ledger
+                self.assertEqual(self.reason(), "invalid_build_disk_reservations")
 
     def test_worker_identifier_must_be_one_rch_name(self):
         for value in (None, "", "--job", "two workers", "dir/name", "x\ny"):
@@ -183,7 +233,7 @@ class ReleasePreflight(unittest.TestCase):
         self.sample(200, 16384)
         self.daemon["workers"].append(dict(self.worker, status="unreachable"))
         with self.assertRaisesRegex(ValueError, "duplicate_worker_id"):
-            release_workers(self.daemon, self.db, 200, {"builder"})
+            release_workers(self.daemon, self.db, 200, {"builder"}, self.reports)
 
     def test_slot_telemetry_must_be_nonnegative_integers(self):
         self.sample(200, 16384)
@@ -243,7 +293,7 @@ class ReleasePreflight(unittest.TestCase):
                 self.worker[field] = value
                 self.assertEqual(self.reason(), reason)
                 self.worker[field] = original
-        self.assertEqual(release_workers(self.daemon, self.db, 200, {"different-worker"}), [])
+        self.assertEqual(release_workers(self.daemon, self.db, 200, {"different-worker"}, self.reports), [])
         self.daemon["admission"]["admission_closed"] = True
         with self.assertRaisesRegex(ValueError, "rch_admission_closed"):
             self.reason()
@@ -252,10 +302,11 @@ class ReleasePreflight(unittest.TestCase):
         self.worker.update(pressure_build_disk_free_gb=105, pressure_disk_free_ratio=0.136)
         self.sample(200, 40960)
         for name, disk, ratio in (("roomier", 63, 0.163), ("too-small", 19, 0.95)):
+            self.reports.append({"id": name, "capabilities": {}})
             self.daemon["workers"].append(dict(self.worker, id=name, pressure_build_disk_free_gb=disk,
                                                 pressure_disk_free_ratio=ratio))
             self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, ?, 200, 20480)", (name,))
-        rows = release_workers(self.daemon, self.db, 200, set())
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports)
         self.assertEqual(rows[0]["reason"], "build_disk_pressure")
         self.assertEqual(select_release_worker(rows)["worker_id"], "roomier")
         self.assertIsNone(select_release_worker(rows[2:]))
