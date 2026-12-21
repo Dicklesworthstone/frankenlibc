@@ -1037,6 +1037,26 @@ static int errno_fenv_probe(const char *id, const char *library) {
     return ok ? 0 : 1;
 }
 
+enum { trim_span = 2 * 1024 * 1024 };
+
+/* mincore succeeds even for nonresident pages. Query saved integer addresses
+ * only, never dereference a freed allocation. SIZE_MAX means the kernel didn't
+ * confirm a whole mapping as either present or absent. */
+static size_t trim_unmapped_bytes(const uintptr_t *bases, int count, size_t page) {
+    unsigned char state[trim_span / 4096];
+    size_t bytes = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!mincore((void *)bases[i], trim_span, state)) continue;
+        if (errno != ENOMEM) return SIZE_MAX;
+        /* A single hole fails a range query. Require the whole mapping. */
+        for (size_t offset = 0; offset < trim_span; offset += page) {
+            if (!mincore((void *)(bases[i] + offset), page, state) || errno != ENOMEM) return SIZE_MAX;
+        }
+        bytes += trim_span;
+    }
+    return bytes;
+}
+
 /* Exercise the public release allocator without a test-only cache insertion.
  * The hardened arena holds up to 64 MiB in quarantine. Forty 2 MiB mappings
  * also allow the first evictions to pass the six retirement epochs. Keep all
@@ -1052,11 +1072,11 @@ static int check_trim(const char *library) {
     int (*ready)(void) = probe_symbol("__frankenlibc_is_runtime_ready", library);
     if (!allocate || !release || !trim || !ready || !ready()) return 2;
 
-    enum { count = 40, span = 2 * 1024 * 1024, payload = span - 64 };
-    unsigned char *blocks[count], state[span / 4096];
+    enum { count = 40, payload = trim_span - 64 };
+    unsigned char *blocks[count];
     uintptr_t bases[count];
     long page = sysconf(_SC_PAGESIZE);
-    if (page < 4096 || span % page) return 2;
+    if (page < 4096 || trim_span % page) return 2;
     volatile unsigned char *live = allocate(256);
     if (!live) return 2;
     for (int i = 0; i < 256; ++i) live[i] = (unsigned char)i;
@@ -1065,7 +1085,7 @@ static int check_trim(const char *library) {
         if (!blocks[i]) return 2;
         uintptr_t address = (uintptr_t)blocks[i];
         bases[i] = address - address % page;
-        if (address - bases[i] > span - payload) return 2;
+        if (address - bases[i] > trim_span - payload) return 2;
         blocks[i][0] = 1;
         blocks[i][payload - 1] = 2;
     }
@@ -1078,22 +1098,12 @@ static int check_trim(const char *library) {
     int freed = 0;
     do {
         if (hardened) release(blocks[freed++]);
-        /* mincore succeeds even for nonresident pages. Query saved integer
-         * addresses only, never dereference a freed allocation. */
-        for (int i = 0; i < freed; ++i) {
-            if (mincore((void *)bases[i], span, state)) return 3;
-        }
+        if (trim_unmapped_bytes(bases, freed, page) != 0) return 3;
         result = trim(SIZE_MAX);
+        unmapped = trim_unmapped_bytes(bases, freed, page);
+        if (unmapped == SIZE_MAX) return 3;
         repeat = trim(0);
-        for (int i = 0; i < freed; ++i) {
-            if (!mincore((void *)bases[i], span, state)) continue;
-            if (errno != ENOMEM) return 3;
-            /* A single hole fails a range query. Require the whole mapping. */
-            for (size_t offset = 0; offset < span; offset += page) {
-                if (!mincore((void *)(bases[i] + offset), page, state) || errno != ENOMEM) return 3;
-            }
-            unmapped += span;
-        }
+        if (trim_unmapped_bytes(bases, freed, page) != unmapped) return 3;
         failures += result != (unmapped != 0) || repeat != 0;
     } while (hardened && !unmapped && freed < count);
 
@@ -1106,7 +1116,7 @@ static int check_trim(const char *library) {
     release((void *)live);
     printf("malloc_trim: empty=%d released=%d repeat=%d unmapped=%zu intact=%d\n",
            empty, result, repeat, unmapped, intact);
-    return failures || !intact || unmapped != (hardened ? span : 0);
+    return failures || !intact || unmapped != (hardened ? trim_span : 0);
 }
 
 int main(int argc, char **argv) {

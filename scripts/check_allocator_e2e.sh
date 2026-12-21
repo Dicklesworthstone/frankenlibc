@@ -117,11 +117,11 @@ expected = {
     "fixture_malloc_stress": f"fixture_malloc_stress: PASS (3 tests) checksum={prediction['combined']}\n".encode(),
 }
 
-def run_case(fixture, mode, perturb, trial):
+def run_case(fixture, mode, perturb, trial, expected, *, trim=False):
     binary = run_dir / "bin" / fixture
-    label = f"{perturb or 'unset'}-{trial}"
+    label = "trim" if trim else f"{perturb or 'unset'}-{trial}"
     case_dir = run_dir / fixture / mode
-    if perturb or trial:
+    if trim or perturb or trial:
         case_dir /= label
     case_dir.mkdir(parents=True)
     record = case_dir / "provider.tsv"
@@ -131,9 +131,12 @@ def run_case(fixture, mode, perturb, trial):
         env.update(FRANKENLIBC_MODE=mode, LD_PRELOAD=provider)
     if perturb:
         env["MALLOC_PERTURB_"] = perturb
+    argv = [str(binary)]
+    if trim:
+        argv.extend(["--check-trim", provider])
     start = time.monotonic_ns()
     try:
-        result = subprocess.run([binary], env={**clean, **env}, capture_output=True, timeout=timeout)
+        result = subprocess.run(argv, env={**clean, **env}, capture_output=True, timeout=timeout)
         rc, stdout, stderr = result.returncode, result.stdout, result.stderr
     except subprocess.TimeoutExpired as exc:
         rc, stdout, stderr = 124, exc.stdout or b"", exc.stderr or b""
@@ -154,7 +157,7 @@ def run_case(fixture, mode, perturb, trial):
                fixture=fixture, source_sha256=digest(source / (fixture + ".c")),
                header_sha256=digest(source / "allocator_provider.h"), compiler=compilers[fixture],
                architecture=platform.machine(), cpu="native", mode=mode, perturb=perturb,
-               trial=trial, argv=[str(binary)], env=env, timeout=timeout,
+               trial=trial, argv=argv, env=env, timeout=timeout,
                binary_sha256=digest(binary), expected_provider=provider, provider=path,
                provider_sha256=digest(observed) if bound else None, candidate_sha256=library_sha,
                expected=expected[fixture].decode(), actual=stdout.decode(errors="replace"),
@@ -162,11 +165,9 @@ def run_case(fixture, mode, perturb, trial):
                first_failure=fault, failure_index=index[1].decode() if index else None,
                failure_byte=index[2].decode() if index and index[2] else None,
                prediction=prediction if fixture == "fixture_malloc_stress" else None)
-    with (run_dir / "cases.jsonl").open("a") as out:
-        print(json.dumps(row), file=out)
     if fault:
         print(f"[FAIL] {row['trace_id']} {fault}: {stdout!r} {stderr!r}")
-    return rc, stdout, fault
+    return rc, stdout, fault, row
 
 overall_ok = True
 rows = []
@@ -177,7 +178,10 @@ for fixture in fixtures:
     for perturb in ((None, "85", "170") if stress else (None,)):
         for trial in range(3 if stress else 1):
             for mode in modes:
-                results[mode].append(run_case(fixture, mode, perturb, trial))
+                rc, stdout, fault, row = run_case(fixture, mode, perturb, trial, expected)
+                with (run_dir / "cases.jsonl").open("a") as out:
+                    print(json.dumps(row), file=out)
+                results[mode].append((rc, stdout, fault))
     host, strict, hardened = (results[mode] for mode in modes)
     strict_match = all(a[:2] == b[:2] for a, b in zip(strict, host, strict=True))
     hardened_match = all(a[:2] == b[:2] for a, b in zip(hardened, host, strict=True))
@@ -202,7 +206,16 @@ for fixture in fixtures:
         }
     )
 
-overall_ok = overall_ok and digest(library) == library_sha
+# Whole-mapping reclamation is specific to the hardened arena. A host
+# allocator with a different retention policy is not an oracle for these calls.
+trims = {}
+for mode, released in (("strict", 0), ("hardened", 1)):
+    output = (f"malloc_trim: empty=0 released={released} repeat=0 "
+              f"unmapped={released * 2097152} intact=1\n").encode()
+    _, _, _, trims[mode] = run_case("fixture_malloc", mode, None, 0,
+                                    {"fixture_malloc": output}, trim=True)
+overall_ok = (overall_ok and all(row["first_failure"] is None for row in trims.values())
+              and digest(library) == library_sha)
 if overall_ok:
     try:
         require_smoke_exports(library)
@@ -214,6 +227,7 @@ payload = {
     "bead": "bd-2x5.5",
     "run_dir": str(run_dir),
     "fixtures": rows,
+    "malloc_trim": trims,
     "cases": str(run_dir / "cases.jsonl"),
     "prediction": prediction,
     "library": str(library),
@@ -230,6 +244,10 @@ for row in rows:
         f"strict_match={row['strict']['matches_host']} "
         f"hardened_match={row['hardened']['matches_host']}"
     )
+
+for mode, row in trims.items():
+    if row["first_failure"] is None:
+        print(f"[PASS] {mode} {row['actual'].strip()}")
 
 if not overall_ok:
     raise SystemExit(1)

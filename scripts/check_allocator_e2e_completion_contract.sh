@@ -258,6 +258,7 @@ if isinstance(gate_script, str):
             "TIMEOUT_SECONDS",
             "stress_signature()",
             "stdout == expected[fixture]",
+            "--check-trim",
             "FRANKENLIBC_ALLOCATOR_PROVIDER",
             "MALLOC_PERTURB_",
             "strict_match",
@@ -405,7 +406,8 @@ if not errors:
     if run.returncode or len(run_dirs) != 1:
         print(run.stdout, run.stderr, file=sys.stderr)
         err("allocator E2E execution failed or did not report one run")
-    else:
+    # Keep the per-mode evidence when a probe detects a regression.
+    if len(run_dirs) == 1:
         try:
             directory = pathlib.Path(run_dirs[0])
             report = json.loads((directory / "report.json").read_text())
@@ -417,8 +419,8 @@ if not errors:
                     "allocator E2E library digest mismatch")
             counts = {row["fixture"]: row["runs_per_mode"] for row in report["fixtures"]
                       if row["fixture_ok"] is True}
-            require(report["overall_ok"] is True and len(report["fixtures"]) == 2 and
-                    counts == {"fixture_malloc": 1, "fixture_malloc_stress": 9},
+            require(report["overall_ok"] is True, "allocator E2E reported a failed workload")
+            require(len(report["fixtures"]) == 2 and counts == {"fixture_malloc": 1, "fixture_malloc_stress": 9},
                     "allocator E2E incomplete fixture coverage")
             trials = [json.loads(line) for line in (directory / "cases.jsonl").read_text().splitlines()]
             expected = {(fixture, mode, perturb, trial)
@@ -434,7 +436,28 @@ if not errors:
                         (pathlib.Path(row["provider"]).name == "libc.so.6" if row["mode"] == "host"
                          else row["provider_sha256"] == sha and library.samefile(row["provider"])),
                         f"allocator E2E trial mismatch: {row['trace_id']}")
-            execution.update(library=str(library), library_sha256=sha, trials=len(trials))
+            trims = report["malloc_trim"]
+            require(set(trims) == {"strict", "hardened"}, "allocator E2E missing trim mode")
+            binary = directory / "bin" / "fixture_malloc"
+            with binary.open("rb") as stream:
+                binary_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            for mode, released in (("strict", 0), ("hardened", 1)):
+                row = trims[mode]
+                case = directory / "fixture_malloc" / mode / "trim"
+                expected_output = (f"malloc_trim: empty=0 released={released} repeat=0 "
+                                   f"unmapped={released * 2097152} intact=1\n")
+                require(row["mode"] == mode and row["fixture"] == "fixture_malloc"
+                        and row["argv"] == [str(binary), "--check-trim", str(library)]
+                        and row["binary_sha256"] == binary_sha and row["candidate_sha256"] == sha
+                        and row["provider_sha256"] == sha and library.samefile(row["provider"])
+                        and (case / "provider.tsv").read_bytes() == f"{mode}\t{row['provider']}\n".encode()
+                        and (case / "exit_code").read_bytes() == b"0\n"
+                        and (case / "stdout.txt").read_bytes() == expected_output.encode()
+                        and (case / "stderr.txt").read_bytes() == b""
+                        and row["first_failure"] is None and row["exit_code"] == 0
+                        and row["actual"] == row["expected"] == expected_output and not row["stderr"],
+                        f"allocator E2E {mode} malloc_trim evidence mismatch")
+            execution.update(library=str(library), library_sha256=sha, trials=len(trials), malloc_trim=trims)
         except (OSError, KeyError, TypeError, ValueError) as exc:
             err(f"invalid allocator E2E report: {exc}")
 
