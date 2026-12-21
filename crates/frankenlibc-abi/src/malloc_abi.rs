@@ -1996,139 +1996,73 @@ fn hardened_quarantine_watermark(class_index: usize) -> usize {
     }
 }
 
-const HARDENED_HDR_M0: u64 = 0xD1B5_4A32_D192_ED03;
-const HARDENED_HDR_M1: u64 = 0x94D0_49BB_1331_11EB;
-const HARDENED_HDR_M2: u64 = 0xBF58_476D_1CE4_E5B9;
-const HARDENED_HDR_M3: u64 = 0x9E37_79B9_7F4A_7C15;
-const HARDENED_TAIL_M0: u64 = 0x2545_F491_4F6C_DD1D;
-
-static HARDENED_SEG_KEYS_STATE: AtomicU8 = AtomicU8::new(0);
-static HARDENED_SEG_KEY0: AtomicU64 = AtomicU64::new(0);
-static HARDENED_SEG_KEY1: AtomicU64 = AtomicU64::new(0);
-static HARDENED_SEG_KEY2: AtomicU64 = AtomicU64::new(0);
-
-#[cold]
-#[inline(never)]
-fn init_hardened_segment_keys() -> (u64, u64, u64) {
-    // Derive 3 independent 64-bit process keys from the membrane's fail-closed
-    // `SYS_GETRANDOM` SipHash-1-3 tail key (zero deterministic fallback).
-    let k0 = frankenlibc_membrane::fingerprint::Canary::derive(
-        0x4853_4547_4B30_0001usize,
-        1,
-        1,
-        HARDENED_HDR_M0,
-    )
-    .as_u64()
-        | 1;
-    let k1 = frankenlibc_membrane::fingerprint::Canary::derive(
-        0x4853_4547_4B31_0002usize,
-        2,
-        2,
-        HARDENED_HDR_M1,
-    )
-    .as_u64()
-        | 1;
-    let k2 = frankenlibc_membrane::fingerprint::Canary::derive(
-        0x4853_4547_4B32_0003usize,
-        3,
-        3,
-        HARDENED_TAIL_M0,
-    )
-    .as_u64()
-        | 1;
-    if HARDENED_SEG_KEYS_STATE
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        HARDENED_SEG_KEY0.store(k0, Ordering::Relaxed);
-        HARDENED_SEG_KEY1.store(k1, Ordering::Relaxed);
-        HARDENED_SEG_KEY2.store(k2, Ordering::Relaxed);
-        HARDENED_SEG_KEYS_STATE.store(2, Ordering::Release);
-        return (k0, k1, k2);
-    }
-    while HARDENED_SEG_KEYS_STATE.load(Ordering::Acquire) != 2 {
-        core::hint::spin_loop();
-    }
-    (
-        HARDENED_SEG_KEY0.load(Ordering::Relaxed),
-        HARDENED_SEG_KEY1.load(Ordering::Relaxed),
-        HARDENED_SEG_KEY2.load(Ordering::Relaxed),
-    )
+/// Preserve 16-byte payload alignment and check the extra prefix word too.
+/// The segment sidecar owns the live size. A raw pointer carries no generation,
+/// so this detects damaged guards but cannot identify a stale caller after reuse.
+#[repr(C)]
+struct HardenedSegmentHeader {
+    generation_check: u64,
+    fingerprint: AllocationFingerprint,
 }
 
-#[inline(always)]
-fn hardened_segment_keys() -> (u64, u64, u64) {
-    if HARDENED_SEG_KEYS_STATE.load(Ordering::Acquire) == 2 {
-        (
-            HARDENED_SEG_KEY0.load(Ordering::Relaxed),
-            HARDENED_SEG_KEY1.load(Ordering::Relaxed),
-            HARDENED_SEG_KEY2.load(Ordering::Relaxed),
-        )
-    } else {
-        init_hardened_segment_keys()
-    }
-}
-
-#[inline(always)]
-fn hardened_segment_tag(user_ptr: usize, req: usize) -> u64 {
-    let (k0, k1, k2) = hardened_segment_keys();
-    let a = (user_ptr as u64) ^ k0;
-    let b = (req as u64).wrapping_mul(HARDENED_HDR_M3) ^ k1;
-    let m1 = (a as u128).wrapping_mul(b as u128);
-    let x = (m1 as u64) ^ ((m1 >> 64) as u64) ^ k2;
-    let m2 = (x as u128).wrapping_mul(((k0 ^ k1) | 1) as u128);
-    (m2 as u64) ^ ((m2 >> 64) as u64)
-}
+const _: () = assert!(size_of::<HardenedSegmentHeader>() == HARDENED_SEGMENT_HEADER_BYTES);
+const _: () = assert!(CANARY_SIZE == HARDENED_SEGMENT_CANARY_BYTES);
+static NEXT_SEGMENT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Stamp both the 32-byte leading authenticated header (`[user_ptr - 32 .. user_ptr)`)
 /// and the 8-byte trailing canary (`[user_ptr + req .. user_ptr + req + 8)`).
 #[inline(always)]
 unsafe fn write_hardened_segment_guards(user_ptr: usize, req: usize) {
-    let tag = hardened_segment_tag(user_ptr, req);
+    // The slot's release store publishes the guards. The counter only supplies
+    // unique generations, including on an in-place resize or a magazine hit.
+    let mut generation = NEXT_SEGMENT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    if generation == 0 {
+        generation = NEXT_SEGMENT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    let fingerprint = AllocationFingerprint::compute(user_ptr, req as u64, generation);
+    let header = HardenedSegmentHeader {
+        generation_check: !generation,
+        fingerprint,
+    };
     // SAFETY: hardened segment slots always reserve `32 + req + 8 <= class_size`
-    // starting at `user_ptr - 32`.
+    // starting at the aligned slot base. The tail has byte alignment.
     unsafe {
-        let hdr = (user_ptr - HARDENED_SEGMENT_HEADER_BYTES) as *mut u64;
-        std::ptr::write(hdr, tag ^ HARDENED_HDR_M0);
-        std::ptr::write(hdr.add(1), tag ^ HARDENED_HDR_M1);
-        std::ptr::write(hdr.add(2), tag ^ HARDENED_HDR_M2);
-        std::ptr::write(hdr.add(3), tag ^ HARDENED_HDR_M3);
-        std::ptr::write_unaligned((user_ptr + req) as *mut u64, tag ^ HARDENED_TAIL_M0);
+        let hdr = (user_ptr - HARDENED_SEGMENT_HEADER_BYTES) as *mut HardenedSegmentHeader;
+        std::ptr::write(hdr, header);
+        let tail = (user_ptr + req) as *mut [u8; CANARY_SIZE];
+        std::ptr::write(tail, fingerprint.canary_for(user_ptr).to_bytes());
     }
 }
 
-/// Verify both the 32-byte leading header and 8-byte trailing canary separately
-/// (for `mprobe` distinguishing `MCHECK_HEAD` vs `MCHECK_TAIL`).
+/// Give header damage priority over a tail mismatch, as in arena mprobe.
 #[inline(always)]
-fn verify_hardened_segment_guards(user_ptr: usize, req: usize) -> (bool, bool) {
-    let tag = hardened_segment_tag(user_ptr, req);
-    // SAFETY: caller proved slot is `LiveHardened(req)` inside our immortal segment arena.
-    unsafe {
-        let hdr = (user_ptr - HARDENED_SEGMENT_HEADER_BYTES) as *const u64;
-        let h0 = std::ptr::read(hdr) ^ HARDENED_HDR_M0;
-        let h1 = std::ptr::read(hdr.add(1)) ^ HARDENED_HDR_M1;
-        let h2 = std::ptr::read(hdr.add(2)) ^ HARDENED_HDR_M2;
-        let h3 = std::ptr::read(hdr.add(3)) ^ HARDENED_HDR_M3;
-        let tc = std::ptr::read_unaligned((user_ptr + req) as *const u64) ^ HARDENED_TAIL_M0;
-        let hdr_ok = ((h0 ^ tag) | (h1 ^ tag) | (h2 ^ tag) | (h3 ^ tag)) == 0;
-        (hdr_ok, tc == tag)
+fn hardened_segment_corruption(user_ptr: usize, req: usize) -> Option<SegmentCorruption> {
+    // SAFETY: the caller decoded LiveHardened(req) from the slot sidecar.
+    // The aligned prefix is initialized and every bit pattern is valid.
+    let header = unsafe {
+        std::ptr::read((user_ptr - HARDENED_SEGMENT_HEADER_BYTES) as *const HardenedSegmentHeader)
+    };
+    let fp = header.fingerprint;
+    if fp.size != req as u64
+        || fp.generation == 0
+        || header.generation_check != !fp.generation
+        || !fp.verify(user_ptr)
+    {
+        return Some(SegmentCorruption::Header);
     }
+    // SAFETY: only the independently bounded sidecar length locates the tail.
+    let tail = unsafe { std::ptr::read((user_ptr + req) as *const [u8; CANARY_SIZE]) };
+    (!fp.canary_for(user_ptr).verify(&tail)).then_some(SegmentCorruption::Tail)
 }
 
-/// Branchless verification of all 32 leading header bytes AND all 8 trailing canary bytes.
+enum SegmentCorruption {
+    Header,
+    Tail,
+}
+
 #[inline(always)]
 fn verify_hardened_segment_integrity(user_ptr: usize, req: usize) -> bool {
-    let tag = hardened_segment_tag(user_ptr, req);
-    // SAFETY: caller proved slot is `LiveHardened(req)` inside our immortal segment arena.
-    unsafe {
-        let hdr = (user_ptr - HARDENED_SEGMENT_HEADER_BYTES) as *const u64;
-        let h0 = std::ptr::read(hdr) ^ HARDENED_HDR_M0;
-        let h1 = std::ptr::read(hdr.add(1)) ^ HARDENED_HDR_M1;
-        let h2 = std::ptr::read(hdr.add(2)) ^ HARDENED_HDR_M2;
-        let h3 = std::ptr::read(hdr.add(3)) ^ HARDENED_HDR_M3;
-        let tc = std::ptr::read_unaligned((user_ptr + req) as *const u64) ^ HARDENED_TAIL_M0;
-        ((h0 ^ tag) | (h1 ^ tag) | (h2 ^ tag) | (h3 ^ tag) | (tc ^ tag)) == 0
-    }
+    hardened_segment_corruption(user_ptr, req).is_none()
 }
 
 #[cold]
@@ -3597,7 +3531,7 @@ enum HardenedSegmentFreeOutcome {
     Freed {
         size: usize,
         bin: usize,
-        canary_corrupted: bool,
+        corruption: Option<SegmentCorruption>,
     },
     DoubleFree,
     InvalidPointer,
@@ -3623,8 +3557,8 @@ fn segment_free_hardened(
             .swap(SEGMENT_SLOT_QUARANTINED, Ordering::AcqRel);
         return match decode_segment_slot_state(previous, view.class_size) {
             SegmentSlotState::LiveHardened(requested) => {
-                let canary_corrupted = !verify_hardened_segment_integrity(hardened_user, requested);
-                if canary_corrupted {
+                let corruption = hardened_segment_corruption(hardened_user, requested);
+                if corruption.is_some() {
                     frankenlibc_membrane::metrics::MembraneMetrics::inc(
                         &frankenlibc_membrane::metrics::global_metrics().canary_failures,
                     );
@@ -3667,7 +3601,7 @@ fn segment_free_hardened(
                 HardenedSegmentFreeOutcome::Freed {
                     size: requested,
                     bin: view.class_index,
-                    canary_corrupted,
+                    corruption,
                 }
             }
             SegmentSlotState::Quarantined => HardenedSegmentFreeOutcome::DoubleFree,
@@ -3728,7 +3662,7 @@ fn segment_free_hardened(
                 HardenedSegmentFreeOutcome::Freed {
                     size: requested,
                     bin: view.class_index,
-                    canary_corrupted: false,
+                    corruption: None,
                 }
             }
             SegmentSlotState::Free => HardenedSegmentFreeOutcome::DoubleFree,
@@ -9696,13 +9630,10 @@ pub(crate) unsafe fn mprobe_status(ptr: *mut c_void) -> c_int {
             SegmentSlotState::Free => MCHECK_FREE,
             SegmentSlotState::LiveStrict(_) if is_strict_addr => MCHECK_OK,
             SegmentSlotState::LiveHardened(req) if is_hardened_addr => {
-                let (hdr_ok, tail_ok) = verify_hardened_segment_guards(addr, req);
-                if !hdr_ok {
-                    MCHECK_HEAD
-                } else if !tail_ok {
-                    MCHECK_TAIL
-                } else {
-                    MCHECK_OK
+                match hardened_segment_corruption(addr, req) {
+                    Some(SegmentCorruption::Header) => MCHECK_HEAD,
+                    Some(SegmentCorruption::Tail) => MCHECK_TAIL,
+                    None => MCHECK_OK,
                 }
             }
             _ => MCHECK_HEAD,
@@ -10204,7 +10135,12 @@ unsafe fn bootstrap_realloc_passthrough(ptr: *mut c_void, size: usize) -> *mut c
 fn arena_block_size_lockfree(ptr: *mut c_void) -> Option<usize> {
     use frankenlibc_membrane::fingerprint::{AllocationFingerprint, FINGERPRINT_SIZE};
     let addr = ptr as usize;
-    if !addr.is_multiple_of(16) || addr & 0xfff < FINGERPRINT_SIZE {
+    // Segment blocks share the fingerprint format, even after quarantine.
+    // Their lifetime and bounds must always come from the segment sidecar.
+    if !addr.is_multiple_of(16)
+        || addr & 0xfff < FINGERPRINT_SIZE
+        || segment_owned_index(addr).is_some()
+    {
         return None;
     }
     let mut header = [0u8; FINGERPRINT_SIZE];
@@ -11944,7 +11880,7 @@ unsafe extern "C" fn free_slow(ptr: *mut c_void) {
             HardenedSegmentFreeOutcome::Freed {
                 size,
                 bin,
-                canary_corrupted: false,
+                corruption: None,
             } => {
                 record_free_stats_binned(Some(reentry_guard.slot), size, bin);
                 return;
@@ -12018,7 +11954,7 @@ unsafe fn free_hardened_segment_and_record(
     if let HardenedSegmentFreeOutcome::Freed {
         size,
         bin,
-        canary_corrupted: false,
+        corruption: None,
     } = outcome
     {
         record_free_stats_binned(Some(reentry_guard.slot), size, bin);
@@ -12042,20 +11978,21 @@ unsafe fn record_hardened_segment_free_heal(
         HardenedSegmentFreeOutcome::Freed {
             size,
             bin,
-            canary_corrupted,
+            corruption,
         } => {
             record_free_stats_binned(Some(reentry_guard.slot), size, bin);
-            if canary_corrupted {
-                Some((
-                    HealingAction::ClampSize {
-                        requested: size,
-                        clamped: size,
-                    },
-                    Some("hardened segment header or trailing canary corrupted"),
-                ))
-            } else {
-                return;
-            }
+            let reason = match corruption {
+                Some(SegmentCorruption::Header) => "header_fingerprint",
+                Some(SegmentCorruption::Tail) => "trailing_canary",
+                None => return,
+            };
+            Some((
+                HealingAction::ClampSize {
+                    requested: size,
+                    clamped: 0,
+                },
+                Some(reason),
+            ))
         }
         HardenedSegmentFreeOutcome::DoubleFree => Some((HealingAction::IgnoreDoubleFree, None)),
         HardenedSegmentFreeOutcome::InvalidPointer => {

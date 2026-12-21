@@ -666,10 +666,10 @@ static int canary_probe(const char *id, const char *library) {
                     unsigned char *cp = allocate(32);
                     int cp_ok = (cp != NULL && probe(cp) == 0);
                     if (cp) release(cp);
-                    release(p);
                     int child_ok = child_probe_ok && cp_ok &&
                                    (c_after == c_before) &&
                                    (((volatile unsigned char *)p)[0] == 'C');
+                    release(p);
                     _exit(child_ok ? 0 : 1);
                 }
                 int fork_status = 0;

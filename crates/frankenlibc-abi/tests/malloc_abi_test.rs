@@ -1211,6 +1211,77 @@ fn malloc_trim_tracks_released_mappings() {
 const MCHECK_OK: i32 = 0;
 const MCHECK_FREE: i32 = 1;
 const MCHECK_HEAD: i32 = 2;
+const MCHECK_TAIL: i32 = 3;
+
+#[test]
+fn hardened_segment_fingerprint_tracks_resize_and_guard_damage() {
+    use frankenlibc_membrane::fingerprint::{AllocationFingerprint, CANARY_SIZE, FINGERPRINT_SIZE};
+
+    const TEST: &str = "hardened_segment_fingerprint_tracks_resize_and_guard_damage";
+    if std::env::var_os("FLC_SEGMENT_GUARD_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("FLC_SEGMENT_GUARD_CHILD", "1")
+            .env("FRANKENLIBC_MODE", "hardened")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    signal_runtime_ready_for_tests();
+    // SAFETY: this isolated process owns each slot. Segment allocations reserve
+    // a 32-byte prefix and an 8-byte tail. Restore each guard byte before the
+    // next operation and only pass retired addresses to mprobe.
+    unsafe {
+        let mut p = calloc(1, 33);
+        let mut generation = 0;
+        for size in [33usize, 31, 1025, 1] {
+            if generation != 0 {
+                p = realloc(p, size);
+            }
+            assert!(!p.is_null() && malloc_segment_owned_for_tests(p));
+            assert_eq!(p as usize % 16, 0);
+            assert_eq!(mprobe(p), MCHECK_OK);
+            let bytes = p.cast::<u8>();
+            assert_eq!(bytes.read(), if generation == 0 { 0 } else { 42 });
+            bytes.write(42);
+            let fp = bytes
+                .sub(FINGERPRINT_SIZE)
+                .cast::<AllocationFingerprint>()
+                .read();
+            assert_eq!(fp.size, size as u64);
+            assert_ne!(fp.generation, 0);
+            assert_ne!(fp.generation, generation);
+            assert!(fp.verify(p as usize));
+            generation = fp.generation;
+            let tail = bytes.add(size).cast::<[u8; CANARY_SIZE]>().read();
+            assert!(fp.canary_for(p as usize).verify(&tail));
+            for offset in 1..=32 {
+                let byte = bytes.sub(offset);
+                let saved = byte.read_volatile();
+                byte.write_volatile(saved ^ 0x80);
+                assert_eq!(mprobe(p), MCHECK_HEAD, "prefix byte -{offset}");
+                byte.write_volatile(saved);
+            }
+            for offset in 0..CANARY_SIZE {
+                let byte = bytes.add(size + offset);
+                let saved = byte.read_volatile();
+                byte.write_volatile(saved ^ 1);
+                assert_eq!(mprobe(p), MCHECK_TAIL, "tail byte {offset}");
+                byte.write_volatile(saved);
+            }
+            assert_eq!(mprobe(p), MCHECK_OK);
+        }
+        free(p);
+        assert_eq!(mprobe(p), MCHECK_FREE);
+    }
+}
 
 #[test]
 fn test_mprobe_reports_live_malloc_base_ok() {

@@ -3127,7 +3127,7 @@
       "write_count": 12
     },
     {
-      "access_count": 704,
+      "access_count": 705,
       "accesses": [
         {
           "line": 196,
@@ -3690,35 +3690,42 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 2806,
+          "line": 1225,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 2940,
+          "line": 2877,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 3136,
+          "line": 3011,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
+        },
+        {
+          "line": 3207,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
         },
         {
-          "line": 3238,
+          "line": 3309,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
         },
         {
-          "line": 3335,
+          "line": 3406,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
@@ -8078,7 +8085,7 @@
       },
       "read_count": 62,
       "reference_count": 229,
-      "write_count": 418
+      "write_count": 419
     },
     {
       "access_count": 3,
@@ -10204,7 +10211,7 @@
           "snippet": ".env(\"FRANKENLIBC_RUNTIME_MATH\", math)"
         },
         {
-          "line": 3137,
+          "line": 3208,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
