@@ -1567,7 +1567,7 @@
           "snippet": "\"FRANKENLIBC_GROUP_PATH\","
         },
         {
-          "line": 18089,
+          "line": 18142,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -8986,7 +8986,7 @@
           "snippet": "let _guard = EnvVarGuard::set(\"FRANKENLIBC_PASSWD_PATH\", path_str);"
         },
         {
-          "line": 18095,
+          "line": 18148,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -10844,7 +10844,7 @@
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_SHADOW_PATH\").unwrap();"
         },
         {
-          "line": 18101,
+          "line": 18154,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -11303,7 +11303,7 @@
       "write_count": 2
     },
     {
-      "access_count": 133,
+      "access_count": 134,
       "accesses": [
         {
           "line": 93,
@@ -11318,6 +11318,13 @@
           "path": "crates/frankenlibc-abi/tests/conformance_diff_strcasecmp_l.rs",
           "scope": "abi",
           "snippet": "let candidate = match std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\") {"
+        },
+        {
+          "line": 15094,
+          "operation": "read",
+          "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
+          "scope": "abi",
+          "snippet": "let path = std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\")?;"
         },
         {
           "line": 40,
@@ -12249,7 +12256,7 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 13,
+      "read_count": 14,
       "reference_count": 49,
       "write_count": 71
     },

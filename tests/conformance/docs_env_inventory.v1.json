@@ -1172,7 +1172,7 @@
     },
     {
       "env_key": "FRANKENLIBC_TEST_LIBRARY",
-      "mention_count": 3,
+      "mention_count": 4,
       "mentions": [
         {
           "line": 263,
@@ -1183,6 +1183,11 @@
           "line": 309,
           "path": "README.md",
           "snippet": "Set `FRANKENLIBC_TEST_LIBRARY` or `FRANKENLIBC_SMOKE_LIB_PATH` to test an existing build."
+        },
+        {
+          "line": 3962,
+          "path": "README.md",
+          "snippet": "- **XDR tests** \u2014 `xdr_abi_test` covers native round trips. On GNU/Linux, run the `unistd_abi_test` binary with filters `nis_xdr::known_records_cross_decode_encode_and_free` and `nis_xdr::ypall_borrows_binary_fields_and_honors_early_stop` to compare all 31 NIS codecs with versioned `libnsl.so.1` symbols. Set `FRANKENLIBC_TEST_LIBRARY` to the release shared object on the test machine to check its exports directly. Missing exports and symbols inherited from dependencies fail the test. Without that variable the tests use the linked Rust implementation. Run the full `nis_xdr` filter in a debug build for allocation failures and retries."
         },
         {
           "line": 4066,
@@ -1280,6 +1285,6 @@
   "schema_version": "v1",
   "summary": {
     "total_keys": 71,
-    "total_mentions": 168
+    "total_mentions": 169
   }
 }

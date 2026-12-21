@@ -15037,37 +15037,89 @@ mod nis_xdr {
     }
 
     #[cfg(target_env = "gnu")]
-    fn reference(name: &str, native: Codec) -> Codec {
-        static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let handle = *HANDLE.get_or_init(|| {
-            // SAFETY: retain the GNU provider while any symbol can be used.
-            let h = unsafe { libc::dlopen(c"libnsl.so.1".as_ptr(), libc::RTLD_NOW) };
-            assert!(!h.is_null(), "GNU libnsl.so.1 required for NIS comparison");
-            h as usize
-        });
-        let name = CString::new(name).unwrap();
-        let version = if cfg!(target_arch = "aarch64") {
-            c"GLIBC_2.17"
-        } else {
-            c"GLIBC_2.2.5"
+    fn open_provider(path: &CStr) -> usize {
+        // SAFETY: retain both providers for this process. Resolve internal
+        // calls locally so a supplied library cannot replace the GNU oracle.
+        let handle = unsafe {
+            libc::dlopen(
+                path.as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_DEEPBIND,
+            )
         };
-        // SAFETY: the chosen GNU rpcsvc entry points use the XDR codec ABI.
+        assert!(!handle.is_null(), "cannot open NIS provider {path:?}");
+        handle as usize
+    }
+
+    #[cfg(target_env = "gnu")]
+    fn gnu_provider() -> usize {
+        static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *HANDLE.get_or_init(|| open_provider(c"libnsl.so.1"))
+    }
+
+    #[cfg(target_env = "gnu")]
+    fn owns_symbol(handle: usize, p: *mut c_void) -> bool {
+        // SAFETY: dladdr treats p as a lookup key. Its provider remains
+        // loaded, and the extra NOLOAD reference is balanced here.
         unsafe {
-            let p = libc::dlvsym(handle as *mut c_void, name.as_ptr(), version.as_ptr());
-            assert!(!p.is_null(), "missing {name:?} at {version:?}");
-            assert_ne!(p, native as *mut c_void, "{name:?} resolved to itself");
             let mut info = libc::Dl_info {
                 dli_fname: std::ptr::null(),
                 dli_fbase: std::ptr::null_mut(),
                 dli_sname: std::ptr::null(),
                 dli_saddr: std::ptr::null_mut(),
             };
-            assert_ne!(libc::dladdr(p, &mut info), 0);
-            assert!(!info.dli_fname.is_null());
+            if p.is_null() || libc::dladdr(p, &mut info) == 0 || info.dli_fname.is_null() {
+                return false;
+            }
             let provider = libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD);
-            assert_eq!(provider as usize, handle, "wrong GNU provider for {name:?}");
-            assert_eq!(libc::dlclose(provider), 0);
-            std::mem::transmute::<*mut c_void, Codec>(p)
+            !provider.is_null() && libc::dlclose(provider) == 0 && provider as usize == handle
+        }
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn inherited_symbols_do_not_qualify_as_provider_exports() {
+        let host = gnu_provider();
+        // SAFETY: the retained libnsl handle includes libc in its lookup scope.
+        let inherited = unsafe { libc::dlsym(host as *mut c_void, c"malloc".as_ptr()) };
+        assert!(!inherited.is_null());
+        assert!(!owns_symbol(host, inherited));
+    }
+
+    #[cfg(target_env = "gnu")]
+    fn providers(name: &str, linked: Codec) -> (Codec, Codec) {
+        // A missing export in an explicitly supplied library must never
+        // fall back to its dependencies or to the linked Rust implementation.
+        static LIBRARY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let library = LIBRARY.get_or_init(|| {
+            let path = std::env::var_os("FRANKENLIBC_TEST_LIBRARY")?;
+            let path = std::fs::canonicalize(path).expect("NIS test library");
+            let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            eprintln!("checking NIS exports from {path:?}");
+            Some(open_provider(&path))
+        });
+        let host = gnu_provider();
+        let name = CString::new(name).unwrap();
+        let version = if cfg!(target_arch = "aarch64") {
+            c"GLIBC_2.17"
+        } else {
+            c"GLIBC_2.2.5"
+        };
+        // SAFETY: the fixed list contains only rpcsvc functions with the
+        // two-pointer codec ABI. Both handles live for the entire test run.
+        unsafe {
+            let p = libc::dlvsym(host as *mut c_void, name.as_ptr(), version.as_ptr());
+            assert!(owns_symbol(host, p), "missing GNU {name:?} at {version:?}");
+            let native = match *library {
+                Some(handle) => {
+                    assert_ne!(handle, host, "GNU libnsl cannot be its own candidate");
+                    let ptr = libc::dlsym(handle as *mut c_void, name.as_ptr());
+                    assert!(owns_symbol(handle, ptr), "wrong provider for {name:?}");
+                    std::mem::transmute::<*mut c_void, Codec>(ptr)
+                }
+                None => linked,
+            };
+            assert_ne!(p, native as *mut c_void, "{name:?} resolved to itself");
+            (native, std::mem::transmute::<*mut c_void, Codec>(p))
         }
     }
 
@@ -15076,6 +15128,8 @@ mod nis_xdr {
     }
 
     fn check(name: &str, native: Codec, words: &[u32]) {
+        #[cfg(target_env = "gnu")]
+        let (native, host) = providers(name, native);
         let expected = wire(words);
         let n = expected.len();
         let mut input = expected.clone();
@@ -15096,10 +15150,7 @@ mod nis_xdr {
             assert_eq!(unsafe { record.assume_init_ref() }, &[0; 16], "{name}");
         }
         #[cfg(target_env = "gnu")]
-        let pairs = {
-            let host = reference(name, native);
-            [(native, host), (host, native)]
-        };
+        let pairs = [(native, host), (host, native)];
         #[cfg(not(target_env = "gnu"))]
         let pairs = [(native, native)];
         for (reader, writer) in pairs {
@@ -15396,7 +15447,9 @@ mod nis_xdr {
     fn ypall_borrows_binary_fields_and_honors_early_stop() {
         let native = xdr_ypall as Codec;
         #[cfg(target_env = "gnu")]
-        let codecs = [native, reference("xdr_ypall", native)];
+        let (native, host) = providers("xdr_ypall", native);
+        #[cfg(target_env = "gnu")]
+        let codecs = [native, host];
         #[cfg(not(target_env = "gnu"))]
         let codecs = [native];
         for codec in codecs {
