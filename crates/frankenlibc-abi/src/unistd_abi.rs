@@ -12362,10 +12362,7 @@ pub unsafe extern "C" fn nis_write_obj(_filename: *const c_char, _obj: *const c_
     0
 }
 
-// ---------------------------------------------------------------------------
-// NIS wire codecs and unavailable cold-start store
-// ---------------------------------------------------------------------------
-
+// NIS wire codecs operate independently of the unavailable cold-start store.
 #[path = "nis_xdr.rs"]
 mod nis_xdr;
 #[cfg(debug_assertions)]

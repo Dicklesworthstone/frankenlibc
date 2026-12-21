@@ -1567,7 +1567,7 @@
           "snippet": "\"FRANKENLIBC_GROUP_PATH\","
         },
         {
-          "line": 17952,
+          "line": 18089,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -8986,7 +8986,7 @@
           "snippet": "let _guard = EnvVarGuard::set(\"FRANKENLIBC_PASSWD_PATH\", path_str);"
         },
         {
-          "line": 17958,
+          "line": 18095,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -10844,7 +10844,7 @@
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_SHADOW_PATH\").unwrap();"
         },
         {
-          "line": 17964,
+          "line": 18101,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
