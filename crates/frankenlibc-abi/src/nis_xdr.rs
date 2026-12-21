@@ -2,10 +2,13 @@
 //! The record definitions below describe both the native C fields and the
 //! order in which to visit them. C padding never appears on the wire.
 
+#[cfg(not(debug_assertions))]
 use crate::malloc_abi::{calloc, free};
 use crate::rpc_abi::{XDR_DECODE, XDR_ENCODE, XDR_FREE, Xdr, xdr_opaque, xdrmem_remaining_bytes};
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
+#[cfg(debug_assertions)]
+use probe::{calloc, free};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 4096;
@@ -32,7 +35,14 @@ impl Stream {
         Self::new(ptr::null_mut(), XDR_FREE)
     }
 
-    fn allocate<T>(&mut self, count: usize) -> Result<*mut T, ()> {
+    fn allocate<T>(&mut self, count: usize, min_wire: usize) -> Result<*mut T, ()> {
+        // Reject impossible lengths before reserving native storage. Only
+        // bytes() debits the budget, as fields are actually transferred.
+        if min_wire > self.wire_left
+            || xdrmem_remaining_bytes(self.raw).is_some_and(|left| min_wire > left as usize)
+        {
+            return Err(());
+        }
         let size = count.checked_mul(size_of::<T>()).ok_or(())?;
         self.heap_left = self.heap_left.checked_sub(size).ok_or(())?;
         // SAFETY: all allocated types are C records with a valid all-zero
@@ -67,16 +77,13 @@ impl Stream {
             return Ok(());
         }
         len.visit(self)?;
-        if *len as usize > limit {
+        let n = *len as usize;
+        if n > limit {
             return Err(());
         }
-        if self.op == XDR_DECODE && (*len != 0 || nul) {
-            if *len as usize > self.wire_left
-                || xdrmem_remaining_bytes(self.raw).is_some_and(|left| *len > left)
-            {
-                return Err(());
-            }
-            *data = self.allocate(*len as usize + usize::from(nul))?;
+        if self.op == XDR_DECODE && (n != 0 || nul) {
+            // The wire carries padding, the native string carries a NUL.
+            *data = self.allocate(n + usize::from(nul), n.next_multiple_of(4))?;
         }
         self.bytes(*data, *len)
     }
@@ -394,7 +401,8 @@ impl MapPtr {
         while s.presence(!cursor.is_null())? {
             left = left.checked_sub(1).ok_or(())?;
             if s.op == XDR_DECODE {
-                *slot = s.allocate(1)?;
+                // Even an empty map needs a length and a next-node flag.
+                *slot = s.allocate(1, 8)?;
                 cursor = *slot;
             }
             // SAFETY: the caller provides a readable encode list. Decode
@@ -446,7 +454,9 @@ impl<T: Wire> Wire for Array<T> {
             return Err(());
         }
         if s.op == XDR_DECODE && n != 0 {
-            self.data = s.allocate(n)?;
+            // Every array element here needs at least one four-byte word,
+            // including absent object pointers and empty strings.
+            self.data = s.allocate(n, n * 4)?;
         }
         if n != 0 && (self.data.is_null() || !self.data.is_aligned()) {
             return Err(());
@@ -582,7 +592,8 @@ impl Wire for ObjectPtr {
             return Ok(());
         }
         if s.op == XDR_DECODE {
-            self.0 = s.allocate(1)?;
+            // Two timestamps, four name lengths, access, TTL and union tag.
+            self.0 = s.allocate(1, 9 * 4)?;
         }
         if !self.0.is_aligned() {
             return Err(());
@@ -678,4 +689,90 @@ pub(super) unsafe fn ypall(raw: *mut c_void, callback: *mut c_void) -> c_int {
         }
     }
     0
+}
+
+// Scope failures to this decoder on the calling thread. The test runner,
+// RPC stream, GNU reference and unrelated ABI calls keep their allocators.
+#[cfg(debug_assertions)]
+pub(super) mod probe {
+    use crate::malloc_abi;
+    use core::cell::RefCell;
+    use core::ffi::c_void;
+    use std::collections::HashSet;
+
+    #[derive(Default)]
+    struct Probe {
+        fail_at: Option<usize>,
+        attempts: usize,
+        live: HashSet<usize>,
+        invalid_free: bool,
+    }
+
+    thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Fail one zero-based allocation attempt and check exact ownership at
+    /// scope exit. A successful decode must also be freed inside the scope.
+    pub fn with_nis_allocations_for_tests<R>(
+        fail_at: Option<usize>,
+        run: impl FnOnce() -> R,
+    ) -> (R, usize) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PROBE.take();
+            }
+        }
+        PROBE.with_borrow_mut(|slot| {
+            assert!(slot.is_none());
+            *slot = Some(Probe {
+                fail_at,
+                ..Probe::default()
+            });
+        });
+        let _reset = Reset;
+        let result = run();
+        let probe = PROBE.take().expect("active NIS allocation probe");
+        assert!(!probe.invalid_free, "duplicate or unowned NIS free");
+        assert!(probe.live.is_empty(), "unreleased NIS allocations");
+        (result, probe.attempts)
+    }
+
+    pub(super) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
+        let fail = PROBE.with_borrow_mut(|slot| {
+            slot.as_mut().is_some_and(|p| {
+                let index = p.attempts;
+                p.attempts += 1;
+                p.fail_at == Some(index)
+            })
+        });
+        if fail {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: the decoder has checked the product and the heap budget.
+        let ptr = unsafe { malloc_abi::calloc(count, size) };
+        if !ptr.is_null() {
+            PROBE.with_borrow_mut(|slot| {
+                if let Some(p) = slot {
+                    p.live.insert(ptr as usize);
+                }
+            });
+        }
+        ptr
+    }
+
+    pub(super) unsafe fn free(ptr: *mut c_void) {
+        let owned = PROBE.with_borrow_mut(|slot| {
+            slot.as_mut().is_none_or(|p| {
+                let owned = p.live.remove(&(ptr as usize));
+                p.invalid_free |= !owned;
+                owned
+            })
+        });
+        if owned {
+            // SAFETY: release passes a non-null allocation exactly once.
+            unsafe { malloc_abi::free(ptr) };
+        }
+    }
 }

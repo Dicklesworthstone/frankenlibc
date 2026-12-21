@@ -12368,6 +12368,9 @@ pub unsafe extern "C" fn nis_write_obj(_filename: *const c_char, _obj: *const c_
 
 #[path = "nis_xdr.rs"]
 mod nis_xdr;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use nis_xdr::probe::with_nis_allocations_for_tests;
 
 macro_rules! nis_codec {
     ($name:ident, $ty:ident) => {

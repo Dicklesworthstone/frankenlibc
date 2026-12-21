@@ -2575,7 +2575,7 @@
     "abi_source_dir": "crates/frankenlibc-abi/src",
     "function_identity": "<module>::<function>@<one-based-start-line>",
     "source_file_count": 144,
-    "source_tree_sha256": "cfe27e25b176fad1d141a92811857a1a476d8b7219b8d60cb0c8d0b40740da03",
+    "source_tree_sha256": "828298696010648ccf0f1ee33d16da05839e600e3fc0308dfa7069860878cf35",
     "version": 28
   },
   "module_census": [
@@ -19311,13 +19311,13 @@
       },
       "unknown_reachable_call_edge_samples": [
         {
-          "caller_function_id": "nis_xdr::ypall@620",
+          "caller_function_id": "nis_xdr::ypall@631",
           "candidate_function_ids": [
             "dlfcn_initfirst::call@44",
             "rpc_udp::call@700"
           ],
-          "evidence": "crates/frankenlibc-abi/src/nis_xdr.rs:663",
-          "id": "interpose-release-linux-x86_64:nis_xdr:ypall:620:unknown:001",
+          "evidence": "crates/frankenlibc-abi/src/nis_xdr.rs:674",
+          "id": "interpose-release-linux-x86_64:nis_xdr:ypall:631:unknown:001",
           "reachable_export_count": 1,
           "reachable_export_sample": [
             "xdr_ypall"
@@ -20354,7 +20354,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/nis_xdr.rs",
-      "sha256": "1cad87289c10c71742c07d216d1b1f154faecaf875a9c391ffdc80125fefca31"
+      "sha256": "8e372bcb200b219038985b79699f2fea054d777e4a38d3b1e8fb692737cf22d6"
     },
     {
       "path": "crates/frankenlibc-abi/src/nlist_abi.rs",
@@ -20574,7 +20574,7 @@
     },
     {
       "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
-      "sha256": "0e5d584390c8a5c11d86cdf3c7ebcf6eba44d02c567ff34e04edc6e9885757b8"
+      "sha256": "2e52ac7f7ccedc38411b3d32c9a155e0a7cbe1613ea7dbc9fd7d19421c9daf96"
     },
     {
       "path": "crates/frankenlibc-abi/src/util.rs",

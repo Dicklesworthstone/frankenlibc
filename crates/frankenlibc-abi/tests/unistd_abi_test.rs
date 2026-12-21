@@ -15037,7 +15037,7 @@ mod nis_xdr {
     }
 
     #[cfg(target_env = "gnu")]
-    fn reference(name: &str) -> Codec {
+    fn reference(name: &str, native: Codec) -> Codec {
         static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let handle = *HANDLE.get_or_init(|| {
             // SAFETY: retain the GNU provider while any symbol can be used.
@@ -15055,6 +15055,18 @@ mod nis_xdr {
         unsafe {
             let p = libc::dlvsym(handle as *mut c_void, name.as_ptr(), version.as_ptr());
             assert!(!p.is_null(), "missing {name:?} at {version:?}");
+            assert_ne!(p, native as *mut c_void, "{name:?} resolved to itself");
+            let mut info = libc::Dl_info {
+                dli_fname: std::ptr::null(),
+                dli_fbase: std::ptr::null_mut(),
+                dli_sname: std::ptr::null(),
+                dli_saddr: std::ptr::null_mut(),
+            };
+            assert_ne!(libc::dladdr(p, &mut info), 0);
+            assert!(!info.dli_fname.is_null());
+            let provider = libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            assert_eq!(provider as usize, handle, "wrong GNU provider for {name:?}");
+            assert_eq!(libc::dlclose(provider), 0);
             std::mem::transmute::<*mut c_void, Codec>(p)
         }
     }
@@ -15072,6 +15084,11 @@ mod nis_xdr {
         // Every possible short prefix must fail without publishing even
         // the first field. This includes truncation inside XDR padding.
         for end in 0..n {
+            #[cfg(debug_assertions)]
+            let ((ok, pos), _) = with_nis_allocations_for_tests(None, || {
+                transfer(native, DECODE, &mut input[..end], obj)
+            });
+            #[cfg(not(debug_assertions))]
             let (ok, pos) = transfer(native, DECODE, &mut input[..end], obj);
             assert_eq!(ok, 0, "{name} accepted prefix {end}/{n}");
             assert!(pos <= end);
@@ -15079,7 +15096,10 @@ mod nis_xdr {
             assert_eq!(unsafe { record.assume_init_ref() }, &[0; 16], "{name}");
         }
         #[cfg(target_env = "gnu")]
-        let pairs = [(native, reference(name)), (reference(name), native)];
+        let pairs = {
+            let host = reference(name, native);
+            [(native, host), (host, native)]
+        };
         #[cfg(not(target_env = "gnu"))]
         let pairs = [(native, native)];
         for (reader, writer) in pairs {
@@ -15099,8 +15119,7 @@ mod nis_xdr {
         }
     }
 
-    #[test]
-    fn known_records_cross_decode_encode_and_free() {
+    fn for_each_record(mut check: impl FnMut(&str, Codec, &[u32])) {
         let (a, b, k, v) = (0x61000000, 0x62000000, 0x6b310000, 0x76000000);
         let neg = (-2i32) as u32;
         let object = [1, 1, 2, 1, a, 1, b, 0, 0, 3, 4];
@@ -15155,10 +15174,103 @@ mod nis_xdr {
             case!(xdr_obj_p, [&object[..], arm].concat());
         }
         case!(xdr_cback_data, [&[2, 0][..], &object, &[0]].concat());
+        // A later failure must also release earlier objects in the array.
+        case!(
+            xdr_cback_data,
+            [&[3][..], &object, &[7, 2, k, 0], &object, &[3, 7, 1, 1, b]].concat()
+        );
+    }
+
+    #[test]
+    fn known_records_cross_decode_encode_and_free() {
+        for_each_record(check);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn every_allocation_failure_rolls_back_and_allows_retry() {
+        use frankenlibc_abi::rpc_abi::xdr_free;
+        let mut codecs = std::collections::BTreeSet::new();
+        let mut failures = 0;
+        for_each_record(|name, codec, words| {
+            codecs.insert(name.to_owned());
+            let mut input = wire(words);
+            let mut attempt = |record: &mut MaybeUninit<[u64; 16]>, fail_at| {
+                let obj = record.as_mut_ptr().cast();
+                with_nis_allocations_for_tests(fail_at, || {
+                    let (ok, pos) = transfer(codec, DECODE, &mut input, obj);
+                    if ok == 1 {
+                        // SAFETY: this is the codec that created the record.
+                        // xdr_free supplies only an operation, without a vtable.
+                        unsafe { xdr_free(codec as *mut c_void, obj.cast()) };
+                    }
+                    (ok, pos)
+                })
+            };
+            let expected = (1, words.len() * 4);
+            let (result, count) = attempt(&mut MaybeUninit::zeroed(), None);
+            assert_eq!(result, expected, "{name}");
+            for index in 0..count {
+                // Use a fresh empty destination, then retry into that very
+                // same storage after the injected failure.
+                let mut record = MaybeUninit::zeroed();
+                let ((ok, pos), calls) = attempt(&mut record, Some(index));
+                assert_eq!((ok, calls), (0, index + 1), "{name} allocation {index}");
+                assert!(pos <= expected.1);
+                // SAFETY: a failed decode must leave every byte initialized
+                // and untouched, even when inner records already succeeded.
+                assert_eq!(unsafe { record.assume_init_ref() }, &[0; 16], "{name}");
+                assert_eq!(
+                    attempt(&mut record, None),
+                    (expected, count),
+                    "{name} retry"
+                );
+                failures += 1;
+            }
+        });
+        assert_eq!(codecs.len(), 30);
+        assert!(failures > 0);
+        eprintln!("checked {failures} allocation failures and retries");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn impossible_memory_records_fail_before_allocation() {
+        for (codec, mut input, pos) in [
+            (xdr_domainname as Codec, vec![0, 0, 0, 1, b'x'], 4),
+            (xdr_keydat, vec![0, 0, 0, 2, 1, 2, 0], 4),
+            (xdr_cback_data, wire(&[4096, 0]), 4),
+            (xdr_ypresp_maplist, wire(&[1, 1, 0]), 8),
+            (xdr_obj_p, wire(&[1, 0, 0, 0, 0, 0, 0, 0, 0]), 4),
+        ] {
+            let mut out = [0u64; 16];
+            let actual = with_nis_allocations_for_tests(None, || {
+                transfer(codec, DECODE, &mut input, out.as_mut_ptr().cast())
+            });
+            assert_eq!(actual, ((0, pos), 0));
+            assert_eq!(out, [0; 16]);
+        }
     }
 
     #[test]
     fn invalid_lengths_unions_and_occupied_slots_preserve_destination() {
+        for op in [DECODE, 3, -1] {
+            let mut stream = MemoryStream {
+                op,
+                ..MemoryStream::default()
+            };
+            let mut out = [0x5au64, 0];
+            // SAFETY: the initialized stream has no operations table. The
+            // output is a length sentinel and an empty data pointer.
+            let ok = unsafe {
+                xdr_keydat(
+                    std::ptr::addr_of_mut!(stream).cast(),
+                    out.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(ok, 0);
+            assert_eq!(out, [0x5a, 0]);
+        }
         for (codec, bad) in [
             (xdr_domainname as Codec, 1025),
             (xdr_keydat, u32::MAX),
@@ -15255,11 +15367,36 @@ mod nis_xdr {
         }
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ypall_allocation_failure_delivers_only_complete_rows() {
+        let row = [1, 1, 3, 0x76007800, 2, 0x6b310000];
+        let mut buf = wire(&[&row[..], &row, &[0]].concat());
+        for (index, pos) in [12, 20, 36, 44].into_iter().enumerate() {
+            let mut results = Results::default();
+            let mut cb = Callback {
+                foreach: collect,
+                data: std::ptr::addr_of_mut!(results).cast(),
+            };
+            let actual = with_nis_allocations_for_tests(Some(index), || {
+                transfer(
+                    xdr_ypall,
+                    DECODE,
+                    &mut buf,
+                    std::ptr::addr_of_mut!(cb).cast(),
+                )
+            });
+            assert_eq!(actual, ((0, pos), index + 1));
+            let expected = (1, b"k1".to_vec(), b"v\0x".to_vec());
+            assert_eq!(results.rows, vec![expected; index / 2]);
+        }
+    }
+
     #[test]
     fn ypall_borrows_binary_fields_and_honors_early_stop() {
         let native = xdr_ypall as Codec;
         #[cfg(target_env = "gnu")]
-        let codecs = [native, reference("xdr_ypall")];
+        let codecs = [native, reference("xdr_ypall", native)];
         #[cfg(not(target_env = "gnu"))]
         let codecs = [native];
         for codec in codecs {
