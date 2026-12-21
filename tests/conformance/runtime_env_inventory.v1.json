@@ -3127,7 +3127,7 @@
       "write_count": 12
     },
     {
-      "access_count": 697,
+      "access_count": 704,
       "accesses": [
         {
           "line": 196,
@@ -4894,6 +4894,20 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
+          "line": 260,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/loader_edges_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 332,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/loader_edges_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
           "line": 631,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/malloc_mt_and_calloc_gate_test.rs",
@@ -5097,6 +5111,27 @@
           "snippet": "\"{id}: FRANKENLIBC_MODE must match runtime mode\""
         },
         {
+          "line": 96,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/wide_memory_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 461,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/wide_memory_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
+          "line": 87,
+          "operation": "write",
+          "path": "crates/frankenlibc-harness/tests/wide_string_conformance_test.rs",
+          "scope": "harness",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
+        },
+        {
           "line": 155,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/workload_compatibility_dossier_test.rs",
@@ -5160,35 +5195,49 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
-          "line": 875,
+          "line": 952,
           "operation": "read",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "environment: std::env::var(\"FRANKENLIBC_MODE\").ok(),"
         },
         {
-          "line": 4698,
+          "line": 4789,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 16917,
+          "line": 14866,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "\"run {function} in a process with FRANKENLIBC_MODE={mode}\""
         },
         {
-          "line": 34816,
+          "line": 17093,
+          "operation": "write",
+          "path": "crates/frankenlibc_conformance/src/lib.rs",
+          "scope": "other",
+          "snippet": "\"run {function} in a process with FRANKENLIBC_MODE={mode}\""
+        },
+        {
+          "line": 17495,
+          "operation": "write",
+          "path": "crates/frankenlibc_conformance/src/lib.rs",
+          "scope": "other",
+          "snippet": "return Err(format!(\"repeated dlclose requires FRANKENLIBC_MODE={mode}\"));"
+        },
+        {
+          "line": 34996,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "command.env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 36544,
+          "line": 36724,
           "operation": "read",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
@@ -8029,7 +8078,7 @@
       },
       "read_count": 62,
       "reference_count": 229,
-      "write_count": 411
+      "write_count": 418
     },
     {
       "access_count": 3,
@@ -8556,14 +8605,14 @@
       "access_count": 6,
       "accesses": [
         {
-          "line": 3634,
+          "line": 3731,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
           "snippet": "let raw = unsafe { crate::stdlib_abi::native_getenv(b\"FRANKENLIBC_OWNED_UNWIND_JSONL\") };"
         },
         {
-          "line": 3644,
+          "line": 3741,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
@@ -8618,7 +8667,7 @@
       "access_count": 3,
       "accesses": [
         {
-          "line": 3601,
+          "line": 3698,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/owned_unwind_abi.rs",
           "scope": "abi",
