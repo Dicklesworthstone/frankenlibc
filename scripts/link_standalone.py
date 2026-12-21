@@ -202,14 +202,16 @@ def companion_errors(table, target, providers):
         return ["consumer architecture differs from runtime"]
     errors = set()
     needed = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", table))
+    needs = version_needs(table)
+    required = {name for name, _, weak in needs.values() if not weak}
     for name in needed:
-        if name in IMAGE_SONAMES and name not in providers:
-            errors.add(f"missing image provider {name}")
         if name.startswith("libnss_"):
             errors.add(f"unsupported name service module {name}")
-        if name.startswith("ld-linux") and name != INTERPRETER_ALIASES[target[2]]:
-            errors.add(f"wrong interpreter dependency {name}")
-    needs = version_needs(table)
+        elif name.startswith("ld-linux"):
+            if name != INTERPRETER_ALIASES[target[2]]:
+                errors.add(f"wrong interpreter dependency {name}")
+        elif name != "ld-frankenlibc.so" and name not in providers and (name in IMAGE_SONAMES or name in required):
+            errors.add(f"missing image provider {name}")
     for library, version, weak in needs.values():
         if library not in needed:
             errors.add(f"version requirement without DT_NEEDED for {library}")

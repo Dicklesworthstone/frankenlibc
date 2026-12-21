@@ -11067,7 +11067,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2417,
+          "line": 2432,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -12181,7 +12181,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2417,
+          "line": 2432,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",

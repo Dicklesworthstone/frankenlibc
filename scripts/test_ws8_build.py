@@ -2133,7 +2133,7 @@ class StandalonePair(unittest.TestCase):
         # A separate provider exports the missing symbol with the right version.
         # Its presence must not satisfy a requirement on libm.so.6.
         unrelated = app / "libother.so"
-        shared(unrelated, "int other(void) { return 9; }", version(app, "MATH_1"))
+        shared(unrelated, "int other(void) { return 9; }", version(app, "MATH_1"), "-Wl,-soname,libother.so")
         source = self.root / "main.c"
         source.write_text("extern int query(void), other(void); int main(void) { return query() + other(); }\n")
         output = self.root / "probe"
@@ -2164,6 +2164,21 @@ class StandalonePair(unittest.TestCase):
                     wrong = {**plan.abis, unrelated.name: plan.abis["libm.so.6"]}
                     self.assertFalse(valid_probe_elf(output, os.uname().machine, loader,
                                                      packaged=plan._replace(abis=wrong)))
+                    # The offline image audit must also inspect application
+                    # dependencies outside the standard libc companion list.
+                    audit = [sys.executable, "-B", ROOT / "scripts/audit_abi_exports.py",
+                             "--frankenos-runtime", runtime / self.library.name,
+                             "--consumer", output, "--consumer", caller]
+                    absent = subprocess.run(audit, text=True, capture_output=True, timeout=30)
+                    self.assertEqual(absent.returncode, 3, absent.stderr)
+                    self.assertIn("missing image provider libother.so", absent.stdout)
+                    subprocess.run([*audit, "--consumer", unrelated], capture_output=True, check=True, timeout=30)
+                    changed = self.root / unrelated.name
+                    shared(changed, "int other(void) { return 9; }", version(self.root, "MATH_2"),
+                           "-Wl,-soname,libother.so")
+                    stale = subprocess.run([*audit, "--consumer", changed], text=True, capture_output=True, timeout=30)
+                    self.assertEqual(stale.returncode, 3, stale.stderr)
+                    self.assertIn("libother.so: missing version MATH_1", stale.stdout)
                 else:
                     with self.assertRaises(ValueError) as rejected:
                         workload_link_inputs("gcc", [source.name], runtime, [caller, unrelated])

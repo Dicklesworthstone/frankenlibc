@@ -227,8 +227,8 @@ Include each dependency explicitly. The check cannot see later string-based `dls
 
 For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so` and pass image libraries such as
 `libcrypt.so.1`, `libstdc++.so.6` and `libgcc_s.so.1` as additional `--consumer` files. The audit checks
-each versioned import against its named provider, including AArch64 variant calling conventions.
-See `companion_errors` for missing versions, incompatible symbols and explicitly required NSS modules.
+versioned imports against the supplied DSOs by SONAME, including AArch64 variant calling conventions.
+Include application DSOs with versioned exports too. See `companion_errors` for missing providers, versions, incompatible symbols and required NSS modules.
 Add `--image-root ./rootfs --locale en_US.UTF-8` to check files and DNS sources and compiled locale data.
 Repeat `--locale` as needed. The default is `C.UTF-8`. External hosts modules and DNS without an explicit
 nameserver block this profile. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales` and

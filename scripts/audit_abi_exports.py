@@ -55,7 +55,7 @@ from dataclasses import replace
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
     Export, companion_errors, dynamic_exports, identity, nis_imports, provider_abi,
-    unsupported_loader_requirements, version_graph,
+    unsupported_loader_requirements, version_graph, version_needs,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1005,6 +1005,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     result = {"scope": "standalone_loader_and_nis_requirements", "consumers": reports}
     inputs = []
     providers = {}
+    required = set(IMAGE_SONAMES)
     if runtime:
         runtime_hash, table = read_library(runtime)
         target = identity(table)
@@ -1024,11 +1025,22 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
             raise ValueError(f"{path}: expected a dynamic executable or shared object")
         inputs.append((path, digest, table))
         if runtime and identity(table) == target:
-            for name in re.findall(r"\(SONAME\).*?\[(.*?)\]", table):
-                if name in IMAGE_SONAMES:
-                    if name in providers or digest == runtime_hash:
-                        raise ValueError(f"{path}: duplicate or substituted image provider {name}")
-                    providers[name] = provider_abi(table)
+            required.update(name for name, _, _ in version_needs(table).values())
+    if runtime:
+        # A supplied application DSO can itself be the named provider of an
+        # earlier or later consumer. Never search the audit host for it.
+        for path, digest, table in inputs:
+            if identity(table) != target:
+                continue
+            names = re.findall(r"\(SONAME\).*?\[(.*?)\]", table)
+            if len(names) > 1:
+                raise ValueError(f"{path}: multiple DT_SONAME entries")
+            if not names or names[0] not in required:
+                continue
+            name, = names
+            if name in providers or digest == runtime_hash:
+                raise ValueError(f"{path}: duplicate or substituted image provider {name}")
+            providers[name] = provider_abi(table)
     for path, digest, table in inputs:
         imports = nis_imports(table)
         unsupported = unsupported_loader_requirements(table)
