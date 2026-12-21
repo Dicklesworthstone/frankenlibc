@@ -3576,7 +3576,7 @@ python3 scripts/link_standalone.py --runtime-dir /opt/fl/usr/lib/frankenlibc \
     --library /opt/app/lib/libsqlite3.so.0 -o query -- query.c -O2
 ```
 
-Supply each application library with a separate `--library`. For C++ set `CC=g++` and include `libstdc++.so.6`. The driver checks that the package's runtime aliases resolve to the installed replacement. The replacement must supply the symbol versions imported by the application libraries. An older package with unversioned exports can fail this link even if its loader runs an existing binary.
+Supply each application library with a separate `--library`. For C++ set `CC=g++` and include `libstdc++.so.6`. The driver checks the installed aliases, then checks versioned imports in each application library and the final executable against the named providers. A matching version in a different library cannot satisfy the request. The driver also checks AArch64 variant calling conventions and unversioned vector imports from `libmvec.so.1`. A failed check leaves any existing executable in place.
 
 The package and AArch64 test directory link `libc.so.6`, `libm.so.6`, `libpthread.so.0`, `libdl.so.2`, `librt.so.1`, `libutil.so.1`, `libanl.so.1` and `libresolv.so.2` to one file. Startup checks the version requested through each name even when it maps the shared file only once. The self-contained WS8 tests also alias `libmvec.so.1`, `libgcc_s.so.1` and `libcrypt.so.1`. Standalone `dlopen` checks file identity before treating `libcrypt.so.1` or `libcrypt.so.2` as a runtime link. A separate image provider keeps its own handle and symbol versions. The FrankenOS image must supply its own compiler runtime, unwinder, C++ library and libcrypt. The WS8 links for those providers cannot qualify that image.
 

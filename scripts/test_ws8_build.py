@@ -5,7 +5,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import secrets
 import shutil
 import sqlite3
@@ -2136,7 +2135,7 @@ class StandalonePair(unittest.TestCase):
         unrelated = app / "libother.so"
         shared(unrelated, "int other(void) { return 9; }", version(app, "MATH_1"))
         source = self.root / "main.c"
-        source.write_text("extern int query(void); int main(void) { return query(); }\n")
+        source.write_text("extern int query(void), other(void); int main(void) { return query() + other(); }\n")
         output = self.root / "probe"
 
         for node, symbol, error in (("MATH_1", "sample", None),
@@ -2158,10 +2157,17 @@ class StandalonePair(unittest.TestCase):
                 if error is None:
                     self.assertEqual(run.returncode, 0, run.stderr)
                     before = digest(output)
-                    workload_link_inputs("gcc", [source.name], runtime, [caller, unrelated])
+                    _, _, loader, plan = workload_link_inputs("gcc", [source.name], runtime, [caller, unrelated])
+                    self.assertTrue(valid_probe_elf(output, os.uname().machine, loader, packaged=plan))
+                    # Preserve every header, path and dependency. Only libother's
+                    # definition of the PIE's direct other@MATH_1 import changes.
+                    wrong = {**plan.abis, unrelated.name: plan.abis["libm.so.6"]}
+                    self.assertFalse(valid_probe_elf(output, os.uname().machine, loader,
+                                                     packaged=plan._replace(abis=wrong)))
                 else:
-                    with self.assertRaisesRegex(ValueError, re.escape(error)):
+                    with self.assertRaises(ValueError) as rejected:
                         workload_link_inputs("gcc", [source.name], runtime, [caller, unrelated])
+                    self.assertIn(error, str(rejected.exception))
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn(error, run.stderr)
                     self.assertEqual(digest(output), before)
@@ -2197,20 +2203,19 @@ class StandalonePair(unittest.TestCase):
             self.assertIn(f"[{name}]", needed)
         source = self.root / "application.c"
         source.write_text("extern int query(void); int main(void) { return query(); }\n")
-        inputs, link, interpreter, direct, directories = workload_link_inputs("gcc", [source.name], runtime, [consumer])
+        inputs, link, interpreter, plan = workload_link_inputs("gcc", [source.name], runtime, [consumer])
         self.assertEqual(inputs[native], loader)
         self.assertEqual(interpreter, loader)
-        self.assertEqual(direct, ("libconsumer.so", "libc.so.6"))
-        self.assertEqual(directories, [runtime, app])
+        self.assertEqual(tuple(plan.providers), ("libconsumer.so", "libc.so.6"))
+        self.assertEqual(plan.dirs, [runtime, app])
         for alias in ("libc.so.6", *companions[:-1]):
             self.assertEqual(inputs[alias].resolve(), library)
         self.assertEqual(link.count("-Wl,-rpath-link,."), 1)
-        self.assertEqual([link[i + 2] for i, flag in enumerate(link) if flag == "-rpath"], list(map(str, directories)))
+        self.assertEqual([link[i + 2] for i, flag in enumerate(link) if flag == "-rpath"], list(map(str, plan.dirs)))
         command = [sys.executable, "-B", str(ROOT / "scripts/link_standalone.py"), "--runtime-dir", str(runtime),
                    "--library", str(consumer), "-o", str(binary), "--", str(source)]
         subprocess.run(command, env={**os.environ, "CC": "gcc"}, check=True, timeout=60)
-        self.assertTrue(valid_probe_elf(binary, arch, loader, dependencies=("libconsumer.so", "libc.so.6"),
-                                        library_dirs=(runtime, app), require_rpath=True))
+        self.assertTrue(valid_probe_elf(binary, arch, loader, packaged=plan))
         table = subprocess.check_output(["readelf", "-dW", binary], text=True, timeout=10)
         self.assertIn("(RPATH)", table)
         self.assertNotIn("(RUNPATH)", table)

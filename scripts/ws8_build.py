@@ -22,8 +22,8 @@ from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
-    INTERPRETER_ALIASES, PACKAGED_SONAMES, check_nis_requirements, dynamic, executable_entry, inspect, inspect_interpreter,
-    installed_runtime, link_providers, nis_imports, pie_command,
+    INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter,
+    installed_runtime, link_providers, pie_command,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -1997,9 +1997,9 @@ def workload_link_inputs(compiler, arguments, runtime, libraries):
     runtime = runtime.resolve(strict=True)
     _, loader = installed_runtime(runtime)
     reader = ["readelf"]
-    identity, providers, dirs = link_providers(reader, loader, runtime / "libc.so.6", libraries, packaged=True)
+    plan = link_providers(reader, loader, runtime / "libc.so.6", libraries, packaged=True)
     inputs = {"start.S": ROOT / "tools/crt/start.S"}
-    for name, path in providers.items():
+    for name, path in plan.providers.items():
         # -l uses the file name. An indirect DT_NEEDED uses the SONAME.
         for alias in {name, path.name}:
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", alias) or alias in inputs:
@@ -2009,7 +2009,7 @@ def workload_link_inputs(compiler, arguments, runtime, libraries):
         for dependency in needed:
             if dependency in PACKAGED_SONAMES and dependency != "libc.so.6":
                 indirect = runtime / dependency
-            elif dependency in (loader.name, INTERPRETER_ALIASES[identity[2]]):
+            elif dependency in (loader.name, INTERPRETER_ALIASES[plan.target[2]]):
                 indirect = loader
             else:
                 continue
@@ -2017,9 +2017,9 @@ def workload_link_inputs(compiler, arguments, runtime, libraries):
                 raise ValueError(f"ambiguous indirect workload dependency: {dependency}")
     # GNU ld does not search -L for a DSO's indirect dependencies. Only
     # the worker link needs this override. The PIE inherits the installed RPATH.
-    command = pie_command([compiler], "start.S", ["-Wl,-rpath-link,.", *arguments], loader, providers.values(),
-                          dirs, "probe", packaged=True, link_dirs=["."] * len(dirs))
-    return inputs, command, loader, tuple(providers), dirs
+    command = pie_command([compiler], "start.S", ["-Wl,-rpath-link,.", *arguments], loader, plan.providers.values(),
+                          plan.dirs, "probe", packaged=True, link_dirs=["."] * len(plan.dirs))
+    return inputs, command, loader, plan
 
 
 def build_workload_probe(output, source, *flags, runtime=None, libraries=(), libs=(), object_only=False,
@@ -2044,7 +2044,7 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
     else:
         if object_only or libs:
             raise ValueError("installed workload requires an explicit provider set")
-        providers, command, loader, needed, dirs = workload_link_inputs(compiler, [*flags, name], runtime, libraries)
+        providers, command, loader, plan = workload_link_inputs(compiler, [*flags, name], runtime, libraries)
         if inputs.keys() & providers.keys():
             raise ValueError("workload source shadows a provider")
         inputs.update(providers)
@@ -2054,10 +2054,11 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
     binary = work / "caller/probe"
     if runtime is not None:
         if (not matches_digest(digest(loader), loader_hash) or not valid_probe_elf(
-                binary, os.uname().machine, loader, dependencies=needed, library_dirs=dirs, require_rpath=True)):
+                binary, os.uname().machine, loader, packaged=plan)):
             # Report exact requirements without a second readelf on successful links.
-            dynamic(inspect(["readelf"], "-dW", binary), binary)
-            check_nis_requirements(["readelf"], binary)
+            table = inspect(["readelf"], "-hdW", "--dyn-syms", "--version-info", "--", binary)
+            dynamic(table, binary)
+            plan.check_imports(binary, table)
             raise ValueError("wrong installed workload ELF or interpreter")
         receipt["ld_so_sha256"] = loader_hash
     if not matches_digest(digest(binary), receipt["object_sha256" if object_only else "executable_sha256"]):
@@ -2101,9 +2102,11 @@ def build_workload_pair(source, obj, host, installed, runtime, *flags, libs=()):
 
 
 def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replace.so",), library_dirs=None,
-                    require_rpath=False):
+                    packaged=None):
     """Check PT_INTERP, library search order and dependencies before execution."""
     machine = ELF_MACHINES[arch]
+    if packaged is not None:
+        dependencies, library_dirs = packaged.providers, packaged.dirs
     directories = (loader.parent,) if library_dirs is None else library_dirs
     if not directories or any(not directory.is_absolute() or ":" in str(directory) for directory in directories):
         return False
@@ -2111,7 +2114,8 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
     env = {key: value for key, value in os.environ.items()
            if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
     for is_probe, path in ((True, probe), (False, loader)):
-        run = subprocess.run(["readelf", "-hldW", "--dyn-syms", str(path)], text=True, capture_output=True,
+        run = subprocess.run(["readelf", "-hldW", "--dyn-syms", "--version-info", "--", str(path)],
+                             text=True, capture_output=True,
                              env={**env, "LC_ALL": "C"}, timeout=30, check=False)
         if (run.returncode or not re.search(rf"^\s*Machine:\s+{machine}\s*$", run.stdout, re.M)
                 or not re.search(r"^\s*Type:\s+DYN\b", run.stdout, re.M)
@@ -2127,12 +2131,11 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
         except ValueError:
             return False
         if is_probe:
-            if require_rpath and "(RUNPATH)" in run.stdout:
-                return False
-            if require_rpath:
+            if packaged is not None:
+                if "(RUNPATH)" in run.stdout:
+                    return False
                 try:
-                    if any(item["required"] for item in nis_imports(run.stdout)):
-                        return False
+                    packaged.check_imports(path, run.stdout)
                 except ValueError:
                     return False
             paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", run.stdout, re.M)
@@ -2574,7 +2577,7 @@ def verify_installed_runtime(prefix, work, library_sha, loader_sha, *, sqlite=Tr
     """Run trusted distro programs against the exact installed pair in both modes."""
     library, loader = installed_pair(prefix, library_sha, loader_sha)
     directory = library.parent
-    arch, _, _ = link_providers(["readelf"], loader, directory / "libc.so.6", [], packaged=True)
+    arch = link_providers(["readelf"], loader, directory / "libc.so.6", [], packaged=True).target
     if arch[2] != ELF_MACHINES.get(os.uname().machine):
         raise ValueError(f"wrong packaged ELF architecture: {arch[2]}")
     for path in (library, loader):

@@ -225,6 +225,20 @@ Version needs section '.gnu.version_r' contains 2 entries:
         with self.assertRaisesRegex(ValueError, "unattributed"):
             companion_errors(consumer.replace("V1 (4)", "V1 (6)"), target, providers)
 
+        # An unversioned vector import binds only to a default definition,
+        # still requiring the correct PCS. A GNU IFUNC can supply a function.
+        unversioned = consumer.replace(f"{symbol}@V1 (4)", symbol)
+        ifunc = provider_abi(provider.replace("FUNC GLOBAL", "IFUNC GLOBAL"))
+        for candidate in (vector, ifunc):
+            provided = {**providers, "libmvec.so.1": candidate}
+            self.assertEqual(companion_errors(unversioned, target, provided), [])
+            self.assertEqual(companion_errors(consumer, target, provided), [])
+        for candidate in (plain, provider_abi(provider.replace("@@V2", "@V2")),
+                          provider_abi(provider.replace("FUNC GLOBAL", "OBJECT GLOBAL"))):
+            provided = {**providers, "libmvec.so.1": candidate}
+            self.assertEqual(companion_errors(unversioned, target, provided),
+                             [f"libmvec.so.1: missing or incompatible {symbol}"])
+
     def test_unsupported_loader_requirements(self):
         ordinary = """ 0x0000000000000001 (NEEDED) Shared library: [libFILTER.so]
  0x000000000000000e (SONAME) Library soname: [GLOBAUDIT]
