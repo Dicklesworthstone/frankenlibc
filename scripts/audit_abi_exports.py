@@ -54,7 +54,7 @@ from dataclasses import replace
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
-    Export, companion_errors, dynamic_exports, identity, nis_imports, provider_abi,
+    Export, companion_errors, dynamic_exports, dynamic_names, identity, nis_imports, provider_abi,
     unsupported_loader_requirements, version_graph, version_needs,
 )
 
@@ -1005,7 +1005,8 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     result = {"scope": "standalone_loader_and_nis_requirements", "consumers": reports}
     inputs = []
     providers = {}
-    required = set(IMAGE_SONAMES)
+    required = set()
+    require_soname = set(IMAGE_SONAMES)
     if runtime:
         runtime_hash, table = read_library(runtime)
         target = identity(table)
@@ -1013,7 +1014,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
             raise ValueError(f"unsupported runtime architecture {target}")
         if unsupported := unsupported_loader_requirements(table):
             raise ValueError(f"{runtime}: unsupported ELF requirements: {', '.join(unsupported)}")
-        runtime_names = re.findall(r"\(SONAME\).*?\[(.*?)\]", table)
+        runtime_names = dynamic_names(table, "SONAME")
         if any(name in IMAGE_SONAMES for name in runtime_names):
             raise ValueError(f"{runtime}: an image provider cannot be the replacement runtime")
         abi = provider_abi(table)
@@ -1025,22 +1026,28 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
             raise ValueError(f"{path}: expected a dynamic executable or shared object")
         inputs.append((path, digest, table))
         if runtime and identity(table) == target:
-            required.update(name for name, _, _ in version_needs(table).values())
+            required.update(dynamic_names(table, "NEEDED"))
+            require_soname.update(name for name, _, _ in version_needs(table).values())
     if runtime:
+        required.update(require_soname)
         # A supplied application DSO can itself be the named provider of an
         # earlier or later consumer. Never search the audit host for it.
         for path, digest, table in inputs:
             if identity(table) != target:
                 continue
-            names = re.findall(r"\(SONAME\).*?\[(.*?)\]", table)
+            names = dynamic_names(table, "SONAME")
             if len(names) > 1:
                 raise ValueError(f"{path}: multiple DT_SONAME entries")
-            if not names or names[0] not in required:
+            # A SONAME-less application DSO linked with -l:filename is
+            # requested by basename. An executable cannot supply a DSO.
+            name = names[0] if names else path.name
+            if name not in required or (not names and name in require_soname):
                 continue
-            name, = names
+            if not re.search(r"^\s*Type:\s+DYN\b", table, re.M) or re.search(r"\(FLAGS_1\).*\bPIE\b", table):
+                continue
             if name in providers or digest == runtime_hash:
                 raise ValueError(f"{path}: duplicate or substituted image provider {name}")
-            providers[name] = provider_abi(table)
+            providers[name] = provider_abi(table, allow_empty=name not in require_soname)
     for path, digest, table in inputs:
         imports = nis_imports(table)
         unsupported = unsupported_loader_requirements(table)
@@ -1130,7 +1137,7 @@ def main() -> int:
     parser.add_argument("--consumer", type=pathlib.Path, action="append",
                         help="check standalone loader requirements and NIS imports in an executable or DSO (repeatable)")
     parser.add_argument("--frankenos-runtime", type=pathlib.Path,
-                        help="also check --consumer versioned imports against this runtime and supplied image DSOs")
+                        help="check all consumer DT_NEEDED dependencies and versioned imports against supplied DSOs")
     parser.add_argument("--image-root", type=pathlib.Path,
                         help="also check the image's hosts policy, resolver configuration and locale data")
     parser.add_argument("--locale", action="append", help="required image locale (repeatable, default C.UTF-8)")

@@ -196,21 +196,25 @@ def provider_abi(table, *, allow_empty=False):
     return ProviderAbi({row[0] for row in version_graph(table)}, symbols)
 
 
+def dynamic_names(table, tag):
+    """Read NEEDED or SONAME rows in order, ignoring tag-like text in symbol names."""
+    return re.findall(rf"^[ \t]*0x[0-9a-fA-F]+[ \t]+\({tag}\).*?\[(.*)\]$", table, re.M)
+
+
 def companion_errors(table, target, providers):
-    """Check named version imports without consulting the build host's loader."""
+    """Check dependencies and named imports without consulting the build host's loader."""
     if identity(table) != target:
         return ["consumer architecture differs from runtime"]
     errors = set()
-    needed = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", table))
+    needed = set(dynamic_names(table, "NEEDED"))
     needs = version_needs(table)
-    required = {name for name, _, weak in needs.values() if not weak}
     for name in needed:
         if name.startswith("libnss_"):
             errors.add(f"unsupported name service module {name}")
         elif name.startswith("ld-linux"):
             if name != INTERPRETER_ALIASES[target[2]]:
                 errors.add(f"wrong interpreter dependency {name}")
-        elif name != "ld-frankenlibc.so" and name not in providers and (name in IMAGE_SONAMES or name in required):
+        elif name != "ld-frankenlibc.so" and name not in providers:
             errors.add(f"missing image provider {name}")
     for library, version, weak in needs.values():
         if library not in needed:
@@ -324,8 +328,7 @@ def dynamic(text, path):
     unsupported = unsupported_loader_requirements(text)
     if unsupported:
         raise ValueError(f"{path}: unsupported ELF requirements: {', '.join(unsupported)}")
-    return (re.findall(r"\(NEEDED\).*?\[(.*?)\]", text),
-            re.findall(r"\(SONAME\).*?\[(.*?)\]", text))
+    return dynamic_names(text, "NEEDED"), dynamic_names(text, "SONAME")
 
 
 def executable_entry(headers):

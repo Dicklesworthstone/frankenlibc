@@ -220,15 +220,15 @@ The files-and-DNS profile has no YP service or NIS+ cold-start store. Its 11 pub
 compatibility only. The ABI report separates these from 31 local NIS XDR operations
 under `nis_compatibility`. To check an executable and its application DSOs
 before running them, use `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
-The check inspects ELF metadata without loading objects. It exits 3 on required NIS imports
-from these groups or unsupported standalone audit and filter requirements. It reports weak
-imports separately. The installed linker driver and workload checks enforce both rules.
-Include each dependency explicitly. The check cannot see later string-based `dlsym` requests.
+The check reads ELF metadata without loading objects and reports weak imports separately.
+Required NIS imports and unsupported audit or filter tags cause exit 3. The installed linker driver
+and workload checks enforce both rules. The scan cannot see later string-based `dlsym` requests.
 
-For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so` and pass image libraries such as
-`libcrypt.so.1`, `libstdc++.so.6` and `libgcc_s.so.1` as additional `--consumer` files. The audit checks
-versioned imports against the supplied DSOs by SONAME, including AArch64 variant calling conventions.
-Include application DSOs with versioned exports too. See `companion_errors` for missing providers, versions, incompatible symbols and required NSS modules.
+For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. Use `--consumer` for every
+direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases, including `libcrypt.so.1`,
+`libstdc++.so.6`, `libgcc_s.so.1` and constructor-only DSOs. The audit matches by SONAME and uses the
+basename for unversioned application DSOs without one. See `companion_errors` for missing providers,
+version mismatches, incompatible symbols, AArch64 calling convention errors and required NSS modules.
 Add `--image-root ./rootfs --locale en_US.UTF-8` to check files and DNS sources and compiled locale data.
 Repeat `--locale` as needed. The default is `C.UTF-8`. External hosts modules and DNS without an explicit
 nameserver block this profile. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales` and
