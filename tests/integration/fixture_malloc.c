@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #if defined(__linux__)
 #include <sys/personality.h>
 #endif
@@ -1036,7 +1037,83 @@ static int errno_fenv_probe(const char *id, const char *library) {
     return ok ? 0 : 1;
 }
 
+/* Exercise the public release allocator without a test-only cache insertion.
+ * The hardened arena holds up to 64 MiB in quarantine. Forty 2 MiB mappings
+ * also allow the first evictions to pass the six retirement epochs. Keep all
+ * allocations distinct until the free sequence so none can reuse a cached block.
+ * The strict interposer delegates large allocations and has no such cache fill. */
+static int check_trim(const char *library) {
+    const char *mode = getenv("FRANKENLIBC_MODE");
+    if (!mode || (strcmp(mode, "strict") && strcmp(mode, "hardened"))) return 2;
+    int hardened = !strcmp(mode, "hardened");
+    void *(*allocate)(size_t) = probe_symbol("malloc", library);
+    void (*release)(void *) = probe_symbol("free", library);
+    int (*trim)(size_t) = probe_symbol("malloc_trim", library);
+    int (*ready)(void) = probe_symbol("__frankenlibc_is_runtime_ready", library);
+    if (!allocate || !release || !trim || !ready || !ready()) return 2;
+
+    enum { count = 40, span = 2 * 1024 * 1024, payload = span - 64 };
+    unsigned char *blocks[count], state[span / 4096];
+    uintptr_t bases[count];
+    long page = sysconf(_SC_PAGESIZE);
+    if (page < 4096 || span % page) return 2;
+    volatile unsigned char *live = allocate(256);
+    if (!live) return 2;
+    for (int i = 0; i < 256; ++i) live[i] = (unsigned char)i;
+    for (int i = 0; hardened && i < count; ++i) {
+        blocks[i] = allocate(payload);
+        if (!blocks[i]) return 2;
+        uintptr_t address = (uintptr_t)blocks[i];
+        bases[i] = address - address % page;
+        if (address - bases[i] > span - payload) return 2;
+        blocks[i][0] = 1;
+        blocks[i][payload - 1] = 2;
+    }
+
+    /* Drain setup traffic, then make the empty observation. No logging or
+     * allocation between the releasing call and its immediate retry. */
+    trim(0);
+    int empty = trim(0), result = 0, repeat = 0, failures = empty != 0;
+    size_t unmapped = 0;
+    int freed = 0;
+    do {
+        if (hardened) release(blocks[freed++]);
+        /* mincore succeeds even for nonresident pages. Query saved integer
+         * addresses only, never dereference a freed allocation. */
+        for (int i = 0; i < freed; ++i) {
+            if (mincore((void *)bases[i], span, state)) return 3;
+        }
+        result = trim(SIZE_MAX);
+        repeat = trim(0);
+        for (int i = 0; i < freed; ++i) {
+            if (!mincore((void *)bases[i], span, state)) continue;
+            if (errno != ENOMEM) return 3;
+            /* A single hole fails a range query. Require the whole mapping. */
+            for (size_t offset = 0; offset < span; offset += page) {
+                if (!mincore((void *)(bases[i] + offset), page, state) || errno != ENOMEM) return 3;
+            }
+            unmapped += span;
+        }
+        failures += result != (unmapped != 0) || repeat != 0;
+    } while (hardened && !unmapped && freed < count);
+
+    int intact = 1;
+    for (int i = 0; i < 256; ++i) intact &= live[i] == (unsigned char)i;
+    for (int i = freed; hardened && i < count; ++i) {
+        intact &= blocks[i][0] == 1 && blocks[i][payload - 1] == 2;
+        release(blocks[i]);
+    }
+    release((void *)live);
+    printf("malloc_trim: empty=%d released=%d repeat=%d unmapped=%zu intact=%d\n",
+           empty, result, repeat, unmapped, intact);
+    return failures || !intact || unmapped != (hardened ? span : 0);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--check-trim")) {
+        if (!allocator_provider_ok()) return 2;
+        return check_trim(argv[2]);
+    }
     if (argc == 3 && !strcmp(argv[1], "--check-cfree-lookup")) {
         return check_cfree_lookup(argv[2]);
     }
