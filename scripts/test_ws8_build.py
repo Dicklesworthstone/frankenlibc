@@ -2712,6 +2712,69 @@ class StandalonePair(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), before)
         self.assertFalse(valid_probe_elf(Path("/usr/bin/true"), "x86_64", self.loader))
 
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc") or os.uname().machine == "aarch64",
+                         "requires an AArch64 compiler")
+    def test_arm_vector_pcs_and_image_crypt_ownership(self):
+        # Inspect actual AArch64 symbols without executing the fixture DSOs.
+        cc = shutil.which("aarch64-linux-gnu-gcc") or "gcc"
+        script = self.root / "versions.map"
+        script.write_text("GLIBC_2.17 { global: crypt; };\nGLIBC_2.38 { global: _ZGVnN2v_cos; };\n")
+        versions = f"-Wl,--version-script={script}"
+
+        def shared(path, code, *flags):
+            subprocess.run([cc, "-nostdlib", "-shared", "-fPIC", "-o", path, "-x", "c", "-", *flags],
+                           input=code, text=True, timeout=30, check=True)
+
+        vector = "typedef double pair __attribute__((vector_size(16))); "
+        pcs = "__attribute__((aarch64_vector_pcs)) "
+        cosine = "pair _ZGVnN2v_cos(pair x)"
+        crypt = "char *crypt(const char *key, const char *salt)"
+        legacy = self.root / "libcrypt.so.1"
+        shared(legacy, crypt + " { return (char *)key; }", versions, f"-Wl,-soname,{legacy.name}")
+        shared(self.root / "libmvec.so.1", vector + pcs + cosine + " { return x; }",
+               versions, "-Wl,-soname,libmvec.so.1")
+        consumer = self.root / "libconsumer.so"
+        shared(consumer, f"""
+            {vector}
+            {pcs}{cosine};
+            {crypt};
+            pair compute(pair x) {{ return _ZGVnN2v_cos(x); }}
+            char *lookup(void) {{ return crypt("key", "salt"); }}
+        """, f"-L{self.root}", "-l:libmvec.so.1", "-l:libcrypt.so.1")
+
+        for variant in (True, False):
+            runtime = self.root / ("variant" if variant else "ordinary")
+            runtime.mkdir()
+            library = runtime / self.library.name
+            shared(runtime / self.loader.name, "void entry(void) {}", "-Wl,-e,entry,-soname,ld-frankenlibc.so")
+            shared(library, vector + (pcs if variant else "") + cosine + " { return x; } "
+                   + crypt + " { return (char *)key; }", versions)
+            for name in PACKAGED_SONAMES:
+                (runtime / name).symlink_to(library.name)
+            mismatch = "libmvec.so.1: missing or incompatible _ZGVnN2v_cos@GLIBC_2.38"
+            if variant:
+                workload_link_inputs(cc, [], runtime, [consumer])
+            else:
+                with self.assertRaises(ValueError) as rejected:
+                    workload_link_inputs(cc, [], runtime, [consumer])
+                self.assertIn(mismatch, str(rejected.exception))
+
+            # The packaged alias can supply crypt. FrankenOS must name its
+            # own provider even when the replacement exports the same version.
+            command = [sys.executable, "-B", ROOT / "scripts/audit_abi_exports.py",
+                       "--frankenos-runtime", library, "--consumer", consumer]
+            for image in ([], ["--consumer", legacy]):
+                errors = [] if variant else [mismatch]
+                if not image:
+                    errors.append("missing image provider libcrypt.so.1")
+                run = subprocess.run([*command, *image], text=True, capture_output=True, timeout=30)
+                self.assertEqual(run.returncode, 3 if errors else 0, run.stderr)
+                try:
+                    reports = json.loads(run.stdout)["consumers"]
+                except json.JSONDecodeError as exc:
+                    self.fail(f"invalid companion audit JSON: {exc}, stderr={run.stderr!r}")
+                self.assertEqual(reports[0]["companion_errors"], errors)
+
     def test_workload_cli_preserves_stale_inputs_and_invalidates_old_pass(self):
         report = self.root / "report.json"
         log = self.root / "log.jsonl"
