@@ -888,5 +888,92 @@ Symbol table '.symtab' contains 3 entries:
                     self.assertIn(needle, errors)
 
 
+class ImageDependencies(unittest.TestCase):
+    def test_native_unversioned_dependencies(self):
+        self.check_dependencies("gcc")
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-gcc"), "AArch64 cross compiler")
+    def test_arm_unversioned_dependencies(self):
+        self.check_dependencies("aarch64-linux-gnu-gcc")
+
+    def check_dependencies(self, cc):
+        work = Path(tempfile.mkdtemp(prefix="abi-needed-"))
+
+        def link(filename, code, *flags, pie=False):
+            output = work / filename
+            kind = ["-pie", "-Wl,-e,entry"] if pie else ["-shared"]
+            subprocess.run([cc, "-nostdlib", "-fPIC", *kind, "-o", output, "-x", "c", "-",
+                            f"-L{work}", "-Wl,--no-as-needed", *flags],
+                           input=code, text=True, timeout=30, check=True)
+            return output
+
+        # A constructor-only dependency has neither a version need nor an
+        # imported symbol to reveal its absence. Never execute these objects.
+        runtime = link("runtime.so", "int api(void) { return 1; }")
+        leaf = link("libinit.so", "static void __attribute__((constructor)) init(void) {}")
+        module = link("component.so.2.1", "int query(void) { return 42; }",
+                      "-Wl,-soname,component.so.2", "-l:libinit.so")
+        program = link("app", "extern int query(void); int entry(void) { return query(); }",
+                       "-l:component.so.2.1", "-Wl,-rpath-link," + str(work), pie=True)
+        impostor = link("component.so.2", "int query(void) { return 42; }", "-Wl,-soname,other.so")
+        duplicate = link("duplicate.so", "int query(void) { return 0; }", "-Wl,-soname,component.so.2")
+        for path, name in ((program, "component.so.2"), (module, "libinit.so")):
+            table = read_library(path)[1]
+            self.assertEqual(dynamic(table, path)[0], [name])
+            self.assertEqual(version_needs(table), {})
+
+        def audit(*paths, expected, with_runtime=True):
+            cmd = [sys.executable, "-B", Path(__file__).with_name("audit_abi_exports.py")]
+            if with_runtime:
+                cmd.extend(["--frankenos-runtime", runtime])
+            for path in paths:
+                cmd.extend(["--consumer", path])
+            run = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
+            self.assertEqual(run.returncode, expected, run.stderr or run.stdout)
+            if expected == 2:
+                self.assertIn("duplicate or substituted image provider component.so.2", run.stderr)
+                return
+            try:
+                return {Path(row["path"]): row for row in json.loads(run.stdout)["consumers"]}
+            except json.JSONDecodeError as error:
+                self.fail(f"invalid audit response: {error}")
+
+        self.assertFalse(audit(program, expected=0, with_runtime=False)[program]["blocked"])
+        for extra in ([], [impostor, leaf]):
+            rows = audit(program, *extra, expected=3)
+            self.assertEqual(rows[program]["companion_errors"], ["missing image provider component.so.2"])
+        # A PIE also has ELF type DYN. Its filename cannot fill a DSO slot.
+        disguised = work / "bin" / leaf.name
+        disguised.parent.mkdir()
+        shutil.copyfile(program, disguised)
+        for extra in ([], [disguised]):
+            rows = audit(program, module, *extra, expected=3)
+            self.assertFalse(rows[program]["blocked"])
+            self.assertEqual(rows[module]["companion_errors"], ["missing image provider libinit.so"])
+        for order in ((program, module, leaf), (leaf, module, program)):
+            rows = audit(*order, expected=0)
+            self.assertEqual(set(rows), set(order))
+            self.assertFalse(any(row["blocked"] for row in rows.values()))
+        audit(program, module, leaf, duplicate, expected=2)
+
+    def test_weak_version_does_not_make_a_dependency_optional(self):
+        table = HEADER.replace("  Class: ELF64", "  Class: ELF64\n  Data: 2's complement, little endian")
+        table = table.replace("  0000: Name: V2 Flags: none Version: 2", """  0000: Version: 1  File: plugin.so  Cnt: 1
+  0x0010: Name: V2 Flags: WEAK Version: 2
+  0x0001 (NEEDED) Shared library: [plugin.so]""")
+        target = identity(table)
+        self.assertEqual(companion_errors(table, target, {}), ["missing image provider plugin.so"])
+        unversioned = provider_abi(table)._replace(versions=set())
+        self.assertEqual(companion_errors(table, target, {"plugin.so": unversioned}), [])
+
+    def test_only_dynamic_tags_supply_names(self):
+        table = """  0x01 (NEEDED) Shared library: [module[2].so]
+  0x01 (NEEDED) Shared library: [libinit.so]
+  0x0e (SONAME) Library soname: [application.so]
+   3: 1000 8 FUNC GLOBAL DEFAULT 1 (NEEDED)[other.so]
+   4: 2000 9 FUNC GLOBAL DEFAULT 1 (SONAME)[other.so]"""
+        self.assertEqual(dynamic(table, "consumer"), (["module[2].so", "libinit.so"], ["application.so"]))
+
+
 if __name__ == "__main__":
     unittest.main()
