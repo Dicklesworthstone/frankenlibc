@@ -51,12 +51,11 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from dataclasses import replace
-from typing import NamedTuple
 
 from link_standalone import (
-    INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
-    dynamic_symbol_rows, identity, nis_imports,
-    unsupported_loader_requirements,
+    IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
+    Export, companion_errors, dynamic_exports, identity, nis_imports, provider_abi,
+    unsupported_loader_requirements, version_graph,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -288,50 +287,15 @@ def check_source() -> int:
     return 0
 
 
-class Export(NamedTuple):
-    name: str
-    version: str = ""
-    default: bool = False
-    kind: str = "FUNC"
-    binding: str = "GLOBAL"
-    visibility: str = "DEFAULT"
-    variant_pcs: bool = False
-
-    def label(self) -> str:
-        suffix = ("@@" if self.default else "@") + self.version if self.version else ""
-        pcs = " [VARIANT_PCS]" if self.variant_pcs else ""
-        return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}{pcs}"
-
-
 def parse_elf(text: str, *, addresses=None) -> tuple[str, dict[Export, int], set[str]]:
     """Parse GNU readelf -hW --dyn-syms --version-info, ignoring imports."""
-    machines = {"Advanced Micro Devices X86-64": "x86_64", "AArch64": "aarch64"}
-    machine = re.search(r"^\s*Machine:\s+(.+)$", text, re.M)
-    if not (machine and machine[1] in machines and re.search(r"Class:\s+ELF64\b", text)
-            and re.search(r"Type:\s+DYN\b", text)):
-        raise ValueError("expected an x86-64 or AArch64 ELF64 shared object")
-    result = {}
-    for row, fields, variant_pcs in dynamic_symbol_rows(text):
-        _, address, size, kind, binding, visibility, section, *names = fields
-        if variant_pcs and machine[1] != "AArch64":
-            raise ValueError(f"unexpected variant PCS symbol: {row}")
-        if section in {"UND", "ABS"} or binding == "LOCAL":
-            continue
-        name = re.fullmatch(r"(\w+)(?:(@@?)([\w.]+))?", " ".join(names))
-        if not name or not section.isdecimal():
-            raise ValueError(f"unrecognized dynamic definition: {row}")
-        key = Export(name[1], name[3] or "", name[2] == "@@", kind, binding, visibility, variant_pcs)
-        if key in result:
-            raise ValueError(f"duplicate dynamic definition: {key.label()}")
-        result[key] = int(size, 0)
-        if addresses is not None:
-            addresses[key] = int(address, 16)
+    arch, result = dynamic_exports(text, addresses=addresses)
     # A version needed from another DSO cannot satisfy a definition here.
     definitions = text.partition("Version definition section")[2].split("Version needs section")[0]
     nodes = set(re.findall(r"Flags:\s+none\s+Index:.*?Name:\s+(\S+)", definitions))
     if not result:
         raise ValueError("no defined dynamic exports")
-    return machines[machine[1]], result, nodes
+    return arch, result, nodes
 
 
 def x86_fromfp_legacy() -> dict[str, str]:
@@ -797,27 +761,6 @@ def read_library(library: pathlib.Path) -> tuple[str, str]:
     return digest, result.stdout
 
 
-def version_graph(text: str) -> set[tuple[str, ...]]:
-    """Keep definition flags and parents, ignoring table order and the build-specific BASE path."""
-    section = text.partition("Version definition section")[2].partition("Version needs section")[0]
-    if not section:
-        return set()
-    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
-    entries = re.split(r"\bRev:\s+\d+\s+Flags:\s+", section)[1:]
-    if not count or len(entries) != int(count[1]):
-        raise ValueError("incomplete version definition section")
-    result = set()
-    for entry in entries:
-        header = re.match(r"(\S+)\s+Index:\s+\d+\s+Cnt:\s+(\d+)\s+Name:\s+(\S+)", entry)
-        parents = re.findall(r"Parent \d+:\s+(\S+)", entry)
-        if not header or int(header[2]) != len(parents) + 1:
-            raise ValueError("invalid version definition")
-        flags, _, name = header.groups()
-        if flags != "BASE":
-            result.add((name, flags, *parents))
-    return result
-
-
 def linkage_changes(before: str, after: str) -> list[str]:
     """Compare two real link outputs. Function lengths and virtual addresses can change freely."""
     arch, old, _ = parse_elf(before)
@@ -850,95 +793,6 @@ def nis_coverage(actual, expected):
                 "symbols": sorted(names & present)}
         for group, names in RESTRICTED_NIS.items()
     }
-
-
-def version_needs(table):
-    """Map each GNU version index to the named provider in VERNEED."""
-    section = table.partition("Version needs section")[2]
-    if not section:
-        if "(VERNEED)" in table or "(VERNEEDNUM)" in table:
-            raise ValueError("unreadable version needs")
-        return {}
-    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
-    entries = re.split(r"\bVersion:\s+1\s+File:\s+", section)[1:]
-    if not count or len(entries) != int(count[1]):
-        raise ValueError("incomplete version needs section")
-    needs = {}
-    for entry in entries:
-        header = re.match(r"(\S+)\s+Cnt:\s+(\d+)", entry)
-        rows = re.findall(r"Name:\s+(\S+)\s+Flags:\s+(\S+)\s+Version:\s+(\d+)", entry)
-        if not header or not rows or len(rows) != int(header[2]):
-            raise ValueError("incomplete version requirements")
-        for name, flags, index in rows:
-            if flags not in ("none", "WEAK") or int(index) < 2 or index in needs:
-                raise ValueError(f"invalid version requirement for {header[1]}: {name}")
-            needs[index] = (header[1], name, flags == "WEAK")
-    return needs
-
-
-IMAGE_SONAMES = {"libcrypt.so.1", "libcrypt.so.2", "libgcc_s.so.1", "libstdc++.so.6",
-                 "libc++.so.1", "libc++abi.so.1", "libunwind.so.1", "libunwind.so.8"}
-
-
-class ProviderAbi(NamedTuple):
-    versions: set[str]
-    symbols: dict[tuple[str, str], set[tuple[str, bool]]]
-
-
-def provider_abi(table):
-    """Keep the version definitions and public dynamic symbols of one supplied DSO."""
-    _, exports, _ = parse_elf(table)
-    symbols = defaultdict(set)
-    for key in exports:
-        if key.visibility in ("DEFAULT", "PROTECTED"):
-            symbols[key.name, key.version].add((key.kind, key.variant_pcs))
-            if key.default:
-                symbols[key.name, ""].add((key.kind, key.variant_pcs))
-    return ProviderAbi({row[0] for row in version_graph(table)}, symbols)
-
-
-def companion_errors(table, target, providers):
-    """Check named version imports without consulting the build host's loader."""
-    if identity(table) != target:
-        return ["consumer architecture differs from runtime"]
-    errors = set()
-    needed = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", table))
-    for name in needed:
-        if name in IMAGE_SONAMES and name not in providers:
-            errors.add(f"missing image provider {name}")
-        if name.startswith("libnss_"):
-            errors.add(f"unsupported name service module {name}")
-        if name.startswith("ld-linux") and name != INTERPRETER_ALIASES[target[2]]:
-            errors.add(f"wrong interpreter dependency {name}")
-    needs = version_needs(table)
-    for library, version, weak in needs.values():
-        if library not in needed:
-            errors.add(f"version requirement without DT_NEEDED for {library}")
-        if not weak and library in providers and version not in providers[library].versions:
-            errors.add(f"{library}: missing version {version}")
-    for row, fields, variant in dynamic_symbol_rows(table):
-        if fields[6] != "UND" or fields[4] in ("LOCAL", "WEAK"):
-            continue
-        if len(fields) < 8:
-            raise ValueError(f"unnamed dynamic import: {row}")
-        symbol = fields[7]
-        name, _, version = symbol.partition("@")
-        if version:
-            index = re.fullmatch(r"\((\d+)\)", fields[8]) if len(fields) == 9 else None
-            if not index or index[1] not in needs or needs[index[1]][1] != version:
-                raise ValueError(f"unattributed versioned import: {row}")
-            library = needs[index[1]][0]
-        elif name.startswith("_ZGV") and "libmvec.so.1" in needed:
-            library = "libmvec.so.1"
-        else:
-            continue
-        if library not in providers:
-            continue
-        definitions = providers[library].symbols.get((name, version), ())
-        if not any(pcs == variant and (fields[3] in ("NOTYPE", kind) or
-                                       (fields[3] == "FUNC" and kind == "IFUNC")) for kind, pcs in definitions):
-            errors.add(f"{library}: missing or incompatible {symbol}")
-    return sorted(errors)
 
 
 def hosts_sources(config):

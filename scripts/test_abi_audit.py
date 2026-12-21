@@ -15,15 +15,14 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    companion_errors, image_configuration, nis_coverage, provider_abi, read_library, release_elf_errors, release_elf_evidence,
-    version_needs,
+    image_configuration, nis_coverage, read_library, release_elf_errors, release_elf_evidence,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
-    RESTRICTED_NIS, check_arm_loader, dynamic, executable_entry, identity, nis_imports,
-    unsupported_loader_requirements,
+    RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, executable_entry, identity, nis_imports,
+    provider_abi, unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
 

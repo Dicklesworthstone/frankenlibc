@@ -13,6 +13,7 @@ runtime search directories, so invoke the driver with the provider files in
 their intended install location.
 """
 import argparse
+from collections import defaultdict
 import os
 from pathlib import Path
 import re
@@ -20,12 +21,15 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from typing import NamedTuple
 
 LIBC_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
                 "libutil.so.1", "libanl.so.1", "libresolv.so.2")
 # The self-contained WS8 package also exercises its own unwinder and crypt.
 # These two providers belong to the image in the FrankenOS profile.
 PACKAGED_SONAMES = (*LIBC_SONAMES, "libgcc_s.so.1", "libcrypt.so.1", "libmvec.so.1")
+IMAGE_SONAMES = {"libcrypt.so.1", "libcrypt.so.2", "libgcc_s.so.1", "libstdc++.so.6",
+                 "libc++.so.1", "libc++abi.so.1", "libunwind.so.1", "libunwind.so.8"}
 # The loader resolves the native interpreter name in memory (matches_name
 # in tools/ld_frankenlibc). No host ld-linux file belongs in the search path.
 INTERPRETER_ALIASES = {
@@ -86,6 +90,156 @@ def dynamic_symbol_rows(text):
         yield row, fields, variant_pcs
 
 
+class Export(NamedTuple):
+    name: str
+    version: str = ""
+    default: bool = False
+    kind: str = "FUNC"
+    binding: str = "GLOBAL"
+    visibility: str = "DEFAULT"
+    variant_pcs: bool = False
+
+    def label(self) -> str:
+        suffix = ("@@" if self.default else "@") + self.version if self.version else ""
+        pcs = " [VARIANT_PCS]" if self.variant_pcs else ""
+        return f"{self.name}{suffix} {self.kind} {self.binding} {self.visibility}{pcs}"
+
+
+def dynamic_exports(text, *, addresses=None):
+    """Parse definitions once for both the standalone driver and the ABI audit."""
+    machines = {"Advanced Micro Devices X86-64": "x86_64", "AArch64": "aarch64"}
+    machine = re.search(r"^\s*Machine:\s+(.+)$", text, re.M)
+    if not (machine and machine[1] in machines and re.search(r"Class:\s+ELF64\b", text)
+            and re.search(r"Type:\s+DYN\b", text)):
+        raise ValueError("expected an x86-64 or AArch64 ELF64 shared object")
+    result = {}
+    for row, fields, variant_pcs in dynamic_symbol_rows(text):
+        _, address, size, kind, binding, visibility, section, *names = fields
+        if variant_pcs and machine[1] != "AArch64":
+            raise ValueError(f"unexpected variant PCS symbol: {row}")
+        if section in {"UND", "ABS"} or binding == "LOCAL":
+            continue
+        name = re.fullmatch(r"(\w+)(?:(@@?)([\w.]+))?", " ".join(names))
+        if not name or not section.isdecimal():
+            raise ValueError(f"unrecognized dynamic definition: {row}")
+        key = Export(name[1], name[3] or "", name[2] == "@@", kind, binding, visibility, variant_pcs)
+        if key in result:
+            raise ValueError(f"duplicate dynamic definition: {key.label()}")
+        result[key] = int(size, 0)
+        if addresses is not None:
+            addresses[key] = int(address, 16)
+    return machines[machine[1]], result
+
+
+def version_graph(text: str) -> set[tuple[str, ...]]:
+    """Keep definition flags and parents, ignoring table order and the build-specific BASE path."""
+    section = text.partition("Version definition section")[2].partition("Version needs section")[0]
+    if not section:
+        return set()
+    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
+    entries = re.split(r"\bRev:\s+\d+\s+Flags:\s+", section)[1:]
+    if not count or len(entries) != int(count[1]):
+        raise ValueError("incomplete version definition section")
+    result = set()
+    for entry in entries:
+        header = re.match(r"(\S+)\s+Index:\s+\d+\s+Cnt:\s+(\d+)\s+Name:\s+(\S+)", entry)
+        parents = re.findall(r"Parent \d+:\s+(\S+)", entry)
+        if not header or int(header[2]) != len(parents) + 1:
+            raise ValueError("invalid version definition")
+        flags, _, name = header.groups()
+        if flags != "BASE":
+            result.add((name, flags, *parents))
+    return result
+
+
+def version_needs(table):
+    """Map each GNU version index to the named provider in VERNEED."""
+    section = table.partition("Version needs section")[2]
+    if not section:
+        if "(VERNEED)" in table or "(VERNEEDNUM)" in table:
+            raise ValueError("unreadable version needs")
+        return {}
+    count = re.search(r"contains (\d+) entr(?:y|ies):", section)
+    entries = re.split(r"\bVersion:\s+1\s+File:\s+", section)[1:]
+    if not count or len(entries) != int(count[1]):
+        raise ValueError("incomplete version needs section")
+    needs = {}
+    for entry in entries:
+        header = re.match(r"(\S+)\s+Cnt:\s+(\d+)", entry)
+        rows = re.findall(r"Name:\s+(\S+)\s+Flags:\s+(\S+)\s+Version:\s+(\d+)", entry)
+        if not header or not rows or len(rows) != int(header[2]):
+            raise ValueError("incomplete version requirements")
+        for name, flags, index in rows:
+            if flags not in ("none", "WEAK") or int(index) < 2 or index in needs:
+                raise ValueError(f"invalid version requirement for {header[1]}: {name}")
+            needs[index] = (header[1], name, flags == "WEAK")
+    return needs
+
+
+class ProviderAbi(NamedTuple):
+    versions: set[str]
+    symbols: dict[tuple[str, str], set[tuple[str, bool]]]
+
+
+def provider_abi(table, *, allow_empty=False):
+    """Keep the version definitions and public dynamic symbols of one supplied DSO."""
+    _, exports = dynamic_exports(table)
+    # A constructor-only application DSO can legitimately provide no symbols.
+    if not exports and not allow_empty:
+        raise ValueError("no defined dynamic exports")
+    symbols = defaultdict(set)
+    for key in exports:
+        if key.visibility in ("DEFAULT", "PROTECTED"):
+            symbols[key.name, key.version].add((key.kind, key.variant_pcs))
+            if key.default:
+                symbols[key.name, ""].add((key.kind, key.variant_pcs))
+    return ProviderAbi({row[0] for row in version_graph(table)}, symbols)
+
+
+def companion_errors(table, target, providers):
+    """Check named version imports without consulting the build host's loader."""
+    if identity(table) != target:
+        return ["consumer architecture differs from runtime"]
+    errors = set()
+    needed = set(re.findall(r"\(NEEDED\).*?\[(.*?)\]", table))
+    for name in needed:
+        if name in IMAGE_SONAMES and name not in providers:
+            errors.add(f"missing image provider {name}")
+        if name.startswith("libnss_"):
+            errors.add(f"unsupported name service module {name}")
+        if name.startswith("ld-linux") and name != INTERPRETER_ALIASES[target[2]]:
+            errors.add(f"wrong interpreter dependency {name}")
+    needs = version_needs(table)
+    for library, version, weak in needs.values():
+        if library not in needed:
+            errors.add(f"version requirement without DT_NEEDED for {library}")
+        if not weak and library in providers and version not in providers[library].versions:
+            errors.add(f"{library}: missing version {version}")
+    for row, fields, variant in dynamic_symbol_rows(table):
+        if fields[6] != "UND" or fields[4] in ("LOCAL", "WEAK"):
+            continue
+        if len(fields) < 8:
+            raise ValueError(f"unnamed dynamic import: {row}")
+        symbol = fields[7]
+        name, _, version = symbol.partition("@")
+        if version:
+            index = re.fullmatch(r"\((\d+)\)", fields[8]) if len(fields) == 9 else None
+            if not index or index[1] not in needs or needs[index[1]][1] != version:
+                raise ValueError(f"unattributed versioned import: {row}")
+            library = needs[index[1]][0]
+        elif name.startswith("_ZGV") and "libmvec.so.1" in needed:
+            library = "libmvec.so.1"
+        else:
+            continue
+        if library not in providers:
+            continue
+        definitions = providers[library].symbols.get((name, version), ())
+        if not any(pcs == variant and (fields[3] in ("NOTYPE", kind) or
+                                       (fields[3] == "FUNC" and kind == "IFUNC")) for kind, pcs in definitions):
+            errors.add(f"{library}: missing or incompatible {symbol}")
+    return sorted(errors)
+
+
 def nis_imports(text):
     """Inspect imports only. A weak reference does not require the service."""
     imports = []
@@ -103,16 +257,24 @@ def nis_imports(text):
     return imports
 
 
-def check_nis_requirements(readelf, path):
-    imports = nis_imports(inspect(readelf, "--dyn-syms", "--wide", "--", path))
-    failures = []
-    for status in sorted(set(NIS_STATUS.values())):
-        required = sorted(item["symbol"] for item in imports
-                          if item["required"] and item["operational_status"] == status)
-        if required:
-            failures.append(f"{status} NIS requirements: {', '.join(required)}")
-    if failures:
-        raise ValueError(f"{path}: {'; '.join(failures)}")
+class LinkPlan(NamedTuple):
+    target: tuple[str, str, str]
+    providers: dict[str, Path]
+    dirs: list[Path]
+    abis: dict[str, ProviderAbi]
+
+    def check_imports(self, path, table):
+        """Use the same installed definitions for input DSOs and the linked PIE."""
+        imports = nis_imports(table)
+        failures = []
+        for status in sorted(set(NIS_STATUS.values())):
+            required = sorted(item["symbol"] for item in imports
+                              if item["required"] and item["operational_status"] == status)
+            if required:
+                failures.append(f"{status} NIS requirements: {', '.join(required)}")
+        failures.extend(companion_errors(table, self.target, self.abis))
+        if failures:
+            raise ValueError(f"{path}: {'; '.join(failures)}")
 
 
 def build_tool(name, default):
@@ -235,18 +397,19 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     # A -l:filename argument gives even SONAME-less libraries a basename NEEDED.
     providers = {}
     dependencies = {}
+    tables = {}
     for provider in [*libraries, libc]:
         path = provider.absolute()
-        table = inspect(readelf, "-dW", path)
+        table = (inspect(readelf, "-hdW", "--dyn-syms", "--version-info", "--", path)
+                 if packaged else inspect(readelf, "-dW", path))
         needed, sonames = dynamic(table, path)
         name = sonames[0] if sonames else path.name
         if packaged:
-            if identity(inspect(readelf, "-hW", path)) != interp_identity:
+            if identity(table) != interp_identity:
                 raise ValueError(f"{path}: wrong architecture for {interp}")
             if provider == libc and (name != "libc.so.6" or needed):
                 raise ValueError(f"{path}: expected a freestanding replacement library")
-            if provider != libc:
-                check_nis_requirements(readelf, path)
+            tables[name] = table
             # A requester's own RUNPATH skips the parent's inherited RPATH.
             if re.search(r"\((?:RUNPATH|RPATH)\)", table):
                 raise ValueError(f"{path}: DSO search path overrides the installed runtime")
@@ -277,7 +440,19 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
             first = next(directory / alias for directory in dirs if (directory / alias).is_file())
             if not first.samefile(path):
                 raise ValueError(f"{first} shadows {path}")
-    return interp_identity, providers, dirs
+    if not packaged:
+        return LinkPlan(interp_identity, providers, dirs, {})
+
+    # Resolve the full set before checking any requester. A later input can
+    # provide an earlier one's imports. Only WS8 owns all PACKAGED_SONAMES.
+    runtime = provider_abi(tables.pop("libc.so.6"))
+    abis = dict.fromkeys(PACKAGED_SONAMES, runtime)
+    for name, table in tables.items():
+        abis[name] = provider_abi(table, allow_empty=True)
+    plan = LinkPlan(interp_identity, providers, dirs, abis)
+    for name, table in tables.items():
+        plan.check_imports(providers[name], table)
+    return plan
 
 
 def pie_command(cc, crt, inputs, interp, providers, dirs, output, *, packaged=False, link_dirs=None):
@@ -323,8 +498,7 @@ def main():
     for path in (interp, libc, *args.library, crt, *(Path(arg) for arg in inputs if not arg.startswith("-"))):
         if args.o.exists() and path.is_file() and args.o.samefile(path):
             parser.error(f"output aliases a link input: {path}")
-    interp_identity, providers, dirs = link_providers(readelf, interp, libc, args.library,
-                                                      packaged=bool(args.runtime_dir))
+    plan = link_providers(readelf, interp, libc, args.library, packaged=bool(args.runtime_dir))
 
     with tempfile.TemporaryDirectory(dir=args.o.absolute().parent) as work:
         binary = Path(work) / "application"
@@ -336,22 +510,22 @@ def main():
             binary = binary.relative_to(cwd)
         if crt.is_relative_to(cwd):
             crt = crt.relative_to(cwd)
-        link = pie_command(cc, crt, inputs, interp, providers.values(), dirs, binary, packaged=bool(args.runtime_dir))
+        link = pie_command(cc, crt, inputs, interp, plan.providers.values(), plan.dirs, binary,
+                           packaged=bool(args.runtime_dir))
         subprocess.run(link, check=True, timeout=600)
-        headers = inspect(readelf, "-hlW", binary)
+        headers = inspect(readelf, "-hldW", "--dyn-syms", "--version-info", "--", binary)
         if not executable_entry(headers) or not re.search(r"Type:\s+DYN\b", headers) or (
                 f"[Requesting program interpreter: {interp}]" not in headers):
             parser.error("linked executable does not have the requested PIE/interpreter")
-        if identity(headers) != interp_identity:
-            parser.error(f"interpreter architecture {interp_identity} differs from executable {identity(headers)}")
-        table = inspect(readelf, "-dW", binary)
-        needed, _ = dynamic(table, binary)
-        if needed != list(providers):
-            parser.error(f"unexpected executable dependencies: {needed}; expected {list(providers)}")
+        if identity(headers) != plan.target:
+            parser.error(f"interpreter architecture {plan.target} differs from executable {identity(headers)}")
+        needed, _ = dynamic(headers, binary)
+        if needed != list(plan.providers):
+            parser.error(f"unexpected executable dependencies: {needed}; expected {list(plan.providers)}")
         if args.runtime_dir:
-            check_nis_requirements(readelf, binary)
-            search = re.findall(r"\((RUNPATH|RPATH)\).*?\[(.*)\]$", table, re.M)
-            if search != [("RPATH", ":".join(map(str, dirs)))]:
+            plan.check_imports(binary, headers)
+            search = re.findall(r"\((RUNPATH|RPATH)\).*?\[(.*)\]$", headers, re.M)
+            if search != [("RPATH", ":".join(map(str, plan.dirs)))]:
                 parser.error(f"unexpected installed runtime search path: {search}")
         os.replace(binary, args.o)
 

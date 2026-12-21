@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -2105,6 +2106,65 @@ class StandalonePair(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             build_workload_probe(self.library, source)
         self.assertFalse(dest.exists())
+
+    @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
+                         "requires a native Linux ELF compiler")
+    def test_packaged_link_checks_named_companion_before_publication(self):
+        runtime = self.root / "installed"
+        app = self.root / "application"
+        runtime.mkdir()
+        app.mkdir()
+
+        def shared(path, code, *flags):
+            subprocess.run(["gcc", "-nostdlib", "-shared", "-fPIC", "-o", str(path),
+                            "-x", "c", "-", *flags], input=code, text=True, timeout=30, check=True)
+
+        def version(directory, node):
+            script = directory / "exports.map"
+            script.write_text(f"{node} {{ global: sample; other; }};\n")
+            return f"-Wl,--version-script={script}"
+
+        # These are link inputs only. The runtime has no SONAME and is reached
+        # through libc.so.6 directly and through libm.so.6 from the application.
+        shared(runtime / self.loader.name, "void entry(void) {}", "-Wl,-e,entry,-soname,ld-frankenlibc.so")
+        shared(runtime / self.library.name, "void __libc_start_main(void) {} int sample(void) { return 7; }",
+               version(runtime, "MATH_1"))
+        for alias in PACKAGED_SONAMES:
+            (runtime / alias).symlink_to(self.library.name)
+        # A separate provider exports the missing symbol with the right version.
+        # Its presence must not satisfy a requirement on libm.so.6.
+        unrelated = app / "libother.so"
+        shared(unrelated, "int other(void) { return 9; }", version(app, "MATH_1"))
+        source = self.root / "main.c"
+        source.write_text("extern int query(void); int main(void) { return query(); }\n")
+        output = self.root / "probe"
+
+        for node, symbol, error in (("MATH_1", "sample", None),
+                                    ("MATH_2", "sample", "libm.so.6: missing version MATH_2"),
+                                    ("MATH_1", "other", "libm.so.6: missing or incompatible other@MATH_1")):
+            with self.subTest(node=node, symbol=symbol):
+                reference = self.root / f"{node}-{symbol}"
+                reference.mkdir()
+                shared(reference / "libm.so.6", f"int {symbol}(void) {{ return 1; }}",
+                       "-Wl,-soname,libm.so.6", version(reference, node))
+                caller = app / f"lib{node}-{symbol}.so"
+                shared(caller, f"extern int {symbol}(void); int query(void) {{ return {symbol}(); }}",
+                       f"-L{reference}", "-l:libm.so.6")
+                command = [sys.executable, "-B", str(ROOT / "scripts/link_standalone.py"),
+                           "--runtime-dir", str(runtime), "--library", str(caller),
+                           "--library", str(unrelated), "-o", str(output), "--", str(source)]
+                run = subprocess.run(command, env={**os.environ, "CC": "gcc"},
+                                     text=True, capture_output=True, timeout=60)
+                if error is None:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    before = digest(output)
+                    workload_link_inputs("gcc", [source.name], runtime, [caller, unrelated])
+                else:
+                    with self.assertRaisesRegex(ValueError, re.escape(error)):
+                        workload_link_inputs("gcc", [source.name], runtime, [caller, unrelated])
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn(error, run.stderr)
+                    self.assertEqual(digest(output), before)
 
     @unittest.skipUnless(shutil.which("gcc") and os.uname().machine in ("x86_64", "aarch64"),
                          "requires a native Linux ELF compiler")
