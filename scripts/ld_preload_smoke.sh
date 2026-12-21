@@ -70,8 +70,7 @@ if [[ -e "${RUN_DIR}" || -L "${RUN_DIR}" ]]; then
   echo "ld_preload_smoke: a fresh run directory is required: ${RUN_DIR}" >&2
   exit 2
 fi
-# Validate FRANKENLIBC_SMOKE_LIB_PATH / FRANKENLIBC_TEST_LIBRARY, or let
-# the shared RCH driver build and verify one release for every workload.
+# Resolve and validate the library once for every workload.
 if [[ "${1:-}" == --allocator-work-only ]]; then
   # The allocator controls exercise provider mismatches in each process.
   # Keep the export check mandatory before accepting any timing ratios.
@@ -85,7 +84,8 @@ if [[ -n "${E2E_EXPECTED_LIBRARY_SHA256:-}" && "${E2E_EXPECTED_LIBRARY_SHA256}" 
   echo "ld_preload_smoke: library SHA-256 mismatch before timing" >&2
   exit 2
 fi
-
+# Host callbacks resolve glibc. The preload arm pins its provider via LD_PRELOAD.
+unset FRANKENLIBC_TEST_LIBRARY
 mkdir -p "${OUT_ROOT}"
 if ! mkdir "${RUN_DIR}"; then
   echo "ld_preload_smoke: a fresh run directory is required: ${RUN_DIR}" >&2

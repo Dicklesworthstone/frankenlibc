@@ -11303,7 +11303,7 @@
       "write_count": 2
     },
     {
-      "access_count": 134,
+      "access_count": 135,
       "accesses": [
         {
           "line": 93,
@@ -12104,6 +12104,13 @@
           "snippet": "E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" \\"
         },
         {
+          "line": 88,
+          "operation": "reference",
+          "path": "scripts/ld_preload_smoke.sh",
+          "scope": "scripts",
+          "snippet": "unset FRANKENLIBC_TEST_LIBRARY"
+        },
+        {
           "line": 57,
           "operation": "reference",
           "path": "scripts/rch_build_preflight.sh",
@@ -12257,7 +12264,7 @@
         "safety_impact": "low"
       },
       "read_count": 14,
-      "reference_count": 49,
+      "reference_count": 50,
       "write_count": 71
     },
     {

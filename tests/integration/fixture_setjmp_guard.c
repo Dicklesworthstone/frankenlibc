@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -146,6 +147,8 @@ int main(void) {
   fflush(stdout);
   pid = fork();
   if (pid == 0) {
+    // Test signal delivery without timing the system's core collector.
+    if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) _exit(2);
     if (setjmp(jb) == 0) {
       ((uint64_t *)jb)[7] = (uint64_t)(uintptr_t)&&hijacked;
       longjmp(jb, 1);
@@ -156,24 +159,26 @@ int main(void) {
     _exit(4);
   }
   st = 0;
-  waitpid(pid, &st, 0);
+  if (pid < 0 || waitpid(pid, &st, 0) != pid) return 2;
   printf("overwritten_rip_signaled=%d\n", WIFSIGNALED(st));
+  if (!WIFSIGNALED(st)) return 1;
 #endif
 
   // 9. __longjmp_chk rejects a jump into a frame that already returned.
   fflush(stdout);
   pid = fork();
   if (pid == 0) {
+    if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) _exit(2);
     int devnull = open("/dev/null", O_WRONLY);
-    dup2(devnull, 2);
+    if (devnull < 0 || dup2(devnull, STDERR_FILENO) < 0) _exit(2);
     set_in_returned_frame();
     longjmp(jb, 1);
     _exit(5);
   }
   st = 0;
-  waitpid(pid, &st, 0);
+  if (pid < 0 || waitpid(pid, &st, 0) != pid) return 2;
   printf("chk_returned_frame=%s\n",
          WIFSIGNALED(st) ? (WTERMSIG(st) == SIGABRT ? "SIGABRT" : "other-signal")
                          : "exited");
-  return 0;
+  return !WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT;
 }

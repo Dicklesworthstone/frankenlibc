@@ -13,13 +13,16 @@
  *     before it reads any header.
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-static void run(const char *label, void (*misuse)(void)) {
+static int run(const char *label, void (*misuse)(void)) {
     int fds[2];
     if (pipe(fds) != 0) {
         perror("pipe");
@@ -32,31 +35,46 @@ static void run(const char *label, void (*misuse)(void)) {
         exit(2);
     }
     if (pid == 0) {
+        /* Keep the expected abort and its diagnostic in the timed path.
+         * A piped core collector can run even with RLIMIT_CORE set to zero. */
+        if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) _exit(2);
         close(fds[0]);
-        dup2(fds[1], 2);
+        if (dup2(fds[1], STDERR_FILENO) < 0) _exit(2);
+        if (fds[1] != STDERR_FILENO) close(fds[1]);
         misuse();
         _exit(0);
     }
     close(fds[1]);
     char msg[512];
     size_t len = 0;
-    ssize_t n;
-    while (len < sizeof msg - 1 && (n = read(fds[0], msg + len, sizeof msg - 1 - len)) > 0) {
+    while (len < sizeof msg - 1) {
+        ssize_t n = read(fds[0], msg + len, sizeof msg - 1 - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            perror("read");
+            exit(2);
+        }
+        if (!n) break;
         len += (size_t)n;
     }
     msg[len] = '\0';
     close(fds[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        perror("waitpid");
+        exit(2);
+    }
     if (WIFSIGNALED(status)) {
         printf("%s: signal %d: %s", label, WTERMSIG(status), msg);
     } else {
         printf("%s: exit %d (no abort): %s\n", label, WEXITSTATUS(status), msg);
     }
+    return !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT || !len || len == sizeof msg - 1;
 }
 
-/* Every pointer goes through this volatile slot: a double free is UB, and
- * the compiler otherwise deletes the whole malloc/free sequence. */
+/* Double free is undefined behavior. Use volatile slots so the compiler
+ * keeps the allocator calls and the live neighbour in these child processes. */
 static void *volatile keep;
 
 static void double_free_small(void) {
@@ -93,9 +111,9 @@ static void realloc_misaligned(void) {
 int main(void) {
     /* Older glibc wrote fatal messages to /dev/tty unless this is set. */
     setenv("LIBC_FATAL_STDERR_", "1", 1);
-    run("double_free_small", double_free_small);
-    run("double_free_large", double_free_large);
-    run("free_misaligned", free_misaligned);
-    run("realloc_misaligned", realloc_misaligned);
-    return 0;
+    int failed = run("double_free_small", double_free_small);
+    failed |= run("double_free_large", double_free_large);
+    failed |= run("free_misaligned", free_misaligned);
+    failed |= run("realloc_misaligned", realloc_misaligned);
+    return failed;
 }
