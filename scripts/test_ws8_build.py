@@ -1678,13 +1678,13 @@ class StandalonePair(unittest.TestCase):
         self.assertEqual(self.verify(arm), (False, "architecture_mismatch"))
 
     def test_arm_requires_target_driver_and_cross_loader(self):
-        data = {**self.data, "architecture": "aarch64", "command": ARM_LIBRARY_COMMAND,
-                "loader_command": ARM_LOADER_COMMAND,
-                "build_provenance": {**self.data["build_provenance"], "build_command": ARM_LIBRARY_COMMAND}}
+        data = dict(self.data, architecture="aarch64", command=ARM_LIBRARY_COMMAND, loader_command=ARM_LOADER_COMMAND,
+                    build_provenance=dict(self.data["build_provenance"], build_command=ARM_LIBRARY_COMMAND))
         for cmd in (ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND):
             self.assertEqual(cmd[cmd.index("--target") + 1], "aarch64-unknown-linux-gnu")
         self.assertIn('target.aarch64-unknown-linux-gnu.linker="scripts/link_replacement.py"', ARM_LIBRARY_COMMAND)
         self.assertIn("-Clink-arg=--frankenlibc-aarch64", " ".join(ARM_LIBRARY_COMMAND))
+        self.assertIn('"-Ctarget-feature=-outline-atomics"', " ".join(ARM_LOADER_COMMAND))
         for field in (None, "command", "loader_command", "build_provenance"):
             path = self.root / f"arm-{field}.json"
             path.write_text(json.dumps({**data, **({field: self.data[field]} if field else {})}))

@@ -6,11 +6,15 @@ debugger-list entry in kernel and direct invocation, with duplicate preloads.
 An optional --baseline loader must reject the old fixed object capacity.
 Supply --runtime to compare dl_iterate_phdr, startup TLS and reopening the
 last DSO with GNU libc using the same dependency chain.
+
+For just the AArch64 alias/version cases under QEMU, supply an AArch64
+candidate and --qemu-aarch64-companions /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1.
 """
 import argparse
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,11 +98,12 @@ def capacity(build, root, source, system, candidate, baseline, runtime):
                 print(f"{label}: ABI capacity {count} direct={direct}: PASS", flush=True)
 
 
-def companion_versions(build, root, source, system, candidate):
-    # Link against separate objects, then expose one inode at all three names.
+def companion_versions(build, root, source, system, candidate, *, emulator=None):
+    # Link against separate objects, then expose one inode at all seven names.
     # The versioned import must come from a secondary name. --list checks
     # VERNEED before relocation could independently detect a missing symbol.
-    names = ("libutil.so.1", "libanl.so.1", "libresolv.so.2")
+    names = ("libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
+             "libutil.so.1", "libanl.so.1", "libresolv.so.2")
     for role in ("base", "parent"):
         build("-c", "-fPIC", "-D" + role.upper(), str(source), "-o", role + ".o")
     for name in names[:-1]:
@@ -113,6 +118,7 @@ def companion_versions(build, root, source, system, candidate):
     table = subprocess.check_output(["readelf", "-dVW", "companions"], cwd=root, text=True)
     assert re.findall(r"\(NEEDED\).*?\[(.*?)\]", table) == list(names), table
     assert re.search(r"File: libresolv\.so\.2\s+Cnt: 1\s+0x\w+:\s+Name: COMPANION_V2\b", table), table
+    launch = [emulator] if emulator else []
     for version in ("V2", "V1"):
         directory = root / version
         directory.mkdir()
@@ -121,9 +127,9 @@ def companion_versions(build, root, source, system, candidate):
               "-o", str(directory / "libcombined.so"))
         for name in names:
             (directory / name).symlink_to("libcombined.so")
-        for label, command in [("GNU", [system]), ("kernel", []), ("direct", [candidate]),
+        for label, command in [("GNU", [system]), ("PT_INTERP", []), ("direct", [candidate]),
                                ("list", [candidate, "--list"])]:
-            result = subprocess.run([*command, "./companions", "x"], cwd=root,
+            result = subprocess.run([*launch, *command, "./companions", "x"], cwd=root,
                                     env={"MARKER": "yes", "LD_LIBRARY_PATH": str(directory)},
                                     capture_output=True, timeout=5, check=False)
             context = (version, label, result)
@@ -170,24 +176,44 @@ def kernel_refusals(build, root, source, candidate):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("lifecycle verification requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--runtime", type=Path, help="standalone libfrankenlibc_replace.so")
+    parser.add_argument("--qemu-aarch64-companions", type=Path, metavar="GNU_LOADER",
+                        help="run only the companion version cases under qemu-aarch64")
     args = parser.parse_args()
     candidate = args.candidate.resolve(strict=True)
     baseline = args.baseline.resolve(strict=True) if args.baseline else None
     runtime = args.runtime.resolve(strict=True) if args.runtime else None
     if runtime and runtime.name == "libc.so.6":
         parser.error("--runtime requires a distinct replacement filename")
-    headers = subprocess.check_output(["readelf", "-lW", sys.executable], text=True)
-    system = re.search(r"Requesting program interpreter: ([^\]]+)", headers).group(1)
+    emulator = None
+    if args.qemu_aarch64_companions:
+        if baseline or runtime:
+            parser.error("--baseline and --runtime require the native capacity suite")
+        emulator = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        if not emulator:
+            parser.error("qemu-aarch64 or qemu-aarch64-static is required")
+        system = args.qemu_aarch64_companions.resolve(strict=True)
+    else:
+        headers = subprocess.check_output(["readelf", "-lW", sys.executable], text=True)
+        system = re.search(r"Requesting program interpreter: ([^\]]+)", headers).group(1)
+    if candidate.samefile(system):
+        parser.error("the candidate and the GNU reference must be distinct")
     source = Path(__file__).with_suffix(".c").resolve()
-    cc = shlex.split(os.environ.get("CC", "cc"))
+    cc = shlex.split(os.environ.get("CC", "aarch64-linux-gnu-gcc" if emulator else "cc"))
     with tempfile.TemporaryDirectory() as tmp:
         def build(*flags):
             subprocess.run([*cc, "-nostdlib", "-fno-stack-protector", *flags],
                            cwd=tmp, check=True)
+
+        if emulator:
+            print("AArch64 companion versions under QEMU", flush=True)
+            companion_versions(build, Path(tmp), source, system, candidate, emulator=emulator)
+            return
 
         # INITFIRST runs before even the executable's preinit array. Only the
         # last newly mapped marked object receives priority; finalization still

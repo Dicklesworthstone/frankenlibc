@@ -44,10 +44,8 @@ LIBRARY_COMMAND = [
     "--config", 'target.x86_64-unknown-linux-gnu.linker="scripts/link_replacement.py"',
     "-p", "frankenlibc-abi", "--lib", "--release", "--features", ",".join(FEATURES),
 ]
-LOADER_COMMAND = [
-    "cargo", "build", "-Z", "checksum-freshness", "--release", "--manifest-path",
-    "tools/ld_frankenlibc/Cargo.toml",
-]
+LOADER_COMMAND = ["cargo", "build", "-Z", "checksum-freshness", "--release",
+                  "--manifest-path", "tools/ld_frankenlibc/Cargo.toml"]
 ARM_TARGET = "aarch64-unknown-linux-gnu"
 ARM_INTERPOSE_COMMAND = [
     "cargo", "build", "-j", "1", "--locked", "-Z", "checksum-freshness", "--release",
@@ -62,6 +60,9 @@ ARM_LIBRARY_COMMAND = [
 ]
 ARM_LOADER_COMMAND = [
     *LOADER_COMMAND, "--target", ARM_TARGET, "--config", f'target.{ARM_TARGET}.linker="aarch64-linux-gnu-gcc"',
+    # Outlined atomics pull in compiler-rt's getauxval probe before libc exists.
+    "--config", f'target.{ARM_TARGET}.rustflags=["-Z","threads=4","-Cllvm-args=-enable-tlsdesc",'
+    '"-Ctarget-feature=-outline-atomics"]',
 ]
 INPUTS = [
     "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", "support_matrix.json",
@@ -78,7 +79,6 @@ INPUTS = [
     "scripts/generate_runtime_env_inventory.py", "scripts/generate_support_matrix_maintenance.py",
     "packaging/build-deb.sh", "packaging/test-deb-install.sh",
 ]
-
 
 MIN_RAM_MIB = 12 * 1024
 MIN_DISK_GIB = 20
