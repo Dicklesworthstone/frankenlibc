@@ -1085,7 +1085,8 @@ def probe_environment():
     return env
 
 
-def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c", object_only=False):
+def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name="caller.c", object_only=False,
+                  job_probe=False):
     """Stage a closed set of link inputs. Only the probe is a build output."""
     directory = directory.resolve(strict=True)
     build = directory / "caller"
@@ -1095,14 +1096,25 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
         shutil.copyfile(path, build / name)
     (build / ".rchignore").write_text("/probe\n")
     log_path = directory / log_name
-    env = dict(probe_environment(), RCH_CANONICAL_PROJECT_ROOT=str(directory),
-               RCH_ALIAS_PROJECT_ROOT=str(directory), RCH_REQUIRE_REMOTE="1")
+    # A probe used inside an RCH job runs on that worker. The enclosing
+    # dispatch owns the receipt. Reusable fixtures and link objects always
+    # need their own receipt, even when requested from another job.
+    enclosing_job = job_probe and on_rch_worker()
+    env = probe_environment()
+    argv = command
+    if not enclosing_job:
+        env.update(RCH_CANONICAL_PROJECT_ROOT=str(directory), RCH_ALIAS_PROJECT_ROOT=str(directory),
+                   RCH_REQUIRE_REMOTE="1")
+        argv = ["rch", "exec", "--require-remote", "--source-content-receipt", "--", *command]
     with log_path.open("xb") as log:
-        rc = subprocess.run(["rch", "exec", "--require-remote", "--source-content-receipt", "--", *command],
-                            cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
+        rc = subprocess.run(argv, cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
     if rc:
         raise ValueError(f"remote caller compilation failed (exit {rc}), see {log_path}")
-    receipt = caller_receipt(log_path.read_text(errors="replace"), hashes, source_name)
+    if enclosing_job:
+        origin = {"execution": "enclosing_rch_job"}
+    else:
+        receipt = caller_receipt(log_path.read_text(errors="replace"), hashes, source_name)
+        origin = {"worker_id": receipt["worker_id"], "build_id": receipt["build_id"]}
     probe = build / "probe"
     if not probe.is_file() or probe.resolve() != probe or probe.stat().st_nlink != 1:
         raise ValueError("missing or indirect caller output")
@@ -1115,7 +1127,7 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
         if not all(matches_digest(digest(path), hashes[name]) for path in (source, build / name)):
             raise ValueError(f"caller input changed during compilation: {name}")
     compiler = fixture_compiler(probe, command[0])
-    result = dict(command=command, compiler=compiler, worker_id=receipt["worker_id"], build_id=receipt["build_id"],
+    result = dict(command=command, compiler=compiler, **origin,
                   input_sha256=hashes, source_sha256=hashes[source_name], log_sha256=digest(log_path))
     result["object_sha256" if object_only else "executable_sha256"] = digest(probe)
     return result
@@ -1124,7 +1136,7 @@ def remote_caller(directory, inputs, command, log_name="rch.log", *, source_name
 def build_c_caller(source, directory, *flags, log_name="rch.log", arch="x86_64"):
     cc = {"x86_64": ["gcc"], "aarch64": ["clang", "--target=aarch64-linux-gnu"]}[arch]
     command = [*cc, *flags, "-O2", "-Wall", "-Wextra", "-Werror", "caller.c", "-ldl", "-o", "probe"]
-    return remote_caller(directory, {"caller.c": source}, command, log_name)
+    return remote_caller(directory, {"caller.c": source}, command, log_name, job_probe=True)
 
 
 def fixture_inputs(source):

@@ -2874,5 +2874,26 @@ class StandalonePair(unittest.TestCase):
         self.assertEqual(before, [(digest(p), p.stat().st_mtime_ns) for p in paths])
 
 
+class WorkerCaller(unittest.TestCase):
+    @unittest.skipUnless(ws8_build.on_rch_worker(), "requires an enclosing RCH job")
+    def test_smoke_benchmark_compiles_and_runs_in_enclosing_job(self):
+        source = ROOT / "tests/integration/fixture_membrane_access.c"
+        out = Path(tempfile.mkdtemp()).resolve()
+        record = ws8_build.build_c_caller(source, out, "-std=c11", "-fno-builtin", log_name="compile.log")
+        probe = out / "caller/probe"
+        self.assertEqual(record["execution"], "enclosing_rch_job")
+        self.assertNotIn("build_id", record)
+        self.assertEqual(record["source_sha256"], digest(source))
+        self.assertEqual(record["input_sha256"], {"caller.c": digest(out / "caller/caller.c")})
+        self.assertEqual(record["executable_sha256"], digest(probe))
+        self.assertEqual(record["log_sha256"], digest(out / "compile.log"))
+        row = json.loads(subprocess.check_output(
+            [probe, "host", "benchmark", "strlen-heap", "32", "1000"],
+            env=ws8_build.probe_environment(), timeout=10))
+        self.assertEqual(row["checksum"], 32000)
+        self.assertGreater(row["elapsed_ns"], 0)
+        self.assertEqual(Path(row["provider"]).name, "libc.so.6")
+
+
 if __name__ == "__main__":
     unittest.main()
