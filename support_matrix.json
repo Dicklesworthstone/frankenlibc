@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-12-17T07:13:34Z",
-  "source_commit": "155a06e9d655d98022b3f765b4c3d226bc8dfed5",
+  "generated_at_utc": "2026-12-22T07:02:10Z",
+  "source_commit": "e083758d4a1e9108fae346b943ea889375e897f2",
   "library": "source-derived:crates/frankenlibc-abi/src",
   "total_exported": 4744,
   "taxonomy": {
@@ -21989,8 +21989,8 @@
       "status": "Implemented",
       "module": "inet_abi",
       "perf_class": "default",
-      "strict_semantics": "Native /sys/class/net lookup from interface index to interface name with caller-buffer return contract",
-      "hardened_semantics": "Native /sys/class/net lookup from interface index to interface name with caller-buffer return contract",
+      "strict_semantics": "SIOCGIFNAME looks up the index in the calling network namespace and returns the caller buffer",
+      "hardened_semantics": "Same ioctl with caller-buffer bounds validation",
       "default_stub": false
     },
     {
@@ -21998,8 +21998,8 @@
       "status": "Implemented",
       "module": "inet_abi",
       "perf_class": "fast",
-      "strict_semantics": "Native if_nameindex: enumerates /sys/class/net/ entries with ifindex, returns heap-allocated NULL-terminated array",
-      "hardened_semantics": "Same native /sys/class/net enumeration with ENOMEM/ENOBUFS error handling",
+      "strict_semantics": "RTM_GETLINK enumerates links in the calling network namespace and returns an allocated array with a zero sentinel",
+      "hardened_semantics": "Same validated link dump and allocation rollback on failure",
       "default_stub": false
     },
     {
@@ -22007,8 +22007,8 @@
       "status": "Implemented",
       "module": "inet_abi",
       "perf_class": "default",
-      "strict_semantics": "Native /sys/class/net lookup from interface name to interface index",
-      "hardened_semantics": "Native /sys/class/net lookup from interface name to interface index",
+      "strict_semantics": "SIOCGIFINDEX looks up the name in the calling network namespace",
+      "hardened_semantics": "Same ioctl with a bounded interface name",
       "default_stub": false
     },
     {

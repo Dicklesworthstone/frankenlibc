@@ -185,7 +185,7 @@ The repair actions are deterministic for the validated input and state. Hardened
 ## Checked Taxonomy State
 
 **Source of truth: `support_matrix.json`** for the checked taxonomy. Replacement levels are declared in `tests/conformance/replacement_levels.json`.
-`tests/conformance/reality_report.v1.json` records the support matrix at `155a06e9d` (generated `2026-12-17T07:13:34Z`).
+`tests/conformance/reality_report.v1.json` records the support matrix at `e083758d4` (generated `2026-12-22T07:02:10Z`).
 The matrix includes conditional host-backed cancellation and identity helpers, plus installed NSS modules that use the host dynamic loader. All 4,744 classifications passed source and host-delegation checks (`status_invalid = 0`). Only 1,205 have a linked fixture. Semantic parity still requires separate testing. The semantic inventory also tracks six conditional GCC version declarations outside the matrix as unqualified.
 
 The [host dependency census](tests/conformance/host_delegation_census.v1.json) also follows calls through helpers for each build profile. For example, interposed `__nss_lookup`, `__nss_next2`, and the four database-specific `__nss_*_lookup2` functions use glibc to traverse glibc-owned action lists. Standalone builds use the native traversal in [nss_host_compat.rs](crates/frankenlibc-abi/src/nss_host_compat.rs). Use the profile graph when assessing host independence.
@@ -361,7 +361,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
                                             ▼
               ┌────────────────────────────────────────────────────────┐
               │ glibc-shaped extern "C" ABI                            │
-              │ crates/frankenlibc-abi  (142 Rust files, ~306 kLOC)    │
+              │ crates/frankenlibc-abi  (144 Rust files, ~309 kLOC)    │
               │ libc.map version script  (4,968 lines, GLIBC_2.2.5)    │
               └────────────────────────────────────────────────────────┘
                                             │
@@ -415,7 +415,7 @@ In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass`
 
 | Crate | Purpose | Approx size |
 |---|---|---:|
-| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 142 Rust source files, ~306 kLOC |
+| `frankenlibc-abi` | `extern "C"` boundary, interpose `cdylib`, version script | 144 Rust source files, ~309 kLOC |
 | `frankenlibc-membrane` | TSM pipeline, healing, runtime math, concurrency primitives, evidence ledger | 115 Rust source files, ~96 kLOC |
 | `frankenlibc-core` | Safe-Rust semantic kernels (`#![deny(unsafe_code)]` except for explicitly-marked SIMD/arena modules) | 209 Rust source files, ~1.19 MLOC including generated codec tables |
 | `frankenlibc-harness` | Conformance CLI, fixture capture/verify, reports, evidence tooling | 44 files, ~34 kLOC |
@@ -4364,8 +4364,8 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,957 |
-| `crates/frankenlibc-abi/src/` | 142 Rust files, 308,115 lines |
+| Tracked Rust files in `crates/` | 2,959 |
+| `crates/frankenlibc-abi/src/` | 144 Rust files, 309,088 lines |
 | `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,773 lines |
 | `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,374 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
@@ -4376,7 +4376,7 @@ Selected project health snapshot:
 | CLI contracts | 69 |
 | CLI meta-gates per contract | ~50 |
 | Proof notes / obligations | 9 (not yet machine-checked) |
-| Top-level shell/scripts files | 762 files under `scripts/` |
+| Top-level shell/scripts files | 764 files under `scripts/` |
 | GNU ld version script | 4,968 lines, `GLIBC_2.2.5` |
 | Membrane `build.rs` | 1,726 lines (exact rational SOS polynomial verification + atomic-site inventory) |
 | Historical `LD_PRELOAD` snapshot | 362 pass / 0 fail / 4 optional skips across strict and hardened modes, plus 0 xfail (`run 20261211T232700Z-rc34`, source `4dc2b366…`). The historical timing check covered strict mode only. |
