@@ -1235,11 +1235,244 @@ def test_account_lookup_errno(tmp_path):
     assert not failures, (len(failures), failures[:5])
 
 
+def nis_xdr_records():
+    """GNU rpcsvc fields and independent, big-endian XDR words for each record."""
+    U = c.c_uint
+
+    class Blob(c.Structure):
+        _fields_ = [("length", U), ("data", P)]
+
+    class Binding(c.Structure):
+        _fields_ = [("address", U), ("port", c.c_ushort)]
+
+    class KeyValue(c.Structure):
+        _fields_ = [("status", I), ("value", Blob), ("key", Blob)]
+
+    class Map(c.Structure):
+        pass
+
+    Map._fields_ = [("name", S), ("next", c.POINTER(Map))]
+
+    class PrivateObject(c.Structure):
+        # nis_object through the private-data arm of the tagged union.
+        _fields_ = [("created", U), ("modified", U), ("name", S), ("owner", S),
+                    ("group", S), ("domain", S), ("access", U), ("ttl", U),
+                    ("kind", U), ("payload", Blob)]
+
+    class Objects(c.Structure):
+        _fields_ = [("length", U), ("items", c.POINTER(c.POINTER(PrivateObject)))]
+
+    def fields(value):
+        if isinstance(value, Blob):
+            assert value.length <= 8 and (value.data or not value.length)
+            return c.string_at(value.data, value.length) if value.length else b""
+        if isinstance(value, Binding):
+            return bytes(value)[:6]  # network order, excluding C padding
+        if isinstance(value, Objects):
+            assert value.length == 2 and value.items
+            return tuple(fields(value.items[i]) for i in range(value.length))
+        if isinstance(value, (c.POINTER(Map), c.POINTER(PrivateObject))):
+            return fields(value.contents) if value else None
+        if isinstance(value, c.Structure):
+            return tuple(fields(getattr(value, name)) for name, _ in value._fields_)
+        return value
+
+    def case(name, types, expected, *words):
+        class Record(c.Structure):
+            _fields_ = [(f"field{i}", kind) for i, kind in enumerate(types)]
+
+            def decoded(self):
+                return fields(self)
+
+        wire = b"".join(word.to_bytes(4, "big") for word in words)
+        return "xdr_" + name, Record, expected, wire
+
+    a, b, key, val, neg = 0x61000000, 0x62000000, 0x6B007900, 0x76000000, 0xFFFFFFFE
+    binding = bytes.fromhex("c0000201abcd")
+    pair = (1, b"v", b"k\0y")
+    params = (b"a", b"b", 0x80000001, b"")
+    obj = (8, 9, b"a", b"b", b"", b"", 3, 4, 7, b"k\0y")
+    obj_words = (1, 8, 9, 1, a, 1, b, 0, 0, 3, 4, 7, 3, key)
+    for name in ("domainname", "mapname", "peername"):
+        yield case(name, (S,), (b"a",), 1, a)
+        yield case(name, (S,), (b"",), 0)
+    for name in ("keydat", "valdat", "yp_buf"):
+        yield case(name, (Blob,), (b"k\0y",), 3, key)
+    for name in ("ypstat", "ypxfrstat", "yppush_status"):
+        yield case(name, (I,), (-2,), neg)
+    yield case("ypbind_resptype", (I,), (1,), 1)
+    yield case("ypbind_binding", (Binding,), (binding,), 0xC0000201, 0xABCD0000)
+    yield case("ypbind_resp", (I, Binding), (1, binding), 1, 0xC0000201, 0xABCD0000)
+    yield case("ypbind_setdom", (S, Binding, U), (b"a", binding, 2), 1, a, 0xC0000201, 0xABCD0000, 2)
+    yield case("ypdelete_args", (S, Blob), (b"a", b"k\0y"), 1, a, 3, key)
+    yield case("ypupdate_args", (S, Blob, Blob), (b"a", b"k\0y", b"v"), 1, a, 3, key, 1, val)
+    yield case("ypmap_parms", (S, S, U, S), params, 1, a, 1, b, 0x80000001, 0)
+    yield case("ypreq_xfr", (S, S, U, S, U, U, U), (*params, 4, 5, 6), 1, a, 1, b, 0x80000001, 0, 4, 5, 6)
+    yield case("ypreq_nokey", (S, S), (b"a", b"b"), 1, a, 1, b)
+    yield case("ypreq_key", (S, S, Blob), (b"a", b"b", b"k\0y"), 1, a, 1, b, 3, key)
+    yield case("ypresp_all", (I, KeyValue), (1, pair), 1, 1, 1, val, 3, key)
+    yield case("ypresp_key_val", (I, Blob, Blob), pair, 1, 1, val, 3, key)
+    yield case("ypresp_val", (I, Blob), (1, b"v"), 1, 1, val)
+    yield case("ypresp_master", (I, S), (1, b"a"), 1, 1, a)
+    yield case("ypresp_order", (I, U), (-2, 42), neg, 42)
+    for name in ("ypresp_xfr", "yppushresp_xfr"):
+        yield case(name, (U, I), (42, -2), 42, neg)
+    yield case("ypmaplist", (Map,), ((b"a", (b"b", None)),), 1, a, 1, 1, b, 0)
+    yield case("ypresp_maplist", (I, c.POINTER(Map)), (1, (b"a", None)), 1, 1, 1, a, 0)
+    yield case("obj_p", (c.POINTER(PrivateObject),), (obj,), *obj_words)
+    yield case("cback_data", (Objects,), ((None, obj),), 2, 0, *obj_words)
+
+
+def nis_xdr_probe(provider):
+    """Keep the stream vtable, codec, allocator and free operation in one provider."""
+    preloaded = "LD_PRELOAD" in os.environ
+    if not preloaded:
+        version = {"x86_64": b"GLIBC_2.2.5", "aarch64": b"GLIBC_2.17"}[os.uname().machine]
+        libc = c.CDLL(provider)
+        nsl = c.CDLL("libnsl.so.1")
+        nsl_path = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                        if line.endswith("/libnsl.so.1"))
+        resolve = libc.dlvsym
+        resolve.argtypes, resolve.restype = (P, S, S), P
+
+    def bind(name, result, *args, codec=False):
+        if preloaded:
+            return abi(name, result, *args, provider=provider)
+        handle = nsl if codec else libc
+        address = resolve(handle._handle, name.encode(), version)
+        assert address, (name, version)
+        check_provider(name, address, nsl_path if codec else provider)
+        return c.CFUNCTYPE(result, *args)(address)
+
+    class Stream(c.Structure):
+        _fields_ = [("op", I), ("ops", P), ("public", P), ("cursor", P), ("base", P), ("left", c.c_uint)]
+
+    create = bind("xdrmem_create", None, P, P, c.c_uint, I)
+    size = bind("xdr_sizeof", c.c_ulong, P, P)
+    release = bind("xdr_free", None, P, P)
+    libraries = [provider] if preloaded else [provider, nsl_path]
+    digests = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in libraries}
+
+    def transfer(fn, op, record, data):
+        stream = Stream()
+        guard = b"\xa5" * 8
+        buf = c.create_string_buffer(guard + data + guard, len(data) + 2 * len(guard))
+        base = c.addressof(buf) + len(guard)
+        create(c.byref(stream), base, len(data), op)
+        assert stream.op == op and stream.ops and stream.base == stream.cursor == base
+        status = fn(c.byref(stream), c.byref(record))
+        position = stream.cursor - base
+        assert 0 <= position <= len(data) and stream.left == len(data) - position
+        assert buf[:8] == guard and buf[-8:] == guard
+        output = buf[8:-8]
+        if op == 1:
+            assert output == data
+        return status, position, output
+
+    def check_released(record):
+        # Inspect the owning slots themselves, without dereferencing any
+        # former allocation (including automatic c_char_p conversion).
+        for field, kind in record._fields_:
+            if issubclass(kind, c.Structure):
+                check_released(getattr(record, field))
+            elif kind not in (I, c.c_uint, c.c_ushort):
+                offset = getattr(type(record), field).offset
+                assert P.from_buffer(record, offset).value is None, (symbol, field)
+
+    rows = []
+    for symbol, record_type, expected, wire in nis_xdr_records():
+        fn = bind(symbol, I, P, P, codec=True)
+        record = record_type()
+        n = len(wire)
+        if preloaded:
+            # The native decoder guarantees rollback even inside final padding.
+            status, _, _ = transfer(fn, 1, record, wire[:-1])
+            assert status == 0 and not any(bytes(record)), (symbol, "partial decode")
+            if symbol == "xdr_cback_data":
+                # Supply the entire payload so the bound, not a short read,
+                # decides whether the array of absent objects can be decoded.
+                for length in (4097, 4096):
+                    array = length.to_bytes(4, "big") + bytes(4 * length)
+                    result = transfer(fn, 1, record, array)
+                    if length == 4097:
+                        assert result[:2] == (0, 4) and not any(bytes(record))
+                    else:
+                        assert result[:2] == (1, len(array)) and record.field0.length == length
+                        assert not any(record.field0.items[:length])
+                        release(fn, c.byref(record))
+                        check_released(record)
+        status, position, _ = transfer(fn, 1, record, wire)
+        assert (status, position) == (1, n), (symbol, "decode", status, position)
+        try:
+            decoded = record.decoded()
+            assert decoded == expected, (symbol, decoded, expected)
+            count = size(fn, c.byref(record))
+            encoded = transfer(fn, 0, record, b"\xa5" * n)
+            assert count == n and encoded == (1, n, wire), (symbol, count, encoded)
+            assert record.decoded() == expected, (symbol, "encode modified input")
+            rows.append([symbol, status, position, count, encoded[0], encoded[1], encoded[2].hex()])
+        finally:
+            release(fn, c.byref(record))
+        if preloaded:
+            check_released(record)
+            release(fn, c.byref(record))
+
+    # xdr_ypall is a callback reader. Values precede keys on the wire and
+    # follow them in the callback. A stop leaves subsequent rows unread.
+    fn = bind("xdr_ypall", I, P, P, codec=True)
+    foreach = c.CFUNCTYPE(I, I, P, I, P, I, P)
+
+    class Callback(c.Structure):
+        _fields_ = [("foreach", foreach), ("data", P)]
+
+    context = I(42)
+    wire = bytes.fromhex("00000001 00000001 00000001 76000000 00000003 6b007900"
+                         "00000001 00000001 00000000 00000000 00000000")
+    for stop in (0, 1):
+        calls = []
+
+        @foreach
+        def collect(status, key, klen, value, vlen, arg):
+            if not (key and value and arg == c.addressof(context) and 0 <= klen <= 3 and 0 <= vlen <= 1):
+                calls.append(None)
+                return 1
+            calls.append([status, c.string_at(key, klen).hex(), c.string_at(value, vlen).hex()])
+            return stop
+
+        callback = Callback(collect, c.addressof(context))
+        if preloaded:
+            assert transfer(fn, 1, callback, wire[:23])[0] == 0 and not calls
+        status, position, _ = transfer(fn, 1, callback, wire)
+        assert (status, position) == (1, 24 if stop else len(wire)), (status, position)
+        assert calls == [[1, "6b0079", "76"], [1, "", ""]][:2 - stop], calls
+        rows.append(["xdr_ypall", stop, status, position, calls])
+    return {"rows": rows, "libraries": digests}
+
+
+def test_nis_xdr_release(monkeypatch, record_testsuite_property):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from link_standalone import RESTRICTED_NIS
+
+    reports = image_results("nis_xdr", [])
+    reference = reports["glibc"]["rows"]
+    assert {row[0] for row in reference} == RESTRICTED_NIS["nis_xdr"]
+    library = candidate()
+    digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
+    for mode in MODES:
+        assert reports[mode]["libraries"] == {library: digest}
+        assert reports[mode]["rows"] == reference
+    record_testsuite_property("nis_xdr_candidate", digest)
+    for path, actual in reports["glibc"]["libraries"].items():
+        assert not os.path.samefile(path, library)
+        assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == actual
+        record_testsuite_property("nis_xdr_" + Path(path).name, actual)
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
               "locale_names": locale_names_probe, "locale_width": locale_width_probe,
-              "netdb": netdb_probe, "accounts": account_probe}
+              "netdb": netdb_probe, "accounts": account_probe, "nis_xdr": nis_xdr_probe}
     if workload in probes:
         probe = probes[workload]
         print(json.dumps(probe(*sys.argv[2:])))
