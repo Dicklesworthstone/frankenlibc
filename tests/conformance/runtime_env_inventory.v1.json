@@ -1962,7 +1962,7 @@
       "write_count": 5
     },
     {
-      "access_count": 44,
+      "access_count": 45,
       "accesses": [
         {
           "line": 606,
@@ -2271,6 +2271,13 @@
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
+        },
+        {
+          "line": 126,
+          "operation": "reference",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "[[ \"$LD_PRELOAD\" == \"$FRANKENLIBC_LIB\" ]]"
         }
       ],
       "env_key": "FRANKENLIBC_LIB",
@@ -2286,7 +2293,7 @@
         "safety_impact": "medium"
       },
       "read_count": 27,
-      "reference_count": 8,
+      "reference_count": 9,
       "write_count": 9
     },
     {
@@ -8023,28 +8030,28 @@
           "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 172,
+          "line": 187,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 314,
+          "line": 329,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "assert os.environ[\"FRANKENLIBC_MODE\"] == \"hardened\""
         },
         {
-          "line": 335,
+          "line": 350,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 628,
+          "line": 643,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -9406,7 +9413,7 @@
       "write_count": 1
     },
     {
-      "access_count": 4,
+      "access_count": 5,
       "accesses": [
         {
           "line": 95,
@@ -9435,6 +9442,13 @@
           "path": "scripts/gentoo/frankenlibc-ebuild-hooks.sh",
           "scope": "scripts",
           "snippet": "frankenlibc::log \"skip: phase not in allowlist (${FRANKENLIBC_PHASE_ALLOWLIST:-src_test pkg_test})\""
+        },
+        {
+          "line": 125,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "FRANKENLIBC_PHASE_ALLOWLIST=src_compile pre_src_compile"
         }
       ],
       "env_key": "FRANKENLIBC_PHASE_ALLOWLIST",
@@ -9451,7 +9465,7 @@
       },
       "read_count": 4,
       "reference_count": 0,
-      "write_count": 1
+      "write_count": 2
     },
     {
       "access_count": 1,

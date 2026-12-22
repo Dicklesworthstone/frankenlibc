@@ -118,11 +118,19 @@ def test_preload_phase_lifecycle(tmp_path):
                 source "$1"
                 export EBUILD_PHASE=compile
                 pre_src_compile
-                [[ -z ${LD_PRELOAD:-} ]] || { echo "unexpected compile preload" >&2; exit 1; }
+                [[ ! -v LD_PRELOAD ]]
+                post_src_compile
+                [[ ! -v LD_PRELOAD ]]
+                # Only an enabled phase owns state for the post-hook to restore.
+                FRANKENLIBC_PHASE_ALLOWLIST=src_compile pre_src_compile
+                [[ "$LD_PRELOAD" == "$FRANKENLIBC_LIB" ]]
+                post_src_compile
+                [[ ! -v LD_PRELOAD ]]
                 export EBUILD_PHASE=test
                 pre_src_test
                 LD_DEBUG=bindings /usr/bin/ls -1N -- "$2"
                 post_src_test
+                [[ ! -v LD_PRELOAD ]]
                 /usr/bin/env
             """, "phase", str(hook), str(package)],
             env=env, cwd=tmp_path, capture_output=True, timeout=15,
@@ -137,10 +145,17 @@ def test_preload_phase_lifecycle(tmp_path):
             events = [json.loads(row) for row in log.read_text().splitlines()]
         except ValueError as exc:
             raise AssertionError(f"invalid {mode} phase log {log}: {exc}") from exc
-        assert [(row["phase"], row["event"]) for row in events] == [
-            ("compile", "skip"), ("compile", "disable"), ("test", "enable"), ("test", "disable"),
+        assert [(row["phase"], row["event"], row["effective"], row["ld_preload"]) for row in events] == [
+            ("compile", "skip", 0, ""),
+            ("compile", "enable", 1, library),
+            ("compile", "disable", 0, ""),
+            ("test", "enable", 1, library),
+            ("test", "disable", 0, ""),
         ]
-        assert all(row["mode"] == mode for row in events)
+        for row in events:
+            assert row["mode"] == mode and row["requested"] == "unset"
+            phase_log = tmp_path / "sys-apps__coreutils-9.5" / (row["phase"] + ".jsonl")
+            assert row["log_file"] == (str(phase_log) if row["effective"] else "")
 
 
 def test_reject_host_libc(tmp_path):
