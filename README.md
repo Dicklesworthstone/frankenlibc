@@ -2691,7 +2691,7 @@ The command writes a new checksum and JUnit report under `target/abi-callers-*`.
 
 On x86-64, the caller tests resolve both return types for the 32 versioned `fromfp` functions. Full CI with `FRANKENLIBC_EXTENDED_GATES=1` also runs `scripts/check_fromfp_versions.sh PATH_TO_LIBRARY`. This compiles the C caller through RCH and requires host libm with `GLIBC_2.43`. A separate process without preloading records the reference values. The test compares those bytes against strict and hardened output, including all 16 bytes of every binary128 result. The caller-only replay skips C compilation.
 
-Additional gates routinely run:
+The resolver tests require Bubblewrap (`bwrap`) and permission to create a network namespace. A silent loopback socket records DNS questions and forces timeouts. The tests compare host glibc with both preload modes using the same files under `/etc`. They check file precedence, denied DNS, fallback, forward and reverse errors and NSS status. To replay them alone, set the library as under **XDR tests** and run `python3 -B -m pytest -q tests/integration/test_preload_release.py -k resolver`.
 
 | Gate | What it checks |
 |---|---|

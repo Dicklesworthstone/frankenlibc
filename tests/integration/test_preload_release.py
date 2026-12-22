@@ -305,9 +305,9 @@ def test_unpreloaded_host_bindings_cannot_qualify_the_candidate():
                 check_provider("not_the_requested_symbol", address, library)
 
 
-def abi(name, returns, *arguments):
+def abi(name, returns, *arguments, provider=None):
     fn = getattr(c.CDLL(None, use_errno=True), name)
-    check_provider(name, c.cast(fn, P).value, os.environ["LD_PRELOAD"])
+    check_provider(name, c.cast(fn, P).value, provider or os.environ["LD_PRELOAD"])
     fn.argtypes, fn.restype = arguments, returns
     return fn
 
@@ -635,8 +635,159 @@ def test_no_nis_service_or_ambient_lookup(tmp_path):
         assert end == begin + 1, (mode, rows[begin:end + 1])
 
 
+def resolver_call(bind, operation):
+    import socket
+
+    class Addrinfo(c.Structure):
+        _fields_ = [("flags", I), ("family", I), ("socktype", I), ("protocol", I),
+                    ("length", c.c_uint), ("address", P), ("canonname", P), ("next", P)]
+
+    name = b"absent.test" if operation == "missing" else b"image.test"
+    ip = socket.inet_aton("192.0.2.81")
+    if operation in ("forward", "missing"):
+        lookup = bind("getaddrinfo", I, S, S, P, P)
+        free = bind("freeaddrinfo", None, P)
+        hints = Addrinfo(0, socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        out = c.POINTER(Addrinfo)()
+        rc = lookup(name, None, c.byref(hints), c.byref(out))
+        if rc:
+            return [rc, None]
+        try:
+            row = out.contents
+            assert row.family == socket.AF_INET and row.length == 16 and row.address and not row.next
+            return [rc, socket.inet_ntoa(c.string_at(row.address + 4, 4))]
+        finally:
+            free(out)
+    if operation == "reverse":
+        lookup = bind("getnameinfo", I, P, c.c_uint, P, c.c_uint, P, c.c_uint, I)
+        addr = c.create_string_buffer(socket.AF_INET.to_bytes(2, sys.byteorder) + b"\0\0" + ip, 16)
+        host = c.create_string_buffer(1025)
+        rc = lookup(addr, 16, host, len(host), None, 0, socket.NI_NAMEREQD | socket.NI_NUMERICSERV)
+        return [rc, None if rc else host.value.decode("ascii")]
+
+    # Inspect the actual NSS status and both output slots independently of
+    # the public lookup's fallback decision. The PTR callback preserves err.
+    hostent, buf = (P * 8)(), c.create_string_buffer(4096)
+    err, herr = I(897), I(898)
+    args = (hostent, buf, len(buf), c.byref(err), c.byref(herr), None)
+    if operation == "module_forward":
+        lookup = bind("_nss_dns_gethostbyname3_r", I, S, I, P, P, N, P, P, P, P)
+        status = lookup(name, socket.AF_INET, *args, None)
+    else:
+        assert operation == "module_reverse"
+        lookup = bind("_nss_dns_gethostbyaddr2_r", I, P, c.c_uint, I, P, P, N, P, P, P)
+        status = lookup(ip, len(ip), socket.AF_INET, *args)
+    return [status, err.value, herr.value]
+
+
+def resolver_probe(provider, operation):
+    import socket
+    import time
+    from functools import partial
+
+    # The prefix of GNU struct __res_state through nsaddr_list. Read the
+    # image settings first, then change only the port to avoid privileges.
+    class Server(c.Structure):
+        _fields_ = [("family", c.c_ushort), ("port", c.c_ushort), ("ip", c.c_ubyte * 4),
+                    ("padding", c.c_ubyte * 8)]
+
+    class State(c.Structure):
+        _fields_ = [("retrans", I), ("retry", I), ("options", c.c_ulong), ("count", I),
+                    ("servers", Server * 3)]
+
+    # Check the kernel's view of this namespace independently of the DSO's
+    # if_nameindex and the inherited mount of /sys/class/net.
+    links = Path("/proc/self/net/dev").read_text().splitlines()[2:]
+    assert [line.partition(":")[0].strip() for line in links] == ["lo"], links
+    bind = partial(abi, provider=provider)
+    assert bind("__res_init", I)() == 0
+    state = bind("__res_state", c.POINTER(State))().contents
+    assert (state.retrans, state.retry, state.count) == (1, 1, 1)
+    server = state.servers[0]
+    assert server.family == socket.AF_INET and bytes(server.ip) == socket.inet_aton("127.0.0.1")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.setblocking(False)
+        server.port = socket.htons(silent.getsockname()[1])
+        start = time.monotonic()
+        answer = resolver_call(bind, operation)
+        elapsed = time.monotonic() - start
+        questions = []
+        while True:
+            try:
+                packet = silent.recv(4096)
+            except BlockingIOError:
+                break
+            assert packet[2] & 0x80 == 0 and packet[4:6] == b"\0\1", packet
+            questions.append(packet[12:])
+        if questions:
+            # A silent socket forces a real timeout, unlike a closed port.
+            assert elapsed >= 0.5, elapsed
+            question = (b"\x0281\x012\x010\x03192\x07in-addr\x04arpa\0\0\x0c\0\1"
+                        if operation.endswith("reverse") else b"\x05image\x04test\0\0\1\0\1")
+            assert questions == [question], questions
+        return [answer, len(questions)]
+
+
+def compare_resolver(tmp_path, cases):
+    host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libc.so.6"))
+    failures = []
+    for index, (policy, operation, expected, packets) in enumerate(cases):
+        etc = tmp_path / str(index)
+        etc.mkdir()
+        (etc / "hosts").write_text("192.0.2.81 image.test\n")
+        (etc / "nsswitch.conf").write_text(f"hosts: {policy}\n")
+        (etc / "resolv.conf").write_text("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
+        results = {}
+        for mode in ("glibc", *MODES):
+            provider = host if mode == "glibc" else candidate()
+            command = ["--die-with-parent", "--ro-bind", "/", "/", "--unshare-net", "--tmpfs", "/run",
+                       "--ro-bind", str(etc), "/etc"]
+            if mode != "glibc":
+                command.extend(["--setenv", "LD_PRELOAD", provider, "--setenv", "FRANKENLIBC_MODE", mode])
+            command.extend(["--", sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
+                            "resolver", provider, operation])
+            run = subprocess.run(["bwrap", *command], env=BASE, capture_output=True, timeout=10)
+            assert run.returncode == 0, (mode, policy, operation, run.returncode, run.stderr[-2048:])
+            try:
+                results[mode] = json.loads(run.stdout)
+            except ValueError as exc:
+                raise AssertionError((mode, policy, operation, run.stdout, run.stderr)) from exc
+        if results["glibc"] != [expected, packets] or any(results[m] != results["glibc"] for m in MODES):
+            failures.append((policy, operation, results))
+    assert not failures, failures
+
+
+def test_resolver_image_sources(tmp_path):
+    import socket
+
+    compare_resolver(tmp_path, [
+        ("files dns", "forward", [0, "192.0.2.81"], 0),
+        ("files [NOTFOUND=return] dns", "missing", [socket.EAI_NONAME, None], 0),
+        ("dns", "forward", [socket.EAI_AGAIN, None], 1),
+        ("dns files", "forward", [0, "192.0.2.81"], 1),
+    ])
+
+
+def test_resolver_timeout_actions(tmp_path):
+    import socket
+
+    compare_resolver(tmp_path, [
+        ("dns [UNAVAIL=return] files", "forward", [socket.EAI_AGAIN, None], 1),
+        ("dns [TRYAGAIN=return] files", "forward", [0, "192.0.2.81"], 1),
+        ("dns [NOTFOUND=return] files", "reverse", [socket.EAI_AGAIN, None], 1),
+        ("dns [TRYAGAIN=return] files", "reverse", [0, "image.test"], 1),
+        ("files", "module_forward", [-1, errno.EAGAIN, 2], 1),
+        ("files", "module_reverse", [0, 897, 2], 1),
+    ])
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
+    if workload == "resolver":
+        print(json.dumps(resolver_probe(*sys.argv[2:])))
+        sys.exit(0)
     operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert,
                                              domain, fromfp, speeds, no_nis)}
     operations[workload]()

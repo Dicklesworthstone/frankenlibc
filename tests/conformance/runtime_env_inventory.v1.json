@@ -801,7 +801,7 @@
       "access_count": 13,
       "accesses": [
         {
-          "line": 3260,
+          "line": 3261,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/resolv_abi.rs",
           "scope": "abi",
@@ -3134,7 +3134,7 @@
       "write_count": 12
     },
     {
-      "access_count": 707,
+      "access_count": 708,
       "accesses": [
         {
           "line": 196,
@@ -8051,7 +8051,14 @@
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 643,
+          "line": 748,
+          "operation": "reference",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
+        },
+        {
+          "line": 794,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -8105,7 +8112,7 @@
         "safety_impact": "high"
       },
       "read_count": 63,
-      "reference_count": 228,
+      "reference_count": 229,
       "write_count": 421
     },
     {
@@ -8153,7 +8160,7 @@
       "access_count": 7,
       "accesses": [
         {
-          "line": 24434,
+          "line": 24448,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",
@@ -9998,7 +10005,7 @@
       "access_count": 16,
       "accesses": [
         {
-          "line": 3364,
+          "line": 3376,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/resolv_abi.rs",
           "scope": "abi",
@@ -10719,7 +10726,7 @@
           "snippet": "const SERVICES_PATH_ENV: &str = \"FRANKENLIBC_SERVICES_PATH\";"
         },
         {
-          "line": 23566,
+          "line": 23580,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/unistd_abi.rs",
           "scope": "abi",

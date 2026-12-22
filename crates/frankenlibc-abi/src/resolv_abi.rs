@@ -1971,7 +1971,8 @@ fn native_host6_backend(
     use frankenlibc_core::addrinfo::Family;
     use frankenlibc_core::addrinfo::hosts_policy::BackendResult;
     if dns {
-        return dns_backend_result(native_dns_hostent(name.to_bytes(), Family::Inet6))
+        return DnsHostQuery::Forward
+            .backend_result(native_dns_hostent(name.to_bytes(), Family::Inet6))
             .map(|answer| (answer.name, answer.metadata.aliases, answer.addresses.ipv6));
     }
     let multi = crate::unistd_abi::nss_files_hosts_multi();
@@ -2151,13 +2152,13 @@ fn native_host4_backend(
     use frankenlibc_core::addrinfo::Family;
     use frankenlibc_core::addrinfo::hosts_policy::BackendResult;
     if dns {
-        return dns_backend_result(native_dns_hostent(name.to_bytes(), Family::Inet)).map(
-            |answer| GethostbynameTarget {
+        return DnsHostQuery::Forward
+            .backend_result(native_dns_hostent(name.to_bytes(), Family::Inet))
+            .map(|answer| GethostbynameTarget {
                 name: answer.name,
                 aliases: answer.metadata.aliases,
                 addresses: answer.addresses.ipv4,
-            },
-        );
+            });
     }
     let multi = crate::unistd_abi::nss_files_hosts_multi();
     let snapshot = with_hosts_backend_snapshot(|content, _generation| {
@@ -3320,19 +3321,30 @@ fn hosts_policy_for(files_only: bool) -> frankenlibc_core::addrinfo::hosts_polic
     }
 }
 
-/// The NSS status of a native DNS lookup: EAI_AGAIN is TRYAGAIN, a missing
-/// name NOTFOUND, anything else (no server, malformed reply) UNAVAIL.
-fn dns_backend_result<T>(
-    result: Result<T, c_int>,
-) -> frankenlibc_core::addrinfo::hosts_policy::BackendResult<T, c_int> {
-    use frankenlibc_core::addrinfo::hosts_policy::BackendResult;
-    match result {
-        Ok(value) => BackendResult::Success(value),
-        Err(code) if code == libc::EAI_AGAIN => BackendResult::TryAgain(code),
-        Err(code) if code == libc::EAI_NONAME || code == libc::EAI_NODATA => {
-            BackendResult::NotFound(code)
+pub(crate) enum DnsHostQuery {
+    Forward,
+    Reverse,
+}
+
+impl DnsHostQuery {
+    /// GNU's DNS callbacks report TRY_AGAIN in h_errno on timeout, but
+    /// nsswitch selects the UNAVAIL action for A/AAAA and NOTFOUND for PTR.
+    /// Preserve the original EAI code if that action ends the lookup.
+    pub(crate) fn is_not_found(&self, code: c_int) -> bool {
+        matches!(code, libc::EAI_NONAME | libc::EAI_NODATA)
+            || (matches!(self, Self::Reverse) && code == libc::EAI_AGAIN)
+    }
+
+    fn backend_result<T>(
+        self,
+        result: Result<T, c_int>,
+    ) -> frankenlibc_core::addrinfo::hosts_policy::BackendResult<T, c_int> {
+        use frankenlibc_core::addrinfo::hosts_policy::BackendResult;
+        match result {
+            Ok(value) => BackendResult::Success(value),
+            Err(code) if self.is_not_found(code) => BackendResult::NotFound(code),
+            Err(code) => BackendResult::Unavailable(code),
         }
-        Err(code) => BackendResult::Unavailable(code),
     }
 }
 
@@ -3520,7 +3532,8 @@ fn native_reverse_hosts_backend<T>(
     // External NSS modules receive the unmodified query family and bytes.
     let address = address.to_canonical();
     if dns {
-        return dns_backend_result(native_dns_reverse_host(address))
+        return DnsHostQuery::Reverse
+            .backend_result(native_dns_reverse_host(address))
             .map(|hostname| write(ReverseHostAnswer::Name(&hostname)));
     }
     let mut ipv4_text = [0; 15];
@@ -4101,7 +4114,8 @@ pub unsafe extern "C" fn getaddrinfo(
                     // A missing name or an unavailable DNS server is a defined
                     // lookup failure, not memory corruption. Even hardened mode
                     // must not redirect it to localhost.
-                    match dns_backend_result(native_dns_resolve(name, address_policy, None)) {
+                    let result = native_dns_resolve(name, address_policy, None);
+                    match DnsHostQuery::Forward.backend_result(result) {
                         BackendResult::Success((resolution, _))
                             if resolution.ipv4.is_empty() && resolution.ipv6.is_empty() =>
                         {

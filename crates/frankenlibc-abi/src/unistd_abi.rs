@@ -18,6 +18,7 @@ use frankenlibc_membrane::runtime_math::{ApiFamily, MembraneAction, ValidationPr
 
 use crate::errno_abi::set_abi_errno;
 use crate::malloc_abi::known_remaining;
+use crate::resolv_abi::DnsHostQuery;
 use crate::runtime_policy;
 use crate::util::scan_c_string;
 
@@ -14629,7 +14630,10 @@ pub unsafe extern "C" fn _nss_dns_gethostbyname3_r(
     };
     let answer = match crate::resolv_abi::native_dns_hostent(&name, family) {
         Ok(answer) => answer,
-        Err(error) => return unsafe { nss_dns_lookup_error(error, errnop, h_errnop) },
+        Err(error) => {
+            // SAFETY: both optional error slots were validated above.
+            return unsafe { nss_dns_lookup_error(DnsHostQuery::Forward, error, errnop, h_errnop) };
+        }
     };
     let mut resolved = std::ptr::null_mut();
     let mut pack = |addresses: &[&[u8]]| {
@@ -14699,27 +14703,31 @@ unsafe fn nss_dns_limit_ttl(slot: *mut i32, ttl: u32) {
     }
 }
 
-unsafe fn nss_dns_lookup_error(code: c_int, errnop: *mut c_int, h_errnop: *mut c_int) -> c_int {
-    match code {
-        libc::EAI_NONAME | libc::EAI_NODATA => {
-            // A definitive DNS reply only sets the resolver error slot.
-            unsafe { nss_set_herr(h_errnop, if code == libc::EAI_NODATA { 4 } else { 1 }) };
-            NSS_STATUS_NOTFOUND
+unsafe fn nss_dns_lookup_error(
+    query: DnsHostQuery,
+    code: c_int,
+    errnop: *mut c_int,
+    h_errnop: *mut c_int,
+) -> c_int {
+    let (error, host_error) = match code {
+        libc::EAI_NONAME => (0, NSS_HOST_NOT_FOUND),
+        libc::EAI_NODATA => (0, 4),           // NO_DATA
+        libc::EAI_AGAIN => (libc::EAGAIN, 2), // TRY_AGAIN
+        _ => (libc::EIO, NSS_NO_RECOVERY),
+    };
+    // NOTFOUND leaves errnop untouched even on a PTR timeout.
+    let not_found = query.is_not_found(code);
+    // SAFETY: callers validate both optional output slots before querying DNS.
+    unsafe {
+        if !not_found {
+            nss_set_errnop(errnop, error);
         }
-        libc::EAI_AGAIN => {
-            unsafe {
-                nss_set_errnop(errnop, libc::EAGAIN);
-                nss_set_herr(h_errnop, 2); // TRY_AGAIN
-            }
-            NSS_STATUS_TRYAGAIN
-        }
-        _ => {
-            unsafe {
-                nss_set_errnop(errnop, libc::EIO);
-                nss_set_herr(h_errnop, NSS_NO_RECOVERY);
-            }
-            NSS_STATUS_UNAVAIL
-        }
+        nss_set_herr(h_errnop, host_error);
+    }
+    if not_found {
+        NSS_STATUS_NOTFOUND
+    } else {
+        NSS_STATUS_UNAVAIL
     }
 }
 
@@ -14752,7 +14760,10 @@ pub unsafe extern "C" fn _nss_dns_gethostbyname4_r(
         frankenlibc_core::addrinfo::Family::Unspecified,
     ) {
         Ok(answer) => answer,
-        Err(error) => return unsafe { nss_dns_lookup_error(error, errnop, h_errnop) },
+        Err(error) => {
+            // SAFETY: both optional error slots were validated above.
+            return unsafe { nss_dns_lookup_error(DnsHostQuery::Forward, error, errnop, h_errnop) };
+        }
     };
     let mut addresses = Vec::new();
     let count = answer
@@ -14860,7 +14871,10 @@ pub unsafe extern "C" fn _nss_dns_gethostbyaddr2_r(
     // process has configured files or another module as its only hosts source.
     let (name, ttl) = match crate::resolv_abi::native_dns_ptr(address) {
         Ok(answer) => answer,
-        Err(error) => return unsafe { nss_dns_lookup_error(error, errnop, h_errnop) },
+        Err(error) => {
+            // SAFETY: both optional error slots were validated above.
+            return unsafe { nss_dns_lookup_error(DnsHostQuery::Reverse, error, errnop, h_errnop) };
+        }
     };
     let mut resolved = std::ptr::null_mut();
     // SAFETY: the hostent fits, and the writer bounds each scratch-buffer access.
