@@ -25,7 +25,11 @@ POSIX_FILE_SYMBOLS = {"posix_fadvise", "posix_fadvise64", "posix_fallocate", "po
 SCALAR_IO = {"read", "write", "pread", "pwrite", "pread64", "pwrite64"}
 VECTOR_IO = {"readv", "writev", "preadv", "pwritev", "preadv64", "pwritev64",
              "preadv2", "pwritev2", "preadv64v2", "pwritev64v2"}
-ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | {
+ADDRESS_SYMBOLS = {
+    "htons", "htonl", "ntohs", "ntohl", "inet_pton", "inet_ntop", "inet_aton", "inet_addr", "inet_ntoa",
+    "inet_network", "inet_netof", "inet_lnaof", "inet_makeaddr", "inet_nsap_addr", "inet_nsap_ntoa",
+}
+ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | ADDRESS_SYMBOLS | {
     "lseek", "lseek64",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
@@ -352,11 +356,92 @@ def expected_seeks(symbol, mode):
     return cases
 
 
+def expected_address_cases(symbol, mode):
+    """Replay network bytes and host integers without calling the local resolver or libc."""
+    cases = []
+
+    def expect(result, *, written=None, error=None, **fields):
+        if written is not None:
+            fields["buffer"] = (b"\xa5" * 4 + written).ljust(72, b"\xa5").hex()
+        for seed in (0, 7777):
+            cases.append(dict(symbol=symbol, mode=mode, **fields, seed=seed, result=result,
+                              errno=seed if error is None else error))
+
+    if symbol in ("htons", "ntohs"):
+        for value, swapped in ((0, 0), (0x80f1, 0xf180), (0xffff, 0xffff)):
+            expect(swapped, input=value)
+    elif symbol in ("htonl", "ntohl"):
+        for value, swapped in ((0, 0), (0x80f10203, 0x0302f180), (0xffffffff, 0xffffffff)):
+            expect(swapped, input=value)
+    elif symbol in ("inet_addr", "inet_aton", "inet_network"):
+        # inet_network packs one octet per component in a host integer.
+        # inet_aton and inet_addr expand the last component to fill IPv4.
+        for text, address, network in (
+            ("192.0.2.1", "c0000201", 0xc0000201), ("127.1", "7f000001", 0x7f01),
+            ("0x7f.01", "7f000001", 0x7f01), ("010.0.0.1", "08000001", 0x08000001),
+            ("1.2.65535", "0102ffff", 0xffffffff), ("255.255.255.255", "ffffffff", 0xffffffff),
+            ("256.0.0.1", "", 0xffffffff), ("", "", 0xffffffff),
+        ):
+            if symbol == "inet_aton":
+                expect(int(bool(address)), input=text, written=bytes.fromhex(address))
+            elif symbol == "inet_addr":
+                expect(address or "ffffffff", input=text)
+            else:
+                expect(network, input=text)
+    elif symbol == "inet_pton":
+        for family, text, address in (
+            (2, "192.0.2.1", "c0000201"), (2, "127.1", ""), (2, "010.0.0.1", ""), (2, "256.0.0.1", ""),
+            (10, "2001:DB8::1", "20010db8000000000000000000000001"),
+            (10, "::ffff:192.0.2.1", "00000000000000000000ffffc0000201"), (10, "1::2::3", ""),
+        ):
+            expect(int(bool(address)), family=family, input=text, written=bytes.fromhex(address))
+        expect(-1, family=0, input="::", written=b"", error=errno.EAFNOSUPPORT)
+    elif symbol == "inet_ntop":
+        # Success returns the destination (byte offset zero). A short
+        # buffer must hold neither a partial address nor a terminator.
+        for family, address, text, sizes in (
+            (2, "c0000201", "192.0.2.1", (0, 9, 10, 16)), (2, "ffffffff", "255.255.255.255", (16,)),
+            (10, "20010db8000000000000000000000001", "2001:db8::1", (11, 12, 46)),
+            (10, "20010000000000010000000000020003", "2001::1:0:0:2:3", (46,)),
+            (10, "00000000000000000000ffffc0000201", "::ffff:192.0.2.1", (16, 17, 46)),
+            (10, "00" * 16, "::", (46,)),
+        ):
+            for size in sizes:
+                fits = size > len(text)
+                expect(0 if fits else None, family=family, input=address, capacity=size,
+                       written=text.encode("ascii") + b"\0" if fits else b"", error=None if fits else errno.ENOSPC)
+        expect(None, family=0, input="00" * 16, capacity=46, written=b"", error=errno.EAFNOSUPPORT)
+    elif symbol in ("inet_ntoa", "inet_netof", "inet_lnaof"):
+        for address, text, net, host in (
+            ("7f010203", "127.1.2.3", 127, 0x010203), ("80010203", "128.1.2.3", 0x8001, 0x0203),
+            ("bf010203", "191.1.2.3", 0xbf01, 0x0203), ("c0010203", "192.1.2.3", 0xc00102, 3),
+            ("ffffffff", "255.255.255.255", 0xffffff, 255),
+        ):
+            expect({"inet_ntoa": text, "inet_netof": net, "inet_lnaof": host}[symbol], input=address)
+    elif symbol == "inet_makeaddr":
+        for net, address in ((127, "7f123405"), (128, "00803405"), (65535, "ffff3405"),
+                             (65536, "01000005"), (0xffffff, "ffffff05"), (0xc0000200, "eb123605")):
+            expect(address, network=net, host=0xab123405)
+    elif symbol == "inet_nsap_addr":
+        # GNU reports a short successful prefix at capacity, but a malformed
+        # trailing nibble returns zero even after writing a complete byte.
+        for text, size, count, data in (("47.0005+80/00ab", 20, 6, "4700058000ab"), ("47.0005", 2, 2, "4700"),
+                                        ("47.0", 20, 0, "47"), ("zz", 20, 0, ""), ("", 20, 0, "")):
+            expect(count, input=text, capacity=size, written=bytes.fromhex(data))
+    elif symbol == "inet_nsap_ntoa":
+        for data, text in (("4700058000ab", "47.0005.8000.AB"), ("ff", "FF"), ("00" * 20, "00" + ".0000" * 9 + ".00")):
+            expect(0, input=data, written=text.encode("ascii") + b"\0")
+    require(cases, f"unreviewed address symbol {symbol}")
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
     if symbol in MULTIBYTE_SYMBOLS:
         return expected_multibyte_cases(symbol, mode)
+    if symbol in ADDRESS_SYMBOLS:
+        return expected_address_cases(symbol, mode)
     if symbol in POSIX_FILE_SYMBOLS:
         return expected_file_cases(symbol, mode)
     if symbol in SCALAR_IO or symbol in VECTOR_IO:
@@ -454,6 +539,12 @@ def errno_failures(arms, candidate_sha, hosts):
                 and isinstance(arm.get("symbols"), dict) and arm["symbols"].keys() <= ERRNO_SYMBOLS,
                 f"{mode} invalid errno probe identity")
         pids.add(arm["pid"])
+        if mode == "glibc":
+            # Selection precedes the retained dladdr logs. Bind every host
+            # row to the observed libc, then require both sources on replay.
+            host_libc = arm.get("errno_provider_sha256")
+            require(isinstance(host_libc, str) and re.fullmatch("[0-9a-f]{64}", host_libc)
+                    and host_libc != candidate_sha, "invalid host errno provider")
         for symbol in sorted(ERRNO_SYMBOLS):
             row = arm["symbols"].get(symbol)
             reason = None
@@ -461,8 +552,7 @@ def errno_failures(arms, candidate_sha, hosts):
                 reason = "absent or incomplete execution"
             elif mode == "glibc":
                 digest = row["provider_sha256"]
-                if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
-                        or digest == candidate_sha or (symbol in hosts and digest != hosts[symbol])):
+                if digest != host_libc or (symbol in hosts and digest != hosts[symbol]):
                     reason = "wrong host provider"
             elif row["provider_sha256"] != candidate_sha:
                 reason = "wrong candidate provider"

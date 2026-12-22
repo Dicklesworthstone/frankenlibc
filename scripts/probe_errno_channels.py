@@ -417,6 +417,92 @@ def multibyte(process, candidate, digest, function):
         yield from single_character(function, initial)
 
 
+class InAddr(c.Structure):
+    _fields_ = [("s_addr", c.c_uint32)]
+
+
+# The first type is the C return type. Use the real by-value struct ABI
+# and keep pointer returns unconverted until errno has been captured.
+ADDRESS_SIGNATURES = {
+    "htons": (c.c_uint16, c.c_uint16), "ntohs": (c.c_uint16, c.c_uint16),
+    "htonl": (c.c_uint32, c.c_uint32), "ntohl": (c.c_uint32, c.c_uint32),
+    "inet_addr": (c.c_uint32, c.c_char_p), "inet_network": (c.c_uint32, c.c_char_p),
+    "inet_aton": (c.c_int, c.c_char_p, c.c_void_p),
+    "inet_pton": (c.c_int, c.c_int, c.c_char_p, c.c_void_p),
+    "inet_ntop": (c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_uint32),
+    "inet_ntoa": (c.c_void_p, InAddr),
+    "inet_lnaof": (c.c_uint32, InAddr), "inet_netof": (c.c_uint32, InAddr),
+    "inet_makeaddr": (InAddr, c.c_uint32, c.c_uint32),
+    "inet_nsap_addr": (c.c_uint, c.c_char_p, c.c_void_p, c.c_int),
+    "inet_nsap_ntoa": (c.c_void_p, c.c_int, c.c_void_p, c.c_void_p),
+}
+
+
+def address_cases(function):
+    name = function.__name__
+    signature = ADDRESS_SIGNATURES[name]
+    function.restype, function.argtypes = signature[0], signature[1:]
+    dest = (c.c_uint32 * 18)()  # 64 writable bytes plus aligned guards
+    pointer = c.byref(dest, 4)
+
+    def observe(*args, **fields):
+        for seed in (0, 7777):
+            c.memset(dest, 0xa5, c.sizeof(dest))
+            c.set_errno(seed)
+            result = function(*args)
+            saved = c.get_errno()
+            if name in ("inet_ntop", "inet_nsap_ntoa"):
+                result = None if result is None else result - (c.addressof(dest) + 4)
+            elif name == "inet_ntoa":
+                # This pointer refers to storage reused by the next call.
+                result = c.string_at(result).decode("ascii") if result else None
+            elif name == "inet_makeaddr":
+                result = bytes(result).hex()
+            elif name == "inet_addr":
+                result = bytes(c.c_uint32(result)).hex()
+            row = dict(**fields, seed=seed, result=result, errno=saved)
+            if name in ("inet_pton", "inet_aton", "inet_ntop", "inet_nsap_addr", "inet_nsap_ntoa"):
+                row["buffer"] = bytes(dest).hex()
+            yield row
+
+    if name in ("htons", "ntohs", "htonl", "ntohl"):
+        for value in (0, 0x80f1, 0xffff) if name.endswith("s") else (0, 0x80f10203, 0xffffffff):
+            yield from observe(value, input=value)
+    elif name in ("inet_addr", "inet_aton", "inet_network"):
+        for text in ("192.0.2.1", "127.1", "0x7f.01", "010.0.0.1", "1.2.65535",
+                     "255.255.255.255", "256.0.0.1", ""):
+            args = (text.encode(), pointer) if name == "inet_aton" else (text.encode(),)
+            yield from observe(*args, input=text)
+    elif name == "inet_pton":
+        for family, text in ((2, "192.0.2.1"), (2, "127.1"), (2, "010.0.0.1"), (2, "256.0.0.1"),
+                             (10, "2001:DB8::1"), (10, "::ffff:192.0.2.1"), (10, "1::2::3"), (0, "::")):
+            yield from observe(family, text.encode(), pointer, family=family, input=text)
+    elif name == "inet_ntop":
+        for family, packed, sizes in (
+            (2, "c0000201", (0, 9, 10, 16)), (2, "ffffffff", (16,)),
+            (10, "20010db8000000000000000000000001", (11, 12, 46)),
+            (10, "20010000000000010000000000020003", (46,)),
+            (10, "00000000000000000000ffffc0000201", (16, 17, 46)),
+            (10, "00" * 16, (46,)), (0, "00" * 16, (46,)),
+        ):
+            for size in sizes:
+                yield from observe(family, bytes.fromhex(packed), pointer, size,
+                                   family=family, input=packed, capacity=size)
+    elif name in ("inet_ntoa", "inet_lnaof", "inet_netof"):
+        for packed in ("7f010203", "80010203", "bf010203", "c0010203", "ffffffff"):
+            yield from observe(InAddr.from_buffer_copy(bytes.fromhex(packed)), input=packed)
+    elif name == "inet_makeaddr":
+        for net in (127, 128, 65535, 65536, 0xffffff, 0xc0000200):
+            yield from observe(net, 0xab123405, network=net, host=0xab123405)
+    elif name == "inet_nsap_addr":
+        for text, size in (("47.0005+80/00ab", 20), ("47.0005", 2), ("47.0", 20), ("zz", 20), ("", 20)):
+            yield from observe(text.encode(), pointer, size, input=text, capacity=size)
+    elif name == "inet_nsap_ntoa":
+        for packed in ("4700058000ab", "ff", "00" * 20):
+            data = bytes.fromhex(packed)
+            yield from observe(len(data), data, pointer, input=packed)
+
+
 def signatures():
     for stem in ("strto", "wcsto"):
         for prefix in ("", "__isoc23_"):
@@ -432,7 +518,7 @@ def signatures():
         yield stem + "uq", c.c_ulonglong
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
-    for name in (*FILE_OPERATIONS, "posix_madvise", *TRANSFERS, "lseek", "lseek64", *MULTIBYTE):
+    for name in (*FILE_OPERATIONS, "posix_madvise", *TRANSFERS, "lseek", "lseek64", *MULTIBYTE, *ADDRESS_SIGNATURES):
         yield name, None
 
 
@@ -447,6 +533,8 @@ def main():
             digest = provider(function, candidate)
             if name in MULTIBYTE:
                 cases = [dict(locale="C.UTF-8", **row) for row in multibyte(process, candidate, digest, function)]
+            elif name in ADDRESS_SIGNATURES:
+                cases = list(address_cases(function))
             elif name in FILE_OPERATIONS:
                 cases = list(file_operations(function))
             elif name == "posix_madvise":
@@ -466,7 +554,12 @@ def main():
             symbols[name] = dict(provider_sha256=digest, cases=cases)
         except (AttributeError, OSError, ValueError) as exc:
             symbols[name] = dict(error=str(exc))
-    print(json.dumps(dict(mode=mode, pid=os.getpid(), symbols=symbols)))
+    arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
+    if mode == "glibc":
+        # All functions in this probe are provided by libc.so.6. Identify
+        # that mapping independently of any function being compared.
+        arm["errno_provider_sha256"] = provider(process.__errno_location, None)
+    print(json.dumps(arm))
 
 
 if __name__ == "__main__":

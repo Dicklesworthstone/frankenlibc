@@ -373,6 +373,9 @@ def test_real_errno_probe():
     required.update({"lseek", "lseek64", "read", "write", "readv", "writev", "pread", "pwrite",
                      "pread64", "pwrite64", "preadv", "pwritev", "preadv64", "pwritev64",
                      "preadv2", "pwritev2", "preadv64v2", "pwritev64v2"})
+    required.update({"inet_pton", "inet_ntop", "inet_aton", "inet_addr", "inet_ntoa", "inet_network",
+                     "inet_netof", "inet_lnaof", "inet_makeaddr", "inet_nsap_addr", "inet_nsap_ntoa",
+                     "htonl", "htons", "ntohl", "ntohs"})
     assert required <= dag.ERRNO_SYMBOLS
     # The release caller gate pins its interposer for the entire invocation.
     # Only use a separate retained probe artifact outside that gate.
@@ -386,6 +389,22 @@ def test_real_errno_probe():
         host = observations["glibc"]["symbols"]
         owners = {sym: row["provider_sha256"] for sym, row in host.items()}
         assert len(set(owners.values())) == 1
+        # Selection runs before any dladdr receipts exist. Substituting
+        # another host DSO must be visible even at that stage.
+        host["inet_pton"]["provider_sha256"] = dag.digest(Path(sys.executable))
+        assert dag.errno_failures(observations, digest, {}) == {
+            "inet_pton": {"glibc": "wrong host provider"}
+        }
+        host["inet_pton"]["provider_sha256"] = owners["inet_pton"]
+        # Host and network order conversions can have the same provider,
+        # operands and results. The identities must still be distinct.
+        left, right = host["htonl"]["cases"], host["ntohl"]["cases"]
+        left[0], right[0] = right[0], left[0]
+        assert dag.errno_failures(observations, digest, owners) == {
+            "htonl": {"glibc": "case 0 symbol mismatch"},
+            "ntohl": {"glibc": "case 0 symbol mismatch"},
+        }
+        left[0], right[0] = right[0], left[0]
         # A successful return alone cannot distinguish the POSIX advice
         # from a destructive Linux MADV_DONTNEED on private memory.
         page = next(case for case in observations["hardened"]["symbols"]["posix_madvise"]["cases"]
@@ -435,6 +454,7 @@ def test_real_errno_probe():
                                             env=env, timeout=30))
     assert arm["mode"] == "glibc" and set(arm["symbols"]) == dag.ERRNO_SYMBOLS
     for symbol, row in arm["symbols"].items():
+        assert row["provider_sha256"] == arm["errno_provider_sha256"]
         assert row["cases"] == dag.expected_errno_cases(symbol, "glibc")
 
 
@@ -465,7 +485,11 @@ def test_cached_digest_still_checks_the_live_address():
                                     "page_advice", "page_error", "page_provider",
                                     "read_tail", "write_nul", "iov_gap", "iov_size", "io_short", "io_empty",
                                     "io_bad_fd", "io_error", "pos_cursor", "io_current", "io_flags", "io_missing",
-                                    "seek_high", "seek_error", "seek_whence", "seek_cursor"])
+                                    "seek_high", "seek_error", "seek_whence", "seek_cursor",
+                                    "inet_missing", "inet_host", "inet_family", "inet_guard", "inet_errno",
+                                    "missing_anchor", "candidate_anchor", "other_anchor", "receipt_disagreement",
+                                    "inet_pointer", "inet_capacity", "inet_order", "inet_network", "inet_static",
+                                    "nsap_partial", "nsap_nul"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -473,6 +497,7 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         sym: dict(provider_sha256="b" * 64 if mode == "glibc" else digest,
                   cases=dag.expected_errno_cases(sym, mode)) for sym in dag.ERRNO_SYMBOLS
     }) for pid, mode in enumerate(("glibc", *dag.MODES), start=1)}
+    arms["glibc"]["errno_provider_sha256"] = "b" * 64
     symbol = {
         "return_code": "posix_fadvise", "signed_zero": "wcstof_l", "precision": "strtod",
         "wide_end": "wcstoimax", "locale": "strtoull_l", "range_errno": "wcstod_l",
@@ -498,6 +523,10 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "pos_cursor": "pwrite64", "io_current": "preadv2", "io_flags": "pwritev64v2",
         "io_missing": "preadv64v2", "seek_high": "lseek64", "seek_error": "lseek",
         "seek_whence": "lseek64", "seek_cursor": "lseek",
+        "inet_missing": "inet_aton", "inet_host": "inet_netof", "inet_family": "inet_pton",
+        "inet_guard": "inet_pton", "inet_errno": "inet_ntop", "inet_pointer": "inet_ntop",
+        "inet_capacity": "inet_ntop", "inet_order": "inet_makeaddr", "inet_network": "inet_network",
+        "inet_static": "inet_ntoa", "nsap_partial": "inet_nsap_addr", "nsap_nul": "inet_nsap_ntoa",
     }.get(change, "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -511,6 +540,24 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         dag.validate(tmp_path, bundle)
     bundle["errno_observations"] = arms
     assert set(dag.validate(tmp_path, bundle)) == {symbol}
+    if change in {"missing_anchor", "candidate_anchor", "other_anchor"}:
+        if change == "missing_anchor":
+            arms["glibc"].pop("errno_provider_sha256")
+        else:
+            arms["glibc"]["errno_provider_sha256"] = digest if change == "candidate_anchor" else "invalid"
+        with pytest.raises(ValueError, match="invalid host errno provider"):
+            dag.validate(tmp_path, bundle)
+        return
+    if change == "receipt_disagreement":
+        # A self-consistent set of observations cannot overrule the
+        # independent per-symbol dladdr log retained with the receipt.
+        arms["glibc"]["errno_provider_sha256"] = "c" * 64
+        for item in arms["glibc"]["symbols"].values():
+            item["provider_sha256"] = "c" * 64
+        assert not dag.errno_failures(arms, digest, {})
+        with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
+            dag.validate(tmp_path, bundle)
+        return
     if change in {"reused_pid", "substituted_mode"}:
         field = "pid" if change == "reused_pid" else "mode"
         arms["glibc"][field] = arms["strict"][field]
@@ -527,13 +574,13 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         host[symbol] = candidate.copy()
     elif change == "copied_cases":
         host[symbol]["cases"] = candidate["cases"]
-    elif change in {"provider", "mb_provider", "c23_host", "page_provider"}:
+    elif change in {"provider", "mb_provider", "c23_host", "page_provider", "inet_host"}:
         host[symbol]["provider_sha256"] = "c" * 64
     elif change == "candidate_provider":
         candidate["provider_sha256"] = "c" * 64
     elif change == "missing_case":
         host[symbol]["cases"].pop()
-    elif change in {"absent", "c23_absent", "advice_skipped", "io_missing"}:
+    elif change in {"absent", "c23_absent", "advice_skipped", "io_missing", "inet_missing"}:
         host.pop(symbol)
     elif change == "skipped":
         host[symbol] = dict(error="skipped")
@@ -662,6 +709,31 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["cases"][0]["whence"] = -1
     elif change == "seek_cursor":
         candidate["cases"][0]["position"] = 2
+    elif change == "inet_family":
+        candidate["cases"][0]["family"] = 10
+    elif change == "inet_guard":
+        case = next(row for row in candidate["cases"] if row["result"] == 0)
+        case["buffer"] = case["buffer"][:-2] + "00"
+    elif change == "inet_errno":
+        case = next(row for row in host[symbol]["cases"] if row["capacity"] == 9 and row["seed"] == 7777)
+        case["errno"] = case["seed"]
+    elif change == "inet_pointer":
+        next(row for row in candidate["cases"] if row["result"] == 0)["result"] = 1
+    elif change == "inet_capacity":
+        candidate["cases"][0]["capacity"] += 1
+    elif change == "inet_order":
+        case = candidate["cases"][0]
+        case["result"] = bytes.fromhex(case["result"])[::-1].hex()
+    elif change == "inet_network":
+        next(row for row in candidate["cases"] if row["input"] == "127.1")["result"] = 0x7f000001
+    elif change == "inet_static":
+        candidate["cases"][0]["result"] = candidate["cases"][-1]["result"]
+    elif change == "nsap_partial":
+        case = next(row for row in candidate["cases"] if row["input"] == "47.0")
+        case["buffer"] = "a5" * (len(case["buffer"]) // 2)
+    elif change == "nsap_nul":
+        case = candidate["cases"][0]
+        case["buffer"] = case["buffer"].replace("00", "a5", 1)
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)

@@ -850,14 +850,14 @@ All five claims have completion-contract artifacts under `tests/conformance/*_co
 
 `crates/frankenlibc-core/src/errno/` uses Rust's `thread_local!` with a `Cell<i32>`:
 
-- `__errno_location()` returns a pointer to the current thread's `errno` cell
-- `get_errno()` / `set_errno()` for internal Rust code
+- `__errno_location()` points to the current thread's `errno` cell. Rust code uses `get_errno()` and `set_errno()`.
 - 50+ standard error constants (`EPERM`, `ENOENT`, `EINTR`, `EIO`, `ENOMEM`, `EACCES`, `EINVAL`, `EDEADLK`, `ENOSYS`, `EOVERFLOW`, …)
-- `strerror_message()` static lookup; unmapped codes return `"Unknown error"`
-- `strerror_np` errno tables aligned with glibc text (Phase 16)
-- `gai_strerror` text aligned with glibc
+- `strerror_message()` returns `"Unknown error"` for unmapped codes.
+- `strerror_np` and `gai_strerror` use glibc message text.
 
 In the C locale, `wcstol(L"0b101", ..., 0)` returns zero and stops before `b`, while `__isoc23_wcstol` returns five. Narrow parsers follow the same prefix rules. Wide parsers continue past an internal scan window when whitespace, a sign or a prefix could still lead to digits. The `_l` tests use C-locale handles. The live probe checks the provider, result and end pointer in bytes for 24 legacy and 20 C23 integer parsers.
+
+The same probe checks 15 address and byte-order functions without network access. It compares IPv4, IPv6 and NSAP output bytes, guard bytes, returned pointers and `errno`. For example, `inet_pton` rejects `127.1` while `inet_aton` expands it to `127.0.0.1`. Every host function must come from the libc that supplies `__errno_location`. Replay also checks the provider recorded by `dladdr` for each promoted symbol.
 
 Run `FRANKENLIBC_TEST_LIBRARY="$PWD/target/release/libfrankenlibc_abi.so" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` on Linux LP64 with glibc exposing the C23 symbols. Separate processes check glibc and both interposer modes with `errno` set to 0 and 7777. The probe checks direct errors and unchanged `errno` for `posix_fadvise`, `posix_fallocate`, their 64-bit variants and `posix_madvise`. It verifies that `POSIX_MADV_DONTNEED` preserves private memory. For reads, writes and seeks it checks guarded buffers, file contents, size and the kernel cursor, including short vectored reads, positioned I/O and append mode.
 
