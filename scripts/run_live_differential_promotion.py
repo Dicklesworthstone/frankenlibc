@@ -79,7 +79,8 @@ def interpose_candidate(root: Path, envelope: dict, commit: str) -> Path:
 def suite_environments(candidate: Path):
     # Use the same clean loader environment for comparisons and provider probes.
     host = os.environ.copy()
-    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "FRANKENLIBC_MODE", "FRANKENLIBC_TEST_LIBRARY"):
+    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "GCONV_PATH",
+                "FRANKENLIBC_MODE", "FRANKENLIBC_TEST_LIBRARY"):
         host.pop(key, None)
     yield "glibc", host.copy()
     for mode in provenance.MODES:

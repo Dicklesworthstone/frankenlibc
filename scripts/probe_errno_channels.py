@@ -554,12 +554,112 @@ def main():
             symbols[name] = dict(provider_sha256=digest, cases=cases)
         except (AttributeError, OSError, ValueError) as exc:
             symbols[name] = dict(error=str(exc))
+    # Never pass an opaque descriptor to a different provider. Resolve the
+    # three entry points together before opening even the first descriptor.
+    try:
+        symbols.update(iconv_observations(process, candidate, mode))
+    except (AttributeError, OSError, ValueError) as exc:
+        for name in ("iconv_open", "iconv", "iconv_close"):
+            symbols[name] = dict(error=str(exc))
     arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
     if mode == "glibc":
         # All functions in this probe are provided by libc.so.6. Identify
         # that mapping independently of any function being compared.
         arm["errno_provider_sha256"] = provider(process.__errno_location, None)
     print(json.dumps(arm))
+
+
+def iconv_steps(convert, descriptor, data, steps, seed):
+    # Eight guard bytes on each side of an aligned eight-byte window.
+    if len(data) > 8 or any(not 0 <= size <= 8 for _, size in steps):
+        raise ValueError("iconv operand exceeds guarded window")
+    src = (c.c_uint64 * 3)()
+    start = c.addressof(src) + 8
+    c.memset(src, 0xa5, c.sizeof(src))
+    c.memmove(start, data, len(data))
+    ip, left = c.c_void_p(start), c.c_size_t(len(data))
+    for step, size in steps:
+        if step == "restart":
+            ip.value, left.value = start, len(data)
+        flush = step == "flush"
+        # A corrupt returned cursor must never become the next call's input.
+        if not flush and (not ip.value or not start <= ip.value <= start + len(data)
+                          or ip.value + left.value != start + len(data)):
+            raise ValueError("invalid iconv input progress")
+        dest = (c.c_uint64 * 3)()
+        output = c.addressof(dest) + 8
+        c.memset(dest, 0xa5, c.sizeof(dest))
+        op, room = c.c_void_p(output), c.c_size_t(size)
+        inbuf = (None, None) if flush else (c.byref(ip), c.byref(left))
+        c.set_errno(seed)
+        result = convert(descriptor, *inbuf, c.byref(op), c.byref(room))
+        saved = c.get_errno()
+        yield dict(step=step, capacity=size, result=result, errno=saved,
+                   in_cursor=None if flush or ip.value is None else ip.value - start,
+                   in_left=None if flush else left.value, source=bytes(src).hex(),
+                   out_cursor=None if op.value is None else op.value - output,
+                   out_left=room.value, buffer=bytes(dest).hex())
+
+
+def iconv_observations(process, candidate, mode):
+    create, convert, close = process.iconv_open, process.iconv, process.iconv_close
+    digest = provider(create, candidate)
+    if any(provider(fn, candidate) != digest for fn in (convert, close)):
+        raise ValueError("mixed iconv providers")
+    cursor, count = c.POINTER(c.c_void_p), c.POINTER(c.c_size_t)
+    create.argtypes, create.restype = (c.c_char_p, c.c_char_p), c.c_void_p
+    convert.argtypes, convert.restype = (c.c_void_p, cursor, count, cursor, count), c.c_size_t
+    close.argtypes, close.restype = (c.c_void_p,), c.c_int
+    rows = {name: [] for name in ("iconv_open", "iconv", "iconv_close")}
+    # The same sequence runs against all three providers. Only a failed
+    # open skips conversion and close. A reset is a real NULL-input call.
+    once = (("convert", 8),)
+    shifted = (*once, ("flush", 8))
+    for source, target, data, steps in (
+        ("UTF-8", "UTF-16LE", b"AB", once),
+        ("ISO-8859-1", "UTF-8", b"H\xe9", (("convert", 4),)),
+        ("UTF-16LE", "UTF-8", b"\xac\x20", (("convert", 4),)),
+        ("UTF-8", "UTF-16LE", b"AB", (("convert", 3), ("retry", 8))),
+        ("UTF-8", "UTF-16LE", b"A\xf0\x9f\x8c\x8d", (("convert", 5), ("retry", 4))),
+        ("UTF-8", "UTF-16LE", b"A\xc3(", once),
+        ("UTF-8", "UTF-16LE", b"A\xe2\x82", once),
+        ("UTF-8", "UTF-32", b"A", (("convert", 4), ("retry", 4), ("flush", 8), ("restart", 8))),
+        ("CP932", "UTF-8", b"\xb1", once),
+        ("EUC-JP", "UTF-8", b"\x8e\xb1", once),
+        ("BIG5", "UTF-8", b"HK", (("convert", 4),)),
+        ("KOI8-R", "UTF-8", b"\xc1", (("convert", 4),)),
+        ("NONEXISTENT-ENCODING", "UTF-8", b"", ()),
+        ("ISO-2022-JP", "UTF-8", b"\x1b$B$\x22", once),
+        ("UTF-8", "ISO-2022-JP", b"\xe3\x81\x82", shifted),
+        ("UTF-7", "UTF-8", b"+AKM-", once),
+        ("UTF-8", "UTF-7", b"\xc2\xa3", shifted),
+        ("UTF-8", "UTF-7-IMAP", b"\xc2\xa3", (*once, ("flush", 1), ("flush", 2))),
+    ):
+        policy = source in ("ISO-2022-JP", "UTF-7") or target in ("ISO-2022-JP", "UTF-7")
+        for seed in (0, 7777):
+            context = dict(mode=mode, seed=seed, fromcode=source, tocode=target, input=data.hex(),
+                           basis="policy" if policy and mode == "hardened" else "host")
+            c.set_errno(seed)
+            descriptor = create(target.encode("ascii"), source.encode("ascii"))
+            saved = c.get_errno()
+            if descriptor is None:
+                raise ValueError("null iconv descriptor")
+            failed = descriptor == c.c_void_p(-1).value
+            rows["iconv_open"].append(dict(context, result="error" if failed else "descriptor", errno=saved))
+            if failed:
+                continue
+            try:
+                for step in iconv_steps(convert, descriptor, data, steps, seed):
+                    rows["iconv"].append(dict(context, **step))
+            finally:
+                c.set_errno(seed)
+                result = close(descriptor)
+                saved = c.get_errno()
+                rows["iconv_close"].append(dict(context, result=result, errno=saved))
+    for name, cases in rows.items():
+        for row in cases:
+            row["symbol"] = name
+    return {name: dict(provider_sha256=digest, cases=cases) for name, cases in rows.items()}
 
 
 if __name__ == "__main__":

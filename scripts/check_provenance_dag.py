@@ -30,7 +30,7 @@ ADDRESS_SYMBOLS = {
     "inet_network", "inet_netof", "inet_lnaof", "inet_makeaddr", "inet_nsap_addr", "inet_nsap_ntoa",
 }
 ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | ADDRESS_SYMBOLS | {
-    "lseek", "lseek64",
+    "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
     "__isoc23_strtoimax", "__isoc23_strtoumax", "__isoc23_wcstoimax", "__isoc23_wcstoumax",
@@ -435,9 +435,70 @@ def expected_address_cases(symbol, mode):
     return cases
 
 
+def expected_iconv_cases(symbol, mode):
+    """Replay call boundaries independently of the probe and without opening any codecs."""
+    def guarded(data):
+        return "a5" * 8 + data + "a5" * (16 - len(data) // 2)
+
+    # Each step names the output capacity, absolute input cursor, complete
+    # written bytes and error. The cursor survives E2BIG. A reset has no input.
+    cases = []
+    for source, target, data, steps in (
+        ("UTF-8", "UTF-16LE", "4142", [("convert", 8, 2, "41004200", 0)]),
+        ("ISO-8859-1", "UTF-8", "48e9", [("convert", 4, 2, "48c3a9", 0)]),
+        ("UTF-16LE", "UTF-8", "ac20", [("convert", 4, 2, "e282ac", 0)]),
+        ("UTF-8", "UTF-16LE", "4142", [
+            ("convert", 3, 1, "4100", errno.E2BIG), ("retry", 8, 2, "4200", 0)]),
+        ("UTF-8", "UTF-16LE", "41f09f8c8d", [
+            ("convert", 5, 1, "4100", errno.E2BIG), ("retry", 4, 5, "3cd80ddf", 0)]),
+        ("UTF-8", "UTF-16LE", "41c328", [("convert", 8, 1, "4100", errno.EILSEQ)]),
+        ("UTF-8", "UTF-16LE", "41e282", [("convert", 8, 1, "4100", errno.EINVAL)]),
+        ("UTF-8", "UTF-32", "41", [
+            ("convert", 4, 0, "fffe0000", errno.E2BIG), ("retry", 4, 1, "41000000", 0),
+            ("flush", 8, None, "", 0), ("restart", 8, 1, "fffe000041000000", 0)]),
+        ("CP932", "UTF-8", "b1", [("convert", 8, 1, "efbdb1", 0)]),
+        ("EUC-JP", "UTF-8", "8eb1", [("convert", 8, 2, "efbdb1", 0)]),
+        ("BIG5", "UTF-8", "484b", [("convert", 4, 2, "484b", 0)]),
+        ("KOI8-R", "UTF-8", "c1", [("convert", 4, 1, "d0b0", 0)]),
+        ("NONEXISTENT-ENCODING", "UTF-8", "", []),
+        ("ISO-2022-JP", "UTF-8", "1b24422422", [("convert", 8, 5, "e38182", 0)]),
+        ("UTF-8", "ISO-2022-JP", "e38182", [
+            ("convert", 8, 3, "1b24422422", 0), ("flush", 8, None, "1b2842", 0)]),
+        ("UTF-7", "UTF-8", "2b414b4d2d", [("convert", 8, 5, "c2a3", 0)]),
+        ("UTF-8", "UTF-7", "c2a3", [
+            ("convert", 8, 2, "2b414b", 0), ("flush", 8, None, "4d2d", 0)]),
+        ("UTF-8", "UTF-7-IMAP", "c2a3", [
+            ("convert", 8, 2, "26414b", 0), ("flush", 1, None, "", errno.E2BIG),
+            ("flush", 2, None, "4d2d", 0)]),
+    ):
+        # A deliberate refusal is a policy observation. The host actually
+        # opens and runs these pairs, so a refusal cannot count as parity.
+        denied = mode == "hardened" and bool({source, target} & {"UTF-7", "ISO-2022-JP"})
+        invalid = denied or source == "NONEXISTENT-ENCODING"
+        for seed in (0, 7777):
+            context = dict(symbol=symbol, mode=mode, seed=seed, fromcode=source, tocode=target,
+                           input=data, basis="policy" if denied else "host")
+            if symbol == "iconv_open":
+                cases.append(dict(context, result="error" if invalid else "descriptor",
+                                  errno=errno.EINVAL if invalid else seed))
+            elif not invalid and symbol == "iconv_close":
+                cases.append(dict(context, result=0, errno=seed))
+            elif not invalid:
+                for step, capacity, cursor, output, error in steps:
+                    written = len(output) // 2
+                    cases.append(dict(context, step=step, capacity=capacity,
+                                      result=(1 << 64) - 1 if error else 0, errno=error or seed,
+                                      in_cursor=cursor, in_left=None if cursor is None else len(data) // 2 - cursor,
+                                      source=guarded(data), out_cursor=written, out_left=capacity - written,
+                                      buffer=guarded(output)))
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in {"iconv_open", "iconv", "iconv_close"}:
+        return expected_iconv_cases(symbol, mode)
     if symbol in MULTIBYTE_SYMBOLS:
         return expected_multibyte_cases(symbol, mode)
     if symbol in ADDRESS_SYMBOLS:

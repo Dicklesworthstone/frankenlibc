@@ -7589,14 +7589,14 @@
           "snippet": "values = {\"FRANKENLIBC_MODE\": mode, \"FRANKENLIBC_EXPECT_LIBRARY\": str(ARTIFACT)}"
         },
         {
-          "line": 82,
+          "line": 83,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "for key in (\"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
+          "snippet": "\"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
-          "line": 86,
+          "line": 87,
           "operation": "write",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
@@ -12167,25 +12167,25 @@
           "snippet": "timeout 60 env -u LD_AUDIT LD_PRELOAD=\"$library\" FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 82,
+          "line": 83,
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "for key in (\"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
+          "snippet": "\"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
           "line": 81,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
-          "snippet": "for key in (\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_TEST_LIBRARY\"):"
+          "snippet": "for key in (\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"GCONV_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
           "line": 85,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
-          "snippet": "assert not {\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_TEST_LIBRARY\"} & arm_env.keys()"
+          "snippet": "assert not {\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"GCONV_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"} & arm_env.keys()"
         },
         {
           "line": 382,

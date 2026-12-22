@@ -734,11 +734,11 @@ For the ten mixed single-byte and double-byte IBM EBCDIC pages, resume after `E2
 
 Shift_JISX0213 and Big5-HKSCS can consume a base character at the end of an input chunk without writing it yet. The next chunk may start with a combining mark that changes the encoded bytes. Keep the descriptor across chunks and flush at the end of the stream, including when the last input chunk was fully consumed.
 
-When decoding ISO-2022-CN-EXT, keep the output already written on `E2BIG` and retry from the returned input pointer with the same descriptor. The pointer can still precede the shift sequence for the next character. A UTF-16 or UTF-32 byte-order mark may already have been written even when no input was consumed.
+On `E2BIG`, keep the output already written and retry from the returned input pointer with the same descriptor. A UTF-16 or UTF-32 byte-order mark may already have been written even when no input was consumed. For UTF-7 and UTF-7-IMAP, flush with a null input and retry a short flush to collect the final bytes.
 
-When encoding ISO-2022-CN-EXT, the output can end after a character-set designation or a shift. Keep those bytes and retry the unconsumed character. The descriptor remembers an emitted designation and can repeat a shift until the character fits.
+When decoding ISO-2022-CN-EXT, the input pointer can still precede the shift sequence for the next character. When encoding, the output can end after a character-set designation or a shift. Keep those bytes and retry the unconsumed character. The descriptor remembers an emitted designation and can repeat a shift until the character fits.
 
-`iconv_open` / `iconv` / `iconv_close` are native (`Implemented`) in the ABI support matrix. Strict mode accepts UTF-7 and ISO-2022-JP. Hardened mode rejects either codec as source or destination with `EINVAL`, including aliases and names with `//IGNORE` or `//TRANSLIT`. UTF-7-IMAP, ISO-2022-JP-2 and ISO-2022-JP-3 remain available. Hardened mode also clamps input and output lengths to known buffer bounds.
+`iconv_open` / `iconv` / `iconv_close` are native (`Implemented`) in the ABI support matrix. Strict mode accepts UTF-7 and ISO-2022-JP. Hardened mode rejects either codec as source or destination with `EINVAL`, including aliases and names with `//IGNORE` or `//TRANSLIT`. UTF-7-IMAP, ISO-2022-JP-2 and ISO-2022-JP-3 remain available. Hardened mode also clamps input and output lengths to known buffer bounds. The live errno probe checks each call’s result, cursors, remaining lengths and buffer contents. It records hardened refusals as policy decisions and excludes them from host agreement.
 
 ---
 

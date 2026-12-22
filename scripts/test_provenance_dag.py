@@ -78,11 +78,11 @@ def test_isolated_interpose_path_and_clean_oracle(tmp_path, bundle, monkeypatch)
     assert interpose_candidate(tmp_path, env, bundle["source_commit"]) == library
     monkeypatch.setenv("LD_PRELOAD", "/stale/candidate.so")
     monkeypatch.setenv("FRANKENLIBC_MODE", "hardened")
-    for key in ("LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "FRANKENLIBC_TEST_LIBRARY"):
+    for key in ("LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "GCONV_PATH", "FRANKENLIBC_TEST_LIBRARY"):
         monkeypatch.setenv(key, "/stale")
     modes = dict(suite_environments(library))
     for arm_env in modes.values():
-        assert not {"LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "FRANKENLIBC_TEST_LIBRARY"} & arm_env.keys()
+        assert not {"LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "GCONV_PATH", "FRANKENLIBC_TEST_LIBRARY"} & arm_env.keys()
     assert "LD_PRELOAD" not in modes["glibc"]
     assert "FRANKENLIBC_MODE" not in modes["glibc"]
     for mode in ("strict", "hardened"):
@@ -376,7 +376,7 @@ def test_real_errno_probe():
     required.update({"inet_pton", "inet_ntop", "inet_aton", "inet_addr", "inet_ntoa", "inet_network",
                      "inet_netof", "inet_lnaof", "inet_makeaddr", "inet_nsap_addr", "inet_nsap_ntoa",
                      "htonl", "htons", "ntohl", "ntohs"})
-    assert required <= dag.ERRNO_SYMBOLS
+    assert required | {"iconv_open", "iconv", "iconv_close"} <= dag.ERRNO_SYMBOLS
     # The release caller gate pins its interposer for the entire invocation.
     # Only use a separate retained probe artifact outside that gate.
     path = os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
@@ -489,7 +489,11 @@ def test_cached_digest_still_checks_the_live_address():
                                     "inet_missing", "inet_host", "inet_family", "inet_guard", "inet_errno",
                                     "missing_anchor", "candidate_anchor", "other_anchor", "receipt_disagreement",
                                     "inet_pointer", "inet_capacity", "inet_order", "inet_network", "inet_static",
-                                    "nsap_partial", "nsap_nul"])
+                                    "nsap_partial", "nsap_nul", "iconv_provider", "iconv_open_errno",
+                                    "iconv_policy", "iconv_denial", "iconv_seed", "iconv_input", "iconv_in_left",
+                                    "iconv_out_left", "iconv_in_cursor", "iconv_out_cursor", "iconv_flush",
+                                    "iconv_guard", "iconv_retry", "iconv_source", "iconv_missing", "iconv_copied",
+                                    "iconv_errno", "iconv_close_errno", "iconv_close_result"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -527,7 +531,10 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "inet_guard": "inet_pton", "inet_errno": "inet_ntop", "inet_pointer": "inet_ntop",
         "inet_capacity": "inet_ntop", "inet_order": "inet_makeaddr", "inet_network": "inet_network",
         "inet_static": "inet_ntoa", "nsap_partial": "inet_nsap_addr", "nsap_nul": "inet_nsap_ntoa",
-    }.get(change, "strtol")
+        "iconv_provider": "iconv_open", "iconv_open_errno": "iconv_open",
+        "iconv_policy": "iconv_open", "iconv_denial": "iconv_open",
+        "iconv_close_errno": "iconv_close", "iconv_close_result": "iconv_close",
+    }.get(change, "iconv" if change.startswith("iconv_") else "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
         rows = [dag.parse(line) for line in (tmp_path / key).read_bytes().splitlines()]
@@ -734,6 +741,36 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
     elif change == "nsap_nul":
         case = candidate["cases"][0]
         case["buffer"] = case["buffer"].replace("00", "a5", 1)
+    elif change == "iconv_provider":
+        host[symbol]["provider_sha256"] = digest
+    elif change == "iconv_open_errno":
+        next(row for row in host[symbol]["cases"] if row["result"] == "error")["errno"] = 0
+    elif change in ("iconv_policy", "iconv_denial"):
+        row = next(row for row in arms["hardened"]["symbols"][symbol]["cases"] if row["fromcode"] == "UTF-7")
+        if change == "iconv_policy":
+            row["basis"] = "host"
+        else:
+            row["result"] = "descriptor"
+    elif change == "iconv_missing":
+        host.pop(symbol)
+    elif change == "iconv_copied":
+        host[symbol]["cases"][0] = candidate["cases"][0]
+    elif change == "iconv_flush":
+        row = next(row for row in host[symbol]["cases"] if row["step"] == "flush" and row["tocode"] == "UTF-7")
+        row["buffer"] = "a5" * 24
+    elif change == "iconv_retry":
+        row = next(row for row in candidate["cases"] if row["step"] == "retry" and row["tocode"] == "UTF-32")
+        row["buffer"] = "a5" * 8 + "fffe0000" + row["buffer"][24:]
+    elif change == "iconv_guard":
+        row = candidate["cases"][0]
+        row["buffer"] = row["buffer"][:-2] + "00"
+    elif change in ("iconv_input", "iconv_source"):
+        candidate["cases"][0][change.removeprefix("iconv_")] = "00"
+    elif change == "iconv_errno":
+        next(row for row in candidate["cases"] if row["errno"] == 84)["errno"] = 22
+    elif change.startswith("iconv_"):
+        field = change.removeprefix("iconv_").removeprefix("close_")
+        candidate["cases"][1][field] += 1
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)
