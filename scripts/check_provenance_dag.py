@@ -29,7 +29,15 @@ ADDRESS_SYMBOLS = {
     "htons", "htonl", "ntohs", "ntohl", "inet_pton", "inet_ntop", "inet_aton", "inet_addr", "inet_ntoa",
     "inet_network", "inet_netof", "inet_lnaof", "inet_makeaddr", "inet_nsap_addr", "inet_nsap_ntoa",
 }
-ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | ADDRESS_SYMBOLS | {
+STRING_SYMBOLS = {
+    "memcpy", "mempcpy", "memmove", "memset", "memchr", "memrchr", "memccpy", "memmem", "memcmp",
+    "bcopy", "bzero", "explicit_bzero", "bcmp", "wmemcpy", "wmempcpy", "wmemmove", "wmemset", "wmemchr", "wmemcmp",
+    "strlen", "strnlen", "strcpy", "stpcpy", "strncpy", "stpncpy", "strlcpy", "strcat", "strncat", "strlcat",
+    "strcmp", "strncmp", "strchr", "strrchr", "strchrnul", "strstr", "strpbrk", "strspn", "strcspn",
+    "wcslen", "wcsnlen", "wcscpy", "wcpcpy", "wcsncpy", "wcpncpy", "wcslcpy", "wcscat", "wcsncat", "wcslcat",
+    "wcscmp", "wcsncmp", "wcschr", "wcsrchr", "wcschrnul", "wcsstr", "wcspbrk", "wcsspn", "wcscspn",
+}
+ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | ADDRESS_SYMBOLS | STRING_SYMBOLS | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
@@ -494,9 +502,124 @@ def expected_iconv_cases(symbol, mode):
     return cases
 
 
+def expected_string_cases(symbol, mode):
+    """Reconstruct storage and byte offsets independently of the live caller."""
+    width = 4 if symbol.startswith("w") else 1
+    high = 0x1f642 if width == 4 else 0xe9
+    source = (65, high, 65, 0, 66, 0)
+    prefix = (88, 89, 0)
+    second = 16 * width
+    boundary = 32 // width
+    pattern = (*range(boundary), high, 0)
+    rows = []
+
+    def expect(args, result, *, left=source, right=(), write=(), at=0):
+        # Pointer arguments and returns are in bytes from the first operand.
+        # Counts stay in elements, including when wchar_t is four bytes.
+        offset = 48 if len(left) > 16 or len(right) > 16 else 16
+        image = bytearray([0xa5] * (2 * offset * width))
+
+        def place(index, values):
+            start = (1 + index) * width
+            image[start:start + len(values) * width] = b"".join(v.to_bytes(width, "little") for v in values)
+
+        place(0, left)
+        place(offset, right)
+        before = image.hex()
+        place(at, write)
+        operands = {f"arg{i}": value for i, value in enumerate(args)}
+        for seed in (0, 7777):
+            rows.append(dict(symbol=symbol, mode=mode, seed=seed, errno=seed, width=width,
+                             result=result, input=before, buffer=image.hex(), **operands))
+
+    if symbol in {"memcpy", "mempcpy", "wmemcpy", "wmempcpy"}:
+        sizes = (boundary - 1, boundary, boundary + 1)
+        for data, start, lengths in ((source, second, (0, 5)), (pattern, 48 if width == 1 else second, sizes)):
+            for n in lengths:
+                end = n * width if symbol.endswith("pcpy") else 0
+                expect((0, start, n), end, left=(), right=data, write=data[:n])
+    elif symbol in {"memmove", "wmemmove", "bcopy"}:
+        for data, dst, src, n in ((source, 1, 0, 5), (source, 0, 1, 5), (source, 0, 0, 6), (source, 0, 1, 0),
+                                  (pattern, 1, 0, boundary + 1), (pattern, 0, 1, boundary + 1)):
+            args = (src, dst, n) if symbol == "bcopy" else (dst * width, src * width, n)
+            expect(args, None if symbol == "bcopy" else dst * width, left=data, write=data[src:src + n], at=dst)
+    elif symbol in {"memset", "wmemset", "bzero", "explicit_bzero"}:
+        for n in (0, 4):
+            if symbol.endswith("memset"):
+                expect((width, 489, n), width, write=(233 if width == 1 else 489,) * n, at=1)
+            else:
+                expect((1, n), None, write=(0,) * n, at=1)
+    elif symbol in {"memchr", "memrchr", "wmemchr"}:
+        for value, n, index in ((65, 0, None), (65, 5, 2 if symbol == "memrchr" else 0), (high, 2, 1),
+                                (66, 4, None), (66, 5, 4)):
+            expect((0, value, n), None if index is None else index * width)
+        expect((0, high, boundary), None, left=pattern)
+        expect((0, high, boundary + 1), 32, left=pattern)
+    elif symbol == "memccpy":
+        for stop, n, copied, end in ((65, 0, 0, None), (0, 5, 4, 4), (88, 5, 5, None)):
+            expect((0, 16, stop, n), end, left=(), right=source, write=source[:copied])
+    elif symbol == "memmem":
+        for n, length, found in ((5, 0, 0), (5, 3, 2), (4, 3, None)):
+            expect((0, n, 16, length), found, right=(65, 0, 66))
+    elif symbol in {"memcmp", "wmemcmp", "bcmp", "strcmp", "wcscmp", "strncmp", "wcsncmp"}:
+        binary = symbol in {"memcmp", "wmemcmp", "bcmp"}
+        for n in ((None,) if symbol in {"strcmp", "wcscmp"} else (0, 1, 2, 5)):
+            args = (0, second) if n is None else (0, second, n)
+            expect(args, 0, right=source)
+            expect(args, int(n is None or n >= 2), right=(65, 66, 65, 0, 66))
+            # Only a binary comparison can see the difference after the NUL.
+            unequal = 1 if symbol == "bcmp" else -1
+            expect(args, unequal if binary and n == 5 else 0, right=(65, high, 65, 0, 90))
+            expect(args, unequal if n != 0 else 0, right=(66, high, 65, 0, 66))
+    elif symbol in {"strlen", "wcslen"}:
+        expect((0,), 3)
+        expect((3 * width,), 0)
+    elif symbol in {"strnlen", "wcsnlen"}:
+        for n, length in ((0, 0), (2, 2), (5, 3)):
+            expect((0, n), length)
+    elif symbol in {"strcpy", "wcscpy", "stpcpy", "wcpcpy", "strcat", "wcscat"}:
+        for data, length in ((source, 3), ((0,), 0)):
+            result = length * width if symbol in {"stpcpy", "wcpcpy"} else 0
+            expect((0, second), result, left=prefix, right=data, write=data[:length + 1],
+                   at=2 if symbol.endswith("cat") else 0)
+    elif symbol in {"strncpy", "wcsncpy", "stpncpy", "wcpncpy", "strncat", "wcsncat",
+                    "strlcpy", "wcslcpy", "strlcat", "wcslcat"}:
+        for n in (0, 2, 4, 8):
+            args = (0, second, n)
+            if symbol.endswith("lcat"):
+                # With no NUL in the first n units, strlcat leaves dst alone.
+                data = source[:min(3, n - 3)] + (0,) if n > 2 else ()
+                result = min(2, n) + 3
+            elif symbol.endswith("lcpy"):
+                data = source[:min(3, n - 1)] + (0,) if n else ()
+                result = 3
+            elif symbol.endswith("ncat"):
+                data = source[:min(n, 3)] + (0,)
+                result = 0
+            else:
+                data = source[:min(n, 3)] + (0,) * max(0, n - 3)
+                result = min(n, 3) * width if symbol in {"stpncpy", "wcpncpy"} else 0
+            expect(args, result, left=prefix, right=source, write=data, at=2 if symbol.endswith("cat") else 0)
+    elif symbol in {"strchr", "wcschr", "strrchr", "wcsrchr", "strchrnul", "wcschrnul"}:
+        expect((0, 65), 2 * width if symbol in {"strrchr", "wcsrchr"} else 0)
+        expect((0, high), width)
+        expect((0, 0), 3 * width)
+        expect((0, 66), 3 * width if symbol.endswith("nul") else None)
+    else:
+        results = {
+            "str": (0, width, None, width), "pbrk": (None, 0, None, width),
+            "spn": (0, 3, 0, 0), "cspn": (3, 0, 3, 1),
+        }[symbol[3:]]
+        for key, result in zip(((0,), (high, 65, 0), (66, 0), (high, 0)), results, strict=True):
+            expect((0, second), result, right=key)
+    return rows
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in STRING_SYMBOLS:
+        return expected_string_cases(symbol, mode)
     if symbol in {"iconv_open", "iconv", "iconv_close"}:
         return expected_iconv_cases(symbol, mode)
     if symbol in MULTIBYTE_SYMBOLS:

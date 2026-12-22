@@ -59,7 +59,7 @@ def bundle(tmp_path):
     retain(tmp_path, env, "execution_log_jsonl", jsonl(results))
     return dict(schema_version="semantic_promotion_receipts.v1", source_commit=head,
                 candidate_libc_path="elf", candidate_libc_sha256=env["elf_sha256"],
-                receipts={"strlen": rec}, build_provenance=env)
+                receipts={"strlen": rec}, build_provenance=env, errno_observations=errno_arms(env["elf_sha256"]))
 
 
 def test_complete_bundle_and_dirty_source(tmp_path, bundle):
@@ -361,6 +361,12 @@ def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
         dag.validate(tmp_path, bundle)
 
 
+def errno_test_library():
+    # The release caller gate pins its interposer for the entire invocation.
+    # Only use a separate retained probe artifact outside that gate.
+    return os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
+
+
 def test_real_errno_probe():
     import hashlib
 
@@ -376,10 +382,10 @@ def test_real_errno_probe():
     required.update({"inet_pton", "inet_ntop", "inet_aton", "inet_addr", "inet_ntoa", "inet_network",
                      "inet_netof", "inet_lnaof", "inet_makeaddr", "inet_nsap_addr", "inet_nsap_ntoa",
                      "htonl", "htons", "ntohl", "ntohs"})
+    required.update({"memmove", "mempcpy", "memcpy", "memcmp", "memchr", "memccpy", "memmem", "strlen",
+                     "wmemmove", "wmempcpy", "wmemcmp", "wcscat", "wcslcpy", "wcschrnul", "stpncpy", "wcpncpy"})
     assert required | {"iconv_open", "iconv", "iconv_close"} <= dag.ERRNO_SYMBOLS
-    # The release caller gate pins its interposer for the entire invocation.
-    # Only use a separate retained probe artifact outside that gate.
-    path = os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
+    path = errno_test_library()
     if path is not None:
         candidate = Path(path).resolve(strict=True)
         assert candidate.is_file()
@@ -448,10 +454,7 @@ def test_real_errno_probe():
             "strtol": {"glibc": "case 0 mode mismatch"}
         }
         return
-    env = dict(suite_environments(Path("unused")))["glibc"]
-    probe = Path(__file__).with_name("probe_errno_channels.py")
-    arm = dag.parse(subprocess.check_output([sys.executable, "-I", "-S", "-B", str(probe)],
-                                            env=env, timeout=30))
+    arm = host_errno_probe()
     assert arm["mode"] == "glibc" and set(arm["symbols"]) == dag.ERRNO_SYMBOLS
     for symbol, row in arm["symbols"].items():
         assert row["provider_sha256"] == arm["errno_provider_sha256"]
@@ -497,11 +500,7 @@ def test_cached_digest_still_checks_the_live_address():
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
-    arms = {mode: dict(mode=mode, pid=pid, symbols={
-        sym: dict(provider_sha256="b" * 64 if mode == "glibc" else digest,
-                  cases=dag.expected_errno_cases(sym, mode)) for sym in dag.ERRNO_SYMBOLS
-    }) for pid, mode in enumerate(("glibc", *dag.MODES), start=1)}
-    arms["glibc"]["errno_provider_sha256"] = "b" * 64
+    arms = bundle.pop("errno_observations")
     symbol = {
         "return_code": "posix_fadvise", "signed_zero": "wcstof_l", "precision": "strtod",
         "wide_end": "wcstoimax", "locale": "strtoull_l", "range_errno": "wcstod_l",
@@ -872,6 +871,7 @@ def phase4_run(tmp_path, bundle, monkeypatch):
     if path := os.environ.get("FLC_PHASE4_TEST_LIBRARY"):
         retain(root, env, "elf", Path(path).read_bytes())
         bundle["candidate_libc_sha256"] = env["elf_sha256"]
+        bundle["errno_observations"] = errno_arms(env["elf_sha256"])
     else:
         def replay(library):
             return dag.digest(library), """Class: ELF64
@@ -1088,3 +1088,108 @@ def test_phase4_threshold_uses_incumbent_p50(phase4_run, candidate_ns, allowed):
         assert [f["field"] for f in findings] == ["memory"]
         assert rows["memory"]["failures"]["memcpy"] == [
             "hardened: string/memcpy: benchmark regression"]
+
+
+def host_errno_probe():
+    env = dict(suite_environments(Path("unused")))["glibc"]
+    probe = Path(__file__).with_name("probe_errno_channels.py")
+    return dag.parse(subprocess.check_output([sys.executable, "-I", "-S", "-B", str(probe)],
+                                             env=env, timeout=30))
+
+
+def errno_arms(digest):
+    """Synthetic evidence for the verifier's mutation tests only."""
+    arms = {mode: dict(mode=mode, pid=pid, symbols={
+        sym: dict(provider_sha256="b" * 64 if mode == "glibc" else digest,
+                  cases=dag.expected_errno_cases(sym, mode)) for sym in dag.ERRNO_SYMBOLS
+    }) for pid, mode in enumerate(("glibc", *dag.MODES), start=1)}
+    arms["glibc"]["errno_provider_sha256"] = "b" * 64
+    return arms
+
+
+def test_string_receipt_requires_measured_errno(tmp_path, bundle):
+    # A true errno_match flag in the retained execution log is insufficient.
+    arms = bundle.pop("errno_observations")
+    with pytest.raises(ValueError, match="missing errno probe"):
+        dag.validate(tmp_path, bundle)
+    bundle["errno_observations"] = arms
+    arms["hardened"]["symbols"]["strlen"]["cases"][1]["errno"] = 0
+    with pytest.raises(ValueError, match="invalid errno comparisons.*strlen"):
+        dag.validate(tmp_path, bundle)
+
+
+def test_string_case_mutations(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    for mode, name, index, field in (
+        ("strict", "mempcpy", 2, "result"), ("glibc", "wmempcpy", 2, "result"),
+        ("hardened", "wmemmove", 0, "arg0"), ("strict", "bcopy", 0, "arg1"),
+        ("glibc", "wcscat", 0, "width"), ("strict", "memchr", 0, "result"),
+        ("strict", "wmemchr", 2, "result"), ("hardened", "strlcat", 2, "result"),
+        ("strict", "wcsnlen", 2, "seed"), ("hardened", "memset", 3, "errno"),
+        ("glibc", "memmem", 2, "arg3"), ("hardened", "memcpy", 8, "input"),
+        ("strict", "wcsncpy", 6, "buffer"), ("strict", "explicit_bzero", 2, "buffer"),
+        ("glibc", "stpncpy", 2, "result"), ("strict", "wmemcmp", 0, "result"),
+    ):
+        row = arms[mode]["symbols"][name]["cases"][index]
+        original = row[field]
+        if field in ("buffer", "input"):
+            altered = bytearray.fromhex(original)
+            # Corrupt a padding element, the trailing guard or a source byte.
+            altered[{"wcsncpy": 20, "explicit_bzero": -1, "memcpy": 49}[name]] ^= 1
+            row[field] = altered.hex()
+        elif name == "wmemcmp":
+            row[field] = False  # Python's False compares equal to integer zero.
+        else:
+            row[field] = 0 if original is None else original + 1
+        assert dag.errno_failures(arms, digest, {}) == {name: {mode: f"case {index} {field} mismatch"}}
+        row[field] = original
+
+
+def test_live_string_replay():
+    import probe_errno_channels as probe
+
+    assert set(probe.STRING_OPERATIONS) == dag.STRING_SYMBOLS
+    assert len(dag.STRING_SYMBOLS) == 57
+    path = errno_test_library()
+    if path is None:
+        # Independently check the model against GNU even without a release.
+        host = host_errno_probe()["symbols"]
+        for name in dag.STRING_SYMBOLS:
+            assert dag.errno_case_error(name, "glibc", host[name]["cases"]) is None, name
+        assert sum(len(host[name]["cases"]) for name in dag.STRING_SYMBOLS) == 558
+        return
+    library = Path(path).resolve(strict=True)
+    digest = dag.digest(library)
+    arms = live.run_errno_probe(library)
+    failures = dag.errno_failures(arms, digest, {})
+    assert not dag.STRING_SYMBOLS.intersection(failures), failures
+    for arm in arms.values():
+        cases = [row for name in dag.STRING_SYMBOLS for row in arm["symbols"][name]["cases"]]
+        assert len(cases) == 558
+        assert {row["seed"] for row in cases} == {0, 7777}
+
+    host = arms["glibc"]["symbols"]
+    for mode in dag.MODES:
+        for name in dag.STRING_SYMBOLS:
+            measured = arms[mode]["symbols"][name]["cases"]
+            assert [dict(row, mode="glibc") for row in measured] == host[name]["cases"], (mode, name)
+            for index, row in enumerate(measured):
+                altered = measured.copy()
+                altered[index] = dict(row, errno=row["errno"] + 1)
+                assert dag.errno_case_error(name, mode, altered) == f"case {index} errno mismatch", (mode, name)
+
+    # Exchange actual measurements, retaining both counts and provider hashes.
+    left, right = host["memmove"]["cases"], host["wmemmove"]["cases"]
+    left[0], right[0] = right[0], left[0]
+    assert dag.errno_failures(arms, digest, {}) == {
+        **failures, "memmove": {"glibc": "case 0 symbol mismatch"},
+        "wmemmove": {"glibc": "case 0 symbol mismatch"},
+    }
+    left[0], right[0] = right[0], left[0]
+    host["wcscpy"]["provider_sha256"] = digest
+    arms["strict"]["symbols"].pop("memcpy")
+    assert dag.errno_failures(arms, digest, {}) == {
+        **failures, "wcscpy": {"glibc": "wrong host provider"},
+        "memcpy": {"strict": "absent or incomplete execution"},
+    }

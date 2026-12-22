@@ -518,7 +518,8 @@ def signatures():
         yield stem + "uq", c.c_ulonglong
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
-    for name in (*FILE_OPERATIONS, "posix_madvise", *TRANSFERS, "lseek", "lseek64", *MULTIBYTE, *ADDRESS_SIGNATURES):
+    for name in (*FILE_OPERATIONS, "posix_madvise", *TRANSFERS, "lseek", "lseek64", *MULTIBYTE,
+                 *ADDRESS_SIGNATURES, *STRING_OPERATIONS):
         yield name, None
 
 
@@ -531,7 +532,9 @@ def main():
         try:
             function = getattr(process, name)
             digest = provider(function, candidate)
-            if name in MULTIBYTE:
+            if name in STRING_OPERATIONS:
+                cases = list(string_cases(function))
+            elif name in MULTIBYTE:
                 cases = [dict(locale="C.UTF-8", **row) for row in multibyte(process, candidate, digest, function)]
             elif name in ADDRESS_SIGNATURES:
                 cases = list(address_cases(function))
@@ -660,6 +663,124 @@ def iconv_observations(process, candidate, mode):
         for row in cases:
             row["symbol"] = name
     return {name: dict(provider_sha256=digest, cases=cases) for name, cases in rows.items()}
+
+
+# Group only operations with the same argument order and observable effects.
+# The verifier owns a separate symbol list and its own expected byte images.
+STRING_OPERATIONS = {
+    name: stem for stem in ("memcpy", "mempcpy", "memmove", "memset", "memchr", "memcmp")
+    for name in (stem, "w" + stem)
+}
+STRING_OPERATIONS.update({
+    prefix + suffix: "str" + suffix
+    for prefix in ("str", "wcs")
+    for suffix in ("len", "nlen", "cpy", "ncpy", "lcpy", "cat", "ncat", "lcat", "cmp", "ncmp",
+                   "chr", "rchr", "chrnul", "str", "pbrk", "spn", "cspn")
+})
+STRING_OPERATIONS.update({name: name for name in (
+    "bcmp", "bzero", "explicit_bzero", "bcopy", "memrchr", "memccpy", "memmem", "stpcpy", "stpncpy",
+)})
+STRING_OPERATIONS.update(wcpcpy="stpcpy", wcpncpy="stpncpy")
+
+
+def string_cases(function):
+    """Keep pointers raw through errno capture. Never dereference a returned address."""
+    name = function.__name__
+    op = STRING_OPERATIONS[name]
+    wide = name.startswith("w")
+    unit = c.c_int32 if wide else c.c_ubyte
+    width = c.sizeof(unit)
+    ptr, integer, size = c.c_void_p, c.c_int, c.c_size_t
+    high = 0x1f642 if wide else 0xe9
+    text = (65, high, 65, 0, 66, 0)
+    prefix = (88, 89, 0)
+    boundary = 32 // width
+    pattern = (*range(boundary), high, 0)
+
+    def observe(returns, left, *arguments, right=()):
+        # A pointer is an element index, a scalar is a (C type, value) pair.
+        # Put both operands in one guarded allocation for overlapping moves.
+        function.restype = returns
+        function.argtypes = tuple(ptr if isinstance(arg, int) else arg[0] for arg in arguments)
+        for seed in (0, 7777):
+            stride = 48 if max(len(left), len(right)) > 16 else 16
+            block = (unit * (2 * stride))()
+            c.memset(block, 0xa5, c.sizeof(block))
+            block[1:1 + len(left)] = left
+            block[stride + 1:stride + 1 + len(right)] = right
+            base = c.addressof(block) + width
+            actual = [base + arg * width if isinstance(arg, int) else arg[1] for arg in arguments]
+            fields = {f"arg{i}": value - base if kind is ptr else value
+                      for i, (kind, value) in enumerate(zip(function.argtypes, actual))}
+            before = bytes(block).hex()
+            c.set_errno(seed)
+            result = function(*actual)
+            saved = c.get_errno()
+            after = bytes(block).hex()
+            if returns is ptr and result is not None:
+                result -= base
+            elif returns is integer:
+                # Only the sign is specified for comparisons, and bcmp
+                # specifies only equality versus inequality.
+                result = int(result != 0) if op == "bcmp" else (result > 0) - (result < 0)
+            yield dict(width=width, seed=seed, input=before, buffer=after, result=result, errno=saved, **fields)
+
+    if op in ("memcpy", "mempcpy"):
+        for n in (0, 5):
+            yield from observe(ptr, (), 0, 16, (size, n), right=text)
+        stride = 48 if len(pattern) > 16 else 16
+        for n in (boundary - 1, boundary, boundary + 1):
+            yield from observe(ptr, (), 0, stride, (size, n), right=pattern)
+    elif op in ("memmove", "bcopy"):
+        for dst, src, n in ((1, 0, 5), (0, 1, 5), (0, 0, 6), (0, 1, 0),
+                            (1, 0, boundary + 1), (0, 1, boundary + 1)):
+            data = pattern if n > 6 else text
+            if op == "bcopy":
+                yield from observe(None, data, src, dst, (size, n))
+            else:
+                yield from observe(ptr, data, dst, src, (size, n))
+    elif op in ("memset", "explicit_bzero", "bzero"):
+        for n in (0, 4):
+            if op == "memset":
+                yield from observe(ptr, text, 1, (integer, 0x1e9), (size, n))
+            else:
+                yield from observe(None, text, 1, (size, n))
+    elif op in ("memchr", "memrchr"):
+        for value, n in ((65, 0), (65, 5), (high, 2), (66, 4), (66, 5)):
+            yield from observe(ptr, text, 0, (integer, value), (size, n))
+        for n in (boundary, boundary + 1):
+            yield from observe(ptr, pattern, 0, (integer, high), (size, n))
+    elif op == "memccpy":
+        for value, n in ((65, 0), (0, 5), (88, 5)):
+            yield from observe(ptr, (), 0, 16, (integer, value), (size, n), right=text)
+    elif op == "memmem":
+        for n, length in ((5, 0), (5, 3), (4, 3)):
+            yield from observe(ptr, text, 0, (size, n), 16, (size, length), right=(65, 0, 66))
+    elif op in ("memcmp", "bcmp", "strncmp", "strcmp"):
+        for n in ((None,) if op == "strcmp" else (0, 1, 2, 5)):
+            count = () if n is None else ((size, n),)
+            for other in (text, (65, 66, 65, 0, 66), (65, high, 65, 0, 90), (66, high, 65, 0, 66)):
+                yield from observe(integer, text, 0, 16, *count, right=other)
+    elif op == "strlen":
+        for start in (0, 3):
+            yield from observe(size, text, start)
+    elif op == "strnlen":
+        for n in (0, 2, 5):
+            yield from observe(size, text, 0, (size, n))
+    elif op in ("strcpy", "stpcpy", "strcat"):
+        for source in (text, (0,)):
+            yield from observe(ptr, prefix, 0, 16, right=source)
+    elif op in ("strncpy", "stpncpy", "strncat", "strlcpy", "strlcat"):
+        for n in (0, 2, 4, 8):
+            yield from observe(size if op.startswith("strl") else ptr, prefix, 0, 16, (size, n), right=text)
+    elif op in ("strchr", "strrchr", "strchrnul"):
+        for value in (65, high, 0, 66):
+            yield from observe(ptr, text, 0, (integer, value))
+    elif op in ("strstr", "strpbrk", "strspn", "strcspn"):
+        for key in ((0,), (high, 65, 0), (66, 0), (high, 0)):
+            yield from observe(size if op in ("strspn", "strcspn") else ptr, text, 0, 16, right=key)
+    else:
+        raise ValueError(f"unhandled string operation {name}")
 
 
 if __name__ == "__main__":
