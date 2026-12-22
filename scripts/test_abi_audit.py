@@ -15,7 +15,7 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    image_configuration, nis_coverage, read_library, release_elf_errors, release_elf_evidence,
+    check_category, image_configuration, nis_coverage, read_library, release_elf_errors, release_elf_evidence,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
@@ -190,6 +190,62 @@ class ImageAudit(unittest.TestCase):
                 self.assertTrue(result["blocked"])
                 self.assertIn(expected, " ".join(result["errors"]))
                 self.assertFalse(image_configuration(root, ["C"])["blocked"])
+
+    def test_locale_conversion_requires_a_supported_codeset_and_width(self):
+        # Valid offsets alone cannot distinguish a working locale from a
+        # stateful iconv encoding or a codec with the wrong MB_CUR_MAX.
+        def category(name, width):
+            return struct.pack("<18I", 0x20090720, 15, *([68] * 14), 72, width) + name + b"\0"
+
+        for label, width in ((b"uTf-8", 6), (b"ISO-8859-1", 1), (b"US-ASCII", 1),
+                             (b"CP932", 2), (b"SJIS-OPEN", 2), (b"EUC_JP", 3), (b"GB18030", 4)):
+            with self.subTest(label=label):
+                data = category(label, width)
+                check_category(data, 0, 0, len(data))
+                if label != b"uTf-8":
+                    wrong = category(label, width + 1)
+                    with self.assertRaisesRegex(ValueError, "MB_CUR_MAX"):
+                        check_category(wrong, 0, 0, len(wrong))
+        for label in (b"", b"UNKNOWN", b"CP1258", b"TSCII", b"ISO-2022-JP", b"ASCII//IGNORE"):
+            data = category(label, 1)
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "unsupported LC_CTYPE CODESET"):
+                check_category(data, 0, 0, len(data))
+
+    def test_ctype_fields_cannot_spill_into_next_archive_category(self):
+        _, archive = self.archive("qt_QT.utf8")
+        data = archive.read_bytes()
+        records, = struct.unpack_from("<I", data, 32)
+        start, length = struct.unpack_from("<II", data, records + 4)
+        _, name = struct.unpack_from("<II", data, start + 8 + 13 * 4)
+        for field, value, error in ((4, 14, "missing LC_CTYPE CODESET"),
+                                    (8 + 13 * 4, length - 2, "truncated LC_CTYPE MB_CUR_MAX"),
+                                    (8 + 14 * 4, length - 3, "unterminated LC_CTYPE CODESET")):
+            with self.subTest(error=error):
+                broken = bytearray(data)
+                broken[start + name:start + name + 6] = b"ASCII\0"
+                broken[start + length - 3:start + length] = b"GBK"
+                struct.pack_into("<I", broken, start + field, value)
+                root = self.image()
+                (root / "usr/lib/locale/locale-archive").write_bytes(broken)
+                result = image_configuration(root, ["qt_QT.UTF-8", "C"])
+                self.assertTrue(result["blocked"])
+                self.assertEqual(result["locales"], {"qt_QT.UTF-8": "unsupported", "C": "builtin"})
+                self.assertIn(error, " ".join(result["errors"]))
+
+    def test_unpacked_locale_with_wrong_codec_width(self):
+        root = self.image()
+        directory = root / "usr/lib/locale/qt_QT.utf8"
+        shutil.copytree("/usr/lib/locale/C.utf8", directory)
+        ctype = directory / "LC_CTYPE"
+        data = bytearray(ctype.read_bytes())
+        width, name = struct.unpack_from("<II", data, 8 + 13 * 4)
+        data[name:name + 6] = b"CP932\0"
+        for size in (3, 2):
+            struct.pack_into("<I", data, width, size)
+            ctype.write_bytes(data)
+            result = image_configuration(root, ["qt_QT.UTF-8"])
+            self.assertEqual(result["blocked"], size != 2, result)
+            self.assertEqual(result["locales"]["qt_QT.UTF-8"], "directory" if size == 2 else "unsupported")
 
     def test_configuration_alone_can_block_a_consumer(self):
         # Distro files are controls for the audit, never candidate evidence.

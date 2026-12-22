@@ -51,6 +51,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from dataclasses import replace
+from functools import cache
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
@@ -893,6 +894,91 @@ def archive_records(data, spellings):
     return found
 
 
+# Encoding variants admitted by SingleByteCodec and StatelessMultibyteCodec,
+# checked with setlocale(LC_CTYPE, ...) on all 302 canonical names. Keep this
+# positive list separate from iconv availability. For example, CP1258 can
+# encode one scalar as multiple bytes, so it cannot back a one-byte locale.
+LOCALE_CODECS = {
+    1: """
+        Ascii Latin1 Koi8R Koi8U Koi8Ru Cp437 Cp1250 Cp1251 Cp1253 Cp1254 Cp1256 Cp1257 Cp874 Tis620 Cp866 Cp862
+        Cp863 Cp865 Cp857 Cp860 Cp861 Cp869 Cp737 Cp855 Cp864 Cp775 Viscii Armscii8 Geostd8 GeorgianPs
+        GeorgianAcademy Pt154 Rk1048 Mulelao HpRoman8 Nextstep Atarist RiscosLatin1 Cp852 MacCyrillic MacGreek
+        MacTurkish MacIceland MacCentralEurope MacUkraine Cp858 MacRomanian MacSami MacCroatian Cp720 MacHebrew
+        MacArabic MacThai MacFarsi MacDevanagari MacGurmukhi MacGujarati MacKannada MacTelugu MacOriya
+        MacBengali MacMalayalam MacTamil Cp1006 Cp1008 Cp1046 Cp1124 Cp1129 Cp1133 Cp774 Cp773 Cp772 Cp771 Cp770
+        Cp868 Cp813 Cp916 Cp1161 Cp1162 Cp1163 Isiri3342 Mik Koi8T EcmaCyrillic Gost1976874 Iso10367Box IecP271
+        WinSami2 IsoIr209 MacIs MacUk MsMacCyrillic Cp904 Cp922 Cp4909 Cp5347 Cp037 Cp500 Cp1047 Cp1140 Cp273
+        Cp278 Cp280 Cp284 Cp285 Cp297 Cp871 Cp870 Cp875 EbcdicCpDk Cp1025 Cp1026 Cp420 Cp424 Cp880 Cp1112 Cp1122
+        Cp1123 Cp1130 Cp1132 Cp1137 Cp1141 Cp1142 Cp1143 Cp1144 Cp1145 Cp1146 Cp1147 Cp1148 Cp1149 Cp12712
+        Cp16804 Cp4517 Cp4971 Arabic7 Brf Ca Cn Cuba De Dk E13b Es Es2 Fi Fr Gb Greek7 Greek7old Greekccitt Hu
+        Inis Inis8 IsoIr122 IsoIr19 IsoIr197 IsoIr25 IsoIr27 IsoIr51 IsoIr54 Iso5428 It Jp JpOcrB Js Koi7
+        Ksc5636 Natsdano Natssefi No No2 Pt Pt2 Se2 Cp038 Cp1097 Cp1153 Cp1154 Cp1155 Cp1156 Cp1157 Cp1158
+        Cp1160 Cp1164 Cp1166 Cp274 Cp275 Cp281 Cp290 Cp423 Cp4899 Cp803 Cp9030 Cp905 Cp9066 Cp918 EbcdicInt1
+        Ebcdicatde Ebcdicatdea Ebcdiccafr Ebcdicdkno Ebcdicdknoa Ebcdices Ebcdicesa Ebcdicess Ebcdicfise
+        Ebcdicfisea Ebcdicfr Ebcdicisfriss Ebcdicit Ebcdicpt Ebcdicuk Ebcdicus Cp866Nav DecMcs HpRoman9 HpGreek8
+        HpThai8 HpTurkish8 Cp1004 Ibm1167 Cwi Strk10482002 Csn369103 Ibm902 Ibm901 Cp856 Cp1125 Cp850 Cp851
+        MacRoman Cp1252 Iso88592 Iso88593 Iso88594 Iso88595 Iso88596 Iso88597 Iso88598 Iso88599 Iso88599e
+        Iso885910 Iso885911 Iso885913 Iso885914 Iso885915 Iso885916
+    """,
+    2: "ShiftJis Cp932 Big5 Gbk Gb2312 EucKr Cp949 Johab Ibm932 Ibm943 Iso6937 Iso6937_2 T61 AnsiX3110",
+    3: "EucJp EucJpMs",
+    4: "Gb18030 EucTw",
+}
+
+
+@cache
+def locale_codec_widths():
+    """Resolve the checkout's codec aliases in classify_encoding order, without loading the image."""
+    path = ROOT / "crates/frankenlibc-core/src/iconv/mod.rs"
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError("unavailable image audit codec registry") from error
+    table = re.search(r"^const PHASE1_CODEC_TABLE: \[CodecSpec; (\d+)\] = \[(.*?)^\];", source, re.M | re.S)
+    extra = re.search(r"^const ICONV_GLIBC_ALIAS_SUPPLEMENT: .*?= &\[(.*?)^\];", source, re.M | re.S)
+    if not table or not extra:
+        raise ValueError("missing iconv codec tables")
+    specs = re.findall(r'CodecSpec\s*\{\s*encoding:\s*Encoding::(\w+),\s*canonical:\s*"([^"]+)",'
+                       r'\s*normalized:\s*"([^"]+)",\s*aliases:\s*&\[([^\]]*)\],\s*\}',
+                       re.sub(r"//[^\n]*", "", table[2]))
+    widths = {key: width for width, keys in LOCALE_CODECS.items() for key in keys.split()}
+    if len(specs) != int(table[1]) or widths.keys() - {key for key, *_ in specs}:
+        raise ValueError("incomplete iconv codec table")
+    by_name, labels = {}, {}
+    for key, canonical, normalized, aliases in specs:
+        by_name[canonical] = key
+        for label in [normalized, *re.findall(r'"([^"]+)"', aliases)]:
+            labels.setdefault(label, key)
+    for alias, canonical in re.findall(r'^\s*\("([^"]+)", "([^"]+)"\),', extra[1], re.M):
+        if canonical not in by_name:
+            raise ValueError("unknown iconv alias target")
+        labels.setdefault(alias, by_name[canonical])
+    return {label.encode("ascii"): widths[key] for label, key in labels.items() if key in widths}
+
+
+def check_ctype(data, start, length, items):
+    # locale_abi::load_category uses item 14 as a NUL-terminated CODESET
+    # and item 13 as a u32 MB_CUR_MAX for all non-UTF-8 conversion engines.
+    if items <= 14:
+        raise ValueError("missing LC_CTYPE CODESET")
+    width_at, name_at = struct.unpack_from("<II", data, start + 8 + 13 * 4)
+    end = data.find(b"\0", start + name_at, start + length)
+    if end < 0:
+        raise ValueError("unterminated LC_CTYPE CODESET")
+    codeset = data[start + name_at:end]
+    if codeset.upper() == b"UTF-8":
+        return
+    if width_at + 4 > length:
+        raise ValueError("truncated LC_CTYPE MB_CUR_MAX")
+    width, = struct.unpack_from("<I", data, start + width_at)
+    label = codeset.translate(None, b"-_ \t").upper()
+    expected = locale_codec_widths().get(label)
+    if expected is None:
+        raise ValueError(f"unsupported LC_CTYPE CODESET {codeset[:64]!r}")
+    if width != expected:
+        raise ValueError(f"LC_CTYPE MB_CUR_MAX {width} for {label!r}, expected {expected}")
+
+
 def check_category(data, category, start, length):
     # CategoryBlob::parse in frankenlibc-core/src/locale/data.rs. LC_ALL is
     # a shared storage range, not a thirteenth category.
@@ -907,6 +993,8 @@ def check_category(data, category, start, length):
     offsets = memoryview(data)[start + 8:start + table_end]
     if any(not table_end <= entry < length for entry, in struct.iter_unpack("<I", offsets)):
         raise ValueError(f"invalid {label} item offset")
+    if category == 0:
+        check_ctype(data, start, length, items)
 
 
 def image_hosts(read, report, errors):
