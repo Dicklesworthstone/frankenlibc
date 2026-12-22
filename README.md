@@ -239,14 +239,14 @@ including `libcrypt.so.1`, `libstdc++.so.6`, `libgcc_s.so.1` and constructor-onl
 SONAME or the basename for unversioned application DSOs without one. It checks named versions
 and the first matching definition in each program's breadth-first lookup order.
 
-Read `startup_scopes` for each program's `members`, dependency `blockers` and `blocked` verdict.
-The `consumers` rows describe individual files. A shared library can need a callback that only one
-program exports. The top-level `blocked` flag covers all supplied files and any image configuration.
+Read `startup_scopes` for each program's `members`, `blockers` and `blocked` verdict. A shared DSO can
+need a callback only one program exports. The loader accepts 128 nonempty `PT_TLS` modules, counting
+aliases once. Incomplete or foreign scopes report `static_tls_modules` as `null`. The `consumers` rows
+describe individual files. The top-level `blocked` covers all supplied files and the image configuration.
 
-For `R_X86_64_COPY` and `R_AARCH64_COPY`, the executable reserves storage for data supplied by a
-library. The audit skips that storage during lookup and requires the first matching object to
-cover the full destination size. This catches partial copies before startup. For example, a program
-can list `stdout` as a definition and still need the initial pointer from libc.
+For `R_X86_64_COPY` and `R_AARCH64_COPY`, the audit skips the executable's own storage and
+requires the first matching object to cover the full destination. For example, a program can
+define `stdout` and still need the initial pointer from libc.
 
 Include `--consumer ./ld-frankenlibc.so` for programs or DSOs with strong imports
 from the interpreter, including versioned requests such as `__tls_get_addr@GLIBC_2.3`. The audit checks

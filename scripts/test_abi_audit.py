@@ -24,8 +24,8 @@ from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, dynamic_imports, executable_entry, identity, nis_imports,
-    INTERPRETER_ALIASES, LinkPlan, interpreter_metadata, link_providers, provider_abi, startup_errors,
-    startup_scopes, unsupported_loader_requirements, version_needs,
+    INTERPRETER_ALIASES, MAX_STATIC_TLS_MODULES, LinkPlan, interpreter_metadata, link_providers, provider_abi,
+    startup_errors, startup_scopes, unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
 
@@ -1200,6 +1200,9 @@ Symbol table '.symtab' contains 3 entries:
 
 
 class StartupImports(unittest.TestCase):
+    # A pure .tbss module still needs a slot, even without any exported TLS.
+    TLS = "  TLS 0x02cd90 0x02cd90 0x02cd90 0x000000 0x000008 R 0x8\n"
+
     def table(self, *needed, symbol="FUNC WEAK DEFAULT UND optional", definition="FUNC GLOBAL DEFAULT 1 api",
               machine="Advanced Micro Devices X86-64"):
         table = HEADER.partition("Version definition section")[0].replace(
@@ -1220,6 +1223,72 @@ class StartupImports(unittest.TestCase):
                                    target, providers, None, image=image) for path, table in tables.items()]
         scopes = startup_scopes(tables, paths, providers)
         return {row["root"]: row for row in qualify_startup_scopes(reports, scopes, False)}
+
+    def test_static_tls_limit_matches_loader_and_thread_layout(self):
+        root = Path(__file__).resolve().parents[1]
+        for source in ("tools/ld_frankenlibc/src/lib.rs", "crates/frankenlibc-core/src/pthread/thread.rs"):
+            with self.subTest(source=source):
+                limits = re.findall(r"\bconst MAX_STATIC_TLS_MODULES: usize = (\d+);", (root / source).read_text())
+                self.assertEqual(limits, [str(MAX_STATIC_TLS_MODULES)])
+
+    def test_static_tls_capacity_is_per_program(self):
+        for machine in INTERPRETER_ALIASES:
+            with self.subTest(machine=machine):
+                # The last module closes a cycle. Every root also reaches
+                # libc twice and a zero-size segment through the same chain.
+                runtime = self.table(machine=machine) + self.TLS.replace("0x000000", "0x000004")
+                libraries = {"m0": self.table("m0", "libc.so.6", machine=machine)
+                             + self.TLS.replace("0x000008", "0x000000")}
+                for i in range(1, 128):
+                    module = self.table(f"m{i - 1}", machine=machine).replace("TLS GLOBAL", "OBJECT GLOBAL")
+                    libraries[f"m{i}"] = module + self.TLS
+                programs = {str(n): self.table(f"m{n - 2}", "libc.so.6", machine=machine) + self.TLS
+                            for n in (63, 64, 65, 127, 128, 129)}
+                rows = self.verdicts(programs, libraries, runtime)
+                self.assertTrue(rows["129"]["blocked"])
+                blocker, = rows["129"]["blockers"]
+                self.assertEqual(blocker["path"], "129")
+                self.assertEqual(blocker["companion_errors"],
+                                 ["too many startup static TLS modules (129, maximum 128)"])
+                for name in programs:
+                    self.assertEqual(rows[name]["blocked"], name == "129")
+                    self.assertEqual(rows[name]["static_tls_modules"], int(name))
+                    self.assertEqual(rows[name]["static_tls_limit"], 128)
+
+                # Installed PIEs use the same test. Several runtime SONAMEs
+                # alias one mapping and must not consume extra TLS slots.
+                aliases = dict.fromkeys(("libc.so.6", "libm.so.6", "libpthread.so.0"), provider_abi(runtime))
+                aliases.update({name: provider_abi(table) for name, table in libraries.items()})
+                plan = LinkPlan(identity(runtime), {name: Path(name) for name in libraries}, [], aliases)
+                app = self.table("m126", "libm.so.6", "libpthread.so.0", machine=machine) + self.TLS
+                plan.check_imports(Path("app"), app)
+                with self.assertRaisesRegex(ValueError, "too many startup static TLS modules"):
+                    plan.check_imports(Path("app"), app.replace("[m126]", "[m127]"))
+
+    def test_static_tls_requires_nonempty_program_headers(self):
+        # All these tables contain a TLS symbol, none occupies a slot.
+        libs = {f"dso{i}": self.table() for i in range(257)}
+        rows = self.verdicts({"large": self.table(*libs), "missing": self.table("absent")},
+                             libs, self.table() + self.TLS)
+        self.assertFalse(rows["large"]["blocked"])
+        self.assertEqual(rows["large"]["static_tls_modules"], 0)
+        self.assertIsNone(rows["missing"]["static_tls_modules"])
+        for invalid in ("  TLS 0x1000\n", self.TLS * 2, self.TLS.replace("0x000000", "0x000010")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "PT_TLS"):
+                provider_abi(self.table() + invalid)
+
+    def test_static_tls_file_aliases_share_one_slot(self):
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        _, table = read_library(libc)
+        with tempfile.TemporaryDirectory() as directory:
+            alias = Path(directory) / "alias"
+            alias.symlink_to(libc)
+            copy = Path(shutil.copyfile(libc, Path(directory) / "copy"))
+            paths = {"original": libc, "alias": alias, "copy": copy}
+            providers = {name: provider_abi(table, path=path) for name, path in paths.items()}
+            scope, = startup_scopes({Path("app"): self.table(*paths)}, paths, providers)
+            self.assertEqual(scope.static_tls_modules, 2)
 
     def test_transitive_service_requirement_survives_successful_symbol_lookup(self):
         for machine in INTERPRETER_ALIASES:
@@ -1546,6 +1615,10 @@ class StartupImports(unittest.TestCase):
         runtime = provider_abi(read_library(directory / "libc.so.6")[1])
         plan = LinkPlan(target, {}, [], {"libc.so.6": runtime}, abi)
         plan.check_imports(consumer, table)
+        # Both glibc and libmemusage have PT_TLS. The interpreter is
+        # already mapped and only contributes symbols to the lookup.
+        scope, = startup_scopes({consumer: table}, {}, plan.abis, abi)
+        self.assertEqual(scope.static_tls_modules, 2)
         with self.assertRaisesRegex(ValueError, "missing interpreter for " + re.escape(expected)):
             plan._replace(interpreter=None).check_imports(consumer, table)
         # Rename only that export in the readelf input. Its version node,
@@ -1654,6 +1727,7 @@ class ImageDependencies(unittest.TestCase):
 
         incomplete = inspect([app, other, module], 3)
         self.assertTrue(incomplete["blocked"])
+        self.assertIsNone(incomplete["static_tls_modules"])
         self.assertEqual(incomplete["members"], [str(app), str(module)])
         blocker, = incomplete["blockers"]
         self.assertEqual(blocker["path"], str(module))

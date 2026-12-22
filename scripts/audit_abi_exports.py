@@ -54,7 +54,8 @@ from dataclasses import replace
 from functools import cache
 
 from link_standalone import (
-    IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, STARTUP_READELF_ARGS,
+    IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, MAX_STATIC_TLS_MODULES,
+    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, STARTUP_READELF_ARGS,
     Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
     StartupScope, identity, interpreter_metadata, nis_imports, provider_abi, startup_scopes, unsupported_loader_requirements,
     version_graph, version_needs,
@@ -1211,6 +1212,7 @@ def qualify_startup_scopes(reports, scopes, image_blocked):
             if failures:
                 binding_errors[path].update(failures)
         verdicts.append({"root": str(scope.root), "members": list(map(str, scope.members)),
+                         "static_tls_modules": scope.static_tls_modules, "static_tls_limit": MAX_STATIC_TLS_MODULES,
                          "blockers": blockers, "image_blocked": image_blocked,
                          "blocked": bool(blockers) or image_blocked})
 
@@ -1251,7 +1253,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
         imports = dynamic_imports(table)
         if error := dynamic_import_error(imports, freestanding=not needed):
             raise ValueError(f"{runtime}: {error}")
-        abi = provider_abi(table)
+        abi = provider_abi(table, path=runtime)
         providers = dict.fromkeys((*LIBC_SONAMES, "libmvec.so.1"), abi)
         result.update(scope="frankenos_versioned_companions", runtime_sha256=runtime_hash, machine=target[2],
                       runtime_needed=needed, runtime_dynamic_imports=imports)
@@ -1289,7 +1291,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
                 continue
             if name in providers or digest == runtime_hash:
                 raise ValueError(f"{path}: duplicate or substituted image provider {name}")
-            providers[name] = provider_abi(table, allow_empty=name not in require_soname)
+            providers[name] = provider_abi(table, allow_empty=name not in require_soname, path=path)
             library_paths[name] = path
     image_blocked = False
     if image_root is not None:

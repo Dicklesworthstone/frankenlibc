@@ -26,6 +26,8 @@ from typing import NamedTuple
 # A COPY destination appears defined in .dynsym. Read its relocation and
 # version information together in every startup preflight.
 STARTUP_READELF_ARGS = ("-hldW", "--dyn-syms", "--version-info", "--relocs", "--")
+# Shared by ld_frankenlibc startup and the pthread static TLS layout.
+MAX_STATIC_TLS_MODULES = 128
 
 LIBC_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
                 "libutil.so.1", "libanl.so.1", "libresolv.so.2")
@@ -260,6 +262,7 @@ class StartupObject(NamedTuple):
     imports: list[StartupImport]
     exports: dict[str, set[Definition]]
     bare: dict[str, set[Definition]]
+    static_tls_module: object | None
 
 
 class ProviderAbi(NamedTuple):
@@ -268,7 +271,7 @@ class ProviderAbi(NamedTuple):
     startup: StartupObject
 
 
-def provider_abi(table, *, allow_empty=False):
+def provider_abi(table, *, allow_empty=False, path=None):
     """Keep the version definitions and public dynamic symbols of one supplied DSO."""
     _, exports = dynamic_exports(table)
     # A constructor-only application DSO can legitimately provide no symbols.
@@ -281,7 +284,7 @@ def provider_abi(table, *, allow_empty=False):
             symbols[key.name, key.version].add(definition)
             if key.default:
                 symbols[key.name, ""].add(definition)
-    return ProviderAbi({row[0] for row in version_graph(table)}, symbols, startup_object(table))
+    return ProviderAbi({row[0] for row in version_graph(table)}, symbols, startup_object(table, path))
 
 
 def dynamic_names(table, tag):
@@ -329,7 +332,32 @@ def copy_relocations(table):
     return copies
 
 
-def startup_object(table):
+def static_tls_module(table, path):
+    """Identify a nonempty PT_TLS mapping, including pure zero-fill templates."""
+    rows = re.findall(r"^[ \t]*TLS(?:[ \t]+.*)?$", table, re.M)
+    if not rows:
+        return None
+    fields = rows[0].split()
+    # GNU readelf -lW prints Offset, VirtAddr, PhysAddr, FileSiz, MemSiz,
+    # optional flags and Align. TLS symbols do not establish a template.
+    if len(rows) != 1 or len(fields) < 7 or not all(
+            re.fullmatch(r"0x[0-9a-fA-F]+", value) for value in (*fields[1:6], fields[-1])):
+        raise ValueError("invalid or duplicate PT_TLS program header")
+    filesz, memsz = int(fields[4], 16), int(fields[5], 16)
+    if filesz > memsz:
+        raise ValueError("PT_TLS initialization image exceeds its memory size")
+    if not memsz:
+        return None
+    # Match load_startup_object's file identity. Equal bytes at distinct
+    # inodes are distinct modules. For an in-memory table only aliases of
+    # the same provider share the token.
+    if path is None:
+        return object()
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
+def startup_object(table, path=None):
     """Keep only the lookup data needed after the executable is known."""
     needed = dynamic_names(table, "NEEDED")
     imports = []
@@ -376,7 +404,7 @@ def startup_object(table):
     for name, candidates in fallback.items():
         if name not in exports and len(candidates) == 1:
             exports[name].add(candidates[0])
-    return StartupObject(needed, imports, exports, bare)
+    return StartupObject(needed, imports, exports, bare, static_tls_module(table, path))
 
 
 def startup_import_error(request, scope):
@@ -422,6 +450,7 @@ class StartupScope(NamedTuple):
     root: Path
     members: tuple[Path, ...]
     errors: dict[Path, set[str]]
+    static_tls_modules: int | None = None
 
 
 def startup_scopes(tables, library_paths, providers, interpreter=None):
@@ -444,6 +473,7 @@ def startup_scopes(tables, library_paths, providers, interpreter=None):
         # with no imported symbols. They can still have missing DT_NEEDED edges.
         members = {root: objects[root]}
         scope = [(str(root), objects[root])]
+        tls_modules = {objects[root].static_tls_module}
         queue = deque(objects[root].needed)
         seen = set()
         complete = True
@@ -467,11 +497,16 @@ def startup_scopes(tables, library_paths, providers, interpreter=None):
             if path in members:
                 continue
             scope.append((name, providers[name].startup))
+            tls_modules.add(providers[name].startup.static_tls_module)
             if path is not None:
                 members[path] = objects[path]
                 queue.extend(objects[path].needed)
         visited.update(members)
         errors = defaultdict(set)
+        tls_modules.discard(None)
+        count = len(tls_modules)
+        if count > MAX_STATIC_TLS_MODULES:
+            errors[root].add(f"too many startup static TLS modules ({count}, maximum {MAX_STATIC_TLS_MODULES})")
         if complete:
             for path, obj in members.items():
                 for request in obj.imports:
@@ -479,7 +514,7 @@ def startup_scopes(tables, library_paths, providers, interpreter=None):
                         continue  # companion_errors reports the missing interpreter.
                     if error := startup_import_error(request, scope):
                         errors[path].add(error)
-        yield StartupScope(root, tuple(members), dict(errors))
+        yield StartupScope(root, tuple(members), dict(errors), count if complete else None)
 
 
 def startup_errors(tables, library_paths, providers, interpreter=None):
@@ -763,10 +798,10 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
 
     # Resolve the full set before checking any requester. A later input can
     # provide an earlier one's imports. Only WS8 owns all PACKAGED_SONAMES.
-    runtime = provider_abi(tables.pop("libc.so.6"))
+    runtime = provider_abi(tables.pop("libc.so.6"), path=libc)
     abis = dict.fromkeys(PACKAGED_SONAMES, runtime)
     for name, table in tables.items():
-        abis[name] = provider_abi(table, allow_empty=True)
+        abis[name] = provider_abi(table, allow_empty=True, path=providers[name])
     plan = LinkPlan(interp_identity, providers, dirs, abis, provider_abi(interp_headers, allow_empty=True))
     for name, table in tables.items():
         plan.check_imports(providers[name], table, dependency=True)
