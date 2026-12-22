@@ -23,6 +23,10 @@ import subprocess
 import tempfile
 from typing import NamedTuple
 
+# A COPY destination appears defined in .dynsym. Read its relocation and
+# version information together in every startup preflight.
+STARTUP_READELF_ARGS = ("-hldW", "--dyn-syms", "--version-info", "--relocs", "--")
+
 LIBC_SONAMES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
                 "libutil.so.1", "libanl.so.1", "libresolv.so.2")
 # The self-contained WS8 package also exercises its own unwinder and crypt.
@@ -92,8 +96,8 @@ def dynamic_symbol_rows(text):
 
 
 def dynamic_imports(table):
-    """Keep the versioned names from .dynsym. Ignore the local null symbol."""
-    imports = {"required": [], "weak": []}
+    """Include required COPY sources even when the destination is weak."""
+    imports = {"required": list(copy_relocations(table).values()), "weak": []}
     for row, fields, _ in dynamic_symbol_rows(table):
         if fields[6] != "UND" or fields[4] == "LOCAL":
             continue
@@ -218,16 +222,30 @@ def version_needs(table):
     return needs
 
 
+class Definition(NamedTuple):
+    kind: str
+    variant_pcs: bool
+    size: int
+
+
+class StartupImport(NamedTuple):
+    name: str
+    kind: str
+    variant_pcs: bool
+    provider: str | None
+    copy_size: int | None
+
+
 class StartupObject(NamedTuple):
     needed: list[str]
-    imports: list[tuple[str, str, bool]]
-    exports: dict[str, set[tuple[str, bool]]]
-    bare: dict[str, set[tuple[str, bool]]]
+    imports: list[StartupImport]
+    exports: dict[str, set[Definition]]
+    bare: dict[str, set[Definition]]
 
 
 class ProviderAbi(NamedTuple):
     versions: set[str]
-    symbols: dict[tuple[str, str], set[tuple[str, bool]]]
+    symbols: dict[tuple[str, str], set[Definition]]
     startup: StartupObject
 
 
@@ -238,11 +256,12 @@ def provider_abi(table, *, allow_empty=False):
     if not exports and not allow_empty:
         raise ValueError("no defined dynamic exports")
     symbols = defaultdict(set)
-    for key in exports:
+    for key, size in exports.items():
         if key.visibility in ("DEFAULT", "PROTECTED"):
-            symbols[key.name, key.version].add((key.kind, key.variant_pcs))
+            definition = Definition(key.kind, key.variant_pcs, size)
+            symbols[key.name, key.version].add(definition)
             if key.default:
-                symbols[key.name, ""].add((key.kind, key.variant_pcs))
+                symbols[key.name, ""].add(definition)
     return ProviderAbi({row[0] for row in version_graph(table)}, symbols, startup_object(table))
 
 
@@ -252,9 +271,13 @@ def dynamic_names(table, tag):
 
 
 def compatible_import(kind, variant, definitions):
-    return any(pcs == variant and (kind in ("NOTYPE", provided) or
-                                   (kind == "FUNC" and provided == "IFUNC"))
-               for provided, pcs in definitions)
+    return any(d.variant_pcs == variant and (kind in ("NOTYPE", d.kind) or
+                                           (kind == "FUNC" and d.kind == "IFUNC"))
+               for d in definitions)
+
+
+def missing_import(library, symbol):
+    return f"{library}: missing or incompatible {symbol}"
 
 
 def import_provider(row, fields, needs):
@@ -266,54 +289,118 @@ def import_provider(row, fields, needs):
     return needs[index[1]][0]
 
 
+def copy_relocations(table):
+    """Map ELF64 COPY relocations to their destination indices in .dynsym."""
+    if ("Relocation section '" not in table
+            and re.search(r"^[ \t]*0x[\da-fA-F]+[ \t]+\(RELA?SZ\)[ \t]+[1-9]\d*\b", table, re.M)):
+        raise ValueError("missing relocation evidence for COPY checks")
+    copies = {}
+    for line in table.splitlines():
+        if "_COPY" not in line:
+            continue
+        fields = line.split()
+        if len(fields) < 3 or fields[2] not in ("R_X86_64_COPY", "R_AARCH64_COPY"):
+            continue
+        if len(fields) < 5 or not re.fullmatch(r"[0-9a-fA-F]{1,16}", fields[1]):
+            raise ValueError(f"invalid COPY relocation: {line}")
+        index = int(fields[1], 16) >> 32
+        if not index or index in copies:
+            raise ValueError(f"invalid COPY symbol index: {line}")
+        copies[index] = fields[4]
+    return copies
+
+
 def startup_object(table):
     """Keep only the lookup data needed after the executable is known."""
     needed = dynamic_names(table, "NEEDED")
     imports = []
     exports = defaultdict(set)
     bare = defaultdict(set)
-    needs = version_needs(table) if INTERPRETER_NAMES.intersection(needed) else {}
+    needs = None
+    copies = copy_relocations(table)
     # ld_frankenlibc::versions::match_symbol accepts version index 2
     # before falling back to a visible default version for a bare name.
     versions = table.partition("Version definition section")[2].partition("Version needs section")[0]
     index_two = re.search(r"\bIndex:\s+2\s+Cnt:\s+\d+\s+Name:\s+(\S+)", versions)
     fallback = defaultdict(list)
-    for row, fields, variant in dynamic_symbol_rows(table):
-        _, _, _, kind, binding, visibility, section, *names = fields
-        if binding == "LOCAL":
-            continue
-        if section == "UND":
-            if binding == "WEAK":
-                continue
+    for index, (row, fields, variant) in enumerate(dynamic_symbol_rows(table)):
+        _, _, size, kind, binding, visibility, section, *names = fields
+        copy = copies.pop(index, None)
+        if copy is not None and (not section.isdecimal() or kind != "OBJECT" or binding == "LOCAL"
+                                 or not names or names[0] != copy):
+            raise ValueError(f"invalid COPY destination for {copy}: {row}")
+        # A COPY destination is both an exported definition for other DSOs
+        # and a request for initial bytes from outside the main program.
+        if copy is not None or (section == "UND" and binding not in ("WEAK", "LOCAL")):
             if not names:
                 raise ValueError(f"unnamed dynamic import: {row}")
             name = names[0]
-            # A request attributed to the interpreter can bind to the
-            # runtime instead (e.g. AArch64 __stack_chk_guard@GLIBC_2.17).
-            # Keep its exact version for the program's ordered scope.
+            provider = None
             if "@" in name:
-                if needs and import_provider(row, fields, needs) in INTERPRETER_NAMES:
-                    imports.append((name, kind, variant))
-            elif not (name.startswith("_ZGV") and "libmvec.so.1" in needed):
-                imports.append((name, kind, variant))
-        elif section.isdecimal() and names and visibility in ("DEFAULT", "PROTECTED"):
+                if needs is None:
+                    needs = version_needs(table)
+                provider = import_provider(row, fields, needs)
+            imports.append(StartupImport(name, kind, variant, provider, int(size, 0) if copy else None))
+        if section.isdecimal() and names and binding != "LOCAL" and visibility in ("DEFAULT", "PROTECTED"):
+            definition = Definition(kind, variant, int(size, 0))
             name, separator, version = names[0].partition("@")
             if separator:
-                exports[name + "@" + version.lstrip("@")].add((kind, variant))
+                exports[name + "@" + version.lstrip("@")].add(definition)
             else:
-                bare[name].add((kind, variant))
+                bare[name].add(definition)
             if not separator or (index_two and version.lstrip("@") == index_two[1]):
-                exports[name].add((kind, variant))
+                exports[name].add(definition)
             elif version.startswith("@"):
-                fallback[name].append((kind, variant))
+                fallback[name].append(definition)
+    if copies:
+        raise ValueError(f"missing dynamic symbols for COPY relocations: {sorted(copies)}")
     for name, candidates in fallback.items():
         if name not in exports and len(candidates) == 1:
             exports[name].add(candidates[0])
     return StartupObject(needed, imports, exports, bare)
 
 
+def startup_import_error(request, scope):
+    """Check the first binding in lookup order, including weak definitions."""
+    root, executable = scope[0]
+    name, kind, variant, provider, copy_size = request
+    symbol, versioned, _ = name.partition("@")
+    named_error = None
+    if copy_size is not None:
+        category = "COPY"
+    elif provider in INTERPRETER_NAMES:
+        category = "versioned interpreter"
+    elif versioned:
+        category = "versioned"
+        # Share the diagnostic with the named provider check. A different
+        # object shadowing that provider is a separate, program-specific error.
+        named_error = missing_import(provider, name)
+    else:
+        category = "unversioned"
+
+    for source, obj in scope:
+        if copy_size is not None and obj is executable:
+            continue  # R_COPY skips the executable's own storage.
+        definitions = obj.exports.get(name)
+        if versioned and not definitions:
+            # Versions::match_symbol permits a plain export for a named
+            # request. A default at another version is not a plain export.
+            definitions = obj.bare.get(symbol)
+        if not definitions:
+            continue
+        if not compatible_import(kind, variant, definitions):
+            if named_error and source == provider:
+                return named_error
+            return f"{source}: incompatible {category} import {name} in {root}"
+        if copy_size is not None and not any(
+                d.kind == kind and d.variant_pcs == variant and d.size >= copy_size for d in definitions):
+            return f"{source}: undersized COPY import {name} in {root} ({copy_size} bytes)"
+        return None
+    return named_error or f"unresolved {category} import {name} in {root}"
+
+
 def startup_errors(tables, library_paths, providers, interpreter=None):
-    """Resolve bare and interpreter imports in each program's own startup scope.
+    """Resolve imports in each program's own startup scope.
 
     Only supplied application DSOs have paths here. Runtime aliases are
     terminal providers. An executable can supply callbacks to a DSO, and
@@ -363,24 +450,11 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
         if not complete:
             continue
         for path in sorted(members):
-            for name, kind, variant in objects[path].imports:
-                symbol, versioned, _ = name.partition("@")
-                if versioned and interpreter is None:
+            for request in objects[path].imports:
+                if interpreter is None and request.provider in INTERPRETER_NAMES and request.copy_size is None:
                     continue  # companion_errors reports the missing interpreter.
-                category = "versioned interpreter" if versioned else "unversioned"
-                for source, obj in scope:
-                    definitions = obj.exports.get(name)
-                    if versioned and not definitions:
-                        # Versions::match_symbol permits a plain export for
-                        # a named request. A default at another version is
-                        # not a plain export, even when its index is 2.
-                        definitions = obj.bare.get(symbol)
-                    if definitions:
-                        if not compatible_import(kind, variant, definitions):
-                            errors[path].add(f"{source}: incompatible {category} import {name} in {root}")
-                        break
-                else:
-                    errors[path].add(f"unresolved {category} import {name} in {root}")
+                if error := startup_import_error(request, scope):
+                    errors[path].add(error)
     return errors
 
 
@@ -433,7 +507,7 @@ def companion_errors(table, target, providers, interpreter=None):
             continue
         definitions = providers[library].symbols.get((name, version), ())
         if not compatible_import(fields[3], variant, definitions):
-            errors.add(f"{library}: missing or incompatible {symbol}")
+            errors.add(missing_import(library, symbol))
     return sorted(errors)
 
 
@@ -564,7 +638,7 @@ def interpreter_metadata(headers, path, *, machine=None):
 
 
 def inspect_interpreter(readelf, path, *, machine=None):
-    return interpreter_metadata(inspect(readelf, "-hldW", "--dyn-syms", "--", path), path, machine=machine)
+    return interpreter_metadata(inspect(readelf, *STARTUP_READELF_ARGS, path), path, machine=machine)
 
 
 def check_arm_loader(readelf, path):
@@ -590,7 +664,7 @@ def installed_runtime(directory, sonames=PACKAGED_SONAMES):
 
 def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     """Validate the transitive requirements without adding extra direct DT_NEEDED entries."""
-    interp_headers = inspect(readelf, "-hldW", "--dyn-syms", "--version-info", "--", interp)
+    interp_headers = inspect(readelf, *STARTUP_READELF_ARGS, interp)
     interp_identity, interp_soname = interpreter_metadata(interp_headers, interp)
     names = set(interp_soname or [interp.name])
     if packaged:
@@ -609,7 +683,7 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     tables = {}
     for provider in [*libraries, libc]:
         path = provider.absolute()
-        table = (inspect(readelf, "-hdW", "--dyn-syms", "--version-info", "--", path)
+        table = (inspect(readelf, *STARTUP_READELF_ARGS, path)
                  if packaged or provider == libc else inspect(readelf, "-dW", path))
         needed, sonames = dynamic(table, path)
         name = sonames[0] if sonames else path.name
@@ -724,7 +798,7 @@ def main():
         link = pie_command(cc, crt, inputs, interp, plan.providers.values(), plan.dirs, binary,
                            packaged=bool(args.runtime_dir))
         subprocess.run(link, check=True, timeout=600)
-        headers = inspect(readelf, "-hldW", "--dyn-syms", "--version-info", "--", binary)
+        headers = inspect(readelf, *STARTUP_READELF_ARGS, binary)
         if not executable_entry(headers) or not re.search(r"Type:\s+DYN\b", headers) or (
                 f"[Requesting program interpreter: {interp}]" not in headers):
             parser.error("linked executable does not have the requested PIE/interpreter")

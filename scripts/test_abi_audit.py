@@ -22,7 +22,7 @@ from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sou
 from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
-    RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, executable_entry, identity, nis_imports,
+    RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, dynamic_imports, executable_entry, identity, nis_imports,
     INTERPRETER_ALIASES, LinkPlan, interpreter_metadata, link_providers, provider_abi, startup_errors,
     unsupported_loader_requirements, version_needs,
 )
@@ -322,6 +322,16 @@ Version needs section '.gnu.version_r' contains 2 entries:
             provided = {**providers, "libmvec.so.1": candidate}
             self.assertEqual(companion_errors(unversioned, target, provided), [])
             self.assertEqual(companion_errors(consumer, target, provided), [])
+            # The named vector library passes on its own. If an earlier
+            # dependency binds this name it must also use the variant PCS.
+            for app in (consumer, unversioned):
+                plan = LinkPlan(target, {}, [], provided)
+                plan.check_imports(Path("app"), app)
+                first, second = re.findall(r"^.*\(NEEDED\).*$", app, re.M)
+                swapped = app.replace(first + "\n" + second, second + "\n" + first)
+                self.assertEqual(companion_errors(swapped, target, provided), [])
+                with self.assertRaisesRegex(ValueError, "libcrypt.so.1: incompatible .*" + symbol):
+                    plan.check_imports(Path("app"), swapped)
         for candidate in (plain, provider_abi(provider.replace("@@V2", "@V2")),
                           provider_abi(provider.replace("FUNC GLOBAL", "OBJECT GLOBAL"))):
             provided = {**providers, "libmvec.so.1": candidate}
@@ -1137,6 +1147,88 @@ class StartupImports(unittest.TestCase):
         # Move the old nondefault symbol out of index 2. Now the default wins.
         runtime = runtime.replace("Index: 2", "Index: 4")
         self.assertEqual(startup_errors({Path("app"): app}, {}, {"libc.so.6": provider_abi(runtime)}), {})
+
+    def test_versioned_function_checks_each_programs_first_matching_definition(self):
+        plugin = self.table("libm.so.6", symbol="FUNC GLOBAL DEFAULT UND lookup@V2 (3)")
+        plugin += """Version needs section '.gnu.version_r' contains 1 entry:
+  0000: Version: 1  File: libm.so.6  Cnt: 1
+  0010: Name: V2 Flags: none Version: 3
+"""
+        paths = {"plugin.so": Path("plugin")}
+        providers = {"libm.so.6": provider_abi(HEADER.replace("convert", "lookup")),
+                     "plugin.so": provider_abi(plugin)}
+        self.assertEqual(companion_errors(plugin, identity(plugin), providers), [])
+        good = self.table("plugin.so", definition="FUNC GLOBAL DEFAULT 1 lookup")
+        for definition, incompatible in (
+            ("OBJECT WEAK DEFAULT 1 lookup", True),
+            ("TLS GLOBAL DEFAULT 1 lookup@V2", True),
+            ("OBJECT GLOBAL DEFAULT 1 lookup@@V1", False),
+            ("OBJECT GLOBAL HIDDEN 1 lookup", False),
+            ("IFUNC WEAK DEFAULT 1 lookup@@V2", False),
+        ):
+            with self.subTest(definition=definition):
+                other = self.table("plugin.so", definition=definition)
+                errors = startup_errors({Path("good"): good, Path("other"): other}, paths, providers)
+                failure = "other: incompatible versioned import lookup@V2 in other"
+                self.assertEqual(errors, {Path("plugin"): {failure}} if incompatible else {})
+
+    def test_copy_source_is_outside_the_executable_and_must_cover_the_destination(self):
+        for machine, reloc, info in (("Advanced Micro Devices X86-64", "R_X86_64_COPY", "0000000400000005"),
+                                     ("AArch64", "R_AARCH64_COPY", "0000000400000400")):
+            with self.subTest(machine=machine):
+                # Row 4 reserves nine bytes in the executable. Even a weak
+                # destination still requires a provider in the loader's COPY phase.
+                app = self.table("libc.so.6", machine=machine, definition="OBJECT WEAK DEFAULT 1 state")
+                app += f"\n0000000000002000 {info} {reloc} 0000000000002000 state + 0\n"
+                source = self.table(machine=machine, definition="OBJECT GLOBAL DEFAULT 1 state")
+                plan = LinkPlan(identity(app), {}, [], {"libc.so.6": provider_abi(source)})
+                plan.check_imports(Path("app"), app)
+                self.assertEqual(dynamic_imports(app)["required"], ["state"])
+                for changed, expected in ((source.replace("state", "other"), "unresolved"),
+                                          (source.replace("9 OBJECT", "8 OBJECT"), "undersized"),
+                                          (source.replace("9 OBJECT", "9 FUNC"), "incompatible")):
+                    with self.assertRaisesRegex(ValueError, expected + " COPY import state"):
+                        plan._replace(abis={"libc.so.6": provider_abi(changed)}).check_imports(Path("app"), app)
+                # The relocation identifies its symbol by index, not by a
+                # coincidentally matching display name or a .symtab entry.
+                with self.assertRaisesRegex(ValueError, "COPY"):
+                    plan.check_imports(Path("app"), app.replace(info, info.replace("00000004", "00000009")))
+
+    def test_real_program_copy_requires_the_versioned_data_source(self):
+        app = Path("/usr/bin/locale")
+        table = read_library(app)[1]
+        if not re.search(r"R_(X86_64|AARCH64)_COPY\s+\w+\s+stdout@GLIBC_", table):
+            self.skipTest("requires a GNU locale executable with a stdout COPY relocation")
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        provider = read_library(libc)[1]
+        self.assertIn(" stdout@@GLIBC_", provider)
+        plan = LinkPlan(identity(table), {}, [], {"libc.so.6": provider_abi(provider)})
+        plan.check_imports(app, table)
+        incomplete = subprocess.check_output(["readelf", "-hldW", "--dyn-syms", "--version-info", "--", app],
+                                             env={**os.environ, "LC_ALL": "C"}, text=True, timeout=30)
+        with self.assertRaisesRegex(ValueError, "missing relocation evidence"):
+            plan.check_imports(app, incomplete)
+        # Preserve the destination and every version node in the program
+        # and the provider. Remove only the latter's stdout definition.
+        changed = provider_abi(provider.replace(" stdout@@GLIBC_", " absent_stdout@@GLIBC_"))
+        with self.assertRaisesRegex(ValueError, "unresolved COPY import stdout@GLIBC_"):
+            plan._replace(abis={"libc.so.6": changed}).check_imports(app, table)
+
+        # A real, unrelated provider lacks both the COPY source and the
+        # versioned startup routine. Report each missing symbol once.
+        wrong = libc.with_name("libm.so.6")
+        run = subprocess.run([sys.executable, "-B", Path(__file__).with_name("audit_abi_exports.py"),
+                              "--frankenos-runtime", wrong, "--consumer", app],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 3, run.stderr or run.stdout)
+        try:
+            report, = json.loads(run.stdout)["consumers"]
+        except (ValueError, KeyError, TypeError) as error:
+            self.fail(f"invalid COPY audit response for {wrong}: {error}, stderr={run.stderr!r}")
+        errors = report["companion_errors"]
+        self.assertEqual(sum("COPY import stdout@" in error for error in errors), 1)
+        self.assertEqual(sum("__libc_start_main@" in error for error in errors), 1)
 
     def test_interpreter_scope_requires_an_explicit_dependency(self):
         for machine, alias in INTERPRETER_ALIASES.items():

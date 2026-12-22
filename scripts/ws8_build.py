@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
-    INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter,
+    INTERPRETER_ALIASES, PACKAGED_SONAMES, STARTUP_READELF_ARGS, dynamic, executable_entry, inspect, inspect_interpreter,
     installed_runtime, link_providers, pie_command,
 )
 
@@ -2115,7 +2115,7 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
         if (not matches_digest(digest(loader), loader_hash) or not valid_probe_elf(
                 binary, os.uname().machine, loader, packaged=plan)):
             # Report exact requirements without a second readelf on successful links.
-            table = inspect(["readelf"], "-hdW", "--dyn-syms", "--version-info", "--", binary)
+            table = inspect(["readelf"], *STARTUP_READELF_ARGS, binary)
             dynamic(table, binary)
             plan.check_imports(binary, table)
             raise ValueError("wrong installed workload ELF or interpreter")
@@ -2173,7 +2173,7 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
     env = {key: value for key, value in os.environ.items()
            if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
     for is_probe, path in ((True, probe), (False, loader)):
-        run = subprocess.run(["readelf", "-hldW", "--dyn-syms", "--version-info", "--", str(path)],
+        run = subprocess.run(["readelf", *STARTUP_READELF_ARGS, str(path)],
                              text=True, capture_output=True,
                              env={**env, "LC_ALL": "C"}, timeout=30, check=False)
         if (run.returncode or not re.search(rf"^\s*Machine:\s+{machine}\s*$", run.stdout, re.M)

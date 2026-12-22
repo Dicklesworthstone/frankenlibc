@@ -54,7 +54,7 @@ from dataclasses import replace
 from functools import cache
 
 from link_standalone import (
-    IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
+    IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, STARTUP_READELF_ARGS,
     Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
     identity, interpreter_metadata, nis_imports, provider_abi, startup_errors, unsupported_loader_requirements,
     version_graph, version_needs,
@@ -761,8 +761,7 @@ def inspect_release_elf(library, digest, table, arch):
 def read_library(library: pathlib.Path) -> tuple[str, str]:
     digest = hashlib.sha256(library.read_bytes()).hexdigest()
     result = subprocess.run(
-        ["readelf", "--wide", "--file-header", "--program-headers", "--dyn-syms", "--syms",
-         "--version-info", "--dynamic", "--relocs", "--", str(library)],
+        ["readelf", "--syms", *STARTUP_READELF_ARGS, str(library)],
         check=True, timeout=60, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
     )
     if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
@@ -1184,7 +1183,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
         unsupported = unsupported_loader_requirements(table)
         errors = companion_errors(table, target, providers, interpreter) if runtime else []
         if runtime:
-            errors.extend(sorted(unresolved.get(path, ())))
+            errors = sorted(set(errors).union(unresolved.get(path, ())))
         report = {"path": str(path), "sha256": digest, "imports": imports,
                   "unsupported_loader_requirements": unsupported,
                   "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}

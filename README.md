@@ -237,10 +237,18 @@ reference libc for comparison. Check the replacement itself with `--profile stan
 before qualifying a release. Use `--consumer` for every
 direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases, including `libcrypt.so.1`,
 `libstdc++.so.6`, `libgcc_s.so.1` and constructor-only DSOs. The audit matches by SONAME and uses the
-basename for unversioned application DSOs without one. For each program it checks strong unversioned
-imports against the executable and its dependencies in breadth-first order. A shared library can
-use a callback exported by that program. A library supplied for a different program cannot fill a
-missing import. Include `--consumer ./ld-frankenlibc.so` for programs or DSOs with strong imports
+basename for unversioned application DSOs without one. It verifies the named provider's version
+and checks the first matching definition in each program's breadth-first lookup order. An earlier
+data symbol can shadow a function even when the named library exports the right version. A shared
+library can use a callback exported by that program. A library supplied for a different program
+cannot fill a missing import.
+
+For `R_X86_64_COPY` and `R_AARCH64_COPY`, the executable reserves storage for data supplied by a
+library. The audit skips that storage during lookup and requires the first matching object to
+cover the full destination size. This catches partial copies before startup. For example, a program
+can list `stdout` as a definition and still need the initial pointer from libc.
+
+Include `--consumer ./ld-frankenlibc.so` for programs or DSOs with strong imports
 from the interpreter, including versioned requests such as `__tls_get_addr@GLIBC_2.3`. The audit checks
 the interpreter's version definitions when present. Its symbols enter scope at the interpreter's
 `DT_NEEDED` entry. A named request can bind to a matching version in the runtime or a plain export
