@@ -813,25 +813,29 @@ def nis_coverage(actual, expected):
 CONFIG_WHITESPACE = b" \t\n\r\f"
 
 
-def hosts_sources(config):
-    """Inspect the effective hosts line, including status clauses, without loading modules."""
-    policy = b"files dns"
-    for line in config.split(b"\n"):
-        key, sep, value = line.partition(b"#")[0].partition(b":")
-        if sep and key.strip(CONFIG_WHITESPACE) == b"hosts":
-            policy = value.strip(CONFIG_WHITESPACE)
+# Database::key in frankenlibc-core/src/nss/mod.rs. Hosts have a separate
+# parser. The native compat backend reads only its first backing service.
+NSS_DATABASES = frozenset("""
+    passwd group shadow gshadow initgroups publickey services protocols networks
+    ethers rpc netgroup aliases passwd_compat group_compat shadow_compat
+""".split())
+COMPAT_DATABASES = ("passwd", "shadow", "group", "initgroups")
+PUBLICKEY_IMPORTS = {"getpublickey", "getsecretkey", "netname2host", "netname2user"}
+
+
+def nss_sources(database, policy):
+    """Parse the source and status grammar without loading a service module."""
     # Python's bytes regex \s would accept this inside a service or status
     # clause. A native parse failure can restore the files + DNS default.
     if b"\v" in policy:
-        raise ValueError("invalid hosts policy")
+        raise ValueError(f"invalid {database} policy")
     sources = []
-    # Match the grammar in frankenlibc-core/src/addrinfo/hosts_policy.rs.
-    # A merge action is unsupported for host lookups.
+    name = rb"[A-Za-z0-9_-]+" if database == "hosts" else rb"[A-Za-z0-9_.-]+"
     action = re.compile(rb"\s*!?\s*(success|notfound|unavail|tryagain)\s*=\s*(return|continue|merge)\b",
                         re.IGNORECASE)
     for part in re.finditer(rb"\[[^]]*\]|[^\s\[\]]+|[\[\]]", policy):
         token = part[0]
-        if re.fullmatch(rb"[A-Za-z0-9_-]+", token):
+        if re.fullmatch(name, token):
             sources.append(token.decode("ascii"))
         elif sources and token.startswith(b"[") and token.endswith(b"]") and token[1:-1].strip():
             end = len(token) - 1
@@ -839,17 +843,58 @@ def hosts_sources(config):
             while cursor < end:
                 match = action.match(token, cursor)
                 if not match:
-                    raise ValueError("invalid hosts status clause")
-                if match[2].lower() == b"merge":
+                    raise ValueError(f"invalid {database} status clause")
+                if database == "hosts" and match[2].lower() == b"merge":
                     raise ValueError("unsupported hosts merge action")
                 cursor = match.end()
                 while cursor < end and token[cursor:cursor + 1].isspace():
                     cursor += 1
         else:
-            raise ValueError("invalid hosts policy")
-    if not sources:
+            raise ValueError(f"invalid {database} policy")
+    if database == "hosts" and not sources:
         raise ValueError("empty hosts policy")
-    return policy.decode("ascii"), sources
+    return sources
+
+
+def image_nss(config, report, errors):
+    # HostsPolicy selects the last line. For the other databases the
+    # runtime retains the last well-formed line even after a parse error.
+    hosts = b"files dns"
+    selected, malformed = {}, {}
+    for line in config.split(b"\n"):
+        key, sep, value = line.partition(b"#")[0].partition(b":")
+        if not sep or not key.isascii():
+            continue
+        database = key.strip(CONFIG_WHITESPACE).decode("ascii")
+        if database == "hosts":
+            hosts = value.strip(CONFIG_WHITESPACE)
+        elif database in NSS_DATABASES:
+            try:
+                selected[database] = nss_sources(database, value)
+                malformed.pop(database, None)
+            except ValueError as exc:
+                malformed[database] = str(exc)
+    errors.extend(malformed.values())
+    for database, parent in (("shadow", "passwd"), ("initgroups", "group")):
+        if database not in selected and parent in selected:
+            selected[database] = selected[parent]
+
+    active = {db: names for db, names in selected.items() if not db.endswith("_compat")}
+    for database in COMPAT_DATABASES:
+        if "compat" in selected.get(database, ()):
+            backing = "group_compat" if database == "initgroups" else database + "_compat"
+            active[backing] = selected.get(backing, ["nis"])[:1]
+    report["nss_sources"] = active
+    for database, names in active.items():
+        for source in dict.fromkeys(names):
+            if source == "compat":
+                if database not in COMPAT_DATABASES:
+                    errors.append(f"unsupported {database} source compat")
+            elif source != "files" and (database, source) != ("networks", "dns"):
+                errors.append(f"unsupported {database} module libnss_{source}.so.2")
+    active["hosts"] = nss_sources("hosts", hosts)
+    report["hosts_policy"] = hosts.decode("ascii")
+    return active["hosts"]
 
 
 LOCALE_FILES = ("LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY",
@@ -1009,8 +1054,7 @@ def check_category(data, category, start, length):
 
 
 def image_hosts(read, report, errors):
-    policy, sources = hosts_sources(read("etc/nsswitch.conf", optional=True) or b"")
-    report["hosts_policy"] = policy
+    sources = image_nss(read("etc/nsswitch.conf", optional=True) or b"", report, errors)
     for source in dict.fromkeys(sources):
         if source not in ("files", "dns"):
             errors.append(f"unsupported hosts module libnss_{source}.so.2")
@@ -1019,7 +1063,7 @@ def image_hosts(read, report, errors):
             read("etc/hosts")
         except ValueError as error:
             errors.append(str(error))
-    if "dns" in sources:
+    if "dns" in sources or "dns" in report["nss_sources"].get("networks", ()):
         servers = []
         for line in read("etc/resolv.conf").split(b"\n"):
             # ResolverConfig::parse_line separates fields only on spaces
@@ -1110,10 +1154,16 @@ def image_configuration(root, locales):
     return report
 
 
-def consumer_report(path, digest, table, target, providers, interpreter):
+def consumer_report(path, digest, table, target, providers, interpreter, *, image=None):
     imports = nis_imports(table)
     unsupported = unsupported_loader_requirements(table)
     errors = companion_errors(table, target, providers, interpreter) if target else []
+    # The publickey default is nis nisplus. Only the programs that import
+    # this interface need an explicit files selection in the supplied image.
+    if image is not None and "files" not in image.get("nss_sources", {}).get("publickey", ()):
+        for symbol in dynamic_imports(table)["required"]:
+            if symbol.partition("@")[0] in PUBLICKEY_IMPORTS:
+                errors.append(f"{symbol}: requires publickey: files in etc/nsswitch.conf")
     report = {"path": str(path), "sha256": digest, "imports": imports,
               "unsupported_loader_requirements": unsupported,
               "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}
@@ -1221,12 +1271,13 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
                 raise ValueError(f"{path}: duplicate or substituted image provider {name}")
             providers[name] = provider_abi(table, allow_empty=name not in require_soname)
             library_paths[name] = path
-    for path, digest, table in inputs:
-        reports.append(consumer_report(path, digest, table, target, providers, interpreter))
     image_blocked = False
     if image_root is not None:
         result["image"] = image_configuration(image_root, locales)
         image_blocked = result["image"]["blocked"]
+    for path, digest, table in inputs:
+        reports.append(consumer_report(path, digest, table, target, providers, interpreter,
+                                       image=result.get("image")))
     if runtime:
         scopes = list(startup_scopes(tables, library_paths, providers, interpreter))
         # A foreign-architecture input cannot participate in native lookup.
@@ -1312,7 +1363,7 @@ def main() -> int:
     parser.add_argument("--frankenos-runtime", type=pathlib.Path,
                         help="check supplied DT_NEEDED dependencies and report startup blockers per program")
     parser.add_argument("--image-root", type=pathlib.Path,
-                        help="also check the image's hosts policy, resolver configuration and locale data")
+                        help="also check the image's NSS policies, resolver configuration and locale data")
     parser.add_argument("--locale", action="append", help="required image locale (repeatable, default C.UTF-8)")
     parser.add_argument("--compare-to", type=pathlib.Path, help="also check against a previous release ELF")
     parser.add_argument("--profile", choices=["interpose", "standalone", "standalone-replace"],

@@ -142,6 +142,57 @@ class ImageAudit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid locale name"):
             image_configuration(root, ["../../other"])
 
+    def test_external_nss_sources_and_inherited_databases_block_the_image(self):
+        config = ("hosts: files\npasswd: files externalusers\nservices: db files\n"
+                  "netgroup: nis\ngroup: files [SUCCESS=merge] my.domain\n")
+        result = image_configuration(self.image(config), None)
+        self.assertTrue(result["blocked"])
+        for key, module in (("passwd", "externalusers"), ("shadow", "externalusers"),
+                            ("group", "my.domain"), ("initgroups", "my.domain"),
+                            ("services", "db"), ("netgroup", "nis")):
+            with self.subTest(key=key):
+                self.assertIn(f"unsupported {key} module libnss_{module}.so.2", result["errors"])
+        self.assertEqual(result["nss_sources"]["services"], ["db", "files"])
+
+    def test_only_effective_nss_policies_select_modules(self):
+        config = ("hosts: files\npasswd: remote\npasswd: files # nis\n"
+                  "group: files [ !UNAVAIL = continue SUCCESS=merge ]\n"
+                  "initgroups: files\naliases: files\nservices: files\n")
+        result = image_configuration(self.image(config), None)
+        self.assertFalse(result["blocked"], result)
+        self.assertEqual(result["nss_sources"]["shadow"], ["files"])
+        self.assertEqual(result["nss_sources"]["initgroups"], ["files"])
+        self.assertEqual(set(result["files_sha256"]), {"etc/nsswitch.conf", "etc/hosts"})
+        # A malformed override cannot hide an earlier working module.
+        bad = config + "passwd: external\npasswd: files [UNKNOWN=return]\nshadow: files\n"
+        result = image_configuration(self.image(bad), None)
+        self.assertTrue(result["blocked"])
+        self.assertEqual(result["nss_sources"]["passwd"], ["external"])
+        self.assertEqual(result["nss_sources"]["shadow"], ["files"])
+        self.assertIn("unsupported passwd module libnss_external.so.2", result["errors"])
+
+    def test_nss_files_dns_and_compat_are_database_specific(self):
+        for database in ("gshadow", "publickey", "services", "protocols",
+                         "ethers", "rpc", "netgroup", "aliases"):
+            with self.subTest(database=database):
+                result = image_configuration(self.image(f"hosts: files\n{database}: dns\n"), None)
+                self.assertIn(f"unsupported {database} module libnss_dns.so.2", result["errors"])
+        networks = "hosts: files\nnetworks: files dns\n"
+        missing = image_configuration(self.image(networks), None)
+        self.assertIn("missing image file etc/resolv.conf", missing["errors"])
+        result = image_configuration(self.image(networks, resolver="nameserver 127.0.0.1\n"), None)
+        self.assertFalse(result["blocked"], result)
+        self.assertEqual(result["nss_sources"]["networks"], ["files", "dns"])
+        self.assertEqual(result["nameservers"], ["127.0.0.1"])
+        accounts = "hosts: files\npasswd: compat\ngroup: compat\n"
+        result = image_configuration(self.image(accounts), None)
+        for key in ("passwd_compat", "shadow_compat", "group_compat"):
+            self.assertIn(f"unsupported {key} module libnss_nis.so.2", result["errors"])
+        local = accounts + "passwd_compat: files\nshadow_compat: files\ngroup_compat: files\n"
+        self.assertFalse(image_configuration(self.image(local), None)["blocked"])
+        invalid = image_configuration(self.image(local + "group_compat: compat\n"), None)
+        self.assertTrue(invalid["blocked"])
+
     def archive(self, name):
         # Package existing GNU category files under a test-only name. No
         # locale source compilation or changes to the system archive.
@@ -255,7 +306,8 @@ class ImageAudit(unittest.TestCase):
                     if line.endswith("/libc.so.6"))
         command = [sys.executable, "-B", str(Path(__file__).with_name("audit_abi_exports.py")),
                    "--frankenos-runtime", libc, "--consumer", "/usr/bin/locale"]
-        for root, expected in ((self.image(), 0), (self.image("hosts: remote"), 3)):
+        for root, expected in ((self.image(), 0), (self.image("hosts: remote"), 3),
+                               (self.image("hosts: files\npasswd: files externalusers"), 3)):
             run = subprocess.run([*command, "--image-root", root], capture_output=True, timeout=15)
             self.assertEqual(run.returncode, expected, run.stderr)
             try:
@@ -1103,7 +1155,7 @@ class StartupImports(unittest.TestCase):
         table = table.replace("FUNC GLOBAL DEFAULT 1 convert@@V2", definition)
         return table + "".join(f" 0x01 (NEEDED) Shared library: [{name}]\n" for name in needed)
 
-    def verdicts(self, programs, libraries, runtime=None):
+    def verdicts(self, programs, libraries, runtime=None, *, image=None):
         paths = {name: Path(name) for name in libraries}
         providers = {name: provider_abi(table) for name, table in libraries.items()}
         if runtime:
@@ -1111,7 +1163,7 @@ class StartupImports(unittest.TestCase):
         tables = {Path(name): table for name, table in {**programs, **libraries}.items()}
         target = identity(next(iter(tables.values())))
         reports = [consumer_report(path, hashlib.sha256(table.encode()).hexdigest(), table,
-                                   target, providers, None) for path, table in tables.items()]
+                                   target, providers, None, image=image) for path, table in tables.items()]
         scopes = startup_scopes(tables, paths, providers)
         return {row["root"]: row for row in qualify_startup_scopes(reports, scopes, False)}
 
@@ -1138,6 +1190,25 @@ class StartupImports(unittest.TestCase):
                             item, = blocker["imports"]
                             self.assertEqual(item["symbol"], name)
                             self.assertTrue(item["required"])
+
+    def test_rpc_default_nis_sources_only_block_required_publickey_consumers(self):
+        programs = {"client": self.table("plugin"), "ordinary": self.table("libc.so.6")}
+        for name in ("getpublickey", "getsecretkey", "netname2host", "netname2user"):
+            runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}")
+            for binding in ("GLOBAL", "WEAK"):
+                with self.subTest(name=name, binding=binding):
+                    plugin = self.table("libc.so.6", symbol=f"FUNC {binding} DEFAULT UND {name}")
+                    rows = self.verdicts(programs, {"plugin": plugin}, runtime,
+                                         image={"nss_sources": {"hosts": ["files"]}})
+                    self.assertFalse(rows["ordinary"]["blocked"])
+                    self.assertEqual(rows["client"]["blocked"], binding == "GLOBAL")
+                    if binding == "GLOBAL":
+                        blocker, = rows["client"]["blockers"]
+                        self.assertEqual(blocker["path"], "plugin")
+                        self.assertIn("publickey", blocker["companion_errors"][0])
+                    allowed = self.verdicts(programs, {"plugin": plugin}, runtime,
+                                            image={"nss_sources": {"publickey": ["files"]}})
+                    self.assertFalse(allowed["client"]["blocked"])
 
     def test_link_plan_rejects_fixed_nis_providers_before_install(self):
         for machine in INTERPRETER_ALIASES:

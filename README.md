@@ -256,13 +256,13 @@ in the loader. A default export at another version cannot satisfy it. See `compa
 missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
 required NSS modules.
 
-Add `--image-root ./rootfs --locale en_US.UTF-8` to check files and DNS sources and compiled locale data.
-Repeat `--locale` as needed. The default is `C.UTF-8`. External hosts modules and DNS without an explicit
-nameserver block this profile. For non-UTF-8 locales, the audit reads the checkout's
-[`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs) and checks the compiled `LC_CTYPE` codeset
-and maximum character width against the codecs supported by `setlocale`. Run the audit from the
-revision used to build the runtime. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales`
-and `image.files_sha256`. These checks are offline. Run the release ABI audit and live image tests separately.
+Add `--image-root ./rootfs --locale en_US.UTF-8` for offline image checks. See `image.nss_sources` for
+configured databases, inherited account policies and active `compat` backends. External NSS modules
+and DNS without an explicit nameserver block the image. Secure RPC consumers need `publickey: files`
+to avoid the NIS default. Repeat `--locale` as needed (default `C.UTF-8`). The audit checks compiled
+`LC_CTYPE` codesets and character widths against `setlocale` and the runtime revision's
+[`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs). Exit 3 flags ELF or image errors. See
+`image.errors`, `image.locales` and `image.files_sha256`. Run release ABI and live image tests separately.
 
 The NIS codecs use [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html) and GNU rpcsvc layouts
 without a server. Integers occupy four big-endian bytes. Strings and binary data carry a byte
