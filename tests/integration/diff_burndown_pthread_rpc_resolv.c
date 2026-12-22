@@ -19,6 +19,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -63,6 +64,18 @@ static void *resolve_cand_or_host(const char *sym, const char *host_alias, const
     return NULL;
 }
 
+/* C may evaluate printf arguments in either order. The measurement must
+ * finish before we sample errno, even if the caller is inlined. */
+static void print_result(int result) {
+    const int saved = errno;
+    printf(" | r=%d,e=%d", result, saved);
+}
+
+static void print_text(const char *text) {
+    const int saved = errno;
+    printf(" | s=%s,e=%d", text ? text : "(null)", saved);
+}
+
 /* ---------------- 1. pthread_abi (62) ---------------- */
 struct pt_ctx {
     pthread_mutex_t m;
@@ -93,25 +106,25 @@ static void run_pthread_abi(void) {
         typedef int (*mas_t)(pthread_mutexattr_t *, int);
         typedef int (*mag_t)(const pthread_mutexattr_t *, int *);
         ma_t f_in = (ma_t)resolve_cand_or_host("pthread_mutexattr_init", NULL, &prov);
-        printf("SYM pthread_mutexattr_init %s", prov); if (f_in) { errno = 7777; printf(" | r=%d,e=%d", f_in(&ma), errno); } putchar('\n');
+        printf("SYM pthread_mutexattr_init %s", prov); if (f_in) { errno = 7777; print_result(f_in(&ma)); } putchar('\n');
         mas_t f_st = (mas_t)resolve_cand_or_host("pthread_mutexattr_settype", NULL, &prov);
-        printf("SYM pthread_mutexattr_settype %s", prov); if (f_st) { errno = 7777; printf(" | r=%d,e=%d", f_st(&ma, PTHREAD_MUTEX_RECURSIVE), errno); } putchar('\n');
+        printf("SYM pthread_mutexattr_settype %s", prov); if (f_st) { errno = 7777; print_result(f_st(&ma, PTHREAD_MUTEX_RECURSIVE)); } putchar('\n');
         mag_t f_gt = (mag_t)resolve_cand_or_host("pthread_mutexattr_gettype", NULL, &prov);
         printf("SYM pthread_mutexattr_gettype %s", prov); if (f_gt) { int v = -1; errno = 7777; int r = f_gt(&ma, &v); printf(" | r=%d,v=%d,e=%d", r, v, errno); } putchar('\n');
         mas_t f_sp = (mas_t)resolve_cand_or_host("pthread_mutexattr_setpshared", NULL, &prov);
-        printf("SYM pthread_mutexattr_setpshared %s", prov); if (f_sp) { errno = 7777; printf(" | r=%d,e=%d", f_sp(&ma, PTHREAD_PROCESS_PRIVATE), errno); } putchar('\n');
+        printf("SYM pthread_mutexattr_setpshared %s", prov); if (f_sp) { errno = 7777; print_result(f_sp(&ma, PTHREAD_PROCESS_PRIVATE)); } putchar('\n');
         mag_t f_gp = (mag_t)resolve_cand_or_host("pthread_mutexattr_getpshared", NULL, &prov);
         printf("SYM pthread_mutexattr_getpshared %s", prov); if (f_gp) { int v = -1; errno = 7777; int r = f_gp(&ma, &v); printf(" | r=%d,v=%d,e=%d", r, v, errno); } putchar('\n');
         mas_t f_spr = (mas_t)resolve_cand_or_host("pthread_mutexattr_setprotocol", NULL, &prov);
-        printf("SYM pthread_mutexattr_setprotocol %s", prov); if (f_spr) { errno = 7777; printf(" | r=%d,e=%d", f_spr(&ma, PTHREAD_PRIO_NONE), errno); } putchar('\n');
+        printf("SYM pthread_mutexattr_setprotocol %s", prov); if (f_spr) { errno = 7777; print_result(f_spr(&ma, PTHREAD_PRIO_NONE)); } putchar('\n');
         mag_t f_gpr = (mag_t)resolve_cand_or_host("pthread_mutexattr_getprotocol", NULL, &prov);
         printf("SYM pthread_mutexattr_getprotocol %s", prov); if (f_gpr) { int v = -1; errno = 7777; int r = f_gpr(&ma, &v); printf(" | r=%d,v=%d,e=%d", r, v, errno); } putchar('\n');
         mas_t f_sr = (mas_t)resolve_cand_or_host("pthread_mutexattr_setrobust", NULL, &prov);
-        printf("SYM pthread_mutexattr_setrobust %s", prov); if (f_sr) { errno = 7777; printf(" | r=%d,e=%d", f_sr(&ma, PTHREAD_MUTEX_ROBUST), errno); } putchar('\n');
+        printf("SYM pthread_mutexattr_setrobust %s", prov); if (f_sr) { errno = 7777; print_result(f_sr(&ma, PTHREAD_MUTEX_ROBUST)); } putchar('\n');
         mag_t f_gr = (mag_t)resolve_cand_or_host("pthread_mutexattr_getrobust", NULL, &prov);
         printf("SYM pthread_mutexattr_getrobust %s", prov); if (f_gr) { int v = -1; errno = 7777; int r = f_gr(&ma, &v); printf(" | r=%d,v=%d,e=%d", r, v, errno); } putchar('\n');
         ma_t f_ds = (ma_t)resolve_cand_or_host("pthread_mutexattr_destroy", NULL, &prov);
-        printf("SYM pthread_mutexattr_destroy %s", prov); if (f_ds) { errno = 7777; printf(" | r=%d,e=%d", f_ds(&ma), errno); } putchar('\n');
+        printf("SYM pthread_mutexattr_destroy %s", prov); if (f_ds) { errno = 7777; print_result(f_ds(&ma)); } putchar('\n');
     }
     /* pthread_mutex_consistent */
     {
@@ -139,21 +152,21 @@ static void run_pthread_abi(void) {
         typedef int (*rwi_t)(pthread_rwlock_t *, const pthread_rwlockattr_t *);
         typedef int (*rw_t)(pthread_rwlock_t *);
         ra_t f_rai = (ra_t)resolve_cand_or_host("pthread_rwlockattr_init", NULL, &prov);
-        printf("SYM pthread_rwlockattr_init %s", prov); if (f_rai) { errno = 7777; printf(" | r=%d,e=%d", f_rai(&ra), errno); } putchar('\n');
+        printf("SYM pthread_rwlockattr_init %s", prov); if (f_rai) { errno = 7777; print_result(f_rai(&ra)); } putchar('\n');
         ras_t f_ras = (ras_t)resolve_cand_or_host("pthread_rwlockattr_setpshared", NULL, &prov);
-        printf("SYM pthread_rwlockattr_setpshared %s", prov); if (f_ras) { errno = 7777; printf(" | r=%d,e=%d", f_ras(&ra, PTHREAD_PROCESS_PRIVATE), errno); } putchar('\n');
+        printf("SYM pthread_rwlockattr_setpshared %s", prov); if (f_ras) { errno = 7777; print_result(f_ras(&ra, PTHREAD_PROCESS_PRIVATE)); } putchar('\n');
         rag_t f_rag = (rag_t)resolve_cand_or_host("pthread_rwlockattr_getpshared", NULL, &prov);
         printf("SYM pthread_rwlockattr_getpshared %s", prov); if (f_rag) { int v = -1; errno = 7777; int r = f_rag(&ra, &v); printf(" | r=%d,v=%d,e=%d", r, v, errno); } putchar('\n');
         rwi_t f_rwi = (rwi_t)resolve_cand_or_host("pthread_rwlock_init", NULL, &prov);
-        printf("SYM pthread_rwlock_init %s", prov); if (f_rwi) { errno = 7777; printf(" | r=%d,e=%d", f_rwi(&rw, &ra), errno); } putchar('\n');
+        printf("SYM pthread_rwlock_init %s", prov); if (f_rwi) { errno = 7777; print_result(f_rwi(&rw, &ra)); } putchar('\n');
         rw_t f_tr = (rw_t)resolve_cand_or_host("pthread_rwlock_tryrdlock", NULL, &prov);
         printf("SYM pthread_rwlock_tryrdlock %s", prov); if (f_tr) { errno = 7777; int r = f_tr(&rw); printf(" | r=%d,e=%d", r, errno); pthread_rwlock_unlock(&rw); } putchar('\n');
         rw_t f_tw = (rw_t)resolve_cand_or_host("pthread_rwlock_trywrlock", NULL, &prov);
         printf("SYM pthread_rwlock_trywrlock %s", prov); if (f_tw) { errno = 7777; int r = f_tw(&rw); printf(" | r=%d,e=%d", r, errno); pthread_rwlock_unlock(&rw); } putchar('\n');
         rw_t f_rwd = (rw_t)resolve_cand_or_host("pthread_rwlock_destroy", NULL, &prov);
-        printf("SYM pthread_rwlock_destroy %s", prov); if (f_rwd) { errno = 7777; printf(" | r=%d,e=%d", f_rwd(&rw), errno); } putchar('\n');
+        printf("SYM pthread_rwlock_destroy %s", prov); if (f_rwd) { errno = 7777; print_result(f_rwd(&rw)); } putchar('\n');
         ra_t f_rad = (ra_t)resolve_cand_or_host("pthread_rwlockattr_destroy", NULL, &prov);
-        printf("SYM pthread_rwlockattr_destroy %s", prov); if (f_rad) { errno = 7777; printf(" | r=%d,e=%d", f_rad(&ra), errno); } putchar('\n');
+        printf("SYM pthread_rwlockattr_destroy %s", prov); if (f_rad) { errno = 7777; print_result(f_rad(&ra)); } putchar('\n');
     }
     /* spinlock (5) */
     {
@@ -162,15 +175,15 @@ static void run_pthread_abi(void) {
         typedef int (*si_t)(pthread_spinlock_t *, int);
         typedef int (*sp_t)(pthread_spinlock_t *);
         si_t f_si = (si_t)resolve_cand_or_host("pthread_spin_init", NULL, &prov);
-        printf("SYM pthread_spin_init %s", prov); if (f_si) { errno = 7777; printf(" | r=%d,e=%d", f_si(&sp, PTHREAD_PROCESS_PRIVATE), errno); } putchar('\n');
+        printf("SYM pthread_spin_init %s", prov); if (f_si) { errno = 7777; print_result(f_si(&sp, PTHREAD_PROCESS_PRIVATE)); } putchar('\n');
         sp_t f_sl = (sp_t)resolve_cand_or_host("pthread_spin_lock", NULL, &prov);
-        printf("SYM pthread_spin_lock %s", prov); if (f_sl) { errno = 7777; printf(" | r=%d,e=%d", f_sl(&sp), errno); } putchar('\n');
+        printf("SYM pthread_spin_lock %s", prov); if (f_sl) { errno = 7777; print_result(f_sl(&sp)); } putchar('\n');
         sp_t f_st = (sp_t)resolve_cand_or_host("pthread_spin_trylock", NULL, &prov);
-        printf("SYM pthread_spin_trylock %s", prov); if (f_st) { errno = 7777; printf(" | r=%d,e=%d", f_st(&sp), errno); } putchar('\n');
+        printf("SYM pthread_spin_trylock %s", prov); if (f_st) { errno = 7777; print_result(f_st(&sp)); } putchar('\n');
         sp_t f_su = (sp_t)resolve_cand_or_host("pthread_spin_unlock", NULL, &prov);
-        printf("SYM pthread_spin_unlock %s", prov); if (f_su) { errno = 7777; printf(" | r=%d,e=%d", f_su(&sp), errno); } putchar('\n');
+        printf("SYM pthread_spin_unlock %s", prov); if (f_su) { errno = 7777; print_result(f_su(&sp)); } putchar('\n');
         sp_t f_sd = (sp_t)resolve_cand_or_host("pthread_spin_destroy", NULL, &prov);
-        printf("SYM pthread_spin_destroy %s", prov); if (f_sd) { errno = 7777; printf(" | r=%d,e=%d", f_sd(&sp), errno); } putchar('\n');
+        printf("SYM pthread_spin_destroy %s", prov); if (f_sd) { errno = 7777; print_result(f_sd(&sp)); } putchar('\n');
     }
     /* condattr (3) & cond (3) & __pthread_cond_* (6) */
     {
@@ -180,11 +193,11 @@ static void run_pthread_abi(void) {
         typedef int (*cas_t)(pthread_condattr_t *, int);
         typedef int (*cac_t)(pthread_condattr_t *, clockid_t);
         ca_t f_cai = (ca_t)resolve_cand_or_host("pthread_condattr_init", NULL, &prov);
-        printf("SYM pthread_condattr_init %s", prov); if (f_cai) { errno = 7777; printf(" | r=%d,e=%d", f_cai(&ca), errno); } putchar('\n');
+        printf("SYM pthread_condattr_init %s", prov); if (f_cai) { errno = 7777; print_result(f_cai(&ca)); } putchar('\n');
         cac_t f_cac = (cac_t)resolve_cand_or_host("pthread_condattr_setclock", NULL, &prov);
-        printf("SYM pthread_condattr_setclock %s", prov); if (f_cac) { errno = 7777; printf(" | r=%d,e=%d", f_cac(&ca, CLOCK_MONOTONIC), errno); } putchar('\n');
+        printf("SYM pthread_condattr_setclock %s", prov); if (f_cac) { errno = 7777; print_result(f_cac(&ca, CLOCK_MONOTONIC)); } putchar('\n');
         cas_t f_cas = (cas_t)resolve_cand_or_host("pthread_condattr_setpshared", NULL, &prov);
-        printf("SYM pthread_condattr_setpshared %s", prov); if (f_cas) { errno = 7777; printf(" | r=%d,e=%d", f_cas(&ca, PTHREAD_PROCESS_PRIVATE), errno); } putchar('\n');
+        printf("SYM pthread_condattr_setpshared %s", prov); if (f_cas) { errno = 7777; print_result(f_cas(&ca, PTHREAD_PROCESS_PRIVATE)); } putchar('\n');
         pthread_condattr_destroy(&ca);
 
         /* cond wait, timedwait, clockwait + __pthread_cond_* */
@@ -197,13 +210,13 @@ static void run_pthread_abi(void) {
 
         ci_t f_ci = (ci_t)resolve_cand_or_host("__pthread_cond_init", "pthread_cond_init", &prov);
         pthread_cond_t c2;
-        printf("SYM __pthread_cond_init %s", prov); if (f_ci) { errno = 7777; printf(" | r=%d,e=%d", f_ci(&c2, NULL), errno); } putchar('\n');
+        printf("SYM __pthread_cond_init %s", prov); if (f_ci) { errno = 7777; print_result(f_ci(&c2, NULL)); } putchar('\n');
         cd_t f_cs = (cd_t)resolve_cand_or_host("__pthread_cond_signal", "pthread_cond_signal", &prov);
-        printf("SYM __pthread_cond_signal %s", prov); if (f_cs) { errno = 7777; printf(" | r=%d,e=%d", f_cs(&c2), errno); } putchar('\n');
+        printf("SYM __pthread_cond_signal %s", prov); if (f_cs) { errno = 7777; print_result(f_cs(&c2)); } putchar('\n');
         cd_t f_cb = (cd_t)resolve_cand_or_host("__pthread_cond_broadcast", "pthread_cond_broadcast", &prov);
-        printf("SYM __pthread_cond_broadcast %s", prov); if (f_cb) { errno = 7777; printf(" | r=%d,e=%d", f_cb(&c2), errno); } putchar('\n');
+        printf("SYM __pthread_cond_broadcast %s", prov); if (f_cb) { errno = 7777; print_result(f_cb(&c2)); } putchar('\n');
         cd_t f_cd = (cd_t)resolve_cand_or_host("__pthread_cond_destroy", "pthread_cond_destroy", &prov);
-        printf("SYM __pthread_cond_destroy %s", prov); if (f_cd) { errno = 7777; printf(" | r=%d,e=%d", f_cd(&c2), errno); } putchar('\n');
+        printf("SYM __pthread_cond_destroy %s", prov); if (f_cd) { errno = 7777; print_result(f_cd(&c2)); } putchar('\n');
 
         for (int w = 0; w < 2; w++) {
             const char *nm = w == 0 ? "pthread_cond_wait" : "__pthread_cond_wait";
@@ -259,13 +272,20 @@ static void run_pthread_abi(void) {
         pthread_attr_t attr;
         typedef int (*pa_t)(pthread_attr_t *);
         pa_t f_ai = (pa_t)resolve_cand_or_host("__pthread_attr_init", "pthread_attr_init", &prov);
-        printf("SYM __pthread_attr_init %s", prov); if (f_ai) { errno = 7777; printf(" | r=%d,e=%d", f_ai(&attr), errno); } putchar('\n');
+        printf("SYM __pthread_attr_init %s", prov); if (f_ai) { errno = 7777; print_result(f_ai(&attr)); } putchar('\n');
         pa_t f_ad = (pa_t)resolve_cand_or_host("__pthread_attr_destroy", "pthread_attr_destroy", &prov);
-        printf("SYM __pthread_attr_destroy %s", prov); if (f_ad) { errno = 7777; printf(" | r=%d,e=%d", f_ad(&attr), errno); } putchar('\n');
+        printf("SYM __pthread_attr_destroy %s", prov); if (f_ad) { errno = 7777; print_result(f_ad(&attr)); } putchar('\n');
 
         typedef pthread_t (*self_t)(void);
         self_t f_self = (self_t)resolve_cand_or_host("__pthread_self", "pthread_self", &prov);
-        printf("SYM __pthread_self %s", prov); if (f_self) { errno = 7777; printf(" | eq=%d,e=%d", pthread_equal(f_self(), pthread_self()) != 0, errno); } putchar('\n');
+        printf("SYM __pthread_self %s", prov);
+        if (f_self) {
+            errno = 7777;
+            pthread_t self = f_self();
+            int saved = errno;
+            printf(" | eq=%d,e=%d", pthread_equal(self, pthread_self()) != 0, saved);
+        }
+        putchar('\n');
 
         typedef int (*cr_t)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
         typedef int (*jn_t)(pthread_t, void **);
@@ -318,39 +338,62 @@ static void run_pthread_abi(void) {
             typedef int (*pk_t)(pthread_t, int);
             pk_t fn = (pk_t)resolve_cand_or_host(nm, "pthread_kill", &prov);
             printf("SYM %s %s", nm, prov);
-            if (fn) { errno = 7777; int r1 = fn(pthread_self(), 0); int r2 = fn(pthread_self(), 999); printf(" | r1=%d,r2=%d,e=%d", r1, r2, errno); }
+            if (fn) {
+                pthread_t self = pthread_self();
+                errno = 7777;
+                int r1 = fn(self, 0);
+                int e1 = errno;
+                errno = 7777;
+                int r2 = fn(self, 999);
+                int e2 = errno;
+                printf(" | r1=%d,r2=%d,e1=%d,e2=%d", r1, r2, e1, e2);
+            }
             putchar('\n');
         }
         {
             typedef int (*sq_t)(pthread_t, int, const union sigval);
             sq_t fn = (sq_t)resolve_cand_or_host("pthread_sigqueue", NULL, &prov);
             printf("SYM pthread_sigqueue %s", prov);
-            if (fn) { union sigval sv = {.sival_int = 1}; errno = 7777; int r = fn(pthread_self(), 0, sv); printf(" | r=%d,e=%d", r, errno); }
+            if (fn) {
+                union sigval sv = {.sival_int = 1};
+                pthread_t self = pthread_self();
+                errno = 7777;
+                print_result(fn(self, 0, sv));
+            }
             putchar('\n');
         }
         {
             typedef int (*yd_t)(void);
             yd_t fn = (yd_t)resolve_cand_or_host("pthread_yield", NULL, &prov);
             printf("SYM pthread_yield %s", prov);
-            if (fn) { errno = 7777; printf(" | r=%d,e=%d", fn(), errno); }
+            if (fn) { errno = 7777; print_result(fn()); }
             putchar('\n');
         }
         {
             typedef int (*sn_t)(pthread_t, const char *);
             typedef int (*gn_t)(pthread_t, char *, size_t);
             sn_t f1 = (sn_t)resolve_cand_or_host("pthread_setname_np", NULL, &prov);
-            printf("SYM pthread_setname_np %s", prov); if (f1) { errno = 7777; printf(" | r=%d,e=%d", f1(pthread_self(), "flc_w5"), errno); } putchar('\n');
+            pthread_t self = pthread_self();
+            printf("SYM pthread_setname_np %s", prov); if (f1) { errno = 7777; print_result(f1(self, "flc_w5")); } putchar('\n');
             gn_t f2 = (gn_t)resolve_cand_or_host("pthread_getname_np", NULL, &prov);
-            printf("SYM pthread_getname_np %s", prov); if (f2) { char b[32] = {0}; errno = 7777; int r = f2(pthread_self(), b, sizeof(b)); printf(" | r=%d,s=%s,e=%d", r, b, errno); } putchar('\n');
+            printf("SYM pthread_getname_np %s", prov); if (f2) { char b[32] = {0}; errno = 7777; int r = f2(self, b, sizeof(b)); printf(" | r=%d,s=%s,e=%d", r, b, errno); } putchar('\n');
         }
         {
             typedef int (*ga_t)(pthread_t, size_t, cpu_set_t *);
             typedef int (*sa_t)(pthread_t, size_t, const cpu_set_t *);
             cpu_set_t cs; CPU_ZERO(&cs);
             ga_t f1 = (ga_t)resolve_cand_or_host("pthread_getaffinity_np", NULL, &prov);
-            printf("SYM pthread_getaffinity_np %s", prov); if (f1) { errno = 7777; int r = f1(pthread_self(), sizeof(cs), &cs); printf(" | r=%d,cnt_gt0=%d,e=%d", r, CPU_COUNT(&cs) > 0, errno); } putchar('\n');
+            pthread_t self = pthread_self();
+            printf("SYM pthread_getaffinity_np %s", prov);
+            if (f1) {
+                errno = 7777;
+                int r = f1(self, sizeof(cs), &cs);
+                int saved = errno;
+                printf(" | r=%d,cnt_gt0=%d,e=%d", r, CPU_COUNT(&cs) > 0, saved);
+            }
+            putchar('\n');
             sa_t f2 = (sa_t)resolve_cand_or_host("pthread_setaffinity_np", NULL, &prov);
-            printf("SYM pthread_setaffinity_np %s", prov); if (f2) { errno = 7777; int r = f2(pthread_self(), sizeof(cs), &cs); printf(" | r=%d,e=%d", r, errno); } putchar('\n');
+            printf("SYM pthread_setaffinity_np %s", prov); if (f2) { errno = 7777; print_result(f2(self, sizeof(cs), &cs)); } putchar('\n');
         }
         {
             typedef int (*gan_t)(pthread_t, pthread_attr_t *);
@@ -358,7 +401,19 @@ static void run_pthread_abi(void) {
             typedef int (*sdn_t)(const pthread_attr_t *);
             gan_t f1 = (gan_t)resolve_cand_or_host("pthread_getattr_np", NULL, &prov);
             printf("SYM pthread_getattr_np %s", prov);
-            if (f1) { pthread_attr_t a; errno = 7777; int r = f1(pthread_self(), &a); size_t ss = 0; if (r == 0) { pthread_attr_getstacksize(&a, &ss); pthread_attr_destroy(&a); } printf(" | r=%d,ss_gt0=%d,e=%d", r, ss > 0, errno); }
+            if (f1) {
+                pthread_attr_t a;
+                pthread_t self = pthread_self();
+                errno = 7777;
+                int r = f1(self, &a);
+                int saved = errno;
+                size_t ss = 0;
+                if (r == 0) {
+                    pthread_attr_getstacksize(&a, &ss);
+                    pthread_attr_destroy(&a);
+                }
+                printf(" | r=%d,ss_gt0=%d,e=%d", r, ss > 0, saved);
+            }
             putchar('\n');
             gdn_t f2 = (gdn_t)resolve_cand_or_host("pthread_getattr_default_np", NULL, &prov);
             pthread_attr_t da;
@@ -375,22 +430,37 @@ static void run_pthread_abi(void) {
             typedef int (*sc_t)(int);
             typedef int (*gc_t)(void);
             sc_t f1 = (sc_t)resolve_cand_or_host("pthread_setconcurrency", NULL, &prov);
-            printf("SYM pthread_setconcurrency %s", prov); if (f1) { errno = 7777; printf(" | r=%d,e=%d", f1(4), errno); } putchar('\n');
+            printf("SYM pthread_setconcurrency %s", prov); if (f1) { errno = 7777; print_result(f1(4)); } putchar('\n');
             gc_t f2 = (gc_t)resolve_cand_or_host("pthread_getconcurrency", NULL, &prov);
-            printf("SYM pthread_getconcurrency %s", prov); if (f2) { errno = 7777; printf(" | v=%d,e=%d", f2(), errno); } putchar('\n');
+            printf("SYM pthread_getconcurrency %s", prov); if (f2) { errno = 7777; int v = f2(); printf(" | v=%d,e=%d", v, errno); } putchar('\n');
         }
         {
             typedef int (*cc_t)(pthread_t, clockid_t *);
             cc_t f1 = (cc_t)resolve_cand_or_host("pthread_getcpuclockid", NULL, &prov);
             printf("SYM pthread_getcpuclockid %s", prov);
-            if (f1) { clockid_t cid = 0; struct timespec ts; errno = 7777; int r = f1(pthread_self(), &cid); int ok = (r == 0 && clock_gettime(cid, &ts) == 0); printf(" | r=%d,ok=%d,e=%d", r, ok, errno); }
+            if (f1) {
+                clockid_t cid = 0;
+                struct timespec ts;
+                pthread_t self = pthread_self();
+                errno = 7777;
+                int r = f1(self, &cid);
+                int saved = errno;
+                int ok = (r == 0 && clock_gettime(cid, &ts) == 0);
+                printf(" | r=%d,ok=%d,e=%d", r, ok, saved);
+            }
             putchar('\n');
         }
         {
             typedef pid_t (*tid_t)(pthread_t);
             tid_t f1 = (tid_t)resolve_cand_or_host("pthread_gettid_np", NULL, &prov);
             printf("SYM pthread_gettid_np %s", prov);
-            if (f1) { errno = 7777; pid_t t = f1(pthread_self()); printf(" | eq=%d,e=%d", t == gettid(), errno); }
+            if (f1) {
+                pthread_t self = pthread_self();
+                errno = 7777;
+                pid_t t = f1(self);
+                int saved = errno;
+                printf(" | eq=%d,e=%d", t == gettid(), saved);
+            }
             putchar('\n');
         }
     }
@@ -435,69 +505,35 @@ static int xdr_roundtrip_test(
     mem_create(&xd, buf, sizeof(buf), 1 /*XDR_DECODE*/);
     printf("SYM %s %s", nm, prov);
     if (!fn_p) { putchar('\n'); return 0; }
-    errno = 7777;
-    if (kind == 0) { /* int / enum / bool / int32_t */
-        int a = (strcmp(nm, "xdr_bool") == 0) ? 1 : -12345;
-        int b = 0;
-        int r1 = ((int (*)(void *, int *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, int *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 1) { /* unsigned int / uint32_t */
-        unsigned int a = 0x12345678u, b = 0;
-        int r1 = ((int (*)(void *, unsigned int *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, unsigned int *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 2) { /* short / int16_t */
-        short a = -1234, b = 0;
-        int r1 = ((int (*)(void *, short *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, short *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 3) { /* unsigned short / uint16_t */
-        unsigned short a = 54321u, b = 0;
-        int r1 = ((int (*)(void *, unsigned short *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, unsigned short *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 4) { /* char / int8_t */
-        signed char a = -42, b = 0;
-        int r1 = ((int (*)(void *, signed char *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, signed char *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 5) { /* unsigned char / uint8_t */
-        unsigned char a = 200, b = 0;
-        int r1 = ((int (*)(void *, unsigned char *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, unsigned char *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 6) { /* long */
-        long a = -987654, b = 0;
-        int r1 = ((int (*)(void *, long *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, long *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 7) { /* unsigned long */
-        unsigned long a = 0xabcdef12UL, b = 0;
-        int r1 = ((int (*)(void *, unsigned long *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, unsigned long *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 8) { /* int64_t / quad_t / longlong_t / hyper */
-        int64_t a = -0x112233445566LL, b = 0;
-        int r1 = ((int (*)(void *, int64_t *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, int64_t *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 9) { /* uint64_t / u_quad_t / u_longlong_t / u_hyper */
-        uint64_t a = 0x1122334455667788ULL, b = 0;
-        int r1 = ((int (*)(void *, uint64_t *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, uint64_t *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 10) { /* float */
-        float a = 3.25f, b = 0.0f;
-        int r1 = ((int (*)(void *, float *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, float *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
-    } else if (kind == 11) { /* double */
-        double a = -12.75, b = 0.0;
-        int r1 = ((int (*)(void *, double *))fn_p)(&xe, &a);
-        int r2 = ((int (*)(void *, double *))fn_p)(&xd, &b);
-        printf(" | %d,%d,%d,e=%d", r1 != 0, r2 != 0, b == a, errno);
+    /* Each scalar has its own pointer type. A successful decode must not
+     * hide a changed errno on encode, or inherit it as the decode seed. */
+#define XDR_SCALAR_PAIR(T, sample) do {                                      \
+        int (*codec)(void *, T *) = (int (*)(void *, T *))fn_p;              \
+        T input = (sample), output = 0;                                      \
+        errno = 7777;                                                        \
+        int encoded = codec(&xe, &input);                                    \
+        int e1 = errno;                                                      \
+        errno = 7777;                                                        \
+        int decoded = codec(&xd, &output);                                   \
+        int e2 = errno;                                                      \
+        printf(" | %d,%d,%d,e1=%d,e2=%d", encoded != 0, decoded != 0,       \
+               output == input, e1, e2);                                     \
+    } while (0)
+    switch (kind) {
+    case 0: XDR_SCALAR_PAIR(int, strcmp(nm, "xdr_bool") == 0 ? 1 : -12345); break;
+    case 1: XDR_SCALAR_PAIR(u_int, 0x12345678u); break;
+    case 2: XDR_SCALAR_PAIR(short, -1234); break;
+    case 3: XDR_SCALAR_PAIR(u_short, 54321u); break;
+    case 4: XDR_SCALAR_PAIR(int8_t, -42); break;
+    case 5: XDR_SCALAR_PAIR(u_char, 200); break;
+    case 6: XDR_SCALAR_PAIR(long, -987654); break;
+    case 7: XDR_SCALAR_PAIR(u_long, 0xabcdef12UL); break;
+    case 8: XDR_SCALAR_PAIR(int64_t, -0x112233445566LL); break;
+    case 9: XDR_SCALAR_PAIR(uint64_t, 0x1122334455667788ULL); break;
+    case 10: XDR_SCALAR_PAIR(float, 3.25f); break;
+    case 11: XDR_SCALAR_PAIR(double, -12.75); break;
     }
+#undef XDR_SCALAR_PAIR
     putchar('\n');
     return 1;
 }
@@ -533,7 +569,7 @@ static void run_rpc_abi(const char *tmpd) {
     {
         typedef int (*xv_t)(void);
         xv_t fn = (xv_t)resolve_cand_or_host("xdr_void", NULL, &prov);
-        printf("SYM xdr_void %s", prov); if (fn) { errno = 7777; printf(" | r=%d,e=%d", fn() != 0, errno); } putchar('\n');
+        printf("SYM xdr_void %s", prov); if (fn) { errno = 7777; print_result(fn() != 0); } putchar('\n');
     }
     {
         typedef int (*xo_t)(void *, char *, unsigned int);
@@ -581,7 +617,12 @@ static void run_rpc_abi(const char *tmpd) {
         typedef unsigned long (*xs_t)(xdrproc_t_my, void *);
         xs_t fn = (xs_t)resolve_cand_or_host("xdr_sizeof", NULL, &prov);
         printf("SYM xdr_sizeof %s", prov);
-        if (fn && f_xdr_int) { int v = 42; errno = 7777; printf(" | sz=%lu,e=%d", fn((xdrproc_t_my)f_xdr_int, &v), errno); }
+        if (fn && f_xdr_int) {
+            int v = 42;
+            errno = 7777;
+            unsigned long size = fn((xdrproc_t_my)f_xdr_int, &v);
+            printf(" | sz=%lu,e=%d", size, errno);
+        }
         putchar('\n');
     }
     {
@@ -989,6 +1030,17 @@ static void run_rpc_abi(const char *tmpd) {
 }
 
 /* ---------------- 3. resolv_abi (61) ---------------- */
+static void print_name_comparisons(int (*compare)(const char *, const char *),
+                                   const char *a, const char *b, const char *c, const char *d) {
+    errno = 7777;
+    int first = compare(a, b);
+    int e1 = errno;
+    errno = 7777;
+    int second = compare(c, d);
+    int e2 = errno;
+    printf(" | %d,%d,e1=%d,e2=%d", first, second, e1, e2);
+}
+
 static const unsigned char DNS_PKT[] = {
     /* Header: id=0x1234, flags=0x8180 (QR=1,RD=1,RA=1), qd=1, an=1, ns=0, ar=0 */
     0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
@@ -1009,7 +1061,7 @@ static void run_resolv_abi(const char *tmpd) {
             typedef unsigned int (*fn_t)(const unsigned char *);
             fn_t fn = (fn_t)resolve_cand_or_host(g16[i], NULL, &prov);
             printf("SYM %s %s", g16[i], prov);
-            if (fn) { errno = 7777; printf(" | v=%04x,e=%d", fn(b2) & 0xFFFFu, errno); }
+            if (fn) { errno = 7777; unsigned int v = fn(b2); printf(" | v=%04x,e=%d", v & 0xFFFFu, errno); }
             putchar('\n');
         }
         const char *g32[] = {"ns_get32", "__ns_get32", "_getlong"};
@@ -1017,7 +1069,7 @@ static void run_resolv_abi(const char *tmpd) {
             typedef unsigned long (*fn_t)(const unsigned char *);
             fn_t fn = (fn_t)resolve_cand_or_host(g32[i], NULL, &prov);
             printf("SYM %s %s", g32[i], prov);
-            if (fn) { errno = 7777; printf(" | v=%08lx,e=%d", fn(b4) & 0xFFFFFFFFUL, errno); }
+            if (fn) { errno = 7777; unsigned long v = fn(b4); printf(" | v=%08lx,e=%d", v & 0xFFFFFFFFUL, errno); }
             putchar('\n');
         }
         const char *p16[] = {"ns_put16", "__putshort"};
@@ -1041,11 +1093,17 @@ static void run_resolv_abi(const char *tmpd) {
     {
         typedef int (*s2_t)(const char *, const char *);
         s2_t f1 = (s2_t)resolve_cand_or_host("ns_samename", NULL, &prov);
-        printf("SYM ns_samename %s", prov); if (f1) { errno = 7777; printf(" | %d,%d,e=%d", f1("Example.COM", "example.com."), f1("a.com", "b.com"), errno); } putchar('\n');
+        printf("SYM ns_samename %s", prov);
+        if (f1) print_name_comparisons(f1, "Example.COM", "example.com.", "a.com", "b.com");
+        putchar('\n');
         s2_t f2 = (s2_t)resolve_cand_or_host("ns_samedomain", NULL, &prov);
-        printf("SYM ns_samedomain %s", prov); if (f2) { errno = 7777; printf(" | %d,%d,e=%d", f2("a.example.com", "example.com"), f2("foo.org", "example.com"), errno); } putchar('\n');
+        printf("SYM ns_samedomain %s", prov);
+        if (f2) print_name_comparisons(f2, "a.example.com", "example.com", "foo.org", "example.com");
+        putchar('\n');
         s2_t f3 = (s2_t)resolve_cand_or_host("ns_subdomain", NULL, &prov);
-        printf("SYM ns_subdomain %s", prov); if (f3) { errno = 7777; printf(" | %d,%d,e=%d", f3("a.example.com", "example.com"), f3("example.com", "example.com"), errno); } putchar('\n');
+        printf("SYM ns_subdomain %s", prov);
+        if (f3) print_name_comparisons(f3, "a.example.com", "example.com", "example.com", "example.com");
+        putchar('\n');
         typedef int (*mc_t)(const char *, char *, size_t);
         mc_t f4 = (mc_t)resolve_cand_or_host("ns_makecanon", NULL, &prov);
         printf("SYM ns_makecanon %s", prov); if (f4) { char b[64] = {0}; errno = 7777; int r = f4("example.com", b, 64); printf(" | r=%d,s=%s,e=%d", r, b, errno); } putchar('\n');
@@ -1075,7 +1133,7 @@ static void run_resolv_abi(const char *tmpd) {
         putchar('\n');
         typedef int (*cl_t)(const char *);
         cl_t f10 = (cl_t)resolve_cand_or_host("__dn_count_labels", NULL, &prov);
-        printf("SYM __dn_count_labels %s", prov); if (f10) { errno = 7777; printf(" | c=%d,e=%d", f10("a.b.example.com."), errno); } putchar('\n');
+        printf("SYM __dn_count_labels %s", prov); if (f10) { errno = 7777; int count = f10("a.b.example.com."); printf(" | c=%d,e=%d", count, errno); } putchar('\n');
         typedef char *(*ina_t)(unsigned long, char *, size_t);
         ina_t f11 = (ina_t)resolve_cand_or_host("inet_neta", NULL, &prov);
         printf("SYM inet_neta %s", prov); if (f11) { char b[32] = {0}; errno = 7777; char *r = f11(0x0a010200UL, b, 32); printf(" | s=%s,e=%d", r ? r : "", errno); } putchar('\n');
@@ -1098,25 +1156,55 @@ static void run_resolv_abi(const char *tmpd) {
         putchar('\n');
         gf_t f_gf = (gf_t)resolve_cand_or_host("ns_msg_getflag", NULL, &prov);
         printf("SYM ns_msg_getflag %s", prov);
-        if (f_gf && ipr == 0) { errno = 7777; printf(" | qr=%d,rd=%d,e=%d", f_gf(handle, ns_f_qr), f_gf(handle, ns_f_rd), errno); }
+        if (f_gf && ipr == 0) {
+            errno = 7777;
+            int qr = f_gf(handle, ns_f_qr);
+            int e1 = errno;
+            errno = 7777;
+            int rd = f_gf(handle, ns_f_rd);
+            int e2 = errno;
+            printf(" | qr=%d,rd=%d,e1=%d,e2=%d", qr, rd, e1, e2);
+        }
         putchar('\n');
         sk_t f_sk = (sk_t)resolve_cand_or_host("ns_skiprr", NULL, &prov);
         printf("SYM ns_skiprr %s", prov);
-        if (f_sk) { errno = 7777; printf(" | n=%d,e=%d", f_sk(DNS_PKT + 12, DNS_PKT + sizeof(DNS_PKT), ns_s_qd, 1), errno); }
+        if (f_sk) {
+            errno = 7777;
+            int n = f_sk(DNS_PKT + 12, DNS_PKT + sizeof(DNS_PKT), ns_s_qd, 1);
+            printf(" | n=%d,e=%d", n, errno);
+        }
         putchar('\n');
         ns_rr rr; memset(&rr, 0, sizeof(rr));
         pr_t f_pr = (pr_t)resolve_cand_or_host("ns_parserr", NULL, &prov);
         int prr = -1;
         printf("SYM ns_parserr %s", prov);
-        if (f_pr && ipr == 0) { errno = 7777; prr = f_pr(&handle, ns_s_an, 0, &rr); printf(" | r=%d,ty=%d,ttl=%u,rd=%u,e=%d", prr, ns_rr_type(rr), ns_rr_ttl(rr), ns_rr_rdlen(rr), errno); }
+        if (f_pr && ipr == 0) {
+            errno = 7777;
+            prr = f_pr(&handle, ns_s_an, 0, &rr);
+            int saved = errno;
+            printf(" | r=%d,ty=%d,ttl=%u,rd=%u,e=%d", prr, ns_rr_type(rr), ns_rr_ttl(rr), ns_rr_rdlen(rr), saved);
+        }
         putchar('\n');
         sr_t f_sr = (sr_t)resolve_cand_or_host("ns_sprintrr", NULL, &prov);
         printf("SYM ns_sprintrr %s", prov);
-        if (f_sr && prr == 0) { char b[256] = {0}; errno = 7777; int n = f_sr(&handle, &rr, NULL, NULL, b, 256); printf(" | gt0=%d,hasip=%d,e=%d", n > 0, strstr(b, "93.184.216.34") != NULL, errno); }
+        if (f_sr && prr == 0) {
+            char b[256] = {0};
+            errno = 7777;
+            int n = f_sr(&handle, &rr, NULL, NULL, b, sizeof(b));
+            int saved = errno;
+            printf(" | gt0=%d,hasip=%d,e=%d", n > 0, strstr(b, "93.184.216.34") != NULL, saved);
+        }
         putchar('\n');
         srf_t f_srf = (srf_t)resolve_cand_or_host("ns_sprintrrf", NULL, &prov);
         printf("SYM ns_sprintrrf %s", prov);
-        if (f_srf && prr == 0) { char b[256] = {0}; errno = 7777; int n = f_srf(DNS_PKT, sizeof(DNS_PKT), "example.com", ns_c_in, ns_t_a, 300, DNS_PKT + sizeof(DNS_PKT) - 4, 4, NULL, NULL, b, 256); printf(" | gt0=%d,hasip=%d,e=%d", n > 0, strstr(b, "93.184.216.34") != NULL, errno); }
+        if (f_srf && prr == 0) {
+            char b[256] = {0};
+            errno = 7777;
+            int n = f_srf(DNS_PKT, sizeof(DNS_PKT), "example.com", ns_c_in, ns_t_a, 300,
+                          DNS_PKT + sizeof(DNS_PKT) - 4, 4, NULL, NULL, b, sizeof(b));
+            int saved = errno;
+            printf(" | gt0=%d,hasip=%d,e=%d", n > 0, strstr(b, "93.184.216.34") != NULL, saved);
+        }
         putchar('\n');
     }
     /* __p_* and __fp_* printers, __loc_*, __sym_*, __hostalias, __res_*, _getht*, res_gethostby*, res_send_set*hook */
@@ -1125,17 +1213,17 @@ static void run_resolv_abi(const char *tmpd) {
         typedef const char *(*pul_t)(unsigned long);
         typedef const char *(*pu32_t)(uint32_t);
         pi_t f1 = (pi_t)resolve_cand_or_host("__p_class", NULL, &prov);
-        printf("SYM __p_class %s", prov); if (f1) { errno = 7777; printf(" | s=%s,e=%d", f1(1), errno); } putchar('\n');
+        printf("SYM __p_class %s", prov); if (f1) { errno = 7777; print_text(f1(1)); } putchar('\n');
         pi_t f2 = (pi_t)resolve_cand_or_host("__p_type", NULL, &prov);
-        printf("SYM __p_type %s", prov); if (f2) { errno = 7777; printf(" | s=%s,e=%d", f2(1), errno); } putchar('\n');
+        printf("SYM __p_type %s", prov); if (f2) { errno = 7777; print_text(f2(1)); } putchar('\n');
         pi_t f3 = (pi_t)resolve_cand_or_host("__p_rcode", NULL, &prov);
-        printf("SYM __p_rcode %s", prov); if (f3) { errno = 7777; printf(" | s=%s,e=%d", f3(3), errno); } putchar('\n');
+        printf("SYM __p_rcode %s", prov); if (f3) { errno = 7777; print_text(f3(3)); } putchar('\n');
         pul_t f4 = (pul_t)resolve_cand_or_host("__p_option", NULL, &prov);
-        printf("SYM __p_option %s", prov); if (f4) { errno = 7777; printf(" | s=%s,e=%d", f4(RES_RECURSE), errno); } putchar('\n');
+        printf("SYM __p_option %s", prov); if (f4) { errno = 7777; print_text(f4(RES_RECURSE)); } putchar('\n');
         pul_t f5 = (pul_t)resolve_cand_or_host("__p_secstodate", NULL, &prov);
-        printf("SYM __p_secstodate %s", prov); if (f5) { errno = 7777; printf(" | s=%s,e=%d", f5(0), errno); } putchar('\n');
+        printf("SYM __p_secstodate %s", prov); if (f5) { errno = 7777; print_text(f5(0)); } putchar('\n');
         pu32_t f6 = (pu32_t)resolve_cand_or_host("__p_time", NULL, &prov);
-        printf("SYM __p_time %s", prov); if (f6) { errno = 7777; printf(" | s=%s,e=%d", f6(3600), errno); } putchar('\n');
+        printf("SYM __p_time %s", prov); if (f6) { errno = 7777; print_text(f6(3600)); } putchar('\n');
 
         char fp_path[256]; snprintf(fp_path, sizeof(fp_path), "%s/res_fp.txt", tmpd);
         FILE *rf = fopen(fp_path, "w+");
@@ -1206,15 +1294,42 @@ static void run_resolv_abi(const char *tmpd) {
         typedef int (*niq_t)(const char *, int, int, const unsigned char *, const unsigned char *);
         typedef int (*qm_t)(const unsigned char *, const unsigned char *, const unsigned char *, const unsigned char *);
         ha_t f_ha = (ha_t)resolve_cand_or_host("__hostalias", NULL, &prov);
-        printf("SYM __hostalias %s", prov); if (f_ha) { unsetenv("HOSTALIASES"); errno = 7777; printf(" | null=%d,e=%d", f_ha("noalias") == NULL, errno); } putchar('\n');
+        printf("SYM __hostalias %s", prov);
+        if (f_ha) {
+            unsetenv("HOSTALIASES");
+            errno = 7777;
+            const char *alias = f_ha("noalias");
+            printf(" | null=%d,e=%d", alias == NULL, errno);
+        }
+        putchar('\n');
         rha_t f_rha = (rha_t)resolve_cand_or_host("__res_hostalias", NULL, &prov);
-        printf("SYM __res_hostalias %s", prov); if (f_rha) { char b[64]; errno = 7777; printf(" | null=%d,e=%d", f_rha(&_res, "noalias", b, 64) == NULL, errno); } putchar('\n');
+        printf("SYM __res_hostalias %s", prov);
+        if (f_rha) {
+            char b[64];
+            res_state state = &_res;
+            errno = 7777;
+            const char *alias = f_rha(state, "noalias", b, sizeof(b));
+            printf(" | null=%d,e=%d", alias == NULL, errno);
+        }
+        putchar('\n');
         ios_t f_ios = (ios_t)resolve_cand_or_host("__res_isourserver", NULL, &prov);
-        printf("SYM __res_isourserver %s", prov); if (f_ios) { struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr = {htonl(0xc6336401U)}}; errno = 7777; printf(" | r=%d,e=%d", f_ios(&sa), errno); } putchar('\n');
+        printf("SYM __res_isourserver %s", prov); if (f_ios) { struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr = {htonl(0xc6336401U)}}; errno = 7777; print_result(f_ios(&sa)); } putchar('\n');
         niq_t f_niq = (niq_t)resolve_cand_or_host("__res_nameinquery", NULL, &prov);
-        printf("SYM __res_nameinquery %s", prov); if (f_niq) { errno = 7777; printf(" | %d,%d,e=%d", f_niq("example.com", 1, 1, DNS_PKT, DNS_PKT + sizeof(DNS_PKT)), f_niq("other.com", 1, 1, DNS_PKT, DNS_PKT + sizeof(DNS_PKT)), errno); } putchar('\n');
+        printf("SYM __res_nameinquery %s", prov);
+        if (f_niq) {
+            errno = 7777;
+            int present = f_niq("example.com", 1, 1, DNS_PKT, DNS_PKT + sizeof(DNS_PKT));
+            int e1 = errno;
+            errno = 7777;
+            int absent = f_niq("other.com", 1, 1, DNS_PKT, DNS_PKT + sizeof(DNS_PKT));
+            int e2 = errno;
+            printf(" | %d,%d,e1=%d,e2=%d", present, absent, e1, e2);
+        }
+        putchar('\n');
         qm_t f_qm = (qm_t)resolve_cand_or_host("__res_queriesmatch", NULL, &prov);
-        printf("SYM __res_queriesmatch %s", prov); if (f_qm) { errno = 7777; printf(" | r=%d,e=%d", f_qm(DNS_PKT, DNS_PKT + sizeof(DNS_PKT), DNS_PKT, DNS_PKT + sizeof(DNS_PKT)), errno); } putchar('\n');
+        printf("SYM __res_queriesmatch %s", prov);
+        if (f_qm) { errno = 7777; print_result(f_qm(DNS_PKT, DNS_PKT + sizeof(DNS_PKT), DNS_PKT, DNS_PKT + sizeof(DNS_PKT))); }
+        putchar('\n');
 
         /* _sethtent, _gethtent, _gethtbyname, _gethtbyname2, _gethtbyaddr, res_gethostby*, res_send_set*hook */
         typedef void (*sht_t)(int);
