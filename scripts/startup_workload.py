@@ -116,6 +116,31 @@ def read_samples(directory, row, run_id, lib_sha256):
     return command, pairs
 
 
+def startup_command_conflicts(commands, measured_names):
+    """Find required labels that count the same command twice within a mode."""
+    # run_suite_for_mode repeats the link and sort fixtures and one Python
+    # expression. Each stress_echo iteration has a distinct argument.
+    repeats = {"link": "integration_link_test", "sort": "coreutils_sort_fixture",
+               "python": "stress_python"}
+
+    def workload(name):
+        match = re.fullmatch(r"stress_(link|sort|python)_[0-9]+", name)
+        return repeats[match[1]] if match else name
+
+    seen = {}
+    for name in sorted(measured_names):
+        command = commands[name]
+        argv = tuple(command["argv"])
+        if argv in seen:
+            other = seen[argv]
+            if workload(name) != workload(other):
+                yield f"{other} and {name} use the same command"
+            elif command["executables"] != commands[other]["executables"]:
+                yield f"{other} and {name} repeat a command with different executables"
+        else:
+            seen[argv] = name
+
+
 if __name__ == "__main__":
     try:
         action, filename, *args = sys.argv[1:]

@@ -2992,5 +2992,42 @@ class WorkerCaller(unittest.TestCase):
         self.assertEqual(Path(row["provider"]).name, "libc.so.6")
 
 
+class StartupCommandCoverage(unittest.TestCase):
+    def test_equal_counts_and_distinct_labels_can_still_duplicate_a_command(self):
+        cat = startup_workload.capture(["/bin/cat", "/etc/hosts"])
+        commands = {"coreutils_cat_hosts": cat, "coreutils_echo": cat,
+                    "hardened_uaf_heal": cat, "optional": cat}
+        shared = {"coreutils_cat_hosts", "coreutils_echo"}
+        self.assertEqual(list(startup_workload.startup_command_conflicts(commands, shared)), [
+            "coreutils_cat_hosts and coreutils_echo use the same command",
+        ])
+        commands["coreutils_echo"] = startup_workload.capture(["/bin/echo", "frankenlibc_smoke"])
+        self.assertEqual(list(startup_workload.startup_command_conflicts(commands, shared)), [])
+        hardened = shared | {"hardened_uaf_heal"}
+        self.assertEqual(list(startup_workload.startup_command_conflicts(commands, hardened)), [
+            "coreutils_cat_hosts and hardened_uaf_heal use the same command",
+        ])
+
+    def test_only_declared_stress_repeats_may_share_commands(self):
+        link = startup_workload.capture(["/bin/true"])
+        sort = startup_workload.capture(["/usr/bin/env", "LC_ALL=C", "/bin/sort", "fixture"])
+        python = startup_workload.capture([sys.executable, "-c", "print(sum(range(100)))"])
+        commands = {"integration_link_test": link, "coreutils_sort_fixture": sort}
+        for i in range(1, 6):
+            commands[f"stress_link_{i}"] = link
+            commands[f"stress_sort_{i}"] = sort
+            commands[f"stress_python_{i}"] = python
+            commands[f"stress_echo_{i}"] = startup_workload.capture(["/bin/echo", f"iteration_{i}"])
+        self.assertEqual(list(startup_workload.startup_command_conflicts(commands, commands)), [])
+        commands["stress_echo_2"] = commands["stress_echo_1"]
+        commands["stress_link_5"] = sort
+        commands["stress_python_4"] = dict(python, executables=[dict(index=0, sha256="0" * 64)])
+        self.assertEqual(list(startup_workload.startup_command_conflicts(commands, commands)), [
+            "stress_echo_1 and stress_echo_2 use the same command",
+            "coreutils_sort_fixture and stress_link_5 use the same command",
+            "stress_python_1 and stress_python_4 repeat a command with different executables",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

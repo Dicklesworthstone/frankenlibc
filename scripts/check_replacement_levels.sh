@@ -734,7 +734,7 @@ from pathlib import Path
 
 root = Path(os.environ["ROOT"])
 sys.path.insert(0, str(root / "scripts"))
-from startup_workload import workload_digest
+from startup_workload import startup_command_conflicts, workload_digest
 
 levels_path = Path(os.environ["LEVELS"])
 matrix_path = Path(os.environ["MATRIX"])
@@ -1057,7 +1057,10 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
     # Additional workloads may run, but cannot take the place of missing ones.
     for mode, measured in timed.items():
         expected = smoke["modes"][mode]
-        missing = sorted((set(required_cases["both"]) | set(required_cases[mode])) - measured)
+        required = set(required_cases["both"]) | set(required_cases[mode])
+        missing = sorted(required - measured)
+        for conflict in startup_command_conflicts(commands, required & measured):
+            failures.append(f"smoke {mode}: {conflict}")
         if not measured:
             failures.append(f"zero measured startup comparisons for {mode}")
         elif missing:
