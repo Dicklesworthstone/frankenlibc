@@ -36,6 +36,7 @@ INTERPRETER_ALIASES = {
     "Advanced Micro Devices X86-64": "ld-linux-x86-64.so.2",
     "AArch64": "ld-linux-aarch64.so.1",
 }
+INTERPRETER_NAMES = frozenset(("ld-frankenlibc.so", *INTERPRETER_ALIASES.values()))
 
 # Files and DNS need no NIS provider. Keep local formatting functions such as
 # yperr_string out of this list. Required wire imports remain blocked until
@@ -180,6 +181,7 @@ class StartupObject(NamedTuple):
     needed: list[str]
     imports: list[tuple[str, str, bool]]
     exports: dict[str, set[tuple[str, bool]]]
+    bare: dict[str, set[tuple[str, bool]]]
 
 
 class ProviderAbi(NamedTuple):
@@ -214,11 +216,22 @@ def compatible_import(kind, variant, definitions):
                for provided, pcs in definitions)
 
 
+def import_provider(row, fields, needs):
+    """Resolve the GNU version index, even when two DSOs require the same version name."""
+    index = re.fullmatch(r"\((\d+)\)", fields[8]) if len(fields) == 9 else None
+    version = fields[7].partition("@")[2]
+    if not index or index[1] not in needs or needs[index[1]][1] != version:
+        raise ValueError(f"unattributed versioned import: {row}")
+    return needs[index[1]][0]
+
+
 def startup_object(table):
     """Keep only the lookup data needed after the executable is known."""
     needed = dynamic_names(table, "NEEDED")
     imports = []
     exports = defaultdict(set)
+    bare = defaultdict(set)
+    needs = version_needs(table) if INTERPRETER_NAMES.intersection(needed) else {}
     # ld_frankenlibc::versions::match_symbol accepts version index 2
     # before falling back to a visible default version for a bare name.
     versions = table.partition("Version definition section")[2].partition("Version needs section")[0]
@@ -234,11 +247,20 @@ def startup_object(table):
             if not names:
                 raise ValueError(f"unnamed dynamic import: {row}")
             name = names[0]
-            # companion_errors checks these against a specific DSO.
-            if "@" not in name and not (name.startswith("_ZGV") and "libmvec.so.1" in needed):
+            # A request attributed to the interpreter can bind to the
+            # runtime instead (e.g. AArch64 __stack_chk_guard@GLIBC_2.17).
+            # Keep its exact version for the program's ordered scope.
+            if "@" in name:
+                if needs and import_provider(row, fields, needs) in INTERPRETER_NAMES:
+                    imports.append((name, kind, variant))
+            elif not (name.startswith("_ZGV") and "libmvec.so.1" in needed):
                 imports.append((name, kind, variant))
         elif section.isdecimal() and names and visibility in ("DEFAULT", "PROTECTED"):
             name, separator, version = names[0].partition("@")
+            if separator:
+                exports[name + "@" + version.lstrip("@")].add((kind, variant))
+            else:
+                bare[name].add((kind, variant))
             if not separator or (index_two and version.lstrip("@") == index_two[1]):
                 exports[name].add((kind, variant))
             elif version.startswith("@"):
@@ -246,11 +268,11 @@ def startup_object(table):
     for name, candidates in fallback.items():
         if name not in exports and len(candidates) == 1:
             exports[name].add(candidates[0])
-    return StartupObject(needed, imports, exports)
+    return StartupObject(needed, imports, exports, bare)
 
 
 def startup_errors(tables, library_paths, providers, interpreter=None):
-    """Resolve unversioned imports in each program's own startup scope.
+    """Resolve bare and interpreter imports in each program's own startup scope.
 
     Only supplied application DSOs have paths here. Runtime aliases are
     terminal providers. An executable can supply callbacks to a DSO, and
@@ -269,7 +291,7 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
         if root in visited:
             continue
         members = {root}
-        scope = [(str(root), objects[root].exports)]
+        scope = [(str(root), objects[root])]
         queue = deque(objects[root].needed)
         seen = set()
         complete = True
@@ -278,11 +300,11 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
             if name in seen:
                 continue
             seen.add(name)
-            if name == "ld-frankenlibc.so" or name in INTERPRETER_ALIASES.values():
+            if name in INTERPRETER_NAMES:
                 # The kernel maps PT_INTERP, but its exports enter scope
                 # only at the corresponding DT_NEEDED position.
                 if interpreter is not None:
-                    scope.append((name, interpreter.exports))
+                    scope.append((name, interpreter.startup))
                 continue
             if name not in providers:
                 # Missing DSOs are reported on their requester. Avoid
@@ -292,7 +314,7 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
             path = library_paths.get(name)
             if path in members:
                 continue
-            scope.append((name, providers[name].startup.exports))
+            scope.append((name, providers[name].startup))
             if path is not None:
                 members.add(path)
                 queue.extend(objects[path].needed)
@@ -301,17 +323,27 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
             continue
         for path in sorted(members):
             for name, kind, variant in objects[path].imports:
-                for source, symbols in scope:
-                    if definitions := symbols.get(name):
+                symbol, versioned, _ = name.partition("@")
+                if versioned and interpreter is None:
+                    continue  # companion_errors reports the missing interpreter.
+                category = "versioned interpreter" if versioned else "unversioned"
+                for source, obj in scope:
+                    definitions = obj.exports.get(name)
+                    if versioned and not definitions:
+                        # Versions::match_symbol permits a plain export for
+                        # a named request. A default at another version is
+                        # not a plain export, even when its index is 2.
+                        definitions = obj.bare.get(symbol)
+                    if definitions:
                         if not compatible_import(kind, variant, definitions):
-                            errors[path].add(f"{source}: incompatible unversioned import {name} in {root}")
+                            errors[path].add(f"{source}: incompatible {category} import {name} in {root}")
                         break
                 else:
-                    errors[path].add(f"unresolved unversioned import {name} in {root}")
+                    errors[path].add(f"unresolved {category} import {name} in {root}")
     return errors
 
 
-def companion_errors(table, target, providers):
+def companion_errors(table, target, providers, interpreter=None):
     """Check dependencies and named imports without consulting the build host's loader."""
     if identity(table) != target:
         return ["consumer architecture differs from runtime"]
@@ -329,7 +361,15 @@ def companion_errors(table, target, providers):
     for library, version, weak in needs.values():
         if library not in needed:
             errors.add(f"version requirement without DT_NEEDED for {library}")
-        if not weak and library in providers and version not in providers[library].versions:
+        # ld_frankenlibc::Versions::check_requirements checks version nodes
+        # only when the interpreter actually has non-base definitions.
+        if library in INTERPRETER_NAMES:
+            if interpreter is None or not interpreter.versions:
+                continue
+            provider = interpreter
+        else:
+            provider = providers.get(library)
+        if not weak and provider is not None and version not in provider.versions:
             errors.add(f"{library}: missing version {version}")
     for row, fields, variant in dynamic_symbol_rows(table):
         if fields[6] != "UND" or fields[4] in ("LOCAL", "WEAK"):
@@ -339,14 +379,15 @@ def companion_errors(table, target, providers):
         symbol = fields[7]
         name, _, version = symbol.partition("@")
         if version:
-            index = re.fullmatch(r"\((\d+)\)", fields[8]) if len(fields) == 9 else None
-            if not index or index[1] not in needs or needs[index[1]][1] != version:
-                raise ValueError(f"unattributed versioned import: {row}")
-            library = needs[index[1]][0]
+            library = import_provider(row, fields, needs)
         elif name.startswith("_ZGV") and "libmvec.so.1" in needed:
             library = "libmvec.so.1"
         else:
             continue
+        if library in INTERPRETER_NAMES:
+            if interpreter is None:
+                errors.add(f"{library}: missing interpreter for {symbol}")
+            continue  # startup_errors checks the first definition in scope.
         if library not in providers:
             continue
         definitions = providers[library].symbols.get((name, version), ())
@@ -377,7 +418,7 @@ class LinkPlan(NamedTuple):
     providers: dict[str, Path]
     dirs: list[Path]
     abis: dict[str, ProviderAbi]
-    interpreter: StartupObject | None = None
+    interpreter: ProviderAbi | None = None
 
     def check_imports(self, path, table, *, dependency=False):
         """Use the same installed definitions for input DSOs and the linked PIE."""
@@ -388,7 +429,7 @@ class LinkPlan(NamedTuple):
                               if item["required"] and item["operational_status"] == status)
             if required:
                 failures.append(f"{status} NIS requirements: {', '.join(required)}")
-        failures.extend(companion_errors(table, self.target, self.abis))
+        failures.extend(companion_errors(table, self.target, self.abis, self.interpreter))
         # A DSO can import callbacks from the final PIE or another input.
         # Check these references only once the linked program is available.
         if not dependency and not failures:
@@ -507,7 +548,7 @@ def installed_runtime(directory, sonames=PACKAGED_SONAMES):
 
 def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     """Validate the transitive requirements without adding extra direct DT_NEEDED entries."""
-    interp_headers = inspect(readelf, "-hldW", "--dyn-syms", "--", interp)
+    interp_headers = inspect(readelf, "-hldW", "--dyn-syms", "--version-info", "--", interp)
     interp_identity, interp_soname = interpreter_metadata(interp_headers, interp)
     names = set(interp_soname or [interp.name])
     if packaged:
@@ -575,7 +616,7 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     abis = dict.fromkeys(PACKAGED_SONAMES, runtime)
     for name, table in tables.items():
         abis[name] = provider_abi(table, allow_empty=True)
-    plan = LinkPlan(interp_identity, providers, dirs, abis, startup_object(interp_headers))
+    plan = LinkPlan(interp_identity, providers, dirs, abis, provider_abi(interp_headers, allow_empty=True))
     for name, table in tables.items():
         plan.check_imports(providers[name], table, dependency=True)
     return plan

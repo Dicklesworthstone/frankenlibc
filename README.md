@@ -230,8 +230,11 @@ direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases, i
 basename for unversioned application DSOs without one. For each program it checks strong unversioned
 imports against the executable and its dependencies in breadth-first order. A shared library can
 use a callback exported by that program. A library supplied for a different program cannot fill a
-missing import. Include `--consumer ./ld-frankenlibc.so` if an unversioned import needs an interpreter
-export. Its symbols enter scope at the interpreter's `DT_NEEDED` entry. See `companion_errors` for
+missing import. Include `--consumer ./ld-frankenlibc.so` for programs or DSOs with strong imports
+from the interpreter, including versioned requests such as `__tls_get_addr@GLIBC_2.3`. The audit checks
+the interpreter's version definitions when present. Its symbols enter scope at the interpreter's
+`DT_NEEDED` entry. A named request can bind to a matching version in the runtime or a plain export
+in the loader. A default export at another version cannot satisfy it. See `companion_errors` for
 missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
 required NSS modules.
 

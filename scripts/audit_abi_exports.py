@@ -56,7 +56,7 @@ from functools import cache
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
     Export, companion_errors, dynamic_exports, dynamic_names, identity, interpreter_metadata,
-    nis_imports, provider_abi, startup_errors, startup_object, unsupported_loader_requirements,
+    nis_imports, provider_abi, startup_errors, unsupported_loader_requirements,
     version_graph, version_needs,
 )
 
@@ -1146,7 +1146,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
                 if interpreter is not None or digest == runtime_hash:
                     raise ValueError(f"{path}: duplicate or substituted interpreter")
                 interpreter_metadata(table, path, machine=target[2])
-                interpreter = startup_object(table)
+                interpreter = provider_abi(table, allow_empty=True)
                 continue
             # A SONAME-less application DSO linked with -l:filename is
             # requested by basename. An executable cannot supply a DSO.
@@ -1163,7 +1163,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     for path, digest, table in inputs:
         imports = nis_imports(table)
         unsupported = unsupported_loader_requirements(table)
-        errors = companion_errors(table, target, providers) if runtime else []
+        errors = companion_errors(table, target, providers, interpreter) if runtime else []
         if runtime:
             errors.extend(sorted(unresolved.get(path, ())))
         report = {"path": str(path), "sha256": digest, "imports": imports,

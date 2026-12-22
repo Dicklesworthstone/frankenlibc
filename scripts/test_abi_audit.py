@@ -22,7 +22,7 @@ from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, executable_entry, identity, nis_imports,
-    INTERPRETER_ALIASES, LinkPlan, provider_abi, startup_errors, startup_object,
+    INTERPRETER_ALIASES, LinkPlan, provider_abi, startup_errors,
     unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
@@ -1049,8 +1049,8 @@ class StartupImports(unittest.TestCase):
     def test_interpreter_scope_requires_an_explicit_dependency(self):
         for machine, alias in INTERPRETER_ALIASES.items():
             with self.subTest(machine=machine):
-                interpreter = startup_object(self.table(definition="FUNC GLOBAL DEFAULT 1 __tls_get_addr",
-                                                        machine=machine))
+                interpreter = provider_abi(self.table(definition="FUNC GLOBAL DEFAULT 1 __tls_get_addr",
+                                                      machine=machine))
                 required = "FUNC GLOBAL DEFAULT UND __tls_get_addr"
                 for name in (alias, "ld-frankenlibc.so"):
                     root = self.table(name, symbol=required, machine=machine)
@@ -1064,15 +1064,132 @@ class StartupImports(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong interpreter dependency"):
                     plan.check_imports(Path("app"), self.table(other, symbol=required, machine=machine))
 
-    def test_real_image_with_a_substituted_unversioned_library(self):
-        # Distro files are controls only. Never run either DSO.
+    def test_versioned_interpreter_imports_require_the_actual_provider(self):
+        for machine, alias in INTERPRETER_ALIASES.items():
+            plain = self.table(machine=machine, definition="FUNC GLOBAL DEFAULT 1 __tls_get_addr")
+            for name in (alias, "ld-frankenlibc.so"):
+                with self.subTest(machine=machine, name=name):
+                    requester = self.table(name, machine=machine,
+                                            symbol="FUNC GLOBAL DEFAULT UND __tls_get_addr@V2 (3)")
+                    requester += f"""Version needs section '.gnu.version_r' contains 1 entry:
+  0000: Version: 1  File: {name}  Cnt: 1
+  0010: Name: V2 Flags: none Version: 3
+"""
+                    # A runtime outside this program's scope supplies nothing.
+                    plan = LinkPlan(identity(requester), {}, [], {"libc.so.6": provider_abi(plain)})
+                    for dependency in (True, False):
+                        with self.assertRaisesRegex(ValueError, "missing interpreter.*__tls_get_addr@V2"):
+                            plan.check_imports(Path("app"), requester, dependency=dependency)
+                    plan.check_imports(Path("app"), requester.replace("GLOBAL DEFAULT UND", "WEAK DEFAULT UND"))
+                    versioned = plain.replace("__tls_get_addr", "__tls_get_addr@@V2")
+                    versioned += HEADER[HEADER.index("Version definition section"):].split("Version needs section")[0]
+                    for valid in (plain, versioned):
+                        plan._replace(interpreter=provider_abi(valid)).check_imports(Path("app"), requester)
+                    for wrong, reason in [
+                        (plain.replace("__tls_get_addr", "other"), "unresolved versioned interpreter"),
+                        (plain.replace("FUNC GLOBAL", "OBJECT GLOBAL"), "incompatible versioned interpreter"),
+                        (plain.replace("GLOBAL DEFAULT", "GLOBAL HIDDEN"), "unresolved versioned interpreter"),
+                        (versioned.replace("@@V2", "@@V1"), "unresolved versioned interpreter"),
+                        (versioned.replace("V2", "V3"), "missing version V2"),
+                    ]:
+                        with self.assertRaisesRegex(ValueError, reason):
+                            plan._replace(interpreter=provider_abi(wrong)).check_imports(Path("app"), requester)
+
+    def test_arm_interpreter_request_uses_first_matching_definition(self):
+        machine = "AArch64"
+        alias = INTERPRETER_ALIASES[machine]
+        consumer = self.table("libc.so.6", alias, machine=machine,
+                              symbol="OBJECT GLOBAL DEFAULT UND __stack_chk_guard@GLIBC_2.17 (4)")
+        consumer += f"""Version needs section '.gnu.version_r' contains 1 entry:
+  0000: Version: 1  File: {alias}  Cnt: 1
+  0010: Name: GLIBC_2.17 Flags: none Version: 4
+"""
+        runtime = self.table(machine=machine, definition="OBJECT GLOBAL DEFAULT 1 __stack_chk_guard@@GLIBC_2.17")
+        loader = self.table(machine=machine, definition="FUNC GLOBAL DEFAULT 1 __tls_get_addr")
+        plan = LinkPlan(identity(consumer), {}, [], {"libc.so.6": provider_abi(runtime)}, provider_abi(loader))
+        plan.check_imports(Path("app"), consumer)
+        with self.assertRaisesRegex(ValueError, "unresolved versioned interpreter import __stack_chk_guard"):
+            plan._replace(abis={"libc.so.6": provider_abi(runtime.replace("2.17", "2.18"))}).check_imports(
+                Path("app"), consumer)
+        # A later compatible export cannot rescue an earlier incompatible one.
+        bad = runtime.replace("OBJECT GLOBAL", "FUNC GLOBAL")
+        good = loader.replace("FUNC GLOBAL DEFAULT 1 __tls_get_addr", "OBJECT GLOBAL DEFAULT 1 __stack_chk_guard")
+        conflicted = plan._replace(abis={"libc.so.6": provider_abi(bad)}, interpreter=provider_abi(good))
+        with self.assertRaisesRegex(ValueError, "libc.so.6: incompatible versioned interpreter"):
+            conflicted.check_imports(Path("app"), consumer)
+
+    def test_native_loader_versioned_exports(self):
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        self.check_loader_exports(libc.parent)
+
+    def test_aarch64_loader_versioned_exports(self):
+        self.check_loader_exports(Path("/usr/aarch64-linux-gnu/lib"))
+
+    def check_loader_exports(self, directory):
+        # Inspect the distro pair as a control. Neither the loader nor its
+        # consumer is run, even when the target is native to this machine.
+        consumer = directory / "libmemusage.so"
+        if not consumer.is_file():
+            self.skipTest(f"missing {consumer}")
+        table = read_library(consumer)[1]
+        target = identity(table)
+        alias = INTERPRETER_ALIASES[target[2]]
+        loader = directory / alias
+        if not loader.is_file() or alias not in dynamic(table, consumer)[0]:
+            self.skipTest(f"requires libmemusage with a dependency on {alias}")
+        expected = {"ld-linux-x86-64.so.2": "__tls_get_addr@GLIBC_2.3",
+                    "ld-linux-aarch64.so.1": "__stack_chk_guard@GLIBC_2.17"}[alias]
+        if f"UND {expected} " not in table:
+            self.skipTest(f"requires a reference to {expected}")
+        loader_table = read_library(loader)[1]
+        abi = provider_abi(loader_table)
+        runtime = provider_abi(read_library(directory / "libc.so.6")[1])
+        plan = LinkPlan(target, {}, [], {"libc.so.6": runtime}, abi)
+        plan.check_imports(consumer, table)
+        with self.assertRaisesRegex(ValueError, "missing interpreter for " + re.escape(expected)):
+            plan._replace(interpreter=None).check_imports(consumer, table)
+        # Rename only that export in the readelf input. Its version node,
+        # ordinal, binding and the other definitions must stay unchanged.
+        symbol = expected.partition("@")[0]
+        changed = provider_abi(loader_table.replace(symbol + "@", "renamed@"))
+        self.assertEqual(changed.versions, abi.versions)
+        self.assertEqual(len(changed.symbols), len(abi.symbols))
+        with self.assertRaisesRegex(ValueError, "unresolved versioned interpreter import " + re.escape(expected)):
+            plan._replace(interpreter=changed).check_imports(consumer, table)
+
+    def test_real_versioned_interpreter_request_without_loader(self):
         libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
                     if line.endswith("/libc.so.6"))
         consumer = libc.with_name("libselinux.so.1")
         provider = libc.with_name("libpcre2-8.so.0")
+        if not (consumer.is_file() and provider.is_file()):
+            self.skipTest("requires distro libselinux and PCRE2")
+        table = read_library(consumer)[1]
+        alias = INTERPRETER_ALIASES[identity(table)[2]]
+        if not re.search(r"UND\s+__tls_get_addr@GLIBC_2\.3 ", table) or alias not in dynamic(table, consumer)[0]:
+            self.skipTest("requires a versioned __tls_get_addr request")
+        run = subprocess.run([sys.executable, "-B", Path(__file__).with_name("audit_abi_exports.py"),
+                              "--frankenos-runtime", libc, "--consumer", consumer, "--consumer", provider],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 3, run.stderr or run.stdout)
+        try:
+            requester, supplied = json.loads(run.stdout)["consumers"]
+        except json.JSONDecodeError as error:
+            self.fail(f"invalid audit response: {error}, stderr={run.stderr!r}")
+        self.assertFalse(supplied["blocked"])
+        self.assertEqual(requester["companion_errors"], [f"{alias}: missing interpreter for __tls_get_addr@GLIBC_2.3"])
+
+    def test_real_image_with_a_substituted_unversioned_library(self):
+        # Distro files are controls only. Never run either DSO.
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        # Exercise PCRE2 independently of libselinux's loader dependency.
+        consumer = libc.with_name("libpcre2-posix.so.3")
+        provider = libc.with_name("libpcre2-8.so.0")
         substitute = libc.parent / "gconv/UTF-16.so"
         if not all(path.is_file() for path in (consumer, provider, substitute)):
-            self.skipTest("requires distro libselinux, PCRE2 and gconv")
+            self.skipTest("requires distro PCRE2, its POSIX wrapper and gconv")
         table = read_library(consumer)[1]
         if (provider.name not in dynamic(table, consumer)[0] or
                 not re.search(r"UND\s+pcre2_match_8$", table, re.M) or
