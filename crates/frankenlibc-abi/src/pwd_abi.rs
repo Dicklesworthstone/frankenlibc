@@ -605,7 +605,7 @@ fn passwd_answer(key: PwKey<'_>, buffer: Option<usize>) -> Answer<frankenlibc_co
 }
 
 /// A non-reentrant lookup's result in thread-local storage, or NULL with the
-/// errno to report (`None` leaves errno alone, as a plain miss does).
+/// backend error, if any. A hit and an ordinary miss both clear errno.
 fn static_passwd(
     answer: Answer<frankenlibc_core::pwd::Passwd>,
 ) -> (*mut libc::passwd, Option<c_int>) {
@@ -738,10 +738,9 @@ pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut libc::passwd {
     } else {
         static_passwd(passwd_switch(&services, PwKey::Name(name_bytes), None))
     };
-    if let Some(err) = err {
-        unsafe { set_abi_errno(err) };
-    }
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, result.is_null());
+    // SAFETY: publish only the final lookup status to this thread's errno.
+    unsafe { set_abi_errno(err.unwrap_or(0)) };
     result
 }
 
@@ -765,10 +764,9 @@ pub unsafe extern "C" fn getpwuid(uid: libc::uid_t) -> *mut libc::passwd {
     } else {
         static_passwd(passwd_switch(&services, PwKey::Uid(uid), None))
     };
-    if let Some(err) = err {
-        unsafe { set_abi_errno(err) };
-    }
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, result.is_null());
+    // SAFETY: publish only the final lookup status to this thread's errno.
+    unsafe { set_abi_errno(err.unwrap_or(0)) };
     result
 }
 
@@ -1326,21 +1324,21 @@ pub unsafe extern "C" fn getspnam(name: *const c_char) -> *mut c_void {
     let Some(name_bytes) = (unsafe { bounded_cstr_bytes(name) }) else {
         return ptr::null_mut();
     };
-    match shadow_answer(name_bytes, None) {
-        Answer::Found(entry) => with_shadow_storage(|storage| {
-            fill_shadow_parsed(&entry, &mut storage.buf, &mut storage.entry);
-            &mut storage.entry as *mut SpwdEntry as *mut c_void
-        }),
-        Answer::NotFound => ptr::null_mut(),
-        Answer::Unavailable(err) | Answer::TryAgain(err) => {
-            unsafe { set_abi_errno(err) };
-            ptr::null_mut()
+    let (result, error) = match shadow_answer(name_bytes, None) {
+        Answer::Found(entry) => {
+            let result = with_shadow_storage(|storage| {
+                fill_shadow_parsed(&entry, &mut storage.buf, &mut storage.entry);
+                &mut storage.entry as *mut SpwdEntry as *mut c_void
+            });
+            (result, 0)
         }
-        Answer::BufferTooSmall => {
-            unsafe { set_abi_errno(libc::ERANGE) };
-            ptr::null_mut()
-        }
-    }
+        Answer::NotFound => (ptr::null_mut(), 0),
+        Answer::Unavailable(err) | Answer::TryAgain(err) => (ptr::null_mut(), err),
+        Answer::BufferTooSmall => (ptr::null_mut(), libc::ERANGE),
+    };
+    // SAFETY: the final result owns this thread's errno, including a clean miss.
+    unsafe { set_abi_errno(error) };
+    result
 }
 
 /// The files source of the shadow database: an unreadable /etc/shadow (the

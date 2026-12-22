@@ -1163,16 +1163,21 @@ def netdb_probe(provider, initial):
     return rows
 
 
+def netdb_mounts(tmp_path, present):
+    etc = tmp_path / ("complete" if present else "missing")
+    etc.mkdir()
+    (etc / "nsswitch.conf").write_text("".join(f"{db}: files\n" for db in NETDB_RECORDS))
+    if present:
+        for db, record in NETDB_RECORDS.items():
+            (etc / db).write_text(record + "\n")
+    return ["--ro-bind", str(etc), "/etc"]
+
+
 def test_netdb_image_files(tmp_path):
     for present in (False, True):
-        etc = tmp_path / ("complete" if present else "missing")
-        etc.mkdir()
-        (etc / "nsswitch.conf").write_text("".join(f"{db}: files\n" for db in NETDB_RECORDS))
-        if present:
-            for db, record in NETDB_RECORDS.items():
-                (etc / db).write_text(record + "\n")
+        mounts = netdb_mounts(tmp_path, present)
         for seed in (0, 7777):
-            results = image_results("netdb", ["--ro-bind", str(etc), "/etc"], str(seed))
+            results = image_results("netdb", mounts, str(seed))
             expected = {f"_nss_files_set{db}ent": [1, seed] if present else [-1, errno.ENOENT]
                         for db in ("serv", "proto", "net", "rpc", "ether", "netgr", "pw", "gr", "sp", "sg", "alias")}
             for name, canonical in (("getservbyname", "flc-demo"), ("getprotobyname", "flc-protocol"),
@@ -1187,10 +1192,54 @@ def test_netdb_image_files(tmp_path):
                 assert results[mode] == results["glibc"], (mode, present, seed, results)
 
 
+def account_probe(provider):
+    rows = []
+    for symbol, known in (("getpwnam", b"flc-account"), ("getpwuid", 23231),
+                          ("getgrnam", b"flc-group"), ("getgrgid", 23232), ("getspnam", b"flc-account")):
+        arg = S if isinstance(known, bytes) else c.c_uint
+        missing = b"flc-absent" if arg is S else 99999
+        lookup = abi(symbol, c.POINTER(S), arg, provider=provider)
+        reentrant = abi(symbol + "_r", I, arg, P, P, N, P, provider=provider)
+        for seed in (0, 7777):
+            for key in (known, missing, known):
+                c.set_errno(seed)
+                result = lookup(key)
+                saved = c.get_errno()
+                # The first field of passwd, group and spwd is the name.
+                name = result[0].decode("ascii") if result else None
+                entry, buf = (P * 16)(), c.create_string_buffer(1024)
+                out = P(c.addressof(buf))  # require an explicit NULL on misses
+                c.set_errno(seed)
+                rc = reentrant(key, entry, buf, len(buf), c.byref(out))
+                r_errno = c.get_errno()
+                assert out.value in (None, c.addressof(entry)), (symbol, rc, out.value)
+                r_name = c.string_at(entry[0]).decode("ascii") if out.value else None
+                rows.append([symbol, seed, key == known, name, saved, rc, r_name, r_errno])
+    return rows
+
+
+def test_account_lookup_errno(tmp_path):
+    failures = []
+    for present in (False, True):
+        results = image_results("accounts", netdb_mounts(tmp_path, present))
+        assert all(len(rows) == 30 for rows in results.values())
+        error = 0 if present else errno.ENOENT
+        for idx, row in enumerate(results["glibc"]):
+            symbol, seed, hit = row[:3]
+            canonical = "flc-group" if symbol in ("getgrnam", "getgrgid") else "flc-account"
+            name = canonical if present and hit else None
+            assert row[3:] == [name, error, error, name, error], (present, row)
+            for mode in MODES:
+                if results[mode][idx] != row:
+                    failures.append((mode, present, row, results[mode][idx]))
+    assert not failures, (len(failures), failures[:5])
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
-              "locale_names": locale_names_probe, "locale_width": locale_width_probe, "netdb": netdb_probe}
+              "locale_names": locale_names_probe, "locale_width": locale_width_probe,
+              "netdb": netdb_probe, "accounts": account_probe}
     if workload in probes:
         probe = probes[workload]
         print(json.dumps(probe(*sys.argv[2:])))

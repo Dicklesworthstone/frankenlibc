@@ -1594,7 +1594,7 @@
       "access_count": 9,
       "accesses": [
         {
-          "line": 1818,
+          "line": 1816,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/src/pwd_abi.rs",
           "scope": "abi",
@@ -8058,7 +8058,7 @@
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 1201,
+          "line": 1250,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -10823,7 +10823,7 @@
           "snippet": "Self::Shadow => (\"FRANKENLIBC_SHADOW_PATH\", \"/etc/shadow\"),"
         },
         {
-          "line": 1160,
+          "line": 1158,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/pwd_abi.rs",
           "scope": "abi",

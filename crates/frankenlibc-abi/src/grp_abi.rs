@@ -612,7 +612,7 @@ fn group_switch(
 }
 
 /// A non-reentrant lookup's result in thread-local storage, or NULL with the
-/// errno to report (`None` leaves errno alone, as a plain miss does).
+/// backend error, if any. A hit and an ordinary miss both clear errno.
 fn static_group(answer: Answer<frankenlibc_core::grp::Group>) -> (*mut libc::group, Option<c_int>) {
     match answer {
         Answer::Found(entry) => (fill_group_from_entry(&entry), None),
@@ -1086,10 +1086,9 @@ pub unsafe extern "C" fn getgrnam(name: *const c_char) -> *mut libc::group {
     } else {
         static_group(group_switch(&services, GrKey::Name(name_bytes), None))
     };
-    if let Some(err) = err {
-        unsafe { set_abi_errno(err) };
-    }
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, result.is_null());
+    // SAFETY: publish only the final lookup status to this thread's errno.
+    unsafe { set_abi_errno(err.unwrap_or(0)) };
     result
 }
 
@@ -1113,10 +1112,9 @@ pub unsafe extern "C" fn getgrgid(gid: libc::gid_t) -> *mut libc::group {
     } else {
         static_group(group_switch(&services, GrKey::Gid(gid), None))
     };
-    if let Some(err) = err {
-        unsafe { set_abi_errno(err) };
-    }
     runtime_policy::observe(ApiFamily::Resolver, decision.profile, 15, result.is_null());
+    // SAFETY: publish only the final lookup status to this thread's errno.
+    unsafe { set_abi_errno(err.unwrap_or(0)) };
     result
 }
 
