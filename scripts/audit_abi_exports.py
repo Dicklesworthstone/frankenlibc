@@ -819,6 +819,16 @@ NSS_DATABASES = frozenset("""
 """.split())
 COMPAT_DATABASES = ("passwd", "shadow", "group", "initgroups")
 PUBLICKEY_IMPORTS = {"getpublickey", "getsecretkey", "netname2host", "netname2user"}
+# These entry points can send queries independently of nsswitch.conf.
+# The stateful variants can initialize an unconfigured resolver as well.
+DIRECT_DNS_IMPORTS = {
+    f"{prefix}res_{state}{op}" for prefix in ("", "__") for state in ("", "n")
+    for op in ("query", "querydomain", "search", "send")
+} | {
+    "_nss_dns_gethostbyname_r", "_nss_dns_gethostbyname2_r", "_nss_dns_gethostbyname3_r",
+    "_nss_dns_gethostbyname4_r", "_nss_dns_gethostbyaddr_r", "_nss_dns_gethostbyaddr2_r",
+    "_nss_dns_getnetbyname_r", "_nss_dns_getnetbyaddr_r",
+}
 
 
 def nss_sources(database, policy):
@@ -1126,6 +1136,11 @@ def builtin_ctype_source(read, archive, records):
     return "directory"
 
 
+def nss_uses_dns(report):
+    sources = report.get("nss_sources", {})
+    return any("dns" in sources.get(database, ()) for database in ("hosts", "networks"))
+
+
 def image_hosts(read, report, errors):
     sources = image_nss(read("etc/nsswitch.conf", optional=True) or b"", report, errors)
     for source in dict.fromkeys(sources):
@@ -1136,7 +1151,13 @@ def image_hosts(read, report, errors):
             read("etc/hosts")
         except ValueError as error:
             errors.append(str(error))
-    if "dns" in sources or "dns" in report["nss_sources"].get("networks", ()):
+    if nss_uses_dns(report):
+        errors.extend(image_nameservers(read, report))
+
+
+def image_nameservers(read, report):
+    errors = []
+    try:
         servers = []
         for line in read("etc/resolv.conf").split(b"\n"):
             # ResolverConfig::parse_line separates fields only on spaces
@@ -1152,6 +1173,9 @@ def image_hosts(read, report, errors):
         report["nameservers"] = servers
         if not servers:
             errors.append("no explicit nameserver in etc/resolv.conf")
+    except ValueError as error:
+        errors.append(str(error))
+    return errors
 
 
 def image_locales(read, locales, report, errors):
@@ -1208,13 +1232,11 @@ def image_locales(read, locales, report, errors):
             sources[name] = "unsupported"
 
 
-def image_configuration(root, locales):
-    """Inspect image inputs only. Never read a missing file from the audit host."""
+def image_reader(root, hashes):
+    """Never read a missing file from the audit host."""
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("image root must be a directory")
-    hashes, errors = {}, []
-    report = {"files_sha256": hashes, "errors": errors, "locales": {}}
 
     def read(relative, *, optional=False):
         try:
@@ -1232,6 +1254,13 @@ def image_configuration(root, locales):
         hashes[relative] = hashlib.sha256(data).hexdigest()
         return data
 
+    return read
+
+
+def image_configuration(root, locales):
+    errors = []
+    report = {"files_sha256": {}, "errors": errors, "locales": {}}
+    read = image_reader(root, report["files_sha256"])
     try:
         image_hosts(read, report, errors)
     except ValueError as error:
@@ -1239,6 +1268,25 @@ def image_configuration(root, locales):
     image_locales(read, locales, report, errors)
     report["blocked"] = bool(errors)
     return report
+
+
+def image_binding_check(root, image, runtime):
+    """Only direct callers need a resolver when NSS itself does not use DNS."""
+    if nss_uses_dns(image):
+        return None  # The shared image check already covers every program.
+
+    @cache
+    def resolver_error():
+        read = image_reader(root, image["files_sha256"])
+        return ", ".join(image_nameservers(read, image))
+
+    def check(provider, name):
+        if provider is runtime.startup and name.partition("@")[0] in DIRECT_DNS_IMPORTS:
+            if error := resolver_error():
+                return f"{name}: {error}"
+        return None
+
+    return check
 
 
 def consumer_report(path, digest, table, target, providers, interpreter, *, image=None):
@@ -1367,7 +1415,8 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
         reports.append(consumer_report(path, digest, table, target, providers, interpreter,
                                        image=result.get("image")))
     if runtime:
-        scopes = list(startup_scopes(tables, library_paths, providers, interpreter))
+        check = image_binding_check(image_root, result["image"], abi) if image_root is not None else None
+        scopes = list(startup_scopes(tables, library_paths, providers, interpreter, check_binding=check))
         # A foreign-architecture input cannot participate in native lookup.
         # Keep its own refusal visible alongside the native scopes.
         foreign = {path for path, _, _ in inputs if path not in tables}

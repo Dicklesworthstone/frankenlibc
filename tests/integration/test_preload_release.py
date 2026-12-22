@@ -644,6 +644,14 @@ def resolver_call(bind, operation):
 
     name = b"absent.test" if operation == "missing" else b"image.test"
     ip = socket.inet_aton("192.0.2.81")
+    if operation == "direct_query":
+        query = bind("res_query", I, S, I, I, P, I)
+        herr = bind("__h_errno_location", c.POINTER(I))()
+        answer = c.create_string_buffer(512)
+        herr[0] = 898
+        c.set_errno(897)
+        rc = query(name, 1, 1, answer, len(answer))  # IN A
+        return [rc, c.get_errno(), herr[0]]
     if operation in ("forward", "missing"):
         lookup = bind("getaddrinfo", I, S, S, P, P)
         free = bind("freeaddrinfo", None, P)
@@ -810,6 +818,15 @@ def test_resolver_image_sources(tmp_path):
         ("files [NOTFOUND=return] dns", "missing", [socket.EAI_NONAME, None], 0),
         ("dns", "forward", [socket.EAI_AGAIN, None], 1),
         ("dns files", "forward", [0, "192.0.2.81"], 1),
+    ])
+
+
+def test_resolver_direct_query_under_files_only(tmp_path):
+    # The same name is present in /etc/hosts. An explicit res_query still
+    # sends an A question and the silent nameserver yields TRY_AGAIN.
+    compare_resolver(tmp_path, [
+        ("files", "forward", [0, "192.0.2.81"], 0),
+        ("files", "direct_query", [-1, errno.ETIMEDOUT, 2], 1),
     ])
 
 

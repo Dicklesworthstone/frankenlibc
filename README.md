@@ -256,8 +256,8 @@ in the loader. A default export at another version cannot satisfy it. See `compa
 missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
 required NSS modules.
 
-Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for databases, inherited policies and active `compat` backends.
-External NSS modules and DNS without a nameserver block the image. Secure RPC needs `publickey: files` to avoid NIS.
+Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for inherited policies and active `compat` backends. External NSS modules and NSS use of DNS without an explicit nameserver block the image. Secure RPC needs `publickey: files` to avoid NIS.
+Even with `hosts: files`, programs that bind directly to runtime DNS operations such as `res_query` need a nameserver in the image’s `/etc/resolv.conf`. The audit checks required imports across each program’s dependencies and reports failures in `startup_scopes`.
 
 Repeat `--locale` as needed (default `C.UTF-8`). The audit checks archive lookup and compiled `LC_CTYPE` codesets and widths against `setlocale` and the runtime's [`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs). Named UTF-8 locales need `MB_CUR_MAX` of six.
 For `C.UTF-8` and `C.utf8`, `image.builtin_utf8_ctype` reports the wide character tables on the default search path. The runtime checks the `C.utf8` archive record first (`archive`), then `C.utf8/LC_CTYPE` (`directory`), then its own tables (`internal`). Unsupported data blocks qualification.

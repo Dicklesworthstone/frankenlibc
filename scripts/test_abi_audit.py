@@ -16,7 +16,7 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    check_category, consumer_report, image_configuration, nis_coverage, qualify_startup_scopes, read_library,
+    check_category, consumer_report, image_binding_check, image_configuration, nis_coverage, qualify_startup_scopes, read_library,
     release_elf_errors, release_elf_evidence,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
@@ -400,12 +400,59 @@ class ImageAudit(unittest.TestCase):
                     self.assertEqual(result["locales"]["qt_QT.UTF-8"],
                                      "directory" if size == expected else "unsupported")
 
-    def test_configuration_alone_can_block_a_consumer(self):
+    def audit_image(self, root, expected, *args):
         # Distro files are controls for the audit, never candidate evidence.
         libc = next(line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
                     if line.endswith("/libc.so.6"))
         command = [sys.executable, "-B", str(Path(__file__).with_name("audit_abi_exports.py")),
-                   "--frankenos-runtime", libc, "--consumer", "/usr/bin/locale"]
+                   "--frankenos-runtime", libc, "--consumer", "/usr/bin/locale", "--image-root", root, *args]
+        run = subprocess.run(command, capture_output=True, timeout=15)
+        self.assertEqual(run.returncode, expected, run.stderr)
+        try:
+            result = json.loads(run.stdout)
+        except json.JSONDecodeError as error:
+            self.fail(f"invalid audit response for {root}: {error}, stderr={run.stderr!r}")
+        self.assertEqual(result["runtime_needed"], dynamic(read_library(Path(libc))[1], libc)[0])
+        self.assertTrue(result["runtime_dynamic_imports"]["required"])
+        self.assertFalse(result["consumers"][0]["blocked"])
+        return result
+
+    def test_direct_dns_requires_a_resolver_only_for_the_binding_program(self):
+        # Keep the distribution ELF's version requirements and relocations.
+        # Substitute a same-length undefined function in the dynamic strings.
+        # This control is inspected offline and is never executed.
+        app = Path("/usr/bin/locale")
+        original = app.read_bytes()
+        probe = self.work / "resolver"
+        self.assertIn(b"nl_langinfo\0", original)
+        probe.write_bytes(original.replace(b"nl_langinfo\0", b"__res_query\0"))
+        supplied = "nameserver 192.0.2.53\n"
+        outside = self.image()
+        (outside / "etc/resolv.conf").symlink_to("/etc/resolv.conf")
+        for root, error in ((self.image(), "missing image file"),
+                            (self.image(resolver="# empty\n"), "no explicit nameserver"),
+                            (self.image(resolver="nameserver invalid\n"), "invalid nameserver"),
+                            (outside, "resolves outside image"), (self.image(resolver=supplied), None)):
+            with self.subTest(error=error):
+                result = self.audit_image(root, 3 if error else 0, "--consumer", probe)
+                self.assertFalse(result["image"]["blocked"])
+                self.assertEqual(result["blocked"], bool(error))
+                scopes = {Path(row["root"]): row for row in result["startup_scopes"]}
+                self.assertFalse(scopes[app]["blocked"])
+                self.assertEqual(scopes[probe]["blocked"], bool(error))
+                if error:
+                    blocker, = scopes[probe]["blockers"]
+                    self.assertEqual(blocker["path"], str(probe))
+                    reason = " ".join(blocker["companion_errors"])
+                    self.assertIn("__res_query@GLIBC_", reason)
+                    self.assertIn("etc/resolv.conf", reason)
+                    self.assertIn(error, reason)
+                else:
+                    self.assertEqual(result["image"]["nameservers"], ["192.0.2.53"])
+                    self.assertEqual(result["image"]["files_sha256"]["etc/resolv.conf"],
+                                     hashlib.sha256(supplied.encode()).hexdigest())
+
+    def test_configuration_alone_can_block_a_consumer(self):
         valid, archive = self.archive("qt_QT.utf8")
         broken = self.image()
         data = bytearray(archive.read_bytes())
@@ -420,15 +467,7 @@ class ImageAudit(unittest.TestCase):
                                (self.image("hosts: files\npasswd: files externalusers"), 3),
                                (valid, 0), (broken, 3), (builtin, 3)):
             args = ["--locale", "qt_QT.UTF-8"] if root in (valid, broken) else []
-            run = subprocess.run([*command, "--image-root", root, *args], capture_output=True, timeout=15)
-            self.assertEqual(run.returncode, expected, run.stderr)
-            try:
-                result = json.loads(run.stdout)
-            except json.JSONDecodeError as error:
-                self.fail(f"invalid audit response for {root}: {error}, stderr={run.stderr!r}")
-            self.assertEqual(result["runtime_needed"], dynamic(read_library(Path(libc))[1], libc)[0])
-            self.assertTrue(result["runtime_dynamic_imports"]["required"])
-            self.assertFalse(result["consumers"][0]["blocked"])
+            result = self.audit_image(root, expected, *args)
             if root == broken:
                 self.assertIn("MB_CUR_MAX 4", " ".join(result["image"]["errors"]))
             if root == builtin:
@@ -1275,17 +1314,53 @@ class StartupImports(unittest.TestCase):
         table = table.replace("FUNC GLOBAL DEFAULT 1 convert@@V2", definition)
         return table + "".join(f" 0x01 (NEEDED) Shared library: [{name}]\n" for name in needed)
 
-    def verdicts(self, programs, libraries, runtime=None, *, image=None):
+    def verdicts(self, programs, libraries, runtime=None, *, image=None, image_root=None):
         paths = {name: Path(name) for name in libraries}
         providers = {name: provider_abi(table) for name, table in libraries.items()}
         if runtime:
             providers["libc.so.6"] = provider_abi(runtime)
+            providers["libresolv.so.2"] = providers["libc.so.6"]
         tables = {Path(name): table for name, table in {**programs, **libraries}.items()}
         target = identity(next(iter(tables.values())))
         reports = [consumer_report(path, hashlib.sha256(table.encode()).hexdigest(), table,
                                    target, providers, None, image=image) for path, table in tables.items()]
-        scopes = startup_scopes(tables, paths, providers)
+        check = image_binding_check(image_root, image, providers["libc.so.6"]) if image_root else None
+        scopes = startup_scopes(tables, paths, providers, check_binding=check)
         return {row["root"]: row for row in qualify_startup_scopes(reports, scopes, False)}
+
+    def test_direct_dns_follows_the_first_definition_in_each_scope(self):
+        for machine in INTERPRETER_ALIASES:
+            root = Path(tempfile.mkdtemp(prefix="abi-files-only-"))
+            (root / "etc").mkdir()
+            (root / "etc/nsswitch.conf").write_text("hosts: files\n")
+            (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
+            for name in ("res_query", "__res_search", "res_nsend", "__res_nquerydomain",
+                         "_nss_dns_gethostbyname4_r", "_nss_dns_getnetbyaddr_r"):
+                with self.subTest(machine=machine, name=name):
+                    definition = f"FUNC GLOBAL DEFAULT 1 {name}"
+                    runtime = self.table(definition=definition, machine=machine)
+                    plugin = self.table("libresolv.so.2", symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
+                    programs = {"client": self.table("plugin", machine=machine),
+                                "local": self.table("plugin", definition=definition, machine=machine)}
+                    rows = self.verdicts(programs, {"plugin": plugin}, runtime,
+                                         image=image_configuration(root, None), image_root=root)
+                    self.assertFalse(rows["local"]["blocked"])
+                    blocker, = rows["client"]["blockers"]
+                    self.assertEqual(blocker["path"], "plugin")
+                    self.assertEqual(blocker["companion_errors"], [f"{name}: missing image file etc/resolv.conf"])
+
+            # Building packets, initializing state and NSS lookups do not
+            # independently require DNS. Neither does a weak reference.
+            (root / "etc/resolv.conf").write_text("nameserver ::1\n")
+            for binding, name in (("WEAK", "res_query"), ("GLOBAL", "res_mkquery"), ("GLOBAL", "__res_ninit"),
+                                  ("GLOBAL", "getaddrinfo"), ("GLOBAL", "_nss_dns_getcanonname_r")):
+                with self.subTest(machine=machine, name=name):
+                    runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}", machine=machine)
+                    app = self.table("libc.so.6", symbol=f"FUNC {binding} DEFAULT UND {name}", machine=machine)
+                    image = image_configuration(root, None)
+                    rows = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)
+                    self.assertFalse(rows["app"]["blocked"])
+                    self.assertNotIn("etc/resolv.conf", image["files_sha256"])
 
     def test_dynamic_relocations_are_checked_per_machine_and_program(self):
         source = (Path(__file__).resolve().parents[1] / "tools/ld_frankenlibc/src/lib.rs").read_text()

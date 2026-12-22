@@ -410,7 +410,7 @@ def startup_object(table, path=None):
     return StartupObject(needed, imports, exports, bare, static_tls_module(table, path))
 
 
-def startup_import_error(request, scope):
+def startup_import_error(request, scope, check_binding=None):
     """Check the first binding in lookup order, including weak definitions."""
     root, executable = scope[0]
     name, kind, variant, provider, copy_size = request
@@ -445,7 +445,9 @@ def startup_import_error(request, scope):
         if copy_size is not None and not any(
                 d.kind == kind and d.variant_pcs == variant and d.size >= copy_size for d in definitions):
             return f"{source}: undersized COPY import {name} in {root} ({copy_size} bytes)"
-        return None
+        # An image requirement can depend on the winning definition, even
+        # when several executables share the same requesting DSO.
+        return check_binding(obj, name) if check_binding else None
     return named_error or f"unresolved {category} import {name} in {root}"
 
 
@@ -456,7 +458,7 @@ class StartupScope(NamedTuple):
     static_tls_modules: int | None = None
 
 
-def startup_scopes(tables, library_paths, providers, interpreter=None):
+def startup_scopes(tables, library_paths, providers, interpreter=None, *, check_binding=None):
     """Resolve imports in each program's own startup scope.
 
     Only supplied application DSOs have paths here. Runtime aliases are
@@ -515,7 +517,7 @@ def startup_scopes(tables, library_paths, providers, interpreter=None):
                 for request in obj.imports:
                     if interpreter is None and request.provider in INTERPRETER_NAMES and request.copy_size is None:
                         continue  # companion_errors reports the missing interpreter.
-                    if error := startup_import_error(request, scope):
+                    if error := startup_import_error(request, scope, check_binding):
                         errors[path].add(error)
         yield StartupScope(root, tuple(members), dict(errors), count if complete else None)
 
