@@ -370,6 +370,9 @@ def test_real_errno_probe():
     for stem in ("strto", "wcsto"):
         for suffix in ("l", "ul", "ll", "ull", "imax", "umax", "l_l", "ul_l", "ll_l", "ull_l"):
             required.update((stem + suffix, "__isoc23_" + stem + suffix))
+    required.update({"lseek", "lseek64", "read", "write", "readv", "writev", "pread", "pwrite",
+                     "pread64", "pwrite64", "preadv", "pwritev", "preadv64", "pwritev64",
+                     "preadv2", "pwritev2", "preadv64v2", "pwritev64v2"})
     assert required <= dag.ERRNO_SYMBOLS
     # The release caller gate pins its interposer for the entire invocation.
     # Only use a separate retained probe artifact outside that gate.
@@ -393,6 +396,15 @@ def test_real_errno_probe():
             "posix_madvise": {"hardened": "case 3 buffer_sha256 mismatch"}
         }
         page["buffer_sha256"] = original
+        # Equivalent large-file aliases have identical byte results. Even a
+        # single exchange of their observations must invalidate both names.
+        first, second = host["preadv"]["cases"], host["preadv64"]["cases"]
+        first[0], second[0] = second[0], first[0]
+        assert dag.errno_failures(observations, digest, owners) == {
+            "preadv": {"glibc": "case 0 symbol mismatch"},
+            "preadv64": {"glibc": "case 0 symbol mismatch"},
+        }
+        first[0], second[0] = second[0], first[0]
         # These two decoders return identical bytes for U+1F30D. Swapping
         # their real observations must still invalidate exactly both calls.
         left, right = host["mbrtowc"]["cases"], host["mbrtoc32"]["cases"]
@@ -450,7 +462,10 @@ def test_cached_digest_still_checks_the_live_address():
                                     "c23_prefix", "c23_locale", "c23_host", "legacy_binary", "legacy_range",
                                     "allocation_errno", "allocation_size", "allocation_bytes", "allocation_offset",
                                     "advice_position", "advice_pipe", "advice_alias", "advice_skipped",
-                                    "page_advice", "page_error", "page_provider"])
+                                    "page_advice", "page_error", "page_provider",
+                                    "read_tail", "write_nul", "iov_gap", "iov_size", "io_short", "io_empty",
+                                    "io_bad_fd", "io_error", "pos_cursor", "io_current", "io_flags", "io_missing",
+                                    "seek_high", "seek_error", "seek_whence", "seek_cursor"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -478,6 +493,11 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "advice_position": "posix_fadvise64", "advice_pipe": "posix_fadvise",
         "advice_alias": "posix_fadvise64", "advice_skipped": "posix_fadvise64",
         "page_advice": "posix_madvise", "page_error": "posix_madvise", "page_provider": "posix_madvise",
+        "read_tail": "read", "write_nul": "write", "iov_gap": "readv", "iov_size": "writev",
+        "io_short": "pread64", "io_empty": "pwritev64", "io_bad_fd": "preadv64", "io_error": "pwrite",
+        "pos_cursor": "pwrite64", "io_current": "preadv2", "io_flags": "pwritev64v2",
+        "io_missing": "preadv64v2", "seek_high": "lseek64", "seek_error": "lseek",
+        "seek_whence": "lseek64", "seek_cursor": "lseek",
     }.get(change, "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -513,7 +533,7 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["provider_sha256"] = "c" * 64
     elif change == "missing_case":
         host[symbol]["cases"].pop()
-    elif change in {"absent", "c23_absent", "advice_skipped"}:
+    elif change in {"absent", "c23_absent", "advice_skipped", "io_missing"}:
         host.pop(symbol)
     elif change == "skipped":
         host[symbol] = dict(error="skipped")
@@ -611,6 +631,37 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["cases"][2]["advice"] = 0  # outputs identical to POSIX_MADV_NORMAL
     elif change == "page_error":
         candidate["cases"][-1].update(result=-1, errno=22)
+    elif change in {"read_tail", "iov_gap", "write_nul"}:
+        field = "buffer" if change == "write_nul" else "data"
+        index = {"read_tail": 3, "iov_gap": 2, "write_nul": 3}[change]
+        row = candidate["cases"][0]
+        data = bytearray.fromhex(row[field])
+        data[index] ^= 1
+        row[field] = data.hex()
+    elif change == "iov_size":
+        candidate["cases"][0]["first_length"] = 2
+    elif change == "io_short":
+        candidate["cases"][0]["result"] = 4
+    elif change == "io_empty":
+        next(row for row in candidate["cases"] if row["count"] == 0)["result"] = -1
+    elif change == "io_bad_fd":
+        next(row for row in host[symbol]["cases"] if row["fd"] == -1)["errno"] = 0
+    elif change == "io_error":
+        next(row for row in candidate["cases"] if row["offset"] < 0)["errno"] = 7777
+    elif change == "pos_cursor":
+        candidate["cases"][0]["position"] = 5
+    elif change == "io_current":
+        next(row for row in candidate["cases"] if row["offset"] == -1)["position"] = 2
+    elif change == "io_flags":
+        next(row for row in candidate["cases"] if row["flags"])["flags"] = 0
+    elif change == "seek_high":
+        next(row for row in candidate["cases"] if row["result"] > 2**32)["result"] = 1
+    elif change == "seek_error":
+        next(row for row in candidate["cases"] if row["fd"] == "pipe")["errno"] = 9
+    elif change == "seek_whence":
+        candidate["cases"][0]["whence"] = -1
+    elif change == "seek_cursor":
+        candidate["cases"][0]["position"] = 2
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)

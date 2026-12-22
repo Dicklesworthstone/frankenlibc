@@ -141,13 +141,29 @@ def file_operand(kind):
             os.close(writer)
             os.close(reader)
     else:
-        fd = os.memfd_create("posix-errno")
+        fd = os.memfd_create("file-errno")
         try:
-            if os.write(fd, b"A\0\xc5Z") != 4 or os.lseek(fd, 2, os.SEEK_SET) != 2:
+            # Prepare and observe the bytes through mappings, independently
+            # of the read/write calls under test.
+            os.ftruncate(fd, 4)
+            with mmap.mmap(fd, 4) as content:
+                content[:] = b"A\0\xc5Z"
+            if os.lseek(fd, 2, os.SEEK_SET) != 2:
                 raise ValueError("could not prepare file operand")
             yield fd
         finally:
             os.close(fd)
+
+
+def file_state(fd):
+    # Observe the kernel cursor without asking lseek to verify itself.
+    info = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+    position = next((int(line[4:]) for line in info if line.startswith("pos:")), None)
+    size = os.fstat(fd).st_size
+    if position is None or not 0 < size <= 8:
+        raise ValueError("unexpected file state")
+    with mmap.mmap(fd, size, access=mmap.ACCESS_READ) as content:
+        return dict(position=position, size=size, buffer=content[:].hex())
 
 
 def file_operations(function):
@@ -173,8 +189,84 @@ def file_operations(function):
                 if not allocate:
                     row["advice"] = advice
                 if kind == "memfd":
-                    row.update(position=os.lseek(fd, 0, os.SEEK_CUR), size=os.fstat(fd).st_size,
-                               buffer=os.pread(fd, 8, 0).hex())
+                    row.update(file_state(fd))
+            yield row
+
+
+class Iovec(c.Structure):
+    _fields_ = [("base", c.c_void_p), ("length", c.c_size_t)]
+
+
+TRANSFERS = ("read", "write", "readv", "writev", "pread", "pwrite", "pread64", "pwrite64",
+             "preadv", "pwritev", "preadv64", "pwritev64", "preadv2", "pwritev2",
+             "preadv64v2", "pwritev64v2")
+
+
+def transfers(function):
+    name = function.__name__
+    vector, positioned, extended = "v" in name, name.startswith("p"), name.endswith("v2")
+    writing = "write" in name
+    args = [c.c_int, c.c_void_p, c.c_int if vector else c.c_size_t]
+    if positioned:
+        args.append(c.c_int64)
+    if extended:
+        args.append(c.c_int)
+    function.argtypes, function.restype = args, c.c_ssize_t
+    count = 2 if vector else 4
+    offset = 1 if positioned else None
+    inputs = [("memfd", count, offset, 0), ("memfd", 0, offset, 0),
+              (-1, count, offset, 0), (-1, 0, offset, 0)]
+    if positioned:
+        inputs.append(("memfd", count, 1 - (1 << 32), 0))
+    if extended:
+        inputs.append(("memfd", count, -1, 0))  # use and advance the shared cursor
+        if writing:
+            inputs.append(("memfd", count, 1, os.RWF_APPEND))
+    for kind, requested, at, flags in inputs:
+        for seed in (0, 7777):
+            with file_operand(kind) as fd:
+                # Split after one byte. A short read crosses the guard into
+                # the second segment and must leave its unused tail intact.
+                data = b"u\0v\xfe" if writing else b"\xa5" * 4
+                if vector:
+                    data = data[:1] + b"\xa5" + data[1:]
+                block = c.create_string_buffer(b"\xa5" + data + b"\xa5", len(data) + 2)
+                base = c.addressof(block)
+                target = (Iovec * 2)((base + 1, 1), (base + 3, 3)) if vector else base + 1
+                operands = [fd, target, requested]
+                if positioned:
+                    operands.append(at)
+                if extended:
+                    operands.append(flags)
+                c.set_errno(seed)
+                result = function(*operands)
+                saved = c.get_errno()
+                row = dict(fd=kind, count=requested, offset=at, seed=seed, result=result,
+                           errno=saved, data=bytes(block).hex())
+                if vector:
+                    row.update(first_length=target[0].length, second_length=target[1].length)
+                if extended:
+                    row["flags"] = flags
+                if kind == "memfd":
+                    row.update(file_state(fd))
+            yield row
+
+
+def seeks(function):
+    function.argtypes = (c.c_int, c.c_int64, c.c_int)
+    function.restype = c.c_int64
+    for kind, offset, whence in (("memfd", (1 << 32) + 1, os.SEEK_SET),
+                                 ("memfd", -1, os.SEEK_CUR), ("memfd", -1, os.SEEK_END),
+                                 ("memfd", -1, os.SEEK_SET), ("memfd", 1, -1),
+                                 (-1, 1, -1), ("pipe", 0, os.SEEK_CUR)):
+        for seed in (0, 7777):
+            with file_operand(kind) as fd:
+                c.set_errno(seed)
+                result = function(fd, offset, whence)
+                saved = c.get_errno()
+                row = dict(fd=kind, offset=offset, whence=whence, seed=seed, result=result, errno=saved)
+                if kind == "memfd":
+                    row.update(file_state(fd))
             yield row
 
 
@@ -340,7 +432,7 @@ def signatures():
         yield stem + "uq", c.c_ulonglong
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
-    for name in (*FILE_OPERATIONS, "posix_madvise", *MULTIBYTE):
+    for name in (*FILE_OPERATIONS, "posix_madvise", *TRANSFERS, "lseek", "lseek64", *MULTIBYTE):
         yield name, None
 
 
@@ -359,6 +451,10 @@ def main():
                 cases = list(file_operations(function))
             elif name == "posix_madvise":
                 cases = list(memory_advice(function))
+            elif name in TRANSFERS:
+                cases = list(transfers(function))
+            elif name in ("lseek", "lseek64"):
+                cases = list(seeks(function))
             elif name.startswith("strfrom"):
                 cases = formatting(function, result_type)
             else:

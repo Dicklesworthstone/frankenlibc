@@ -22,7 +22,11 @@ MULTIBYTE_SYMBOLS = {
     "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
 }
 POSIX_FILE_SYMBOLS = {"posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64"}
-ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | {
+SCALAR_IO = {"read", "write", "pread", "pwrite", "pread64", "pwrite64"}
+VECTOR_IO = {"readv", "writev", "preadv", "pwritev", "preadv64", "pwritev64",
+             "preadv2", "pwritev2", "preadv64v2", "pwritev64v2"}
+ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | {
+    "lseek", "lseek64",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
     "__isoc23_strtoimax", "__isoc23_strtoumax", "__isoc23_wcstoimax", "__isoc23_wcstoumax",
@@ -278,6 +282,76 @@ def expected_file_cases(symbol, mode):
     return cases
 
 
+def expected_transfer_cases(symbol, mode):
+    """Four input bytes at cursor two. Preserve the guards even across short reads."""
+    vector = symbol in VECTOR_IO
+    extended = symbol in {"preadv2", "preadv64v2", "pwritev2", "pwritev64v2"}
+    positioned = symbol not in {"read", "write", "readv", "writev"}
+    writing = "write" in symbol
+    count = 2 if vector else 4
+    initial = b"A\0\xc5Z"
+    payload = b"u\0v\xfe"
+    cases = []
+
+    def operation(fd, requested, offset, *, error=None, flags=0):
+        data = payload if writing else b"\xa5" * 4
+        content = initial
+        position = 2
+        result = -1 if error else 0
+        if not error and requested:
+            sequential = offset in (None, -1)
+            start = position if sequential else offset
+            if writing:
+                # RWF_APPEND overrides the destination, but an explicit
+                # offset still leaves the shared file cursor unchanged.
+                content = initial[:len(initial) if flags else start] + payload
+                result = len(payload)
+            else:
+                result = len(initial) - start
+                data = initial[start:] + data[result:]
+            if sequential:
+                position += result
+        fields = dict(symbol=symbol, mode=mode, fd=fd, count=requested, offset=offset, result=result)
+        if vector:
+            fields.update(first_length=1, second_length=3)
+            data = data[:1] + b"\xa5" + data[1:]
+        if extended:
+            fields["flags"] = flags
+        if fd == "memfd":
+            fields.update(position=position, size=len(content), buffer=content.hex())
+        fields["data"] = (b"\xa5" + data + b"\xa5").hex()
+        for seed in (0, 7777):
+            cases.append(dict(**fields, seed=seed, errno=error if error else seed))
+
+    offset = 1 if positioned else None
+    for fd, error in (("memfd", None), (-1, errno.EBADF)):
+        operation(fd, count, offset, error=error)
+        operation(fd, 0, offset, error=error)
+    if positioned:
+        operation("memfd", count, -4294967295, error=errno.EINVAL)
+    if extended:
+        operation("memfd", count, -1)
+        if writing:
+            operation("memfd", count, 1, flags=16)
+    return cases
+
+
+def expected_seeks(symbol, mode):
+    cases = []
+    for fd, offset, whence, result, error in (
+        ("memfd", 4294967297, 0, 4294967297, None),
+        ("memfd", -1, 1, 1, None), ("memfd", -1, 2, 3, None),
+        ("memfd", -1, 0, -1, errno.EINVAL), ("memfd", 1, -1, -1, errno.EINVAL),
+        (-1, 1, -1, -1, errno.EBADF), ("pipe", 0, 1, -1, errno.ESPIPE),
+    ):
+        fields = dict(symbol=symbol, mode=mode, fd=fd, offset=offset, whence=whence, result=result)
+        if fd == "memfd":
+            fields.update(position=2 if error else result, size=4, buffer="4100c55a")
+        for seed in (0, 7777):
+            cases.append(dict(**fields, seed=seed, errno=error if error else seed))
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
@@ -285,6 +359,10 @@ def expected_errno_cases(symbol, mode):
         return expected_multibyte_cases(symbol, mode)
     if symbol in POSIX_FILE_SYMBOLS:
         return expected_file_cases(symbol, mode)
+    if symbol in SCALAR_IO or symbol in VECTOR_IO:
+        return expected_transfer_cases(symbol, mode)
+    if symbol in {"lseek", "lseek64"}:
+        return expected_seeks(symbol, mode)
     seeds = (0, 7777)
     if symbol == "posix_madvise":
         intact = hashlib.sha256(b"\xa5" * 4096).hexdigest()

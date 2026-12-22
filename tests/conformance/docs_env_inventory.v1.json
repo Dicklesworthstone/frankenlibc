@@ -1187,7 +1187,7 @@
         {
           "line": 862,
           "path": "README.md",
-          "snippet": "Run `FRANKENLIBC_TEST_LIBRARY=\"$PWD/target/release/libfrankenlibc_abi.so\" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` on Linux LP64 with glibc exposing the C23 symbols. Separate processes check glibc and both interposer modes with `errno` set to 0 and 7777. For 24 legacy and 20 C23 integer parsers the probe checks the provider, result and end pointer in bytes. For `posix_fadvise`, `posix_fallocate` and their 64-bit variants it checks direct error codes, unchanged `errno`, file contents, size and position. For `posix_madvise` it checks that `POSIX_MADV_DONTNEED` preserves private memory."
+          "snippet": "Run `FRANKENLIBC_TEST_LIBRARY=\"$PWD/target/release/libfrankenlibc_abi.so\" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` on Linux LP64 with glibc exposing the C23 symbols. Separate processes check glibc and both interposer modes with `errno` set to 0 and 7777. The probe checks direct errors and unchanged `errno` for `posix_fadvise`, `posix_fallocate`, their 64-bit variants and `posix_madvise`. It verifies that `POSIX_MADV_DONTNEED` preserves private memory. For reads, writes and seeks it checks guarded buffers, file contents, size and the kernel cursor, including short vectored reads, positioned I/O and append mode."
         },
         {
           "line": 3992,
