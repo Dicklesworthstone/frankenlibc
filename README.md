@@ -231,17 +231,17 @@ The check reads ELF metadata without loading objects and reports weak imports se
 Required NIS imports and unsupported audit or filter tags cause exit 3. The installed linker driver
 and workload checks enforce both rules. The scan cannot see later string-based `dlsym` requests.
 
-For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. The companion audit
-records `runtime_needed` and `runtime_dynamic_imports`. It also accepts a dynamically linked
-reference libc for comparison. Check the replacement itself with `--profile standalone-replace`
-before qualifying a release. Use `--consumer` for every
-direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases, including `libcrypt.so.1`,
-`libstdc++.so.6`, `libgcc_s.so.1` and constructor-only DSOs. The audit matches by SONAME and uses the
-basename for unversioned application DSOs without one. It verifies the named provider's version
-and checks the first matching definition in each program's breadth-first lookup order. An earlier
-data symbol can shadow a function even when the named library exports the right version. A shared
-library can use a callback exported by that program. A library supplied for a different program
-cannot fill a missing import.
+For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. The audit records
+`runtime_needed` and `runtime_dynamic_imports` and accepts a reference libc for comparison.
+Check the replacement with `--profile standalone-replace` before qualifying a release. Supply every
+direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases with `--consumer`,
+including `libcrypt.so.1`, `libstdc++.so.6`, `libgcc_s.so.1` and constructor-only DSOs. The audit uses
+SONAME or the basename for unversioned application DSOs without one. It checks named versions
+and the first matching definition in each program's breadth-first lookup order.
+
+Read `startup_scopes` for each program's `members`, dependency `blockers` and `blocked` verdict.
+The `consumers` rows describe individual files. A shared library can need a callback that only one
+program exports. The top-level `blocked` flag covers all supplied files and any image configuration.
 
 For `R_X86_64_COPY` and `R_AARCH64_COPY`, the executable reserves storage for data supplied by a
 library. The audit skips that storage during lookup and requires the first matching object to

@@ -56,7 +56,7 @@ from functools import cache
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, STARTUP_READELF_ARGS,
     Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
-    identity, interpreter_metadata, nis_imports, provider_abi, startup_errors, unsupported_loader_requirements,
+    StartupScope, identity, interpreter_metadata, nis_imports, provider_abi, startup_scopes, unsupported_loader_requirements,
     version_graph, version_needs,
 )
 
@@ -1110,6 +1110,49 @@ def image_configuration(root, locales):
     return report
 
 
+def consumer_report(path, digest, table, target, providers, interpreter):
+    imports = nis_imports(table)
+    unsupported = unsupported_loader_requirements(table)
+    errors = companion_errors(table, target, providers, interpreter) if target else []
+    report = {"path": str(path), "sha256": digest, "imports": imports,
+              "unsupported_loader_requirements": unsupported,
+              "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}
+    if target:
+        report["companion_errors"] = errors
+    return report
+
+
+def qualify_startup_scopes(reports, scopes, image_blocked):
+    """Keep program-specific binding failures separate until every root has a verdict."""
+    by_path = {pathlib.Path(row["path"]): row for row in reports}
+    binding_errors = defaultdict(set)
+    verdicts = []
+    for scope in scopes:
+        blockers = []
+        for path in scope.members:
+            row = by_path[path]
+            failures = scope.errors.get(path, set())
+            errors = sorted(failures.union(row["companion_errors"]))
+            required = [item for item in row["imports"] if item["required"]]
+            unsupported = row["unsupported_loader_requirements"]
+            if errors or required or unsupported:
+                blockers.append({"path": str(path), "companion_errors": errors, "imports": required,
+                                 "unsupported_loader_requirements": unsupported})
+            if failures:
+                binding_errors[path].update(failures)
+        verdicts.append({"root": str(scope.root), "members": list(map(str, scope.members)),
+                         "blockers": blockers, "image_blocked": image_blocked,
+                         "blocked": bool(blockers) or image_blocked})
+
+    # The per-object report includes every failed request from that object.
+    # A callback absent in one program can be exported by another program.
+    for row in reports:
+        if failures := binding_errors.get(pathlib.Path(row["path"])):
+            row["companion_errors"] = sorted(failures.union(row["companion_errors"]))
+            row["blocked"] = True
+    return verdicts
+
+
 def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     """Check only the supplied files, without loading or running any of them."""
     reports = []
@@ -1118,6 +1161,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     providers = {}
     library_paths = {}
     tables = {}
+    target = None
     interpreter = None
     required = set()
     require_soname = set(IMAGE_SONAMES)
@@ -1177,24 +1221,21 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
                 raise ValueError(f"{path}: duplicate or substituted image provider {name}")
             providers[name] = provider_abi(table, allow_empty=name not in require_soname)
             library_paths[name] = path
-        unresolved = startup_errors(tables, library_paths, providers, interpreter)
     for path, digest, table in inputs:
-        imports = nis_imports(table)
-        unsupported = unsupported_loader_requirements(table)
-        errors = companion_errors(table, target, providers, interpreter) if runtime else []
-        if runtime:
-            errors = sorted(set(errors).union(unresolved.get(path, ())))
-        report = {"path": str(path), "sha256": digest, "imports": imports,
-                  "unsupported_loader_requirements": unsupported,
-                  "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}
-        if runtime:
-            report["companion_errors"] = errors
-        reports.append(report)
-    blocked = any(row["blocked"] for row in reports)
+        reports.append(consumer_report(path, digest, table, target, providers, interpreter))
+    image_blocked = False
     if image_root is not None:
         result["image"] = image_configuration(image_root, locales)
-        blocked = blocked or result["image"]["blocked"]
-        result["blocked"] = blocked
+        image_blocked = result["image"]["blocked"]
+    if runtime:
+        scopes = list(startup_scopes(tables, library_paths, providers, interpreter))
+        # A foreign-architecture input cannot participate in native lookup.
+        # Keep its own refusal visible alongside the native scopes.
+        foreign = {path for path, _, _ in inputs if path not in tables}
+        scopes.extend(StartupScope(path, (path,), {}) for path in sorted(foreign))
+        result["startup_scopes"] = qualify_startup_scopes(reports, scopes, image_blocked)
+    blocked = image_blocked or any(row["blocked"] for row in reports)
+    result["blocked"] = blocked
     print(json.dumps(result, sort_keys=True))
     return 3 if blocked else 0
 
@@ -1269,7 +1310,7 @@ def main() -> int:
     parser.add_argument("--consumer", type=pathlib.Path, action="append",
                         help="check standalone loader requirements and NIS imports in an executable or DSO (repeatable)")
     parser.add_argument("--frankenos-runtime", type=pathlib.Path,
-                        help="check DT_NEEDED and required versioned and unversioned imports against supplied objects")
+                        help="check supplied DT_NEEDED dependencies and report startup blockers per program")
     parser.add_argument("--image-root", type=pathlib.Path,
                         help="also check the image's hosts policy, resolver configuration and locale data")
     parser.add_argument("--locale", action="append", help="required image locale (repeatable, default C.UTF-8)")

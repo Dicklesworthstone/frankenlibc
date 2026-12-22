@@ -16,7 +16,8 @@ from pathlib import Path
 from audit_abi_exports import (
     Export, abi_environment, arm_binding_errors, compare, compiler_exports, expected_exports, exports, inventory_errors, name_drift,
     allocator_tls_references, inspect_release_elf, linkage_changes, non_exported_definitions, parse_elf,
-    check_category, image_configuration, nis_coverage, read_library, release_elf_errors, release_elf_evidence,
+    check_category, consumer_report, image_configuration, nis_coverage, qualify_startup_scopes, read_library,
+    release_elf_errors, release_elf_evidence,
 )
 from generate_runtime_env_inventory import SCAN_ROOTS, build_inventory, scan_sources
 from link_replacement import MAP, arm_objcopy, partition, read_reference
@@ -24,7 +25,7 @@ from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, dynamic_imports, executable_entry, identity, nis_imports,
     INTERPRETER_ALIASES, LinkPlan, interpreter_metadata, link_providers, provider_abi, startup_errors,
-    unsupported_loader_requirements, version_needs,
+    startup_scopes, unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
 
@@ -266,6 +267,10 @@ class ImageAudit(unittest.TestCase):
             self.assertFalse(result["consumers"][0]["blocked"])
             self.assertEqual(result["image"]["blocked"], expected == 3)
             self.assertEqual(result["blocked"], expected == 3)
+            scope, = result["startup_scopes"]
+            self.assertEqual(scope["blocked"], expected == 3)
+            self.assertEqual(scope["image_blocked"], expected == 3)
+            self.assertEqual(scope["blockers"], [])
 
 
 class AbiAudit(unittest.TestCase):
@@ -1086,6 +1091,60 @@ class StartupImports(unittest.TestCase):
         table = table.replace("FUNC GLOBAL DEFAULT 1 convert@@V2", definition)
         return table + "".join(f" 0x01 (NEEDED) Shared library: [{name}]\n" for name in needed)
 
+    def verdicts(self, programs, libraries, runtime=None):
+        paths = {name: Path(name) for name in libraries}
+        providers = {name: provider_abi(table) for name, table in libraries.items()}
+        if runtime:
+            providers["libc.so.6"] = provider_abi(runtime)
+        tables = {Path(name): table for name, table in {**programs, **libraries}.items()}
+        target = identity(next(iter(tables.values())))
+        reports = [consumer_report(path, hashlib.sha256(table.encode()).hexdigest(), table,
+                                   target, providers, None) for path, table in tables.items()]
+        scopes = startup_scopes(tables, paths, providers)
+        return {row["root"]: row for row in qualify_startup_scopes(reports, scopes, False)}
+
+    def test_transitive_service_requirement_survives_successful_symbol_lookup(self):
+        for machine in INTERPRETER_ALIASES:
+            programs = {"client": self.table("wrapper", machine=machine),
+                        "lookup": self.table("libc.so.6", machine=machine)}
+            for name in ("yp_bind", "yp_all", "__yp_check", "readColdStartFile", "xdr_domainname"):
+                with self.subTest(machine=machine, name=name):
+                    runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}", machine=machine)
+                    for binding in ("WEAK", "GLOBAL"):
+                        plugin = self.table("libc.so.6", symbol=f"FUNC {binding} DEFAULT UND {name}",
+                                            machine=machine)
+                        rows = self.verdicts(programs, {"plugin": plugin,
+                                                       "wrapper": self.table("plugin", machine=machine)}, runtime)
+                        self.assertFalse(rows["lookup"]["blocked"])
+                        self.assertEqual(rows["client"]["members"], ["client", "wrapper", "plugin"])
+                        self.assertEqual(rows["client"]["blocked"], binding == "GLOBAL")
+                        if binding == "GLOBAL":
+                            blocker, = rows["client"]["blockers"]
+                            self.assertEqual(blocker["path"], "plugin")
+                            self.assertEqual(blocker["companion_errors"], [])
+                            item, = blocker["imports"]
+                            self.assertEqual(item["symbol"], name)
+                            self.assertTrue(item["required"])
+
+    def test_constructor_only_dependencies_and_cycles(self):
+        # No strong imports. A missing DSO or an unsupported loader tag still
+        # prevents the affected program from reaching its entry point.
+        programs = {"client": self.table("one", "two"), "other": self.table()}
+        libs = {"one": self.table("shared"), "two": self.table("shared"),
+                "shared": self.table("two", "init.so")}
+        rows = self.verdicts(programs, libs)
+        self.assertFalse(rows["other"]["blocked"])
+        self.assertTrue(rows["client"]["blocked"])
+        self.assertEqual(rows["client"]["members"], ["client", "one", "two", "shared"])
+        failure, = rows["client"]["blockers"]
+        self.assertEqual(failure["path"], "shared")
+        self.assertEqual(failure["companion_errors"], ["missing image provider init.so"])
+        libs["init.so"] = self.table() + " 0x7fffffff (FILTER) Filter library: [real.so]\n"
+        failure, = self.verdicts(programs, libs)["client"]["blockers"]
+        self.assertEqual(failure["unsupported_loader_requirements"], ["DT_FILTER"])
+        libs["init.so"] = self.table()
+        self.assertFalse(self.verdicts(programs, libs)["client"]["blocked"])
+
     def test_program_callbacks_and_shared_library_scopes(self):
         plugin = self.table(symbol="FUNC GLOBAL DEFAULT UND callback")
         app = self.table("plugin.so", symbol="FUNC GLOBAL DEFAULT UND api",
@@ -1097,6 +1156,12 @@ class StartupImports(unittest.TestCase):
             first, a, second, b = order
             errors = startup_errors({Path(first): a, Path(second): b}, libraries, providers)
             self.assertEqual(errors, {Path("plugin"): {"unresolved unversioned import callback in other"}})
+            rows = self.verdicts({first: a, second: b}, {"plugin.so": plugin})
+            self.assertFalse(rows["app"]["blocked"])
+            self.assertTrue(rows["other"]["blocked"])
+            blocker, = rows["other"]["blockers"]
+            self.assertEqual(blocker["path"], "plugin.so")
+            self.assertEqual(blocker["companion_errors"], ["unresolved unversioned import callback in other"])
 
         # The installed driver must defer callback resolution until the PIE
         # is known, then reject the incomplete program before publication.
@@ -1398,6 +1463,64 @@ class StartupImports(unittest.TestCase):
 
 
 class ImageDependencies(unittest.TestCase):
+    def test_program_verdict_includes_missing_transitive_providers(self):
+        # Inspect ordinary distro binaries as controls without executing them.
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        app, other = Path("/usr/bin/file"), Path("/usr/bin/getent")
+        module = libc.with_name("libmagic.so.1")
+        if not all(path.is_file() for path in (app, other, module)):
+            self.skipTest("requires file, getent and libmagic")
+
+        def needed(path):
+            return set(dynamic(read_library(path)[1], path)[0]) - {"libc.so.6"}
+
+        missing = needed(module)
+        if needed(app) != {module.name} or needed(other) or not missing:
+            self.skipTest("requires separate file and getent dependency graphs")
+        providers = [libc.with_name(name) for name in sorted(missing)]
+        if any(not path.is_file() or needed(path) for path in providers):
+            self.skipTest("requires libmagic dependencies with only libc imports")
+
+        def inspect(paths, expected):
+            cmd = [sys.executable, "-B", Path(__file__).with_name("audit_abi_exports.py"),
+                   "--frankenos-runtime", libc]
+            for path in paths:
+                cmd.extend(["--consumer", path])
+            run = subprocess.run(cmd, capture_output=True, timeout=30)
+            self.assertEqual(run.returncode, expected, run.stderr or run.stdout)
+            try:
+                result = json.loads(run.stdout)
+            except json.JSONDecodeError as error:
+                self.fail(f"invalid audit response for {paths}: {error}, stderr={run.stderr!r}")
+            direct = {Path(row["path"]): row for row in result["consumers"]}
+            self.assertFalse(direct[app]["blocked"])
+            self.assertEqual(result["blocked"], expected == 3)
+            scopes = {Path(row["root"]): row for row in result["startup_scopes"]}
+            self.assertEqual(set(scopes), {app, other})
+            self.assertEqual(scopes[other]["members"], [str(other)])
+            self.assertFalse(scopes[other]["blocked"])
+            return scopes[app]
+
+        incomplete = inspect([app, other, module], 3)
+        self.assertTrue(incomplete["blocked"])
+        self.assertEqual(incomplete["members"], [str(app), str(module)])
+        blocker, = incomplete["blockers"]
+        self.assertEqual(blocker["path"], str(module))
+        self.assertEqual(set(blocker["companion_errors"]), {f"missing image provider {s}" for s in missing})
+        for absent in providers:
+            with self.subTest(absent=absent.name):
+                supplied = [path for path in providers if path != absent]
+                partial = inspect([module, *supplied, app, other], 3)
+                self.assertTrue(partial["blocked"])
+                blocker, = partial["blockers"]
+                self.assertEqual(blocker["path"], str(module))
+                self.assertEqual(blocker["companion_errors"], [f"missing image provider {absent.name}"])
+        complete = inspect([*providers, module, other, app], 0)
+        self.assertFalse(complete["blocked"])
+        self.assertEqual(complete["blockers"], [])
+        self.assertEqual(set(map(Path, complete["members"])), {app, module, *providers})
+
     def test_native_unversioned_dependencies(self):
         self.check_dependencies("gcc")
 

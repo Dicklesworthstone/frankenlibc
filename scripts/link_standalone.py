@@ -399,7 +399,13 @@ def startup_import_error(request, scope):
     return named_error or f"unresolved {category} import {name} in {root}"
 
 
-def startup_errors(tables, library_paths, providers, interpreter=None):
+class StartupScope(NamedTuple):
+    root: Path
+    members: tuple[Path, ...]
+    errors: dict[Path, set[str]]
+
+
+def startup_scopes(tables, library_paths, providers, interpreter=None):
     """Resolve imports in each program's own startup scope.
 
     Only supplied application DSOs have paths here. Runtime aliases are
@@ -409,16 +415,15 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
     objects = {path: providers[name].startup for name, path in library_paths.items()}
     roots = tables.keys() - objects.keys()
     objects.update((path, startup_object(tables[path])) for path in roots)
-    errors = defaultdict(set)
-    if not any(obj.imports for obj in objects.values()):
-        return errors
     visited = set()
     # An isolated cycle of supplied DSOs has no incoming root. Check it
     # once as a standalone group instead of dropping the entire component.
     for root in [*sorted(roots), *sorted(objects.keys() - roots)]:
         if root in visited:
             continue
-        members = {root}
+        # Preserve breadth-first order even for constructor-only dependencies
+        # with no imported symbols. They can still have missing DT_NEEDED edges.
+        members = {root: objects[root]}
         scope = [(str(root), objects[root])]
         queue = deque(objects[root].needed)
         seen = set()
@@ -444,17 +449,26 @@ def startup_errors(tables, library_paths, providers, interpreter=None):
                 continue
             scope.append((name, providers[name].startup))
             if path is not None:
-                members.add(path)
+                members[path] = objects[path]
                 queue.extend(objects[path].needed)
         visited.update(members)
-        if not complete:
-            continue
-        for path in sorted(members):
-            for request in objects[path].imports:
-                if interpreter is None and request.provider in INTERPRETER_NAMES and request.copy_size is None:
-                    continue  # companion_errors reports the missing interpreter.
-                if error := startup_import_error(request, scope):
-                    errors[path].add(error)
+        errors = defaultdict(set)
+        if complete:
+            for path, obj in members.items():
+                for request in obj.imports:
+                    if interpreter is None and request.provider in INTERPRETER_NAMES and request.copy_size is None:
+                        continue  # companion_errors reports the missing interpreter.
+                    if error := startup_import_error(request, scope):
+                        errors[path].add(error)
+        yield StartupScope(root, tuple(members), dict(errors))
+
+
+def startup_errors(tables, library_paths, providers, interpreter=None):
+    """Collect all failed bindings for the link driver's single pass/fail decision."""
+    errors = defaultdict(set)
+    for scope in startup_scopes(tables, library_paths, providers, interpreter):
+        for path, issues in scope.errors.items():
+            errors[path].update(issues)
     return errors
 
 
