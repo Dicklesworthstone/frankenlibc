@@ -818,7 +818,17 @@ NSS_DATABASES = frozenset("""
     ethers rpc netgroup aliases passwd_compat group_compat shadow_compat
 """.split())
 COMPAT_DATABASES = ("passwd", "shadow", "group", "initgroups")
-PUBLICKEY_IMPORTS = {"getpublickey", "getsecretkey", "netname2host", "netname2user"}
+# rpc_abi::rpc_identity_file reads both databases under the publickey
+# NSS policy. authdes_pk_create receives its key from the caller.
+RPC_IDENTITY_MAX_BYTES = 16 * 1024 * 1024
+RPC_IDENTITY_FILES = {
+    "netname2host": "etc/netid",
+    "netname2user": "etc/netid",
+    "authdes_getucred": "etc/netid",
+    "getpublickey": "etc/publickey",
+    "getsecretkey": "etc/publickey",
+    "authdes_create": "etc/publickey",
+}
 # These entry points can send queries independently of nsswitch.conf.
 # The stateful variants can initialize an unconfigured resolver as well.
 DIRECT_DNS_IMPORTS = {
@@ -1238,7 +1248,7 @@ def image_reader(root, hashes):
     if not root.is_dir():
         raise ValueError("image root must be a directory")
 
-    def read(relative, *, optional=False):
+    def read(relative, *, optional=False, max_bytes=None):
         try:
             supplied = root / relative
             path = supplied.resolve(strict=False)
@@ -1248,7 +1258,10 @@ def image_reader(root, hashes):
                 return None
             if not path.is_file():
                 raise ValueError(f"missing image file {relative}")
-            data = path.read_bytes()
+            with path.open("rb") as stream:
+                data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+            if max_bytes is not None and len(data) > max_bytes:
+                raise ValueError(f"{relative} exceeds {max_bytes} bytes")
         except (OSError, RuntimeError) as error:
             raise ValueError(f"unreadable image file {relative}") from error
         hashes[relative] = hashlib.sha256(data).hexdigest()
@@ -1271,34 +1284,44 @@ def image_configuration(root, locales):
 
 
 def image_binding_check(root, image, runtime):
-    """Only direct callers need a resolver when NSS itself does not use DNS."""
-    if nss_uses_dns(image):
-        return None  # The shared image check already covers every program.
+    """Check resources used by the winning runtime definition in each program."""
+    read = image_reader(root, image["files_sha256"])
+    dns_checked = nss_uses_dns(image)
 
     @cache
     def resolver_error():
-        read = image_reader(root, image["files_sha256"])
         return ", ".join(image_nameservers(read, image))
 
-    def check(provider, name):
-        if provider is runtime.startup and name.partition("@")[0] in DIRECT_DNS_IMPORTS:
-            if error := resolver_error():
-                return f"{name}: {error}"
+    @cache
+    def identity_error(path):
+        # Without an explicit selection the runtime defaults to nis nisplus.
+        if "files" not in image.get("nss_sources", {}).get("publickey", ()):
+            return "requires publickey: files in etc/nsswitch.conf"
+        try:
+            read(path, max_bytes=RPC_IDENTITY_MAX_BYTES)
+        except ValueError as error:
+            return str(error)
         return None
+
+    def check(provider, name):
+        if provider is not runtime.startup:
+            return None
+        symbol = name.partition("@")[0]
+        if symbol in DIRECT_DNS_IMPORTS and not dns_checked:
+            error = resolver_error()
+        elif symbol in RPC_IDENTITY_FILES:
+            error = identity_error(RPC_IDENTITY_FILES[symbol])
+        else:
+            return None
+        return f"{name}: {error}" if error else None
 
     return check
 
 
-def consumer_report(path, digest, table, target, providers, interpreter, *, image=None):
+def consumer_report(path, digest, table, target, providers, interpreter):
     imports = nis_imports(table)
     unsupported = unsupported_loader_requirements(table)
     errors = companion_errors(table, target, providers, interpreter) if target else []
-    # The publickey default is nis nisplus. Only the programs that import
-    # this interface need an explicit files selection in the supplied image.
-    if image is not None and "files" not in image.get("nss_sources", {}).get("publickey", ()):
-        for symbol in dynamic_imports(table)["required"]:
-            if symbol.partition("@")[0] in PUBLICKEY_IMPORTS:
-                errors.append(f"{symbol}: requires publickey: files in etc/nsswitch.conf")
     report = {"path": str(path), "sha256": digest, "imports": imports,
               "unsupported_loader_requirements": unsupported,
               "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}
@@ -1412,8 +1435,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
         result["image"] = image_configuration(image_root, locales)
         image_blocked = result["image"]["blocked"]
     for path, digest, table in inputs:
-        reports.append(consumer_report(path, digest, table, target, providers, interpreter,
-                                       image=result.get("image")))
+        reports.append(consumer_report(path, digest, table, target, providers, interpreter))
     if runtime:
         check = image_binding_check(image_root, result["image"], abi) if image_root is not None else None
         scopes = list(startup_scopes(tables, library_paths, providers, interpreter, check_binding=check))

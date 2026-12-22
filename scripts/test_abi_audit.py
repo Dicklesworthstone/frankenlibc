@@ -452,6 +452,39 @@ class ImageAudit(unittest.TestCase):
                     self.assertEqual(result["image"]["files_sha256"]["etc/resolv.conf"],
                                      hashlib.sha256(supplied.encode()).hexdigest())
 
+    def test_rpc_file_limits_and_containment(self):
+        # Preserve the versioned import and inspect the modified ELF offline.
+        original = Path("/usr/bin/locale").read_bytes()
+        probe = self.work / "rpc"
+        self.assertIn(b"__errno_location\0", original)
+        probe.write_bytes(original.replace(b"__errno_location\0", b"authdes_getucred\0"))
+        limit = 16 * 1024 * 1024
+        for case, problem in (("absent", "missing image file etc/netid"),
+                              ("outside", "etc/netid resolves outside image"),
+                              ("limit", None), ("oversize", "etc/netid exceeds 16777216 bytes")):
+            with self.subTest(case=case):
+                root = self.image("hosts: files\npublickey: files\n")
+                (root / "etc/publickey").write_text("# wrong database\n")
+                netid = root / "etc/netid"
+                if case == "outside":
+                    netid.symlink_to(self.work / "netid")
+                elif case in ("limit", "oversize"):
+                    with netid.open("xb") as stream:
+                        stream.truncate(limit + int(case == "oversize"))
+                report = self.audit_image(root, 3 if problem else 0, "--consumer", probe)
+                self.assertFalse(report["image"]["blocked"])
+                hashes = report["image"]["files_sha256"]
+                self.assertEqual("etc/netid" in hashes, not problem)
+                self.assertNotIn("etc/publickey", hashes)
+                scopes = {Path(row["root"]): row for row in report["startup_scopes"]}
+                self.assertFalse(scopes[Path("/usr/bin/locale")]["blocked"])
+                self.assertEqual(scopes[probe]["blocked"], bool(problem))
+                if problem:
+                    blocker, = scopes[probe]["blockers"]
+                    error, = blocker["companion_errors"]
+                    self.assertIn("authdes_getucred@GLIBC_", error)
+                    self.assertIn(problem, error)
+
     def test_configuration_alone_can_block_a_consumer(self):
         valid, archive = self.archive("qt_QT.utf8")
         broken = self.image()
@@ -1323,7 +1356,7 @@ class StartupImports(unittest.TestCase):
         tables = {Path(name): table for name, table in {**programs, **libraries}.items()}
         target = identity(next(iter(tables.values())))
         reports = [consumer_report(path, hashlib.sha256(table.encode()).hexdigest(), table,
-                                   target, providers, None, image=image) for path, table in tables.items()]
+                                   target, providers, None) for path, table in tables.items()]
         check = image_binding_check(image_root, image, providers["libc.so.6"]) if image_root else None
         scopes = startup_scopes(tables, paths, providers, check_binding=check)
         return {row["root"]: row for row in qualify_startup_scopes(reports, scopes, False)}
@@ -1556,23 +1589,55 @@ class StartupImports(unittest.TestCase):
                             self.assertTrue(item["required"])
 
     def test_rpc_default_nis_sources_only_block_required_publickey_consumers(self):
-        programs = {"client": self.table("plugin"), "ordinary": self.table("libc.so.6")}
-        for name in ("getpublickey", "getsecretkey", "netname2host", "netname2user"):
-            runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}")
+        root = Path(tempfile.mkdtemp(prefix="abi-rpc-policy-"))
+        (root / "etc").mkdir()
+        (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
+        (root / "etc/nsswitch.conf").write_text("hosts: files\n")
+        for name in ("getpublickey", "getsecretkey", "netname2host", "netname2user",
+                     "authdes_create", "authdes_getucred", "authdes_pk_create"):
+            definition = f"FUNC GLOBAL DEFAULT 1 {name}"
+            runtime = self.table(definition=definition)
+            programs = {"client": self.table("plugin"), "ordinary": self.table("libc.so.6"),
+                        "local": self.table("plugin", definition=definition)}
             for binding in ("GLOBAL", "WEAK"):
                 with self.subTest(name=name, binding=binding):
                     plugin = self.table("libc.so.6", symbol=f"FUNC {binding} DEFAULT UND {name}")
-                    rows = self.verdicts(programs, {"plugin": plugin}, runtime,
-                                         image={"nss_sources": {"hosts": ["files"]}})
+                    image = image_configuration(root, None)
+                    rows = self.verdicts(programs, {"plugin": plugin}, runtime, image=image, image_root=root)
                     self.assertFalse(rows["ordinary"]["blocked"])
-                    self.assertEqual(rows["client"]["blocked"], binding == "GLOBAL")
-                    if binding == "GLOBAL":
+                    self.assertFalse(rows["local"]["blocked"])
+                    required = binding == "GLOBAL" and name != "authdes_pk_create"
+                    self.assertEqual(rows["client"]["blocked"], required)
+                    if required:
                         blocker, = rows["client"]["blockers"]
                         self.assertEqual(blocker["path"], "plugin")
-                        self.assertIn("publickey", blocker["companion_errors"][0])
-                    allowed = self.verdicts(programs, {"plugin": plugin}, runtime,
-                                            image={"nss_sources": {"publickey": ["files"]}})
-                    self.assertFalse(allowed["client"]["blocked"])
+                        self.assertIn("requires publickey: files", blocker["companion_errors"][0])
+
+    def test_rpc_files_follow_each_runtime_binding_even_with_dns(self):
+        for machine in INTERPRETER_ALIASES:
+            for filename, names in (("netid", ("netname2host", "netname2user", "authdes_getucred")),
+                                    ("publickey", ("getpublickey", "getsecretkey", "authdes_create"))):
+                root = Path(tempfile.mkdtemp(prefix="abi-rpc-data-"))
+                etc = root / "etc"
+                etc.mkdir()
+                (etc / "hosts").write_text("127.0.0.1 localhost\n")
+                (etc / "nsswitch.conf").write_text("hosts: files dns\npublickey: files\n")
+                (etc / "resolv.conf").write_text("nameserver 192.0.2.53\n")
+                data = b"# fixture\n"
+                (etc / filename).write_bytes(data)
+                other = "publickey" if filename == "netid" else "netid"
+                for name in names:
+                    with self.subTest(machine=machine, name=name):
+                        definition = f"FUNC GLOBAL DEFAULT 1 {name}"
+                        runtime = self.table(definition=definition, machine=machine)
+                        plugin = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
+                        programs = {"client": self.table("plugin", machine=machine)}
+                        image = image_configuration(root, None)
+                        self.assertFalse(image["blocked"])
+                        rows = self.verdicts(programs, {"plugin": plugin}, runtime, image=image, image_root=root)
+                        self.assertFalse(rows["client"]["blocked"])
+                        self.assertEqual(image["files_sha256"][f"etc/{filename}"], hashlib.sha256(data).hexdigest())
+                        self.assertNotIn(f"etc/{other}", image["files_sha256"])
 
     def test_link_plan_rejects_fixed_nis_providers_before_install(self):
         for machine in INTERPRETER_ALIASES:
