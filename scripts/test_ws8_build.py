@@ -15,6 +15,7 @@ import unittest
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 
+import startup_workload
 import ws8_build
 from check_membrane_access import paired_latency
 from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
@@ -699,6 +700,89 @@ class SmokeLibrary(unittest.TestCase):
             self.assertEqual(build[key], preflight[key])
         self.assertIsNone(build["exit_code"])
         self.assertFalse((runs[0].parent / "binary_build_manifest.json").exists())
+
+
+class StartupWorkload(unittest.TestCase):
+    def test_exact_argv_and_env_target_are_bound(self):
+        argv = ["/usr/bin/env", "LC_ALL=C", "/bin/echo", "a b", "", "a\tb\nc"]
+        command = startup_workload.capture(argv)
+        self.assertEqual(command["executables"], [
+            {"index": i, "sha256": hashlib.sha256(Path(argv[i]).read_bytes()).hexdigest()}
+            for i in (0, 2)
+        ])
+        digest = startup_workload.workload_digest(command)
+        self.assertNotEqual(digest, startup_workload.workload_digest(
+            startup_workload.capture(argv[:3] + ["a", "b", "", "a\tb\nc"])))
+        self.assertEqual(len(startup_workload.capture(["/usr/bin/env"])["executables"]), 1)
+        with self.assertRaisesRegex(ValueError, "incomplete startup executable list"):
+            startup_workload.workload_digest(dict(command, executables=command["executables"][:1]))
+        command["executables"][0]["index"] = False
+        with self.assertRaisesRegex(ValueError, "invalid startup executable"):
+            startup_workload.workload_digest(command)
+
+    def test_changed_env_target_fails_after_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "startup.json"
+            script = ROOT / "scripts/startup_workload.py"
+
+            def invoke(binary, action, *args):
+                directory = Path(tmp) / action
+                directory.mkdir()
+                (directory / "workload").symlink_to(binary)
+                return subprocess.run(
+                    [sys.executable, "-B", script, action, path, *args],
+                    env={**os.environ, "PATH": str(directory)}, text=True, capture_output=True, timeout=10)
+
+            first = invoke("/bin/echo", "record", "/usr/bin/env", "LC_ALL=C", "workload")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            digest = first.stdout.strip()
+            self.assertEqual(digest, startup_workload.workload_digest(startup_workload.load_command(path)))
+            # Coreutils applets can share one executable even with distinct names.
+            second = invoke(sys.executable, "verify", digest)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("executable changed during timing", second.stderr)
+
+    def test_incomplete_or_ambiguous_commands_do_not_qualify(self):
+        for argv, reason in [
+                ([], "invalid startup argv"), ([""], "empty startup executable"),
+                (["/bin/echo", "a\0b"], "invalid startup argv"),
+                (["env", "-i", "echo"], "unsupported startup env option"),
+                (["env", "LD_PRELOAD=", "echo"], "cannot override"),
+                (["env", "TZ=UTC", "FRANKENLIBC_MODE=strict", "echo"], "cannot override"),
+                (["env", "PATH=/bin", "echo"], "search path")]:
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, reason):
+                startup_workload.workload_digest(dict(argv=argv, executables=[]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "startup.json"
+            path.write_text("{")
+            with self.assertRaisesRegex(ValueError, "startup.json: invalid startup command JSON"):
+                startup_workload.verify(path, "0" * 64)
+
+    def test_samples_retain_failures_and_reject_mixed_workloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            row = dict(perf_required="0", status="skip", mode="strict", label="echo")
+            lib = "a" * 64
+            self.assertEqual(startup_workload.read_samples(directory, row, "run", lib), (None, []))
+            row.update(perf_required="1", status="fail")
+            path = directory / "startup.json"
+            digest = startup_workload.record(path, ["/bin/echo", "a b"])
+            startup_workload.verify(path, digest)
+            source = directory / "timing.tsv"
+            line = f"1\t100\t210\t2100000\t0\t23\t0\t1\trun\tstrict\techo\t{lib}\t{digest}\n"
+            source.write_text(line)
+            command, pairs = startup_workload.read_samples(directory, row, "run", lib)
+            self.assertEqual(command["argv"], ["/bin/echo", "a b"])
+            self.assertEqual(pairs[0]["workload_sha256"], digest)
+            self.assertEqual(pairs[0]["preload_rc"], 23)
+            self.assertFalse(pairs[0]["stdout_match"])
+            row["status"] = "pass"
+            with self.assertRaisesRegex(ValueError, "incomplete startup measurements"):
+                startup_workload.read_samples(directory, row, "run", lib)
+            with source.open("a") as out:
+                out.write("2" + line[1:].replace(digest, "0" * 64))
+            with self.assertRaisesRegex(ValueError, "sample 2 workload SHA-256 mismatch"):
+                startup_workload.read_samples(directory, row, "run", lib)
 
 
 class MeasuredInterpose(unittest.TestCase):

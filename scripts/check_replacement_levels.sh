@@ -721,17 +721,21 @@ SMOKE_SUMMARY="${SMOKE_SUMMARY}" \
 L1_CRT_MATRIX="${L1_CRT_MATRIX}" \
 DEFAULT_REPORT_PATH="${DEFAULT_REPORT_PATH}" \
 DEFAULT_LOG_PATH="${DEFAULT_LOG_PATH}" \
-python3 <<'PY'
+python3 -B <<'PY'
 import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 root = Path(os.environ["ROOT"])
+sys.path.insert(0, str(root / "scripts"))
+from startup_workload import workload_digest
+
 levels_path = Path(os.environ["LEVELS"])
 matrix_path = Path(os.environ["MATRIX"])
 readme_path = Path(os.environ["README"])
@@ -924,6 +928,10 @@ def startup_pair_error(case, report):
     samples = case.get("startup_samples")
     if not isinstance(samples, list) or len(samples) != 3:
         return "expected three startup pairs"
+    try:
+        expected = workload_digest(case.get("startup_command"))
+    except ValueError as exc:
+        return str(exc)
     ratios = []
     for index, pair in enumerate(samples, 1):
         if (not isinstance(pair, dict) or type(pair.get("sample")) is not int
@@ -933,6 +941,8 @@ def startup_pair_error(case, report):
             source = report if field in ("run_id", "lib_sha256") else case
             if pair.get(field) != source[field]:
                 return f"sample {index} {field} mismatch"
+        if pair.get("workload_sha256") != expected:
+            return f"sample {index} workload SHA-256 mismatch"
         for field in ("baseline_rc", "preload_rc"):
             if type(pair.get(field)) is not int or pair[field] != 0:
                 return f"sample {index} invalid {field}"
@@ -1007,6 +1017,7 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
     counts = Counter()
     invalid = set()
     timed = {"strict": set(), "hardened": set()}
+    commands = {}
     seen = set()
     for case in report["cases"]:
         mode, name, status = case["mode"], case["case"], case["status"]
@@ -1039,6 +1050,8 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
             invalid.add(mode)
         elif error := startup_pair_error(case, report):
             failures.append(f"smoke {mode}/{name}: {error}")
+        elif commands.setdefault(name, case["startup_command"]) != case["startup_command"]:
+            failures.append(f"startup command differs between modes for {name}")
         else:
             timed[mode].add(name)
     # Additional workloads may run, but cannot take the place of missing ones.

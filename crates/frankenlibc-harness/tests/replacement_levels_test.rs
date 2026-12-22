@@ -1336,7 +1336,8 @@ fn gate_script_rejects_stale_l1_crt_startup_tls_source_commit() {
 }
 
 #[test]
-fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
+fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
+-> serde_json::Result<()> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
 
@@ -1349,6 +1350,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
     }
 
     let root = workspace_root();
+    let changed_arg = serde_json::json!("changed");
     for scenario in [
         "consistent",
         "blocked",
@@ -1365,6 +1367,8 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         "sample_rebound",
         "changed_library",
         "stale_sample",
+        "stale_executable",
+        "changed_argv",
         "failed_confirmation",
         "stream_mismatch",
         "missing_pair",
@@ -1386,6 +1390,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         std::fs::create_dir(dir.join("scripts")).unwrap();
         for path in [
             "scripts/check_replacement_levels.sh",
+            "scripts/startup_workload.py",
             "scripts/check_provenance_dag.py",
             "tests/conformance/semantic_promotion_receipts.v1.json",
             "support_matrix.json",
@@ -1433,11 +1438,31 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
                 .chain(scope[mode].as_array().unwrap());
             assert_eq!(names.clone().count(), count);
             for name in names.take(if scenario == "partial" { 2 } else { count }) {
+                let first_hardened = mode == "hardened" && cases.len() == start;
+                let arg = if first_hardened && scenario == "changed_argv" {
+                    &changed_arg
+                } else {
+                    name
+                };
+                let command = |bytes: &[u8]| {
+                    serde_json::json!({
+                        "argv": ["fixture", arg],
+                        "executables": [{"index": 0, "sha256": sha256(bytes)}]
+                    })
+                };
+                // A changed argument has consistent samples within one mode.
+                // An executable swap leaves the original samples in place.
+                let mut startup_command = command(b"fixture");
+                let workload_sha256 = sha256(&serde_json::to_vec(&startup_command)?);
+                if first_hardened && scenario == "stale_executable" {
+                    startup_command = command(b"other command");
+                }
                 // The first pair exceeds the budget. The selected median
                 // must still come from a complete, successful triplet.
                 let samples = [(1, 210), (2, 150), (3, 140)].map(|(index, pre)| {
                     serde_json::json!({
                         "sample":index, "run_id":smoke["run_id"], "mode":mode, "case":name,
+                        "workload_sha256":workload_sha256,
                         "lib_sha256":smoke["lib_sha256"], "baseline_latency_ns":100,
                         "preload_latency_ns":pre, "latency_ratio_ppm":pre * 10000,
                         "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true
@@ -1449,6 +1474,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
                     "parity_pass":true, "perf_required":true, "perf_pass":true,
                     "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true,
                     "baseline_latency_ns":100, "preload_latency_ns":150, "latency_ratio_ppm":1500000,
+                    "startup_command":startup_command,
                     "startup_samples":samples, "latency_ratio_range_ppm":[1400000,2100000],
                     "valgrind_pass":true
                 }));
@@ -1509,7 +1535,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
             }
             _ => {}
         }
-        let bytes = serde_json::to_vec(&raw).unwrap();
+        let bytes = serde_json::to_vec(&raw)?;
         smoke["source_report_sha256"] = sha256(&bytes).into();
         std::fs::write(dir.join("raw.json"), bytes).unwrap();
         if scenario == "report_swap" {
@@ -1618,6 +1644,8 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
             "library_rebound" | "changed_library" => "measured library SHA-256 mismatch",
             "sample_rebound" => "sample 1 lib_sha256 mismatch",
             "stale_sample" => "sample 2 run_id mismatch",
+            "stale_executable" => "sample 1 workload SHA-256 mismatch",
+            "changed_argv" => "startup command differs between modes",
             "failed_confirmation" => "sample 3 invalid preload_rc",
             "stream_mismatch" => "sample 3 stream mismatch",
             "missing_pair" => "expected three startup pairs",
@@ -1637,6 +1665,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers() {
         };
         assert!(text.contains(rejection), "{scenario}: {text}");
     }
+    Ok(())
 }
 
 #[test]

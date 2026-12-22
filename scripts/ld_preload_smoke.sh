@@ -841,6 +841,11 @@ run_case() {
   printf '%q ' "$@" > "${case_dir}/command.shline"
   echo "" >> "${case_dir}/command.shline"
 
+  # Capture argv losslessly and check the executable bytes on both sides of
+  # the entire triplet, outside the two clocks used for each pair.
+  local workload_sha256
+  workload_sha256="$(python3 -B "${ROOT}/scripts/startup_workload.py" record "${case_dir}/startup.json" "$@")" || exit 2
+
   local valgrind_stdout="${case_dir}/valgrind.stdout.txt"
   local valgrind_stderr="${case_dir}/valgrind.stderr.txt"
 
@@ -891,10 +896,10 @@ run_case() {
     fi
     compare_case_stdout "${label}" "${prefix}baseline.stdout.txt" "${prefix}stdout.txt" || stdout_match=0
     cmp -s "${prefix}baseline.stderr.txt" "${preload_stderr}" || stderr_match=0
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${sample}" "${baseline_latency_ns}" "${preload_latency_ns}" "${latency_ratio_ppm}" \
       "${baseline_rc}" "${preload_rc}" "${stdout_match}" "${stderr_match}" \
-      "${RUN_ID}" "${mode}" "${label}" "${LIB_SHA256}" >> "${case_dir}/timing.tsv" || return 1
+      "${RUN_ID}" "${mode}" "${label}" "${LIB_SHA256}" "${workload_sha256}" >> "${case_dir}/timing.tsv" || return 1
     if (( baseline_rc != preload_rc || !stdout_match || !stderr_match )); then
       parity_pass=0
       break
@@ -906,6 +911,7 @@ run_case() {
     sample_pres+=("${preload_latency_ns}")
     sample_ratios+=("${latency_ratio_ppm}")
   done
+  python3 -B "${ROOT}/scripts/startup_workload.py" verify "${case_dir}/startup.json" "${workload_sha256}" || exit 2
   if (( ${#sample_ratios[@]} == 3 )); then
     local r0="${sample_ratios[0]}" r1="${sample_ratios[1]}" r2="${sample_ratios[2]}"
     local med_idx=0
@@ -1465,8 +1471,8 @@ print(eval("(" * 190 + ")" * 190))' || mode_failed=1
   run_corpus_case "${mode}" "getent_initgroups" bash -c 'LC_ALL=C getent initgroups root daemon nobody 2>&1; echo "rc=$?"' || mode_failed=1
   # gencat creates, then merges into, a catalog through glibc's private
   # __open_catalog and __libc_scratch_buffer_set_array_size.
-  # Keep both catalogs and inputs beside the captured case output.
-  run_corpus_case "${mode}" "gencat_create_merge" bash -c 'd=$(mktemp -d "$1/gencat.XXXXXX") && cd "$d" && printf "\$set 1\n1 hello\n2 world\n\$set 2\n7 seven\n" > a.msg && gencat x.cat a.msg && printf "\$set 1\n1 replaced\n3 added\n\$set 2\n7\n" > b.msg && gencat x.cat b.msg 2>&1; echo "rc=$?"; od -An -tx1 x.cat' smoke-gencat "${RUN_DIR}/${mode}/gencat_create_merge" || mode_failed=1
+  # Both modes pass identical argv. Each invocation gets a private catalog in the run directory.
+  run_corpus_case "${mode}" "gencat_create_merge" bash -c 'd=$(mktemp -d "$1/gencat.XXXXXX") && cd "$d" && printf "\$set 1\n1 hello\n2 world\n\$set 2\n7 seven\n" > a.msg && gencat x.cat a.msg && printf "\$set 1\n1 replaced\n3 added\n\$set 2\n7\n" > b.msg && gencat x.cat b.msg 2>&1; echo "rc=$?"; od -An -tx1 x.cat' smoke-gencat "${RUN_DIR}" || mode_failed=1
   # /etc/hosts semantics: every address of the family, aliases merged across
   # lines (bd-rc0923-epic-eeuy4f.21).
   run_corpus_case "${mode}" "getent_hosts_localhost" /usr/bin/env LC_ALL=C getent hosts localhost || mode_failed=1
@@ -1695,41 +1701,26 @@ export LD_PRELOAD_SMOKE_TRACE_FILE="${TRACE_FILE}"
 export LD_PRELOAD_SMOKE_TROUBLESHOOT_FILE="${TROUBLESHOOT_FILE}"
 export LD_PRELOAD_SMOKE_VALGRIND_POLICY="${VALGRIND_POLICY}"
 
-python3 - <<'PY'
+python3 -B - "${ROOT}/scripts" <<'PY'
 import csv
 import json
 import os
+import sys
 from collections import Counter
 from pathlib import Path
 
+sys.path.insert(0, sys.argv[1])
+from startup_workload import read_samples
+
 cases = []
 env = os.environ
+source = Path(env["LD_PRELOAD_SMOKE_CASE_TSV"])
 
-
-def startup_samples(row):
-    source = Path(env["LD_PRELOAD_SMOKE_CASE_TSV"]).parent / row["mode"] / row["label"] / "timing.tsv"
-    if not source.is_file() and row["perf_required"] == "0":
-        return []  # Preload-only probes and optional skips have no baseline.
-    pairs = []
-    with source.open(encoding="utf-8") as stream:
-        for fields in csv.reader(stream, delimiter="\t"):
-            index, base, pre, ppm, base_rc, pre_rc, stdout, stderr, run, mode, label, digest = fields
-            if (run, mode, label, digest) != (env["LD_PRELOAD_SMOKE_RUN_ID"], row["mode"],
-                                              row["label"], env["LD_PRELOAD_SMOKE_LIB_SHA256"]):
-                raise ValueError(f"{source}: timing sample belongs to another run or library")
-            pairs.append(dict(sample=int(index), run_id=run, mode=mode, case=label, lib_sha256=digest,
-                              baseline_latency_ns=int(base), preload_latency_ns=int(pre),
-                              latency_ratio_ppm=int(ppm), baseline_rc=int(base_rc), preload_rc=int(pre_rc),
-                              stdout_match=stdout == "1", stderr_match=stderr == "1"))
-    if row["perf_required"] == "1" and row["status"] == "pass" and len(pairs) != 3:
-        raise ValueError(f"{source}: incomplete startup measurements")
-    return pairs
-
-
-with open(env["LD_PRELOAD_SMOKE_CASE_TSV"], "r", encoding="utf-8") as fh:
+with source.open(encoding="utf-8") as fh:
     reader = csv.DictReader(fh, delimiter="\t")
     for row in reader:
-        pairs = startup_samples(row)
+        command, pairs = read_samples(source.parent / row["mode"] / row["label"], row,
+                                      env["LD_PRELOAD_SMOKE_RUN_ID"], env["LD_PRELOAD_SMOKE_LIB_SHA256"])
         ratios = [pair["latency_ratio_ppm"] for pair in pairs]
         cases.append(
             {
@@ -1745,6 +1736,7 @@ with open(env["LD_PRELOAD_SMOKE_CASE_TSV"], "r", encoding="utf-8") as fh:
                 "perf_required": bool(int(row["perf_required"])),
                 "perf_pass": bool(int(row["perf_pass"])),
                 "latency_ratio_ppm": int(row["latency_ratio_ppm"]),
+                "startup_command": command,
                 "startup_samples": pairs,
                 "latency_ratio_range_ppm": [min(ratios), max(ratios)] if len(ratios) > 1 else None,
                 "baseline_rc": int(row["baseline_rc"]),
