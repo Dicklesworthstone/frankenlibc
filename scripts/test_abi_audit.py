@@ -489,20 +489,22 @@ class ImageAudit(unittest.TestCase):
         app = Path("/usr/bin/getent")
         if not app.is_file():
             self.skipTest("requires GNU getent")
-        databases = ("services", "protocols", "networks", "rpc", "ethers", "netgroup")
-        for case in ("missing", "complete", "outside"):
+        databases = ("services", "protocols", "networks", "rpc", "ethers", "netgroup",
+                     "passwd", "group", "shadow", "gshadow", "aliases")
+        for case in ("missing", "complete", "outside", "shadow", "gshadow", "group"):
             with self.subTest(case=case):
                 root = self.image()
                 digests = {}
                 if case != "missing":
                     for db in databases:
                         path = root / "etc" / db
-                        if case == "outside" and db == "services":
-                            path.symlink_to(self.work / "other-image-services")
+                        if case == db or (case == "outside" and db == "services"):
+                            path.symlink_to(self.work / f"other-image-{db}")
                             continue
                         data = f"# image {db}\n".encode()
                         path.write_bytes(data)
-                        digests[f"etc/{db}"] = hashlib.sha256(data).hexdigest()
+                        if db not in ("shadow", "gshadow"):
+                            digests[f"etc/{db}"] = hashlib.sha256(data).hexdigest()
                 result = self.audit_image(root, 0 if case == "complete" else 3, "--consumer", app)
                 self.assertFalse(result["image"]["blocked"])
                 hashes = result["image"]["files_sha256"]
@@ -519,7 +521,10 @@ class ImageAudit(unittest.TestCase):
                         self.assertEqual({s.split(": ")[-1] for s in errors},
                                          {f"missing image file etc/{db}" for db in databases})
                     else:
-                        self.assertTrue(all(s.endswith("etc/services resolves outside image") for s in errors))
+                        db = "services" if case == "outside" else case
+                        self.assertTrue(errors and all(s.endswith(f"etc/{db} resolves outside image") for s in errors))
+                        if db == "group":
+                            self.assertTrue(any("getgrouplist@" in s for s in errors))
 
     def test_configuration_alone_can_block_a_consumer(self):
         valid, archive = self.archive("qt_QT.utf8")
@@ -1485,6 +1490,11 @@ class StartupImports(unittest.TestCase):
             "protocols": "setprotoent getprotoent getprotobyname getprotobynumber",
             "networks": "setnetent getnetent getnetbyname getnetbyaddr",
             "rpc": "setrpcent getrpcent getrpcbyname getrpcbynumber",
+            "passwd": "setpwent getpwent getpwnam getpwuid",
+            "group": "setgrent getgrent getgrnam getgrgid",
+            "shadow": "setspent getspent getspnam",
+            "gshadow": "setsgent getsgent getsgnam",
+            "aliases": "setaliasent getaliasent getaliasbyname",
         }
         expected = {"ethers": "ether_ntohost ether_hostton _nss_files_setetherent _nss_files_getetherent_r "
                               "_nss_files_gethostton_r _nss_files_getntohost_r".split(),
@@ -1494,6 +1504,8 @@ class StartupImports(unittest.TestCase):
             reentrant = [name + "_r" for name in lookups]
             expected[database] = [rewind, *lookups, *reentrant]
             expected[database].extend("_nss_files_" + name for name in (rewind, *reentrant))
+        expected["passwd"].append("getpw")
+        expected["group"].extend(("initgroups", "getgrouplist", "_nss_files_initgroups_dyn"))
         for machine in INTERPRETER_ALIASES:
             for database, names in expected.items():
                 for name in names:
@@ -1513,6 +1525,47 @@ class StartupImports(unittest.TestCase):
                         blocker, = rows["client"]["blockers"]
                         self.assertEqual(blocker["path"], "plugin")
                         self.assertEqual(blocker["companion_errors"], [f"{name}: missing image file etc/{database}"])
+
+    def test_account_policy_inheritance_and_direct_compat_bindings(self):
+        root = Path(tempfile.mkdtemp(prefix="abi-accounts-"))
+        (root / "etc").mkdir()
+        (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
+        for database in ("passwd", "group", "shadow", "gshadow", "aliases"):
+            (root / "etc" / database).write_text("# local accounts\n")
+
+        def verify(policy, names, error=None):
+            (root / "etc/nsswitch.conf").write_text("hosts: files\n" + policy)
+            for name in names.split():
+                with self.subTest(name=name, policy=policy):
+                    image = image_configuration(root, None)
+                    self.assertFalse(image["blocked"], image)
+                    runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}")
+                    app = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}")
+                    row = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)["app"]
+                    self.assertEqual(row["blocked"], bool(error), row)
+                    if error:
+                        self.assertEqual(row["blockers"][0]["companion_errors"],
+                                         [f"{name}: requires {error}: files in etc/nsswitch.conf"])
+
+        disabled = "passwd:\ngroup:\ngshadow:\naliases:\n"
+        verify(disabled, "getspnam getspent_r", "shadow")
+        verify(disabled, "getgrouplist initgroups", "initgroups")
+        verify(disabled, "getaliasbyname", "aliases")
+        verify(disabled, "getsgnam_r", "gshadow")
+        verify(disabled, "_nss_files_getspnam_r _nss_files_initgroups_dyn _nss_files_getaliasbyname_r "
+                         "_nss_files_setsgent getgroups fgetpwent_r sgetspent_r _nss_files_parse_grent")
+        verify(disabled + "shadow: files\ninitgroups: files\n", "getspnam getgrouplist")
+        verify("group: files\ninitgroups:\n", "getgrnam")
+        verify("group: files\ninitgroups:\n", "getgrouplist", "initgroups")
+        backends = "passwd_compat: files\nshadow_compat: files\ngroup_compat: files\n"
+        verify("passwd: compat\ngroup: compat\n" + backends, "getpwnam getspnam getgrgid initgroups")
+        for db, operations in (("passwd", "setpwent getpwent_r getpwnam_r getpwuid_r"),
+                               ("shadow", "setspent getspent_r getspnam_r"),
+                               ("group", "setgrent getgrent_r getgrnam_r getgrgid_r initgroups_dyn")):
+            names = " ".join("_nss_compat_" + op for op in operations.split())
+            verify("", names, db + "_compat")
+            verify(f"{db}_compat: nis files\n", names, db + "_compat")
+            verify(f"{db}_compat: files nis\n", names)
 
     def test_netdb_dns_disabled_sources_and_cursor_only_calls(self):
         root = Path(tempfile.mkdtemp(prefix="abi-netdb-policy-"))

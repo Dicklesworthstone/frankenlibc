@@ -839,7 +839,7 @@ DIRECT_HOSTS_IMPORTS = {
 }
 # NetdbIteration and the reentrant lookups share these files. The netgroup
 # getters only consume an existing cursor. Opening that cursor reads the file.
-NETDB_IMPORTS = {
+NSS_FILE_IMPORTS = {
     symbol: database
     for database, names in {
         "services": """
@@ -863,8 +863,30 @@ NETDB_IMPORTS = {
             _nss_files_gethostton_r _nss_files_getntohost_r
         """,
         "netgroup": "innetgr setnetgrent _nss_files_setnetgrent __internal_setnetgrent",
+        "passwd": """
+            setpwent getpwent getpwent_r getpwnam getpwnam_r getpwuid getpwuid_r getpw
+            _nss_files_setpwent _nss_files_getpwent_r _nss_files_getpwnam_r _nss_files_getpwuid_r
+        """,
+        "group": """
+            setgrent getgrent getgrent_r getgrnam getgrnam_r getgrgid getgrgid_r
+            _nss_files_setgrent _nss_files_getgrent_r _nss_files_getgrnam_r _nss_files_getgrgid_r
+        """,
+        "initgroups": "initgroups getgrouplist _nss_files_initgroups_dyn",
+        "shadow": "setspent getspent getspent_r getspnam getspnam_r "
+                  "_nss_files_setspent _nss_files_getspent_r _nss_files_getspnam_r",
+        "gshadow": "setsgent getsgent getsgent_r getsgnam getsgnam_r "
+                   "_nss_files_setsgent _nss_files_getsgent_r _nss_files_getsgnam_r",
+        "aliases": "setaliasent getaliasent getaliasent_r getaliasbyname getaliasbyname_r "
+                   "_nss_files_setaliasent _nss_files_getaliasent_r _nss_files_getaliasbyname_r",
     }.items() for symbol in names.split()
 }
+# The native compat backend has the same keyed and cursor entry points
+# as files for these databases. It always opens the local database first.
+NSS_FILE_IMPORTS.update({
+    symbol.replace("_nss_files_", "_nss_compat_"): database
+    for symbol, database in NSS_FILE_IMPORTS.items()
+    if database in COMPAT_DATABASES and symbol.startswith("_nss_files_")
+})
 # These entry points can send queries independently of nsswitch.conf.
 # The stateful variants can initialize an unconfigured resolver as well.
 DIRECT_DNS_IMPORTS = {
@@ -934,10 +956,13 @@ def image_nss(config, report, errors):
             selected[database] = selected[parent]
 
     active = {db: names for db, names in selected.items() if not db.endswith("_compat")}
+    # A direct _nss_compat_* import can use a backing policy even if no
+    # public lookup selected compat. Only its first source is consulted.
+    report["compat_sources"] = {db: names[:1] for db, names in selected.items() if db.endswith("_compat")}
     for database in COMPAT_DATABASES:
         if "compat" in selected.get(database, ()):
             backing = "group_compat" if database == "initgroups" else database + "_compat"
-            active[backing] = selected.get(backing, ["nis"])[:1]
+            active[backing] = report["compat_sources"].get(backing, ["nis"])
     report["nss_sources"] = active
     for database, names in active.items():
         for source in dict.fromkeys(names):
@@ -1295,6 +1320,10 @@ def image_reader(root, hashes):
             if not path.is_file():
                 raise ValueError(f"missing image file {relative}")
             with path.open("rb") as stream:
+                # Check that the audit process can open protected account
+                # files without reading their contents or publishing hashes.
+                if digest_only and relative in ("etc/shadow", "etc/gshadow"):
+                    return None
                 if digest_only and max_bytes is None:
                     hashes[relative] = hashlib.file_digest(stream, "sha256").hexdigest()
                     return None
@@ -1349,18 +1378,23 @@ def image_binding_check(root, image, runtime):
             error = resolver_error()
         elif symbol in DIRECT_HOSTS_IMPORTS and not hosts_checked:
             error = file_error("etc/hosts")
-        elif database := NETDB_IMPORTS.get(symbol):
-            # Database::default_services selects files for all six. An
-            # explicit empty list disables lookup. The standalone private
-            # netgroup opener and direct files callbacks bypass that list.
-            if not symbol.startswith("_nss_files_") and symbol != "__internal_setnetgrent":
+        elif database := NSS_FILE_IMPORTS.get(symbol):
+            # initgroups has its own policy but uses the group file.
+            filename = "group" if database == "initgroups" else database
+            if symbol.startswith("_nss_compat_"):
+                backing = filename + "_compat"
+                if image.get("compat_sources", {}).get(backing, ["nis"]) != ["files"]:
+                    return f"{name}: requires {backing}: files in etc/nsswitch.conf"
+            elif not symbol.startswith("_nss_files_") and symbol != "__internal_setnetgrent":
+                # An omitted policy defaults to files. An explicit empty
+                # policy disables public lookup, including inherited lists.
                 configured = sources.get(database, ("files",))
-                if "files" not in configured:
+                if "files" not in configured and not (database in COMPAT_DATABASES and "compat" in configured):
                     # DNS implements keyed network lookups but no enumeration.
                     if database == "networks" and "dns" in configured and symbol.startswith("getnetby"):
                         return None
                     return f"{name}: requires {database}: files in etc/nsswitch.conf"
-            error = file_error(f"etc/{database}")
+            error = file_error(f"etc/{filename}")
         elif symbol in RPC_IDENTITY_FILES:
             # Without an explicit selection the runtime defaults to nis nisplus.
             if "files" not in sources.get("publickey", ()):

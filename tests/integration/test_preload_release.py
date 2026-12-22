@@ -1112,6 +1112,11 @@ NETDB_RECORDS = {
     "rpc": "flc-rpc 55219",
     "ethers": "02:00:00:00:00:19 flc-host",
     "netgroup": "flc-group (flc-host,flc-user,flc.test)",
+    "passwd": "flc-account:x:23231:23232:Test user:/nonexistent:/bin/false",
+    "group": "flc-group:x:23232:flc-account",
+    "aliases": "flc-alias: person@example.invalid",
+    "shadow": "flc-account:!:17500:0:99999:7:::",
+    "gshadow": "flc-group:!::flc-account",
 }
 
 
@@ -1127,9 +1132,9 @@ def netdb_probe(provider, initial):
         saved = c.get_errno()
         return [result, saved]
 
-    for db in ("serv", "proto", "net", "rpc", "ether"):
+    for db in ("serv", "proto", "net", "rpc", "ether", "pw", "gr", "sp", "sg", "alias"):
         name = f"_nss_files_set{db}ent"
-        rows[name] = call(name, I, (I,), 0)
+        rows[name] = call(name, I, ()) if db == "alias" else call(name, I, (I,), 0)
         if rows[name][0] == 1:
             abi(f"_nss_files_end{db}ent", I, provider=provider)()
     # The private netgroup cursor is caller-owned, pointer-aligned storage.
@@ -1149,6 +1154,12 @@ def netdb_probe(provider, initial):
     address = (c.c_ubyte * 6)()
     rows["ether_hostton"] = call("ether_hostton", I, (S, P), b"flc-host", address) + [bytes(address).hex()]
     rows["innetgr"] = call("innetgr", I, (S,) * 4, b"flc-group", b"flc-host", b"flc-user", b"flc.test")
+    # A missing group file can still yield a positive count for the base
+    # group alone. Check membership and untouched slots past the result.
+    groups = (c.c_uint * 4)(99, 99, 99, 99)
+    count = I(len(groups))
+    result = call("getgrouplist", I, (S, c.c_uint, P, P), b"flc-account", 45001, groups, c.byref(count))
+    rows["getgrouplist"] = [*result, count.value, list(groups)]
     return rows
 
 
@@ -1163,12 +1174,14 @@ def test_netdb_image_files(tmp_path):
         for seed in (0, 7777):
             results = image_results("netdb", ["--ro-bind", str(etc), "/etc"], str(seed))
             expected = {f"_nss_files_set{db}ent": [1, seed] if present else [-1, errno.ENOENT]
-                        for db in ("serv", "proto", "net", "rpc", "ether", "netgr")}
+                        for db in ("serv", "proto", "net", "rpc", "ether", "netgr", "pw", "gr", "sp", "sg", "alias")}
             for name, canonical in (("getservbyname", "flc-demo"), ("getprotobyname", "flc-protocol"),
                                     ("getnetbyname", "flc-network"), ("getrpcbyname", "flc-rpc")):
                 expected[name] = [canonical, 0] if present else [None, errno.ENOENT]
             expected["ether_hostton"] = [0, seed, "020000000019"] if present else [-1, errno.ENOENT, "000000000000"]
             expected["innetgr"] = [1, seed] if present else [0, errno.ENOENT]
+            expected["getgrouplist"] = ([2, seed, 2, [45001, 23232, 99, 99]] if present else
+                                        [1, errno.ENOENT, 1, [45001, 99, 99, 99]])
             assert results["glibc"] == expected, (present, seed, results)
             for mode in MODES:
                 assert results[mode] == results["glibc"], (mode, present, seed, results)
