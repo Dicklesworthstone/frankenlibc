@@ -8058,7 +8058,7 @@
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 904,
+          "line": 974,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",

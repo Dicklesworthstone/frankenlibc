@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use frankenlibc_core::locale as locale_core;
@@ -51,15 +51,8 @@ unsafe fn read_bounded_cstr(ptr: *const c_char) -> Option<Vec<u8>> {
     unsafe { bounded_cstr_slice(ptr) }.map(|bytes| bytes.to_vec())
 }
 
-/// Canonical name for the UTF-8 locale.
-static UTF8_LOCALE_NAME: &[u8] = b"C.UTF-8\0";
 /// Character encoding string for the UTF-8 locale.
 static UTF8_LOCALE_CODESET: &[u8] = b"UTF-8\0";
-/// Canonical name for the POSIX C locale.
-///
-/// glibc canonicalises both `"C"` and `"POSIX"` to `"C"`, measured against
-/// host glibc 2.42: `setlocale(LC_ALL,"POSIX")` returns `"C"`, not `"POSIX"`.
-static C_LOCALE_NAME: &[u8] = b"C\0";
 /// Character encoding string for the POSIX C locale.
 ///
 /// Measured, not assumed: host glibc 2.42 reports `ANSI_X3.4-1968` for
@@ -94,10 +87,45 @@ pub(crate) enum Charset {
     Utf8,
 }
 
-const CHARSET_ASCII: u8 = 0;
-const CHARSET_UTF8: u8 = 1;
+/// glibc keeps the selected UTF-8 spelling in each category, including
+/// locale_t snapshots. Only POSIX is canonicalized to C.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum BuiltinLocale {
+    C,
+    Utf8,
+    Utf8Compact,
+}
 
-/// The process-wide active character set.
+impl BuiltinLocale {
+    const ALL: [Self; 3] = [Self::C, Self::Utf8, Self::Utf8Compact];
+
+    const fn name(self) -> &'static CStr {
+        match self {
+            Self::C => c"C",
+            Self::Utf8 => c"C.UTF-8",
+            Self::Utf8Compact => c"C.utf8",
+        }
+    }
+
+    fn charset(self) -> Charset {
+        match self {
+            Self::C => Charset::Ascii,
+            Self::Utf8 | Self::Utf8Compact => Charset::Utf8,
+        }
+    }
+}
+
+impl From<Charset> for BuiltinLocale {
+    fn from(charset: Charset) -> Self {
+        match charset {
+            Charset::Ascii => Self::C,
+            Charset::Utf8 => Self::Utf8,
+        }
+    }
+}
+
+/// The process-wide built-in locale, or the fallback codec for a named locale.
 ///
 /// DEFAULT IS `Ascii`, MATCHING glibc: a C program that never calls `setlocale`
 /// runs in the `"C"` locale, where `MB_CUR_MAX` is 1 and `mbrtowc` refuses every
@@ -116,32 +144,28 @@ const CHARSET_UTF8: u8 = 1;
 /// Twelve slots, indexed by `locale_core::category_slot`, which skips `LC_ALL`.
 /// `LC_ALL` sits at 6 in the MIDDLE of the numeric range, so indexing directly
 /// by category number would leave a hole at the pseudo-category.
-static ACTIVE_CHARSET: [std::sync::atomic::AtomicU8; locale_core::CATEGORY_COUNT] =
-    [const { std::sync::atomic::AtomicU8::new(CHARSET_ASCII) }; locale_core::CATEGORY_COUNT];
+static ACTIVE_BUILTIN: [AtomicU8; locale_core::CATEGORY_COUNT] =
+    [const { AtomicU8::new(BuiltinLocale::C as u8) }; locale_core::CATEGORY_COUNT];
 
-/// Direct pointer for `nl_langinfo(CODESET)`, published in lockstep with `ACTIVE_CHARSET`.
+/// Direct pointer for `nl_langinfo(CODESET)`, published in lockstep with `ACTIVE_BUILTIN`.
 static ACTIVE_CODESET_PTR: AtomicPtr<c_char> =
     AtomicPtr::new(C_LOCALE_CODESET.as_ptr() as *mut c_char);
 
 #[inline]
-fn decode_charset(raw: u8) -> Charset {
-    match raw {
-        CHARSET_ASCII => Charset::Ascii,
-        _ => Charset::Utf8,
+fn category_builtin(cat: c_int) -> BuiltinLocale {
+    // LC_ALL has no slot. Conversion entrypoints consult LC_CTYPE.
+    let slot = locale_core::category_slot(cat).unwrap_or(locale_core::LC_CTYPE as usize);
+    match ACTIVE_BUILTIN[slot].load(Ordering::Acquire) {
+        tag if tag == BuiltinLocale::Utf8 as u8 => BuiltinLocale::Utf8,
+        tag if tag == BuiltinLocale::Utf8Compact as u8 => BuiltinLocale::Utf8Compact,
+        _ => BuiltinLocale::C,
     }
 }
 
 /// The character set a single category is set to.
 #[inline]
 fn category_charset(cat: c_int) -> Charset {
-    match locale_core::category_slot(cat) {
-        Some(slot) => decode_charset(ACTIVE_CHARSET[slot].load(Ordering::Acquire)),
-        // `LC_ALL` has no slot of its own; report LC_CTYPE, which is the
-        // category every conversion entrypoint actually consults.
-        None => {
-            decode_charset(ACTIVE_CHARSET[locale_core::LC_CTYPE as usize].load(Ordering::Acquire))
-        }
-    }
+    category_builtin(cat).charset()
 }
 
 /// The built-in character-set selection for metadata and transliteration.
@@ -155,7 +179,7 @@ pub(crate) fn active_charset() -> Charset {
     if let Some(category) = thread_category(locale_core::LC_CTYPE) {
         return resolved_charset(category);
     }
-    decode_charset(ACTIVE_CHARSET[locale_core::LC_CTYPE as usize].load(Ordering::Acquire))
+    category_charset(locale_core::LC_CTYPE)
 }
 
 /// The actual conversion engine selected by LC_CTYPE. Named locale codecs
@@ -182,27 +206,19 @@ pub(crate) fn active_multibyte_codec() -> MultibyteCodec {
     }
 }
 
-#[inline]
-fn encode_charset(charset: Charset) -> u8 {
-    match charset {
-        Charset::Ascii => CHARSET_ASCII,
-        Charset::Utf8 => CHARSET_UTF8,
-    }
-}
-
 /// Set one category, or every category when `cat` is `LC_ALL`.
-fn set_category_charset(cat: c_int, charset: Charset) {
-    let encoded = encode_charset(charset);
-    let cptr = codeset_ptr(charset) as *mut c_char;
+fn set_category_builtin(cat: c_int, locale: BuiltinLocale) {
+    let encoded = locale as u8;
+    let cptr = codeset_ptr(locale.charset()) as *mut c_char;
     match locale_core::category_slot(cat) {
         Some(slot) => {
-            ACTIVE_CHARSET[slot].store(encoded, Ordering::Release);
+            ACTIVE_BUILTIN[slot].store(encoded, Ordering::Release);
             if slot == locale_core::LC_CTYPE as usize {
                 ACTIVE_CODESET_PTR.store(cptr, Ordering::Release);
             }
         }
         None => {
-            for slot in ACTIVE_CHARSET.iter() {
+            for slot in &ACTIVE_BUILTIN {
                 slot.store(encoded, Ordering::Release);
             }
             ACTIVE_CODESET_PTR.store(cptr, Ordering::Release);
@@ -214,7 +230,7 @@ fn set_category_charset(cat: c_int, charset: Charset) {
 #[allow(dead_code)]
 #[inline]
 fn set_active_charset(charset: Charset) {
-    set_category_charset(locale_core::LC_ALL, charset);
+    set_category_builtin(locale_core::LC_ALL, charset.into());
 }
 
 /// Storage for the `LC_ALL` composite string.
@@ -273,17 +289,8 @@ pub fn locale_reset_active_charset_for_tests() {
         slot.store(std::ptr::null_mut(), Ordering::Release);
     }
     CTYPE_TABLES.store(std::ptr::null_mut(), Ordering::Release);
-    set_category_charset(locale_core::LC_ALL, Charset::Ascii);
+    set_category_builtin(locale_core::LC_ALL, BuiltinLocale::C);
     crate::ctype_abi::refresh_thread_ctype_slots();
-}
-
-/// The canonical name `setlocale` reports for `charset`.
-#[inline]
-fn locale_name_for(charset: Charset) -> &'static [u8] {
-    match charset {
-        Charset::Ascii => C_LOCALE_NAME,
-        Charset::Utf8 => UTF8_LOCALE_NAME,
-    }
 }
 
 /// The `nl_langinfo(CODESET)` string for `charset`.
@@ -306,12 +313,13 @@ fn codeset_for(charset: Charset) -> &'static [u8] {
 /// onto the ASCII C locale would therefore be a fresh divergence introduced by
 /// the very change meant to remove one.
 #[inline]
-fn charset_for_request(name: &[u8]) -> Option<Charset> {
-    match name {
-        b"C" | b"POSIX" => Some(Charset::Ascii),
-        b"C.UTF-8" | b"C.utf8" => Some(Charset::Utf8),
-        _ => None,
+fn builtin_for_request(name: &[u8]) -> Option<BuiltinLocale> {
+    if name == b"POSIX" {
+        return Some(BuiltinLocale::C);
     }
+    BuiltinLocale::ALL
+        .into_iter()
+        .find(|locale| locale.name().to_bytes() == name)
 }
 
 // ---------------------------------------------------------------------------
@@ -436,8 +444,8 @@ pub(crate) enum WideCtype {
 fn wide_ctype_thread_override(category: Resolved) -> WideCtype {
     let tables = match category {
         Resolved::Named(n) => n.ctype.as_ref(),
-        Resolved::Builtin(Charset::Ascii) => None,
-        Resolved::Builtin(Charset::Utf8) => {
+        Resolved::Builtin(BuiltinLocale::C) => None,
+        Resolved::Builtin(BuiltinLocale::Utf8 | BuiltinLocale::Utf8Compact) => {
             // SAFETY: cached pointers refer to immutable, leaked tables.
             unsafe { c_utf8_ctype_tables().as_ref() }
         }
@@ -462,7 +470,7 @@ pub(crate) fn wide_ctype() -> WideCtype {
     if let Some(t) = unsafe { CTYPE_TABLES.load(Ordering::Acquire).as_ref() } {
         return WideCtype::Tables(t);
     }
-    match decode_charset(ACTIVE_CHARSET[locale_core::LC_CTYPE as usize].load(Ordering::Acquire)) {
+    match category_charset(locale_core::LC_CTYPE) {
         Charset::Ascii => WideCtype::Ascii,
         Charset::Utf8 => WideCtype::Builtin,
     }
@@ -816,13 +824,13 @@ fn load_category(category: c_int, name: &[u8]) -> Option<&'static NamedCategory>
 /// What a requested locale name selects for one category.
 #[derive(Clone, Copy)]
 enum Resolved {
-    Builtin(Charset),
+    Builtin(BuiltinLocale),
     Named(&'static NamedCategory),
 }
 
 fn resolve_category(category: c_int, name: &[u8]) -> Option<Resolved> {
-    if let Some(charset) = charset_for_request(name) {
-        return Some(Resolved::Builtin(charset));
+    if let Some(locale) = builtin_for_request(name) {
+        return Some(Resolved::Builtin(locale));
     }
     load_category(category, name).map(Resolved::Named)
 }
@@ -840,7 +848,7 @@ fn named_charset(n: &NamedCategory) -> Charset {
 #[inline]
 fn resolved_charset(category: Resolved) -> Charset {
     match category {
-        Resolved::Builtin(charset) => charset,
+        Resolved::Builtin(locale) => locale.charset(),
         Resolved::Named(n) => named_charset(n),
     }
 }
@@ -848,7 +856,7 @@ fn resolved_charset(category: Resolved) -> Charset {
 #[inline]
 fn resolved_name(category: Resolved) -> &'static [u8] {
     match category {
-        Resolved::Builtin(charset) => locale_name_for(charset),
+        Resolved::Builtin(locale) => locale.name().to_bytes_with_nul(),
         Resolved::Named(n) => &n.name,
     }
 }
@@ -875,11 +883,11 @@ fn apply_category(category: c_int, resolved: Resolved) {
         frankenlibc_core::stdio::printf::set_numeric_grouping(separator, grouping);
     }
     match resolved {
-        Resolved::Builtin(charset) => {
+        Resolved::Builtin(locale) => {
             NAMED[slot].store(std::ptr::null_mut(), Ordering::Release);
-            set_category_charset(category, charset);
+            set_category_builtin(category, locale);
             if category == locale_core::LC_CTYPE {
-                let tables = match charset {
+                let tables = match locale.charset() {
                     Charset::Ascii => std::ptr::null_mut(),
                     Charset::Utf8 => c_utf8_ctype_tables(),
                 };
@@ -894,7 +902,7 @@ fn apply_category(category: c_int, resolved: Resolved) {
             } else {
                 Charset::Ascii
             };
-            set_category_charset(category, charset);
+            set_category_builtin(category, charset.into());
             if category == locale_core::LC_CTYPE {
                 let tables = n.ctype.as_ref().map_or(std::ptr::null_mut(), |t| {
                     (t as *const frankenlibc_core::locale::data::CtypeTables<'static>).cast_mut()
@@ -916,13 +924,18 @@ fn apply_category(category: c_int, resolved: Resolved) {
     }
 }
 
+#[inline]
+fn global_category(category: c_int) -> Resolved {
+    global_named(category).map_or_else(
+        || Resolved::Builtin(category_builtin(category)),
+        Resolved::Named,
+    )
+}
+
 /// The name `setlocale` reports for one category. Always process-global,
 /// even when the calling thread has selected an explicit locale object.
 fn category_name(category: c_int) -> &'static [u8] {
-    match global_named(category) {
-        Some(n) => &n.name,
-        None => locale_name_for(category_charset(category)),
-    }
+    resolved_name(global_category(category))
 }
 
 /// The environment's locale name for one category: `LC_ALL`, then the
@@ -1060,9 +1073,8 @@ unsafe impl Sync for LConv {}
 
 /// POSIX `setlocale`.
 ///
-/// Bootstrap supports one UTF-8 C locale. Querying (null `locale` pointer)
-/// returns its canonical `C.UTF-8` name. The conventional "C"/"POSIX" names
-/// are accepted as aliases; other names fail with `ENOENT` in strict mode.
+/// Queries report the selected category names. C, POSIX, C.UTF-8 and C.utf8
+/// are built in. Other names require compiled locale data.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *const c_char {
     let (_mode, decision) =
@@ -2128,7 +2140,7 @@ fn resolved_langinfo(item: libc::nl_item, category: Resolved) -> *const c_char {
         return resolved_name(category).as_ptr().cast();
     }
     match category {
-        Resolved::Builtin(charset) => langinfo_c_fast(item, charset),
+        Resolved::Builtin(locale) => langinfo_c_fast(item, locale.charset()),
         Resolved::Named(n) => blob_langinfo(n, (item as u32 & 0xffff) as usize),
     }
 }
@@ -2841,8 +2853,10 @@ pub type LocaleT = *mut std::ffi::c_void;
 
 /// Immutable all-C and all-UTF-8 objects need no allocation or reclamation.
 /// Mixed and named objects have the same ABI prefix and an owned snapshot.
-static C_LOCALE_HANDLE: GlibcLocaleStruct = GlibcLocaleStruct::new(c"C");
-static UTF8_LOCALE_HANDLE: GlibcLocaleStruct = GlibcLocaleStruct::new(c"C.UTF-8");
+static C_LOCALE_HANDLE: GlibcLocaleStruct = GlibcLocaleStruct::new(BuiltinLocale::C.name());
+static UTF8_LOCALE_HANDLE: GlibcLocaleStruct = GlibcLocaleStruct::new(BuiltinLocale::Utf8.name());
+static UTF8_COMPACT_LOCALE_HANDLE: GlibcLocaleStruct =
+    GlibcLocaleStruct::new(BuiltinLocale::Utf8Compact.name());
 
 /// glibc's `struct __locale_struct` (locale/xlocale.h), which `locale_t`
 /// points at. It is not opaque in practice: libstdc++ builds `ctype<char>`
@@ -2889,7 +2903,7 @@ const VALID_NEWLOCALE_CATEGORY_MASK: c_int = libc::LC_ALL_MASK;
 const GLOBAL_LOCALE_HANDLE: LocaleT = usize::MAX as LocaleT;
 type LocaleCategories = [Resolved; locale_core::CATEGORY_COUNT];
 const C_CATEGORIES: LocaleCategories =
-    [Resolved::Builtin(Charset::Ascii); locale_core::CATEGORY_COUNT];
+    [Resolved::Builtin(BuiltinLocale::C); locale_core::CATEGORY_COUNT];
 
 /// The C caller sees the ABI prefix at offset zero. Category payloads contain
 /// only values and process-lifetime references, never mutable global slots.
@@ -3002,23 +3016,27 @@ fn c_locale_handle() -> LocaleT {
     std::ptr::addr_of!(C_LOCALE_HANDLE) as LocaleT
 }
 
-/// The handle representing `charset`.
 #[inline]
-fn locale_handle_for(charset: Charset) -> LocaleT {
-    match charset {
-        Charset::Ascii => std::ptr::addr_of!(C_LOCALE_HANDLE) as LocaleT,
-        Charset::Utf8 => std::ptr::addr_of!(UTF8_LOCALE_HANDLE) as LocaleT,
+fn locale_handle_for(locale: BuiltinLocale) -> LocaleT {
+    match locale {
+        BuiltinLocale::C => c_locale_handle(),
+        BuiltinLocale::Utf8 => std::ptr::addr_of!(UTF8_LOCALE_HANDLE) as LocaleT,
+        BuiltinLocale::Utf8Compact => std::ptr::addr_of!(UTF8_COMPACT_LOCALE_HANDLE) as LocaleT,
     }
+}
+
+#[inline]
+fn builtin_for_handle(handle: LocaleT) -> Option<BuiltinLocale> {
+    BuiltinLocale::ALL
+        .into_iter()
+        .find(|&locale| handle == locale_handle_for(locale))
 }
 
 fn global_categories() -> LocaleCategories {
     let mut categories = C_CATEGORIES;
     for &(_, category) in &locale_core::COMPOSITE_ORDER {
         if let Some(slot) = locale_core::category_slot(category) {
-            categories[slot] = global_named(category).map_or_else(
-                || Resolved::Builtin(category_charset(category)),
-                Resolved::Named,
-            );
+            categories[slot] = global_category(category);
         }
     }
     categories
@@ -3030,11 +3048,8 @@ fn categories_for_handle(handle: LocaleT) -> Option<LocaleCategories> {
     if handle == GLOBAL_LOCALE_HANDLE {
         return Some(global_categories());
     }
-    if handle == c_locale_handle() {
-        return Some(C_CATEGORIES);
-    }
-    if handle == locale_handle_for(Charset::Utf8) {
-        return Some([Resolved::Builtin(Charset::Utf8); locale_core::CATEGORY_COUNT]);
+    if let Some(locale) = builtin_for_handle(handle) {
+        return Some([Resolved::Builtin(locale); locale_core::CATEGORY_COUNT]);
     }
     let key = handle as usize;
     let epoch = LOCALE_OBJECTS_EPOCH.load(Ordering::Acquire);
@@ -3139,12 +3154,7 @@ impl NumericLocale {
 
     #[inline]
     pub(crate) fn current() -> Self {
-        let category = |cat| {
-            thread_category(cat).unwrap_or_else(|| {
-                global_named(cat)
-                    .map_or_else(|| Resolved::Builtin(category_charset(cat)), Resolved::Named)
-            })
-        };
+        let category = |cat| thread_category(cat).unwrap_or_else(|| global_category(cat));
         Self::from_categories(
             category(locale_core::LC_NUMERIC),
             category(locale_core::LC_CTYPE),
@@ -3167,7 +3177,7 @@ impl NumericLocale {
     #[inline]
     pub(crate) fn wide_is_c(self) -> bool {
         self.wide_radix == u32::from(b'.')
-            && matches!(self.ctype, Resolved::Builtin(Charset::Ascii))
+            && matches!(self.ctype, Resolved::Builtin(BuiltinLocale::C))
     }
 
     #[inline]
@@ -3183,10 +3193,10 @@ impl NumericLocale {
     pub(crate) fn wide_is_space(self, wc: u32) -> bool {
         let tables = match self.ctype {
             Resolved::Named(category) => category.ctype.as_ref(),
-            Resolved::Builtin(Charset::Ascii) => {
+            Resolved::Builtin(BuiltinLocale::C) => {
                 return matches!(wc, 0x09..=0x0d | 0x20);
             }
-            Resolved::Builtin(Charset::Utf8) => {
+            Resolved::Builtin(BuiltinLocale::Utf8 | BuiltinLocale::Utf8Compact) => {
                 // SAFETY: the cache retains immutable compiled tables.
                 unsafe { c_utf8_ctype_tables().as_ref() }
             }
@@ -3199,13 +3209,12 @@ impl NumericLocale {
 }
 
 fn store_locale(categories: LocaleCategories) -> Result<LocaleT, c_int> {
-    for charset in [Charset::Ascii, Charset::Utf8] {
-        if categories
+    if let Resolved::Builtin(locale) = categories[0]
+        && categories
             .iter()
-            .all(|category| matches!(*category, Resolved::Builtin(cs) if cs == charset))
-        {
-            return Ok(locale_handle_for(charset));
-        }
+            .all(|category| matches!(*category, Resolved::Builtin(other) if other == locale))
+    {
+        return Ok(locale_handle_for(locale));
     }
     let mut abi = GlibcLocaleStruct::new(c"C");
     for &(_, category) in &locale_core::COMPOSITE_ORDER {
@@ -3434,11 +3443,7 @@ const NL_GROUPING: libc::nl_item = (locale_core::LC_NUMERIC << 16) | 2;
 /// need no reclamation; category data itself remains cached independently.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn freelocale(locale: LocaleT) {
-    if !locale.is_null()
-        && locale != GLOBAL_LOCALE_HANDLE
-        && locale != c_locale_handle()
-        && locale != locale_handle_for(Charset::Utf8)
-    {
+    if !locale.is_null() && locale != GLOBAL_LOCALE_HANDLE && builtin_for_handle(locale).is_none() {
         retire_locale(locale);
     }
 }
@@ -3698,8 +3703,8 @@ mod tests {
 
     #[test]
     fn builtin_locales_keep_time_and_response_fallbacks() {
-        for charset in [Charset::Ascii, Charset::Utf8] {
-            with_locale(locale_handle_for(charset), || {
+        for locale in BuiltinLocale::ALL {
+            with_locale(locale_handle_for(locale), || {
                 assert_eq!(named_response_patterns(), None);
                 assert!(named_time_locale().is_none());
                 if let Some(parse) = time_parse_locale() {
@@ -3885,7 +3890,7 @@ mod tests {
     fn newlocale_accepts_exact_lc_all_bit_as_all_mask() {
         // glibc normalizes a mask of exactly `1 << LC_ALL` to LC_ALL_MASK;
         // libstdc++'s static init depends on it.
-        for name in [&b"C\0"[..], b"POSIX\0", b"C.UTF-8\0"] {
+        for name in [&b"C\0"[..], b"POSIX\0", b"C.UTF-8\0", b"C.utf8\0"] {
             // SAFETY: NUL-terminated locale name, null base.
             let loc = unsafe {
                 newlocale(
@@ -4010,6 +4015,44 @@ mod tests {
     }
 
     #[test]
+    fn locale_objects_keep_utf8_spelling_when_only_the_name_changes() {
+        // SAFETY: Names are static C strings. Each handle is checked before use.
+        // Only the duplicate is consumed, and each live handle keeps its ABI
+        // prefix and NUL-terminated category names valid until freelocale.
+        unsafe {
+            let uniform = newlocale(libc::LC_ALL_MASK, c"C.utf8".as_ptr(), std::ptr::null_mut());
+            assert!(!uniform.is_null());
+            let base = duplocale(uniform);
+            assert!(!base.is_null());
+            let mixed = newlocale(libc::LC_NUMERIC_MASK, c"C.UTF-8".as_ptr(), base);
+            assert!(!mixed.is_null());
+            for (handle, numeric) in [(mixed, c"C.UTF-8"), (uniform, c"C.utf8")] {
+                let prefix = &*handle.cast::<GlibcLocaleStruct>();
+                for &(_, category) in &locale_core::COMPOSITE_ORDER {
+                    let expected = if category == libc::LC_NUMERIC {
+                        numeric
+                    } else {
+                        c"C.utf8"
+                    };
+                    let item = (category << 16) | 0xffff;
+                    let name = nl_langinfo_l(item, handle);
+                    assert!(!name.is_null());
+                    assert_eq!(CStr::from_ptr(name), expected);
+                    let direct = prefix.names[category as usize];
+                    assert!(!direct.is_null());
+                    assert_eq!(CStr::from_ptr(direct), expected);
+                }
+                with_locale(handle, || {
+                    assert_eq!(active_charset(), Charset::Utf8);
+                    assert_eq!(mb_cur_max(), 6);
+                    assert!(matches!(active_multibyte_codec(), MultibyteCodec::Utf8));
+                });
+                freelocale(handle);
+            }
+        }
+    }
+
+    #[test]
     fn locale_objects_duplicate_and_compose_without_aliasing_base() {
         let base = unsafe {
             newlocale(
@@ -4087,7 +4130,7 @@ mod tests {
     #[test]
     fn locale_objects_thread_selection_and_invalid_handle() {
         let previous = unsafe { uselocale(std::ptr::null_mut()) };
-        let utf8 = locale_handle_for(Charset::Utf8);
+        let utf8 = locale_handle_for(BuiltinLocale::Utf8);
         assert_eq!(unsafe { uselocale(utf8) }, previous);
         assert_eq!(active_charset(), Charset::Utf8);
         assert_eq!(mb_cur_max(), 6);
@@ -4103,7 +4146,7 @@ mod tests {
     #[test]
     fn locale_objects_global_duplicate_ignores_thread_selection() {
         let expected = category_charset(locale_core::LC_CTYPE);
-        let previous = unsafe { uselocale(locale_handle_for(Charset::Utf8)) };
+        let previous = unsafe { uselocale(locale_handle_for(BuiltinLocale::Utf8)) };
         let duplicate = unsafe { duplocale(GLOBAL_LOCALE_HANDLE) };
         assert!(!duplicate.is_null());
         let categories = categories_for_handle(duplicate).unwrap();
@@ -4120,7 +4163,7 @@ mod tests {
 
     #[test]
     fn locale_objects_threads_start_global_and_do_not_share_selection() {
-        let previous = unsafe { uselocale(locale_handle_for(Charset::Utf8)) };
+        let previous = unsafe { uselocale(locale_handle_for(BuiltinLocale::Utf8)) };
         let worker = std::thread::spawn(|| {
             assert_eq!(
                 unsafe { uselocale(std::ptr::null_mut()) },
@@ -4140,7 +4183,7 @@ mod tests {
 
     #[test]
     fn locale_objects_scoped_selection_restores_after_nested_unwind() {
-        let utf8 = locale_handle_for(Charset::Utf8);
+        let utf8 = locale_handle_for(BuiltinLocale::Utf8);
         let previous = unsafe { uselocale(utf8) };
         let result = std::panic::catch_unwind(|| {
             with_locale(c_locale_handle(), || {
@@ -4181,10 +4224,8 @@ mod tests {
         };
         assert!(!loc_a.is_null());
         assert!(!loc_b.is_null());
-        assert_ne!(loc_a, c_locale_handle());
-        assert_ne!(loc_a, locale_handle_for(Charset::Utf8));
-        assert_ne!(loc_b, c_locale_handle());
-        assert_ne!(loc_b, locale_handle_for(Charset::Utf8));
+        assert!(builtin_for_handle(loc_a).is_none());
+        assert!(builtin_for_handle(loc_b).is_none());
 
         // Populate both slots of the 2-entry TLS MRU cache and acquire the
         // non-reentrant registry mutex without an intervening parallel-test

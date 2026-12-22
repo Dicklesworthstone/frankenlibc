@@ -840,7 +840,7 @@ def locale_probe(provider, present, absent):
     number = c.create_string_buffer(b"12,5end")
     rows = []
     for seed in (0, 897):
-        for request in ("C", "POSIX", "C.UTF-8", present, absent, "C"):
+        for request in ("C", "POSIX", "C.UTF-8", "C.utf8", present, absent, "C"):
             c.set_errno(seed)
             result = select(_locale.LC_ALL, request.encode("ascii"))
             error = c.get_errno()
@@ -883,19 +883,89 @@ def test_locale_image_archives(tmp_path):
         for seed in (0, 897):
             basic = ["C", None, "C", "ANSI_X3.4-1968", 1, ".", ".", 12, 2, seed]
             utf8 = ["C.UTF-8", None, "C.UTF-8", "UTF-8", 6, ".", ".", 12, 2, seed]
+            compact = ["C.utf8", None, "C.utf8", *utf8[3:]]
             parsed = [12.5, 4] if radix == "," else [12, 2]
             selected = [name, None, name, "UTF-8", 6, radix, radix, *parsed, seed]
             # Missing data must fail without changing any of the active categories.
-            expected.extend([basic, basic, utf8, selected, [None, errno.ENOENT, *selected[2:]], basic])
+            expected.extend([basic, basic, utf8, compact, selected, [None, errno.ENOENT, *selected[2:]], basic])
         assert results["glibc"] == expected, (name, results)
         for mode in MODES:
             assert results[mode] == results["glibc"], (mode, name, results)
 
 
+def locale_names_probe(provider):
+    import _locale
+    from functools import partial
+
+    bind = partial(abi, provider=provider)
+    select = bind("setlocale", S, I, S)
+    info = bind("nl_langinfo", S, I)
+    explicit = bind("nl_langinfo_l", S, I, P)
+    create = bind("newlocale", P, I, S, P)
+    duplicate = bind("duplocale", P, P)
+    use = bind("uselocale", P, P)
+    release = bind("freelocale", None, P)
+    width = bind("__ctype_get_mb_cur_max", N)
+    decode = bind("mbrtowc", N, c.POINTER(c.c_wchar), S, N, P)
+    all_categories, numeric = _locale.LC_ALL, _locale.LC_NUMERIC
+    # GNU _NL_LOCALE_NAME(category).
+    items = [(cat << 16) | 0xffff for cat in (_locale.LC_CTYPE, numeric, _locale.LC_MESSAGES)]
+    assert select(all_categories, b"C") == b"C"
+    chosen = select(all_categories, b"C.utf8")
+    if chosen is None:
+        return {"error": c.get_errno()}
+    assert select(numeric, b"C.UTF-8") == b"C.UTF-8"
+    composite = select(all_categories, None)
+    assert select(all_categories, b"qz_QZ.UTF-8") is None
+    assert c.get_errno() == errno.ENOENT and select(all_categories, None) == composite
+    snapshot = duplicate(P(-1))  # LC_GLOBAL_LOCALE
+    assert snapshot
+    assert select(all_categories, b"POSIX") == b"C"
+    assert select(all_categories, composite) == composite
+    assert select(all_categories, b"C") == b"C"
+    uniform = create(1 << all_categories, b"C.utf8", None)
+    assert uniform
+    base = duplicate(uniform)
+    assert base
+    mixed = create(1 << numeric, b"C.UTF-8", base)  # consumes base on success
+    assert mixed
+    rows = []
+    for handle in (snapshot, uniform, mixed):
+        names = [explicit(item, handle).decode() for item in items]
+        previous = use(handle)
+        assert previous
+        assert select(all_categories, None) == b"C"
+        assert [info(item).decode() for item in items] == names
+        wide = c.c_wchar()
+        consumed = decode(c.byref(wide), b"\xe2\x82\xac", 3, None)
+        rows.append([names, info(_locale.CODESET).decode(), width(), consumed, ord(wide.value)])
+        assert use(previous) == handle
+        release(handle)
+    return {"selected": chosen.decode(), "composite": composite.decode(), "handles": rows}
+
+
+def test_locale_builtin_names(tmp_path):
+    locales = tmp_path / "locale"
+    shutil.copytree("/usr/lib/locale/C.utf8", locales / "C.utf8")
+    installed = image_results("locale_names", ["--ro-bind", str(locales), "/usr/lib/locale"])
+    empty = image_results("locale_names", ["--tmpfs", "/usr/lib/locale"])
+    # glibc needs compiled data. FrankenLibC ships both spellings internally.
+    assert empty["glibc"] == {"error": errno.ENOENT}
+    reference = installed["glibc"]
+    assert reference["selected"] == "C.utf8"
+    assert reference["composite"].startswith("LC_CTYPE=C.utf8;LC_NUMERIC=C.UTF-8;LC_TIME=C.utf8;")
+    utf8 = ["UTF-8", 6, 3, 0x20AC]
+    mixed = [["C.utf8", "C.UTF-8", "C.utf8"], *utf8]
+    assert reference["handles"] == [mixed, [["C.utf8"] * 3, *utf8], mixed]
+    for mode in MODES:
+        assert installed[mode] == empty[mode] == reference, (mode, installed, empty)
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
-    if workload in ("resolver", "locale"):
-        probe = resolver_probe if workload == "resolver" else locale_probe
+    probes = {"resolver": resolver_probe, "locale": locale_probe, "locale_names": locale_names_probe}
+    if workload in probes:
+        probe = probes[workload]
         print(json.dumps(probe(*sys.argv[2:])))
         sys.exit(0)
     operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert,
