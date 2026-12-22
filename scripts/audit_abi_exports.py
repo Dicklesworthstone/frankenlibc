@@ -1054,6 +1054,7 @@ def check_ctype(data, start, length, items):
         raise ValueError(f"unsupported LC_CTYPE CODESET {codeset[:64]!r}")
     if width != expected:
         raise ValueError(f"LC_CTYPE MB_CUR_MAX {width} for {label!r}, expected {expected}")
+    return codeset
 
 
 def check_category(data, category, start, length):
@@ -1071,7 +1072,61 @@ def check_category(data, category, start, length):
     if any(not table_end <= entry < length for entry, in struct.iter_unpack("<I", offsets)):
         raise ValueError(f"invalid {label} item offset")
     if category == 0:
-        check_ctype(data, start, length, items)
+        return check_ctype(data, start, length, items)
+
+
+def check_builtin_ctype(data, start, length):
+    """Check the tables CtypeTables::from_blob needs for the built-in UTF-8 codec."""
+    if check_category(data, 0, start, length).upper() != b"UTF-8":
+        raise ValueError("C.utf8 needs LC_CTYPE CODESET UTF-8")
+    blob = memoryview(data)[start:start + length]
+    count, = struct.unpack_from("<I", blob, 4)
+
+    def item(index, minimum):
+        if index >= count:
+            raise ValueError("missing LC_CTYPE wide character item")
+        begin, = struct.unpack_from("<I", blob, 8 + index * 4)
+        end = length
+        if index + 1 < count:
+            end, = struct.unpack_from("<I", blob, 8 + (index + 1) * 4)
+        if end - begin < minimum:
+            raise ValueError("truncated LC_CTYPE wide character item")
+        return blob[begin:end]
+
+    # Width, class and case maps all start with a five-word header,
+    # followed by one offset per entry in the first level.
+    def table(index):
+        entries = item(index, 20)
+        shift1, bound, shift2 = struct.unpack_from("<III", entries)
+        if shift1 >= 32 or shift2 >= 32 or not bound or 20 + 4 * bound > len(entries):
+            raise ValueError("invalid LC_CTYPE wide character table")
+
+    table(12)
+    for names, base, required in (
+        (10, 17, b"upper lower alpha digit xdigit space print graph blank cntrl punct alnum"),
+        (11, 18, b"toupper tolower"),
+    ):
+        labels = bytes(item(names, 1)).partition(b"\0\0")[0].split(b"\0")
+        offset, = struct.unpack_from("<I", item(base, 4))
+        for label in required.split():
+            if label not in labels:
+                raise ValueError(f"missing LC_CTYPE wide character class or map {label!r}")
+            table(offset + labels.index(label))
+
+
+def builtin_ctype_source(read, archive, records):
+    # locale_abi::c_utf8_ctype_tables always requests the compact spelling.
+    # Missing tables select the internal Unicode data. Supplied files must
+    # pass inspection even though the built-in codec can run without them.
+    if "C.utf8" in records:
+        start, length = struct.unpack_from("<II", archive, records["C.utf8"] + 4)
+        check_builtin_ctype(archive, start, length)
+        return "archive"
+    data = read("usr/lib/locale/C.utf8/LC_CTYPE", optional=True)
+    if data is None:
+        return "internal"
+    check_builtin_ctype(data, 0, len(data))
+    return "directory"
 
 
 def image_hosts(read, report, errors):
@@ -1102,23 +1157,37 @@ def image_hosts(read, report, errors):
             errors.append("no explicit nameserver in etc/resolv.conf")
 
 
-def image_locales(read, locales, sources, errors):
+def image_locales(read, locales, report, errors):
+    sources = report["locales"]
     named = {}
     for name in dict.fromkeys(locales or ["C.UTF-8"]):
         if name in ("C", "POSIX", "C.UTF-8", "C.utf8"):
             sources[name] = "builtin"
         else:
             named[name] = locale_spellings(name)
-    if not named:
+    utf8 = sources.keys() & {"C.UTF-8", "C.utf8"}
+    if not named and not utf8:
         return
     try:
         archive = read("usr/lib/locale/locale-archive", optional=True)
         spellings = {s for names in named.values() for s in names}
+        if utf8:
+            spellings.add("C.utf8")
         records = archive_records(archive, spellings) if archive is not None else {}
     except ValueError as error:
         errors.append(str(error))
         sources.update(dict.fromkeys(named, "unsupported"))
+        if utf8:
+            report["builtin_utf8_ctype"] = "unsupported"
+            sources.update(dict.fromkeys(utf8, "unsupported"))
         return
+    if utf8:
+        try:
+            report["builtin_utf8_ctype"] = builtin_ctype_source(read, archive, records)
+        except ValueError as error:
+            errors.append(f"C.utf8: {error}")
+            report["builtin_utf8_ctype"] = "unsupported"
+            sources.update(dict.fromkeys(utf8, "unsupported"))
     for name, spellings in named.items():
         record = next((records[s] for s in spellings if s in records), None)
         try:
@@ -1170,7 +1239,7 @@ def image_configuration(root, locales):
         image_hosts(read, report, errors)
     except ValueError as error:
         errors.append(str(error))
-    image_locales(read, locales, report["locales"], errors)
+    image_locales(read, locales, report, errors)
     report["blocked"] = bool(errors)
     return report
 

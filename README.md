@@ -256,13 +256,13 @@ in the loader. A default export at another version cannot satisfy it. See `compa
 missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
 required NSS modules.
 
-Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for databases,
-inherited policies and active `compat` backends. External NSS modules and DNS without a nameserver
-block the image. Secure RPC needs `publickey: files` to avoid NIS. Repeat `--locale` as needed (default
-`C.UTF-8`). The audit checks archive name lookup and compiled `LC_CTYPE` codesets and widths against
-`setlocale` and the runtime's [`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs). Named UTF-8
-locales need `MB_CUR_MAX` of six. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales`
-and `image.files_sha256`. Run release ABI and live image tests separately.
+Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for databases, inherited policies and active `compat` backends.
+External NSS modules and DNS without a nameserver block the image. Secure RPC needs `publickey: files` to avoid NIS.
+
+Repeat `--locale` as needed (default `C.UTF-8`). The audit checks archive lookup and compiled `LC_CTYPE` codesets and widths against `setlocale` and the runtime's [`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs). Named UTF-8 locales need `MB_CUR_MAX` of six.
+For `C.UTF-8` and `C.utf8`, `image.builtin_utf8_ctype` reports the wide character tables on the default search path. The runtime checks the `C.utf8` archive record first (`archive`), then `C.utf8/LC_CTYPE` (`directory`), then its own tables (`internal`). Unsupported data blocks qualification.
+
+Exit 3 flags ELF or image errors. See `image.errors`, `image.locales` and `image.files_sha256`. Run release ABI and live image tests separately.
 
 The NIS codecs use [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html) and GNU rpcsvc layouts
 without a server. Integers occupy four big-endian bytes. Strings and binary data carry a byte
@@ -2691,7 +2691,7 @@ The command writes a new checksum and JUnit report under `target/abi-callers-*`.
 
 On x86-64, the caller tests resolve both return types for the 32 versioned `fromfp` functions. Full CI with `FRANKENLIBC_EXTENDED_GATES=1` also runs `scripts/check_fromfp_versions.sh PATH_TO_LIBRARY`. This compiles the C caller through RCH and requires host libm with `GLIBC_2.43`. A separate process without preloading records the reference values. The test compares those bytes against strict and hardened output, including all 16 bytes of every binary128 result. The caller-only replay skips C compilation.
 
-The image tests compare glibc with both preload modes using Bubblewrap (`bwrap`) and a private network namespace. The resolver tests share identical `/etc` files and use a silent loopback socket to check file precedence, denied DNS, timeouts, fallback, forward and reverse errors and NSS status. The locale test uses GNU `localedef --add-to-archive` to package compiled `C.utf8` data under two private names with different decimal points. It checks built-ins, `strtod` results and end pointers, and locale state after a failed selection. Set the library as under **XDR tests** and run `python3 -B -m pytest -q tests/integration/test_preload_release.py -k 'resolver or locale'`.
+The image tests compare glibc with both preload modes using Bubblewrap (`bwrap`) and a private network namespace. The resolver tests share identical `/etc` files and use a silent loopback socket to check file precedence, denied DNS, timeouts, fallback, forward and reverse errors and NSS status. The locale tests use GNU `localedef --add-to-archive` to package compiled `C.utf8` data under two private names with different decimal points. They check `strtod` results and end pointers, names in mixed and saved locales, multibyte decoding, and locale state after a failed selection. Two images with different widths for U+20AC must also produce different `wcwidth` results and audit hashes. Set the library as under **XDR tests** and run `python3 -B -m pytest -q tests/integration/test_preload_release.py -k 'resolver or locale'`.
 
 | Gate | What it checks |
 |---|---|

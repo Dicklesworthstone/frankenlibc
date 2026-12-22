@@ -893,6 +893,70 @@ def test_locale_image_archives(tmp_path):
             assert results[mode] == results["glibc"], (mode, name, results)
 
 
+def locale_width_probe(provider):
+    import _locale
+
+    select = abi("setlocale", S, I, S, provider=provider)
+    width = abi("wcwidth", I, c.c_wchar, provider=provider)
+    assert select(_locale.LC_CTYPE, b"C.UTF-8") == b"C.UTF-8"
+    return width("\u20ac")
+
+
+def test_locale_image_builtin_ctype(tmp_path, monkeypatch):
+    import struct
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from audit_abi_exports import image_configuration
+
+    # Locate U+20AC in GNU LC_CTYPE item 12, the three-level width table.
+    relative = "usr/lib/locale/C.utf8/LC_CTYPE"
+    data = bytearray(Path("/", relative).read_bytes())
+
+    def word(at):
+        return struct.unpack_from("<I", data, at)[0]
+
+    wc = 0x20AC
+    table = word(8 + 12 * 4)
+    shift1, bound, shift2, mask2, mask3 = struct.unpack_from("<5I", data, table)
+    assert wc >> shift1 < bound
+    first = word(table + 20 + 4 * (wc >> shift1))
+    second = word(table + first + 4 * ((wc >> shift2) & mask2))
+    cell = table + second + (wc & mask3)
+    assert first and second and data[cell] == 1
+    reports = []
+    for expected in (1, 2):
+        root = tmp_path / str(expected)
+        path = root / relative
+        path.parent.mkdir(parents=True)
+        data[cell] = expected
+        path.write_bytes(data)
+        (root / "etc").mkdir()
+        (root / "etc/nsswitch.conf").write_text("hosts: files\n")
+        (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
+        mounts = ["--ro-bind", str(root / "usr/lib/locale"), "/usr/lib/locale"]
+        widths = image_results("locale_width", mounts)
+        assert widths == dict.fromkeys(("glibc", *MODES), expected), widths
+        reports.append(image_configuration(root, None))
+    assert reports[0] != reports[1], reports
+    for report, expected in zip(reports, (1, 2)):
+        assert not report["blocked"], report
+        assert report["builtin_utf8_ctype"] == "directory"
+        assert report["files_sha256"][relative] == hashlib.sha256(
+            (tmp_path / str(expected) / relative).read_bytes()).hexdigest()
+
+    # Give the second image an archive with width 1 over the directory with width 2.
+    root = tmp_path / "2"
+    source = tmp_path / "C.utf8"
+    shutil.copytree("/usr/lib/locale/C.utf8", source)
+    subprocess.run(["localedef", f"--prefix={root}", "--add-to-archive", source],
+                   env=BASE, check=True, capture_output=True, timeout=15)
+    widths = image_results("locale_width", ["--ro-bind", str(root / "usr/lib/locale"), "/usr/lib/locale"])
+    assert widths == dict.fromkeys(("glibc", *MODES), 1), widths
+    report = image_configuration(root, None)
+    assert not report["blocked"] and report["builtin_utf8_ctype"] == "archive", report
+    assert relative not in report["files_sha256"]
+
+
 def locale_names_probe(provider):
     import _locale
     from functools import partial
@@ -963,7 +1027,8 @@ def test_locale_builtin_names(tmp_path):
 
 if __name__ == "__main__":
     workload = sys.argv[1]
-    probes = {"resolver": resolver_probe, "locale": locale_probe, "locale_names": locale_names_probe}
+    probes = {"resolver": resolver_probe, "locale": locale_probe,
+              "locale_names": locale_names_probe, "locale_width": locale_width_probe}
     if workload in probes:
         probe = probes[workload]
         print(json.dumps(probe(*sys.argv[2:])))

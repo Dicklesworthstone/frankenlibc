@@ -76,6 +76,7 @@ class ImageAudit(unittest.TestCase):
         self.assertEqual(set(result["files_sha256"]), {"etc/nsswitch.conf", "etc/hosts"})
         self.assertEqual(set(result["locales"].values()), {"builtin"})
         self.assertEqual(len(result["locales"]), 4)
+        self.assertEqual(result["builtin_utf8_ctype"], "internal")
         dns = self.image("hosts: dns", hosts=False, resolver="nameserver ::1\nnameserver 127.0.0.53\n")
         result = image_configuration(dns, None)
         self.assertFalse(result["blocked"])
@@ -227,6 +228,63 @@ class ImageAudit(unittest.TestCase):
         self.assertEqual(result["locales"], {"qt_QT.UTF-8": "directory"})
         self.assertEqual(len(result["files_sha256"]), 14)
 
+    def test_builtin_utf8_tables_follow_archive_then_directory(self):
+        relative = "usr/lib/locale/C.utf8/LC_CTYPE"
+        root, archive = self.archive("C.utf8")
+        # A broken directory must not shadow a selected archive entry.
+        path = root / relative
+        path.parent.mkdir()
+        path.write_bytes(b"bad")
+        for requested in (None, ["C.utf8"], ["C.UTF-8", "C.utf8"]):
+            with self.subTest(requested=requested):
+                result = image_configuration(root, requested)
+                self.assertFalse(result["blocked"], result)
+                self.assertEqual(result["builtin_utf8_ctype"], "archive")
+                self.assertNotIn(relative, result["files_sha256"])
+                self.assertEqual(result["files_sha256"]["usr/lib/locale/locale-archive"],
+                                 hashlib.sha256(archive.read_bytes()).hexdigest())
+        # An unrelated archive does not supply these tables.
+        other, _ = self.archive("qt_QT.utf8")
+        path = other / relative
+        path.parent.mkdir()
+        shutil.copyfile("/usr/lib/locale/C.utf8/LC_CTYPE", path)
+        result = image_configuration(other, ["C.utf8", "qt_QT.UTF-8"])
+        self.assertFalse(result["blocked"], result)
+        self.assertEqual(result["builtin_utf8_ctype"], "directory")
+        self.assertEqual(result["locales"], {"C.utf8": "builtin", "qt_QT.UTF-8": "archive"})
+        self.assertEqual(result["files_sha256"][relative], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_builtin_utf8_rejects_bad_tables_but_c_and_posix_ignore_them(self):
+        data = Path("/usr/lib/locale/C.utf8/LC_CTYPE").read_bytes()
+        width, name = struct.unpack_from("<II", data, 8 + 13 * 4)
+        classes, = struct.unpack_from("<I", data, 8 + 17 * 4)
+        for error in ("truncated", "MB_CUR_MAX", "CODESET", "wide character"):
+            with self.subTest(error=error):
+                root = self.image()
+                path = root / "usr/lib/locale/C.utf8/LC_CTYPE"
+                path.parent.mkdir()
+                bad = bytearray(data)
+                if error == "truncated":
+                    bad = bad[:7]
+                elif error == "MB_CUR_MAX":
+                    struct.pack_into("<I", bad, width, 4)
+                elif error == "CODESET":
+                    bad[name:name + 6] = b"ASCII\0"
+                    struct.pack_into("<I", bad, width, 1)
+                else:
+                    struct.pack_into("<I", bad, classes, 0xffffffff)
+                path.write_bytes(bad)
+                report = image_configuration(root, ["C", "C.utf8", "C.UTF-8"])
+                self.assertTrue(report["blocked"], report)
+                self.assertIn(error, " ".join(report["errors"]))
+                self.assertEqual(report["builtin_utf8_ctype"], "unsupported")
+                self.assertEqual(report["locales"], {"C": "builtin", "C.utf8": "unsupported",
+                                                     "C.UTF-8": "unsupported"})
+                plain = image_configuration(root, ["C", "POSIX"])
+                self.assertFalse(plain["blocked"], plain)
+                self.assertNotIn("builtin_utf8_ctype", plain)
+                self.assertNotIn("usr/lib/locale/C.utf8/LC_CTYPE", plain["files_sha256"])
+
     def test_archive_lookup_follows_collisions_and_rejects_unreachable_names(self):
         # With localedef's default 907 slots both names start at 404. The
         # second remains reachable by following its probe step of 21.
@@ -356,9 +414,11 @@ class ImageAudit(unittest.TestCase):
         width, = struct.unpack_from("<I", data, ctype + 8 + 13 * 4)
         struct.pack_into("<I", data, ctype + width, 4)
         (broken / "usr/lib/locale/locale-archive").write_bytes(data)
+        builtin = self.image()
+        (builtin / "usr/lib/locale/locale-archive").write_bytes(b"bad")
         for root, expected in ((self.image(), 0), (self.image("hosts: remote"), 3),
                                (self.image("hosts: files\npasswd: files externalusers"), 3),
-                               (valid, 0), (broken, 3)):
+                               (valid, 0), (broken, 3), (builtin, 3)):
             args = ["--locale", "qt_QT.UTF-8"] if root in (valid, broken) else []
             run = subprocess.run([*command, "--image-root", root, *args], capture_output=True, timeout=15)
             self.assertEqual(run.returncode, expected, run.stderr)
@@ -371,6 +431,9 @@ class ImageAudit(unittest.TestCase):
             self.assertFalse(result["consumers"][0]["blocked"])
             if root == broken:
                 self.assertIn("MB_CUR_MAX 4", " ".join(result["image"]["errors"]))
+            if root == builtin:
+                self.assertIn("truncated locale archive", " ".join(result["image"]["errors"]))
+                self.assertEqual(result["image"]["builtin_utf8_ctype"], "unsupported")
             self.assertEqual(result["image"]["blocked"], expected == 3)
             self.assertEqual(result["blocked"], expected == 3)
             scope, = result["startup_scopes"]
