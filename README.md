@@ -227,9 +227,9 @@ operations, `__yp_check`, two cold-start helpers and 68 other NIS+ stubs as unav
 `nis_compatibility`. It tracks the 31 local NIS XDR operations separately. Local name parsing
 and error formatting need no provider. Check an executable and its DSOs without loading them
 with `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
-Required unavailable or unverified NIS imports and unsupported audit or filter tags cause exit 3.
-The linker driver and workload checks enforce both rules. The audit reports weak imports
-separately. It cannot see later string-based `dlsym` requests.
+Exit 3 flags required unavailable or unverified NIS imports, unsupported audit or filter tags,
+or unsupported startup relocations. The linker and workload checks enforce these rules too.
+Weak imports appear separately. The audit cannot see later string-based `dlsym` requests.
 
 For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. The audit records
 `runtime_needed` and `runtime_dynamic_imports` and accepts a reference libc for comparison.
@@ -244,9 +244,9 @@ need a callback only one program exports. The loader accepts 128 nonempty `PT_TL
 aliases once. Incomplete or foreign scopes report `static_tls_modules` as `null`. The `consumers` rows
 describe individual files. The top-level `blocked` covers all supplied files and the image configuration.
 
-For `R_X86_64_COPY` and `R_AARCH64_COPY`, the audit skips the executable's own storage and
-requires the first matching object to cover the full destination. For example, a program can
-define `stdout` and still need the initial pointer from libc.
+`unsupported_loader_requirements` lists relocation types from `DT_RELA` and `DT_JMPREL` that the
+target loader cannot apply. The audit ignores link-time records outside these tables. For a COPY
+relocation such as `stdout`, the first matching provider outside the executable must cover the destination.
 
 Include `--consumer ./ld-frankenlibc.so` for programs or DSOs with strong imports
 from the interpreter, including versioned requests such as `__tls_get_addr@GLIBC_2.3`. The audit checks

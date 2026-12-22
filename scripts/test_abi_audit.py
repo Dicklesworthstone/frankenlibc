@@ -24,8 +24,8 @@ from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, dynamic_imports, executable_entry, identity, nis_imports,
-    INTERPRETER_ALIASES, MAX_STATIC_TLS_MODULES, LinkPlan, interpreter_metadata, link_providers, provider_abi,
-    startup_errors, startup_scopes, unsupported_loader_requirements, version_needs,
+    INTERPRETER_ALIASES, MAX_STATIC_TLS_MODULES, STARTUP_RELOCATIONS, LinkPlan, interpreter_metadata,
+    link_providers, provider_abi, startup_errors, startup_scopes, unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
 
@@ -1296,7 +1296,7 @@ class StartupImports(unittest.TestCase):
                 # x86-only SIZE pair. The symbol index occupies the high word.
                 module = source.split(f'#[cfg(target_arch = "{arch}")]\nmod arch_reloc {{', 1)[1].split("}", 1)[0]
                 kinds = re.findall(r"pub const R_\w+: u32 = (\d+);", module)
-                self.assertIn("0", kinds)
+                self.assertEqual(STARTUP_RELOCATIONS[machine], set(map(int, kinds)))
                 library = self.table(machine=machine)
                 library += f" 0x08 (RELASZ) {24 * len(kinds)} (bytes)\n"
                 library += f"'RELA' relocation section at offset 0x200 contains {24 * len(kinds)} bytes:\n"
@@ -1304,8 +1304,9 @@ class StartupImports(unittest.TestCase):
                     library += f"0000000000001120  00000004{int(kind):08x} R_TEST  0000000000002000 api + 0\n"
                 self.assertEqual(unsupported_loader_requirements(library), [])
                 programs = {"using": self.table("wrapper", machine=machine), "other": self.table(machine=machine)}
-                for kind, name in ((bad, label), (0xffffffff, "unrecognized: ffffffff")):
-                    plugin = library + " 0x02 (PLTRELSZ) 24 (bytes)\n 0x14 (PLTREL) RELA\n"
+                foreign = 8 if arch == "aarch64" else 1027
+                for kind, name in ((bad, label), (foreign, "R_TEST"), (0xffffffff, "unrecognized: ffffffff")):
+                    plugin = self.table(machine=machine) + " 0x02 (PLTRELSZ) 24 (bytes)\n 0x14 (PLTREL) RELA\n"
                     plugin += "'PLT' relocation section at offset 0x400 contains 24 bytes:\n"
                     plugin += f"0000000000001220  00000004{kind:08x} {name}  0000000000002000 api + 0\n"
                     with self.assertRaisesRegex(ValueError, "unsupported ELF requirements"):
@@ -1317,7 +1318,7 @@ class StartupImports(unittest.TestCase):
                     blocker, = verdicts["using"]["blockers"]
                     self.assertEqual(blocker["path"], "plugin")
                     reason, = blocker["unsupported_loader_requirements"]
-                    self.assertIn(str(kind), reason)
+                    self.assertIn(f"relocation type {kind}", reason)
 
     def test_dynamic_relocation_formats_and_self_relocation(self):
         for machine, relative, symbolic in (("Advanced Micro Devices X86-64", 8, 6), ("AArch64", 1027, 1025)):
@@ -1331,15 +1332,21 @@ class StartupImports(unittest.TestCase):
                             table + " 0x02 (PLTRELSZ) 24 (bytes)\n"):
                     with self.assertRaisesRegex(ValueError, "unsupported ELF requirements"):
                         dynamic(bad, "plugin")
-                rela = relr + " 0x08 (RELASZ) 24 (bytes)\n'RELA' relocation section at offset 0x200 contains 24 bytes:\n"
+                rela = " 0x08 (RELASZ) 24 (bytes)\n'RELA' relocation section at offset 0x200 contains 24 bytes:\n"
                 with self.assertRaisesRegex(ValueError, "incomplete RELA relocation evidence"):
-                    dynamic(rela, "plugin")
-                loader = rela + " 0x0e (SONAME) Library soname: [ld-frankenlibc.so]\n"
+                    dynamic(table + rela, "plugin")
+                loader = table + " 0x0e (SONAME) Library soname: [ld-frankenlibc.so]\n"
                 # The interpreter relocates itself before ordinary symbol lookup.
                 for kind in (relative, symbolic):
                     row = f"0000000000001120  00000000{kind:08x} R_TEST  0\n"
-                    self.assertEqual(unsupported_loader_requirements(rela + row), [])
-                    self.assertEqual(bool(unsupported_loader_requirements(loader + row)), kind == symbolic)
+                    self.assertEqual(unsupported_loader_requirements(relr + rela + row), [])
+                    self.assertEqual(bool(unsupported_loader_requirements(loader + rela + row)), kind == symbolic)
+                    with self.assertRaisesRegex(ValueError, "invalid DT_RELAENT"):
+                        dynamic(table + " 0x09 (RELAENT) 16 (bytes)\n" + rela + row, "plugin")
+                plt = loader + " 0x02 (PLTRELSZ) 24 (bytes)\n 0x14 (PLTREL) RELA\n"
+                plt += "'PLT' relocation section at offset 0x400 contains 24 bytes:\n"
+                with self.assertRaisesRegex(ValueError, f"relocation type {relative}"):
+                    dynamic(plt + f"0000000000001120  00000000{relative:08x} R_TEST  0\n", "loader")
 
     def test_real_dynamic_relocations_exclude_retained_link_time_records(self):
         app = Path("/usr/bin/locale")
