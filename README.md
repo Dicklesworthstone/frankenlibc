@@ -209,8 +209,15 @@ These counts span multiple targets and feature sets. To check a specific release
 for a replacement build. The audit checks dynamic definitions, TLS and data symbols, default
 versions and compatibility aliases. Its `release_elf` section records the TLS segment and
 descriptor relocations, RELRO, immediate binding, stack permissions and shared dependencies.
-The standalone replacement must have no `DT_NEEDED` entries. Use an unstripped library and
-GNU `objdump` for the target architecture. The audit checks symbolized allocator and membrane
+The `release_elf.dynamic_imports` field lists versioned and unversioned imports under
+`required` and `weak`. Use `--compare-to previous.so` to see changes to either list.
+Re-audit older builds before reusing a WS8 report that lacks this field.
+
+The standalone replacement and interpreter must have no `DT_NEEDED` entries or required
+dynamic imports. The checks also reject weak references to known host runtime symbols
+such as `__tls_get_addr` and GLIBC-versioned functions. Optional compiler hooks such as
+`__gmon_start__` are allowed. Use an unstripped library and GNU `objdump` for the target
+architecture. The audit checks symbolized allocator and membrane
 code for direct references to `__tls_get_addr`, including GOT operands. It does not follow
 indirect calls through other functions. It writes a separate report under `target/` and exits
 with status 3 on drift, including when `--json-only` prints just the report path.
@@ -224,7 +231,10 @@ The check reads ELF metadata without loading objects and reports weak imports se
 Required NIS imports and unsupported audit or filter tags cause exit 3. The installed linker driver
 and workload checks enforce both rules. The scan cannot see later string-based `dlsym` requests.
 
-For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. Use `--consumer` for every
+For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. The companion audit
+records `runtime_needed` and `runtime_dynamic_imports`. It also accepts a dynamically linked
+reference libc for comparison. Check the replacement itself with `--profile standalone-replace`
+before qualifying a release. Use `--consumer` for every
 direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases, including `libcrypt.so.1`,
 `libstdc++.so.6`, `libgcc_s.so.1` and constructor-only DSOs. The audit matches by SONAME and uses the
 basename for unversioned application DSOs without one. For each program it checks strong unversioned

@@ -261,6 +261,8 @@ class ImageAudit(unittest.TestCase):
                 result = json.loads(run.stdout)
             except json.JSONDecodeError as error:
                 self.fail(f"invalid audit response for {root}: {error}, stderr={run.stderr!r}")
+            self.assertEqual(result["runtime_needed"], dynamic(read_library(Path(libc))[1], libc)[0])
+            self.assertTrue(result["runtime_dynamic_imports"]["required"])
             self.assertFalse(result["consumers"][0]["blocked"])
             self.assertEqual(result["image"]["blocked"], expected == 3)
             self.assertEqual(result["blocked"], expected == 3)
@@ -962,6 +964,54 @@ Symbol table '.symtab' contains 3 entries:
                 with self.assertRaisesRegex(ValueError, "required dynamic imports"):
                     interpreter_metadata(changed, "loader")
         self.assertEqual(facts["dynamic_imports"], {"required": [], "weak": ["__gmon_start__"]})
+        for symbol in ("fopen@GLIBC_2.2.5 (2)", "__libc_free", "__tls_get_addr", "_Unwind_Resume",
+                       "__gcc_personality_v0", "posix_spawn_file_actions_addchdir"):
+            with self.subTest(weak=symbol):
+                changed = optional.replace("__gmon_start__", symbol)
+                facts = release_elf_evidence(changed, "x86_64", assembly)
+                self.assertEqual(release_elf_errors(facts, "x86_64", "interpose"), [])
+                self.assertEqual(release_elf_errors(facts, "x86_64", "standalone-replace"),
+                                 [f"weak host runtime import: {symbol.split()[0]}"])
+                with self.assertRaisesRegex(ValueError, "weak host runtime import"):
+                    interpreter_metadata(changed, "loader")
+
+    def test_import_evidence_requires_the_complete_dynamic_table(self):
+        for invalid in (HEADER.replace(".dynsym", ".symtab"), HEADER.replace("6 entries", "7 entries"),
+                        HEADER.replace("imported@V2 (2)", ""), HEADER.replace("(2)", "truncated")):
+            with self.subTest(table=invalid), self.assertRaises(ValueError):
+                release_elf_evidence(invalid, "x86_64", [])
+        arm = HEADER.replace("WEAK DEFAULT UND", "GLOBAL DEFAULT [VARIANT_PCS] UND")
+        decoy = HEADER.replace(".dynsym", ".symtab").replace("imported@V2", "decoy")
+        self.assertEqual(release_elf_evidence(arm + decoy, "aarch64", [])["dynamic_imports"],
+                         {"required": ["imported@V2"], "weak": []})
+
+    def test_real_extension_cannot_supply_standalone_libc(self):
+        # A Python extension can have no DT_NEEDED while relying on its caller
+        # for the entire Python API. Inspect it without loading the extension.
+        extension = next(Path(sysconfig.get_config_var("DESTSHARED")).glob("_asyncio.*.so"), None)
+        if extension is None:
+            self.skipTest("requires a shared _asyncio module")
+        table = read_library(extension)[1]
+        if dynamic(table, extension)[0]:
+            self.skipTest("requires _asyncio built without DT_NEEDED")
+        output = subprocess.check_output(["nm", "-D", "--undefined-only", "--", extension],
+                                         text=True, timeout=30)
+        rows = [line.split() for line in output.splitlines()]
+        required = sorted(name for bind, name in rows if bind == "U")
+        weak = sorted(name for bind, name in rows if bind in ("w", "v"))
+        self.assertTrue(required)
+        self.assertEqual(release_elf_evidence(table, os.uname().machine, [])["dynamic_imports"],
+                         {"required": required, "weak": weak})
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        loader = libc.with_name(INTERPRETER_ALIASES[identity(table)[2]])
+        with self.assertRaisesRegex(ValueError, f"{len(required)} required dynamic imports"):
+            link_providers(["readelf"], loader, extension, [])
+        run = subprocess.run([sys.executable, "-B", Path(__file__).with_name("audit_abi_exports.py"),
+                              "--frankenos-runtime", extension, "--consumer", loader],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 2, run.stderr or run.stdout)
+        self.assertIn(f"{len(required)} required dynamic imports", run.stderr)
 
     @unittest.skipUnless(os.uname().machine == "x86_64", "GNU x86-64 TLS dialects")
     def test_real_link_distinguishes_allocator_tls_and_linker_flags_with_identical_exports(self):

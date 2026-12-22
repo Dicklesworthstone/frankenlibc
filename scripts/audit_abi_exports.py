@@ -55,8 +55,8 @@ from functools import cache
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
-    Export, companion_errors, dynamic_exports, dynamic_imports, dynamic_names, identity, interpreter_metadata,
-    nis_imports, provider_abi, startup_errors, unsupported_loader_requirements,
+    Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
+    identity, interpreter_metadata, nis_imports, provider_abi, startup_errors, unsupported_loader_requirements,
     version_graph, version_needs,
 )
 
@@ -730,13 +730,9 @@ def release_elf_errors(facts, arch, profile):
             errors.append(f"release requires {field}")
     if not isinstance(facts["needed"], list) or (profile == "standalone-replace" and facts["needed"]):
         errors.append(f"unexpected DT_NEEDED: {facts['needed']}")
-    imports = facts.get("dynamic_imports")
-    if (not isinstance(imports, dict) or imports.keys() != {"required", "weak"}
-            or any(not isinstance(names, list) or not all(isinstance(s, str) and s for s in names)
-                   for names in imports.values())):
-        errors.append("missing or invalid dynamic import inventory")
-    elif profile == "standalone-replace" and imports["required"]:
-        errors.append(f"required dynamic imports: {', '.join(imports['required'])}")
+    error = dynamic_import_error(facts.get("dynamic_imports"), freestanding=profile == "standalone-replace")
+    if error:
+        errors.append(error)
     required = {"malloc", "free", "calloc", "realloc", "malloc_abi", "frankenlibc_membrane"}
     if not isinstance(facts["allocator_symbols"], list) or not required.issubset(facts["allocator_symbols"]):
         errors.append("incomplete allocator and membrane disassembly")
@@ -1133,9 +1129,16 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
         runtime_names = dynamic_names(table, "SONAME")
         if any(name in IMAGE_SONAMES for name in runtime_names):
             raise ValueError(f"{runtime}: an image provider cannot be the replacement runtime")
+        # A companion audit also accepts a dynamically linked reference libc.
+        # A runtime with no dependencies cannot rely on its consumers for imports.
+        needed = dynamic_names(table, "NEEDED")
+        imports = dynamic_imports(table)
+        if error := dynamic_import_error(imports, freestanding=not needed):
+            raise ValueError(f"{runtime}: {error}")
         abi = provider_abi(table)
         providers = dict.fromkeys((*LIBC_SONAMES, "libmvec.so.1"), abi)
-        result.update(scope="frankenos_versioned_companions", runtime_sha256=runtime_hash, machine=target[2])
+        result.update(scope="frankenos_versioned_companions", runtime_sha256=runtime_hash, machine=target[2],
+                      runtime_needed=needed, runtime_dynamic_imports=imports)
     for path in paths:
         digest, table = read_library(path)
         if not re.search(r"^\s*Type:\s+(?:EXEC|DYN)\b", table, re.M):

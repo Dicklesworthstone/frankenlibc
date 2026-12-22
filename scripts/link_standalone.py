@@ -103,11 +103,33 @@ def dynamic_imports(table):
     return {group: sorted(names) for group, names in imports.items()}
 
 
+def dynamic_import_error(imports, *, freestanding):
+    """Apply the same import policy to live and retained ELF evidence."""
+    if (not isinstance(imports, dict) or imports.keys() != {"required", "weak"}
+            or any(not isinstance(names, list)
+                   or not all(isinstance(s, str) and re.fullmatch(r"\S+", s) for s in names)
+                   or names != sorted(names) for names in imports.values())):
+        return "missing or invalid dynamic import inventory"
+    if not freestanding:
+        return None
+    required = imports["required"]
+    if required:
+        return f"{len(required)} required dynamic imports: {', '.join(required[:8])}"
+    # Optional toolchain hooks such as __gmon_start__ can remain unresolved.
+    # A weak host runtime reference can still bind when a provider is present.
+    for symbol in imports["weak"]:
+        name = symbol.partition("@")[0]
+        if ("@GLIBC_" in symbol or name.startswith(("__libc_", "_Unwind_"))
+                or name in {"__tls_get_addr", "__gcc_personality_v0", "posix_spawn_file_actions_addchdir"}):
+            return f"weak host runtime import: {symbol}"
+    return None
+
+
 def require_freestanding_imports(table, path):
     """A missing DT_NEEDED list alone does not establish self-containment."""
-    required = dynamic_imports(table)["required"]
-    if required:
-        raise ValueError(f"{path}: {len(required)} required dynamic imports: {', '.join(required[:8])}")
+    error = dynamic_import_error(dynamic_imports(table), freestanding=True)
+    if error:
+        raise ValueError(f"{path}: {error}")
 
 
 class Export(NamedTuple):

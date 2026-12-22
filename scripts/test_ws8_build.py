@@ -1546,7 +1546,9 @@ class StandalonePair(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "standalone_elf_audit_failed"):
             verify_standalone_build(self.root, self.identity, "x86_64", 4)
         for imports in (None, {}, {"required": False, "weak": []},
-                        {"required": ["fopen"], "weak": []}, {"required": [], "weak": [None]}):
+                        {"required": ["fopen"], "weak": []}, {"required": [], "weak": [None]},
+                        {"required": [], "weak": [" "]}, {"required": [], "weak": ["__tls_get_addr"]},
+                        {"required": [], "weak": ["z", "a"]}):
             facts = release_elf()
             if imports is None:
                 del facts["dynamic_imports"]
