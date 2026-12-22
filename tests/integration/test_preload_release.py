@@ -680,6 +680,34 @@ def resolver_call(bind, operation):
     return [status, err.value, herr.value]
 
 
+def interface_snapshot(bind):
+    class Interface(c.Structure):
+        _fields_ = [("index", c.c_uint), ("name", S)]
+
+    enumerate_links = bind("if_nameindex", c.POINTER(Interface))
+    release = bind("if_freenameindex", None, c.POINTER(Interface))
+    by_name = bind("if_nametoindex", c.c_uint, S)
+    by_index = bind("if_indextoname", P, c.c_uint, P)
+    links = enumerate_links()
+    if not links:
+        return [None, c.get_errno()]
+    try:
+        # Only loopback exists. Check the first entry before reading the
+        # sentinel so even an empty array produces a bounded failure.
+        first = links[0]
+        assert first.index and first.name
+        name = c.create_string_buffer(16)
+        assert by_index(first.index, name) == c.addressof(name)
+        assert name.value == first.name and by_name(first.name) == first.index
+        assert links[1].index == 0 and links[1].name is None
+        c.set_errno(0)
+        absent = by_name(b"flc-absent")
+        error = c.get_errno()
+        return [first.index, first.name.decode("ascii"), absent, error]
+    finally:
+        release(links)
+
+
 def resolver_probe(provider, operation):
     import socket
     import time
@@ -700,6 +728,8 @@ def resolver_probe(provider, operation):
     links = Path("/proc/self/net/dev").read_text().splitlines()[2:]
     assert [line.partition(":")[0].strip() for line in links] == ["lo"], links
     bind = partial(abi, provider=provider)
+    if operation == "interfaces":
+        return [interface_snapshot(bind), 0]
     assert bind("__res_init", I)() == 0
     state = bind("__res_state", c.POINTER(State))().contents
     assert (state.retrans, state.retry, state.count) == (1, 1, 1)
@@ -744,6 +774,8 @@ def compare_resolver(tmp_path, cases):
             provider = host if mode == "glibc" else candidate()
             command = ["--die-with-parent", "--ro-bind", "/", "/", "--unshare-net", "--tmpfs", "/run",
                        "--ro-bind", str(etc), "/etc"]
+            if operation == "interfaces":
+                command.extend(["--tmpfs", "/sys"])
             if mode != "glibc":
                 command.extend(["--setenv", "LD_PRELOAD", provider, "--setenv", "FRANKENLIBC_MODE", mode])
             command.extend(["--", sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
@@ -757,6 +789,10 @@ def compare_resolver(tmp_path, cases):
         if results["glibc"] != [expected, packets] or any(results[m] != results["glibc"] for m in MODES):
             failures.append((policy, operation, results))
     assert not failures, failures
+
+
+def test_resolver_interfaces_without_sysfs(tmp_path):
+    compare_resolver(tmp_path, [("files", "interfaces", [1, "lo", 0, errno.ENODEV], 0)])
 
 
 def test_resolver_image_sources(tmp_path):

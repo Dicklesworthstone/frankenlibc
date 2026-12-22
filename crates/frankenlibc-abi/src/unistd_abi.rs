@@ -17735,6 +17735,12 @@ fn netlink_dump(msg_type: u16, family: u8) -> Result<Vec<u8>, c_int> {
     outcome
 }
 
+/// Both if_nameindex and getifaddrs must see the calling thread's links,
+/// including interfaces without an IP address.
+pub(crate) fn interface_link_dump() -> Result<Vec<u8>, c_int> {
+    netlink_dump(RTM_GETLINK, libc::AF_UNSPEC as u8)
+}
+
 /// A complete address dump for resolver AI_ADDRCONFIG selection. Do not
 /// infer missing families from a partial getifaddrs result or routing tables.
 pub(crate) fn addrconfig_state_snapshot() -> Option<frankenlibc_core::resolv::AddrConfigState> {
@@ -18073,7 +18079,7 @@ pub unsafe extern "C" fn getifaddrs(ifap: *mut *mut c_void) -> c_int {
     // SAFETY: the C caller supplies a writable output slot.
     unsafe { ifap.write(std::ptr::null_mut()) };
     let outcome = (|| {
-        let links = netlink_dump(RTM_GETLINK, libc::AF_UNSPEC as u8)?;
+        let links = interface_link_dump()?;
         let ipv4 = netlink_dump(RTM_GETADDR, libc::AF_INET as u8)?;
         let ipv6 = netlink_dump(RTM_GETADDR, libc::AF_INET6 as u8)?;
         let allocate = |size| {

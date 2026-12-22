@@ -878,7 +878,7 @@ pub unsafe extern "C" fn if_indextoname(ifindex: libc::c_uint, ifname: *mut c_ch
 }
 
 // ---------------------------------------------------------------------------
-// if_nameindex / if_freenameindex — Implemented (native /sys/class/net enumeration)
+// if_nameindex / if_freenameindex — native RTM_GETLINK enumeration
 // ---------------------------------------------------------------------------
 
 /// `struct if_nameindex` layout: { if_index: c_uint, [pad], if_name: *mut c_char }
@@ -893,35 +893,25 @@ const IF_NAMEINDEX_NAME_OFFSET: usize = std::mem::offset_of!(libc::if_nameindex,
 /// Caller must free with `if_freenameindex`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn if_nameindex() -> *mut c_void {
-    // Enumerate interfaces from /sys/class/net/
-    let entries = match std::fs::read_dir("/sys/class/net") {
-        Ok(iter) => iter,
-        Err(_) => {
-            unsafe { set_abi_errno(errno::ENOBUFS) };
+    // A sysfs mount can belong to a different network namespace. Use the
+    // same kernel snapshot and validated link records as getifaddrs.
+    let dump = match crate::unistd_abi::interface_link_dump() {
+        Ok(dump) => dump,
+        Err(error) => {
+            // SAFETY: errno belongs to the calling thread.
+            unsafe { set_abi_errno(error) };
             return std::ptr::null_mut();
         }
     };
-
-    // Collect (index, name) pairs.
-    let mut ifaces: Vec<(u32, Vec<u8>)> = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let name_bytes = name.as_encoded_bytes();
-        if name_bytes.is_empty() || name_bytes[0] == b'.' {
-            continue;
-        }
-
-        // Read the interface index from /sys/class/net/<name>/ifindex
-        let idx_path = entry.path().join("ifindex");
-        let idx = match std::fs::read_to_string(&idx_path) {
-            Ok(s) => s.trim().parse::<u32>().unwrap_or(0),
-            Err(_) => continue,
-        };
-        if idx == 0 {
-            continue;
-        }
-        ifaces.push((idx, name_bytes.to_vec()));
+    let mut ifaces = Vec::new();
+    if let Err(error) = frankenlibc_core::socket::for_each_netlink_link(&dump, |link| {
+        ifaces.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+        ifaces.push((link.index, link.name));
+        Ok(())
+    }) {
+        // SAFETY: errno is thread-local. No partial array has been published.
+        unsafe { set_abi_errno(error) };
+        return std::ptr::null_mut();
     }
 
     // Allocate the result: (ifaces.len() + 1) entries, last is zero sentinel.
