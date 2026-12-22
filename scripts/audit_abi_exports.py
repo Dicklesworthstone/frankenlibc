@@ -829,6 +829,14 @@ RPC_IDENTITY_FILES = {
     "getsecretkey": "etc/publickey",
     "authdes_create": "etc/publickey",
 }
+# These functions go straight to the hosts file even with "hosts: dns".
+# _sethtent only resets a cursor. _nss_files_gethostton_r reads /etc/ethers.
+DIRECT_HOSTS_IMPORTS = {
+    "_gethtent", "_gethtbyname", "_gethtbyname2", "_gethtbyaddr",
+    "_nss_files_sethostent", "_nss_files_gethostent_r", "_nss_files_getcanonname_r",
+    "_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r", "_nss_files_gethostbyname3_r",
+    "_nss_files_gethostbyname4_r", "_nss_files_gethostbyaddr_r", "_nss_files_gethostbyaddr2_r",
+}
 # These entry points can send queries independently of nsswitch.conf.
 # The stateful variants can initialize an unconfigured resolver as well.
 DIRECT_DNS_IMPORTS = {
@@ -1287,18 +1295,17 @@ def image_binding_check(root, image, runtime):
     """Check resources used by the winning runtime definition in each program."""
     read = image_reader(root, image["files_sha256"])
     dns_checked = nss_uses_dns(image)
+    sources = image.get("nss_sources", {})
+    hosts_checked = "files" in sources.get("hosts", ())
 
     @cache
     def resolver_error():
         return ", ".join(image_nameservers(read, image))
 
     @cache
-    def identity_error(path):
-        # Without an explicit selection the runtime defaults to nis nisplus.
-        if "files" not in image.get("nss_sources", {}).get("publickey", ()):
-            return "requires publickey: files in etc/nsswitch.conf"
+    def file_error(path, max_bytes=None):
         try:
-            read(path, max_bytes=RPC_IDENTITY_MAX_BYTES)
+            read(path, max_bytes=max_bytes)
         except ValueError as error:
             return str(error)
         return None
@@ -1309,8 +1316,13 @@ def image_binding_check(root, image, runtime):
         symbol = name.partition("@")[0]
         if symbol in DIRECT_DNS_IMPORTS and not dns_checked:
             error = resolver_error()
+        elif symbol in DIRECT_HOSTS_IMPORTS and not hosts_checked:
+            error = file_error("etc/hosts")
         elif symbol in RPC_IDENTITY_FILES:
-            error = identity_error(RPC_IDENTITY_FILES[symbol])
+            # Without an explicit selection the runtime defaults to nis nisplus.
+            if "files" not in sources.get("publickey", ()):
+                return f"{name}: requires publickey: files in etc/nsswitch.conf"
+            error = file_error(RPC_IDENTITY_FILES[symbol], RPC_IDENTITY_MAX_BYTES)
         else:
             return None
         return f"{name}: {error}" if error else None

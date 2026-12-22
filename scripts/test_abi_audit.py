@@ -1395,6 +1395,48 @@ class StartupImports(unittest.TestCase):
                     self.assertFalse(rows["app"]["blocked"])
                     self.assertNotIn("etc/resolv.conf", image["files_sha256"])
 
+    def test_direct_hosts_file_bindings_in_a_dns_only_image(self):
+        root = Path(tempfile.mkdtemp(prefix="abi-dns-only-"))
+        (root / "etc").mkdir()
+        (root / "etc/nsswitch.conf").write_text("hosts: dns\n")
+        (root / "etc/resolv.conf").write_text("nameserver 192.0.2.53\n")
+        direct = ("_gethtent", "_gethtbyname", "_gethtbyname2", "_gethtbyaddr",
+                  "_nss_files_sethostent", "_nss_files_gethostent_r", "_nss_files_getcanonname_r",
+                  "_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r", "_nss_files_gethostbyname3_r",
+                  "_nss_files_gethostbyname4_r", "_nss_files_gethostbyaddr_r", "_nss_files_gethostbyaddr2_r")
+        ordinary = ("getaddrinfo", "gethostent_r", "gethostbyname", "_sethtent", "_nss_files_endhostent",
+                    "_nss_files_gethostton_r", "_nss_dns_gethostbyname_r")
+        for machine in INTERPRETER_ALIASES:
+            for name in direct + ordinary:
+                with self.subTest(machine=machine, name=name):
+                    definition = f"FUNC GLOBAL DEFAULT 1 {name}"
+                    runtime = self.table(definition=definition, machine=machine)
+                    plugin = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
+                    programs = {"client": self.table("plugin", machine=machine),
+                                "local": self.table("plugin", definition=definition, machine=machine),
+                                "weak": self.table("libc.so.6", symbol=f"FUNC WEAK DEFAULT UND {name}", machine=machine)}
+                    image = image_configuration(root, None)
+                    self.assertFalse(image["blocked"])
+                    rows = self.verdicts(programs, {"plugin": plugin}, runtime, image=image, image_root=root)
+                    self.assertFalse(rows["local"]["blocked"])
+                    self.assertFalse(rows["weak"]["blocked"])
+                    self.assertEqual(rows["client"]["blocked"], name in direct)
+                    if name in direct:
+                        blocker, = rows["client"]["blockers"]
+                        self.assertEqual(blocker["path"], "plugin")
+                        self.assertEqual(blocker["companion_errors"], [f"{name}: missing image file etc/hosts"])
+
+        data = b"192.0.2.81 image-test.invalid\n"
+        (root / "etc/hosts").write_bytes(data)
+        name = "_nss_files_gethostbyname_r"
+        runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}")
+        app = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}")
+        image = image_configuration(root, None)
+        self.assertNotIn("etc/hosts", image["files_sha256"])
+        rows = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)
+        self.assertFalse(rows["app"]["blocked"])
+        self.assertEqual(image["files_sha256"]["etc/hosts"], hashlib.sha256(data).hexdigest())
+
     def test_dynamic_relocations_are_checked_per_machine_and_program(self):
         source = (Path(__file__).resolve().parents[1] / "tools/ld_frankenlibc/src/lib.rs").read_text()
         for arch, machine, bad, label in (("x86_64", "Advanced Micro Devices X86-64", 2, "R_X86_64_PC32"),

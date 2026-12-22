@@ -256,7 +256,7 @@ in the loader. A default export at another version cannot satisfy it. See `compa
 missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
 required NSS modules.
 
-Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for inherited policies and active `compat` backends. External NSS modules and NSS use of DNS without an explicit nameserver block the image. Even with `hosts: files`, runtime calls like `res_query` need a nameserver in the image’s `/etc/resolv.conf`.
+Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for inherited policies and active `compat` backends. External NSS modules and NSS use of DNS without an explicit nameserver block the image. Direct lookups bypass the hosts policy. For example, `res_query` needs a nameserver in the image’s `/etc/resolv.conf` even with `hosts: files`, and `_nss_files_gethostbyname_r` needs `/etc/hosts` even with `hosts: dns`.
 The audit reports missing resources per program in `startup_scopes`. Required bindings to runtime Secure RPC lookups need `publickey: files` and a readable file of at most 16 MiB. The audit checks `/etc/netid` for `netname2host`, `netname2user` and `authdes_getucred`, and `/etc/publickey` for `getpublickey`, `getsecretkey` and `authdes_create`. It records the file digest without validating individual records.
 
 Repeat `--locale` as needed (default `C.UTF-8`). The audit checks archive lookup and compiled `LC_CTYPE` codesets and widths against `setlocale` and the runtime's [`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs). Named UTF-8 locales need `MB_CUR_MAX` of six.
