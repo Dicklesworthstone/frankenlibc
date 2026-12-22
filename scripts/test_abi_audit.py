@@ -365,6 +365,8 @@ Version needs section '.gnu.version_r' contains 2 entries:
     def test_nis_requirements_distinguish_weak_versioned_and_defined_symbols(self):
         strong = HEADER.replace("WEAK DEFAULT UND imported", "GLOBAL DEFAULT UND yp_master")
         for symbol, capability in (("yp_master", "yp_service"), ("__yp_check", "yp_private"),
+                                   ("nis_lookup", "nisplus_service"), ("nis_addmember", "nisplus_service"),
+                                   ("nis_read_obj", "nisplus_object"), ("__nisbind_connect", "nisplus_private"),
                                    ("readColdStartFile", "nis_cold_start"), ("xdr_ypreq_key", "nis_xdr")):
             with self.subTest(symbol=symbol):
                 table = strong.replace("yp_master", symbol)
@@ -374,7 +376,8 @@ Version needs section '.gnu.version_r' contains 2 entries:
                     {**item, "required": True}])
                 self.assertEqual(nis_imports(table.replace("GLOBAL DEFAULT UND", "WEAK DEFAULT UND")), [
                     {**item, "required": False}])
-        for local in ("getaddrinfo", "yperr_string", "ypbinderr_string", "xdr_string", "yp_master_copy"):
+        for local in ("getaddrinfo", "yperr_string", "ypbinderr_string", "xdr_string", "yp_master_copy",
+                      "nis_domain_of", "nis_leaf_of_r", "nis_sperror", "nis_dir_cmp", "nis_lookup_copy"):
             self.assertEqual(nis_imports(strong.replace("yp_master", local)), [])
         self.assertEqual(nis_imports(HEADER.replace("convert", "yp_master")), [])
         for broken in ("", strong.replace("6 entries", "5 entries"), strong + strong,
@@ -397,6 +400,15 @@ Version needs section '.gnu.version_r' contains 2 entries:
         services = re.findall(r'^pub unsafe extern "C" fn (yp_\w+)\(', source, re.M)
         self.assertEqual(len(services), 11)
         self.assertEqual(set(services), RESTRICTED_NIS["yp_service"])
+        # Public NIS+ name and error helpers work without a directory.
+        local = {"nis_dir_cmp", "nis_domain_of", "nis_domain_of_r", "nis_leaf_of", "nis_leaf_of_r",
+                 "nis_name_of", "nis_name_of_r", "nis_perror", "nis_sperrno", "nis_sperror", "nis_sperror_r"}
+        public = set(re.findall(r'^pub unsafe extern "C" fn (nis_\w+)\(', source, re.M))
+        services = RESTRICTED_NIS["nisplus_service"]
+        objects = RESTRICTED_NIS["nisplus_object"]
+        self.assertTrue(services.isdisjoint(objects))
+        self.assertEqual(public - local, services | objects)
+        self.assertEqual(len(RESTRICTED_NIS["nisplus_private"]), 17)
         actual = {Export("yp_bind", "V1"), Export("yp_bind", "V2", True), Export("yperr_string")}
         report = nis_coverage(actual, actual | {Export("yp_master")})
         self.assertEqual(report["nis_xdr"]["operational_status"], "unverified")
@@ -1107,7 +1119,8 @@ class StartupImports(unittest.TestCase):
         for machine in INTERPRETER_ALIASES:
             programs = {"client": self.table("wrapper", machine=machine),
                         "lookup": self.table("libc.so.6", machine=machine)}
-            for name in ("yp_bind", "yp_all", "__yp_check", "readColdStartFile", "xdr_domainname"):
+            for name in ("yp_bind", "yp_all", "__yp_check", "readColdStartFile", "xdr_domainname",
+                         "nis_lookup", "nis_list", "nis_local_group", "nis_clone_object", "_xdr_nis_result"):
                 with self.subTest(machine=machine, name=name):
                     runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}", machine=machine)
                     for binding in ("WEAK", "GLOBAL"):
@@ -1125,6 +1138,18 @@ class StartupImports(unittest.TestCase):
                             item, = blocker["imports"]
                             self.assertEqual(item["symbol"], name)
                             self.assertTrue(item["required"])
+
+    def test_link_plan_rejects_fixed_nis_providers_before_install(self):
+        for machine in INTERPRETER_ALIASES:
+            target = identity(self.table(machine=machine))
+            plan = LinkPlan(target, {}, [], {})
+            for name in ("nis_addmember", "nis_getservlist", "nis_write_obj", "__do_niscall3"):
+                with self.subTest(machine=machine, name=name):
+                    strong = self.table(symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
+                    with self.assertRaisesRegex(ValueError, "unavailable NIS requirements: " + name):
+                        plan.check_imports(Path("plugin"), strong, dependency=True)
+                    weak = self.table(symbol=f"FUNC WEAK DEFAULT UND {name}", machine=machine)
+                    plan.check_imports(Path("plugin"), weak, dependency=True)
 
     def test_constructor_only_dependencies_and_cycles(self):
         # No strong imports. A missing DSO or an unsupported loader tag still

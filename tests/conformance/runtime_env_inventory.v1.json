@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 753,
+          "line": 765,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 837,
+          "line": 849,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -8023,28 +8023,28 @@
           "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 173,
+          "line": 172,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
-          "snippet": "cwd=work, env=dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode),"
+          "snippet": "env = dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 312,
+          "line": 314,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "assert os.environ[\"FRANKENLIBC_MODE\"] == \"hardened\""
         },
         {
-          "line": 333,
+          "line": 335,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 523,
+          "line": 628,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",

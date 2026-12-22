@@ -166,13 +166,15 @@ def test_reject_host_libc(tmp_path):
                for row in report["exports"])
 
 
-def run_child(work, operation, mode):
+def run_child(work, operation, mode, *, trace=None):
     library = candidate()
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()), operation],
-        cwd=work, env=dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode),
-        capture_output=True, timeout=20,
-    )
+    command = [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()), operation]
+    env = dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode)
+    if trace is not None:
+        # Only the caller should load the candidate. Keep strace independent.
+        command = ["strace", "-fqq", "-o", str(trace), "-E", "LD_PRELOAD=" + env.pop("LD_PRELOAD"),
+                   "-e", "trace=%file,%network,%process,uname,read,readv,pread64,write,writev", "--", *command]
+    result = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=20)
     assert result.returncode == 0, (mode, operation, result.returncode, result.stderr[-2048:])
     assert result.stdout == f"{operation} {mode} passed\n".encode(), (result.stdout, result.stderr)
 
@@ -516,8 +518,111 @@ def test_versioned_terminal_speeds(tmp_path):
         run_child(tmp_path, "speeds", mode)
 
 
+def no_nis():
+    """Files-and-DNS callers get no service, callbacks or owned output buffers."""
+    import socket
+
+    # Resolve and check each provider before measuring the calls. The provider
+    # checks themselves read /proc/self/maps.
+    slot, length = c.POINTER(P), c.POINTER(I)
+    default = abi("yp_get_default_domain", I, slot)
+    check = abi("__yp_check", I, slot)
+    bind = abi("yp_bind", I, S)
+    unbind = abi("yp_unbind", None, S)
+    match = abi("yp_match", I, S, S, S, I, slot, length)
+    first = abi("yp_first", I, S, S, slot, length, slot, length)
+    next_key = abi("yp_next", I, S, S, S, I, slot, length, slot, length)
+    master = abi("yp_master", I, S, S, slot)
+    order = abi("yp_order", I, S, S, c.POINTER(c.c_uint))
+    maps = abi("yp_maplist", I, S, slot)
+    update = abi("yp_update", I, S, S, c.c_uint, S, I, S, I)
+    lookup = abi("nis_lookup", P, S, c.c_uint)
+    member = abi("nis_ismember", I, S, S)
+    read_cold = abi("readColdStartFile", P)
+    write_cold = abi("writeColdStartFile", I, P)
+
+    calls = []
+
+    @c.CFUNCTYPE(I, I, P, I, P, I, P)
+    def count(*args):
+        calls.append(args)
+        return 1
+
+    class Callback(c.Structure):
+        _fields_ = [("foreach", type(count)), ("data", P)]
+
+    class Directory(c.Structure):
+        # rpcsvc/nis.h directory_obj with empty server and access mask arrays.
+        _fields_ = [("name", S), ("kind", I), ("nservers", c.c_uint), ("servers", P),
+                    ("ttl", c.c_uint), ("nmasks", c.c_uint), ("masks", P)]
+
+    enumerate_map = abi("yp_all", I, S, S, c.POINTER(Callback))
+    domain, table, key = b"example.invalid", b"passwd.byname", b"a\0b"
+    record = Directory(b"example.invalid.", 1, 0, None, 60, 0, None)
+    original = bytes(record)
+    buffer = c.create_string_buffer(b"untouched")
+    sentinel = c.addressof(buffer)
+    callback = Callback(count, sentinel)
+    out, size = P(sentinel), I(-1)
+    serial = c.c_uint(-1)
+    yperr_domain, yperr_nodom = 3, 12
+
+    os.write(2, b"nis-begin")
+    assert check(out) == 0 and out.value == sentinel
+    assert default(out) == yperr_nodom and out.value is None
+    assert bind(domain) == yperr_domain
+    out.value = sentinel
+    assert match(domain, table, key, len(key), out, size) == yperr_domain
+    assert (out.value, size.value) == (None, 0)
+    for fn, args in ((first, ()), (next_key, (key, len(key)))):
+        k, nk, v, nv = P(sentinel), I(-1), P(sentinel), I(-1)
+        assert fn(domain, table, *args, k, nk, v, nv) == yperr_domain, fn.__name__
+        assert (k.value, nk.value, v.value, nv.value) == (None, 0, None, 0), fn.__name__
+    assert enumerate_map(domain, table, callback) == yperr_domain
+    out.value = sentinel
+    assert master(domain, table, out) == yperr_domain and out.value is None
+    assert order(domain, table, serial) == yperr_domain and serial.value == 0
+    out.value = sentinel
+    assert maps(domain, out) == yperr_domain and out.value is None
+    assert update(domain, table, 1, key, len(key), b"value", 5) == yperr_domain
+    unbind(domain)
+    assert not calls and callback.data == sentinel and buffer.value == b"untouched"
+    assert lookup(record.name, 0) is None
+    assert member(b"user.example.invalid.", b"group.example.invalid.") == 0
+    assert read_cold() is None
+    assert write_cold(c.byref(record)) == 0 and bytes(record) == original
+    os.write(2, b"nis-end")
+    # Positive controls outside the calls. No packets leave the process.
+    os.stat("/proc/self/exe")
+    left, right = socket.socketpair()
+    left.close()
+    right.close()
+    os.write(2, b"nis-control")
+
+
+def test_no_nis_service_or_ambient_lookup(tmp_path):
+    for mode in MODES:
+        trace = tmp_path / f"nis-{mode}.trace"
+        run_child(tmp_path, "no_nis", mode, trace=trace)
+        rows = trace.read_bytes().splitlines()
+
+        def marker(label):
+            token = f'write(2, "nis-{label}"'.encode()
+            hits = [i for i, row in enumerate(rows) if token in row]
+            assert len(hits) == 1, (mode, label, hits)
+            return hits[0]
+
+        begin, end, control = map(marker, ("begin", "end", "control"))
+        assert begin < end < control, mode
+        controls = rows[end + 1:control]
+        assert any(b'"/proc/self/exe"' in row for row in controls), (mode, controls)
+        assert any(b"socketpair(" in row for row in controls), (mode, controls)
+        assert end == begin + 1, (mode, rows[begin:end + 1])
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
-    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert, domain, fromfp, speeds)}
+    operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert,
+                                             domain, fromfp, speeds, no_nis)}
     operations[workload]()
     print(workload, os.environ["FRANKENLIBC_MODE"], "passed")

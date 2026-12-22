@@ -52,6 +52,30 @@ RESTRICTED_NIS = {
     """.split()),
     "yp_private": frozenset({"__yp_check"}),
     "nis_cold_start": frozenset({"readColdStartFile", "writeColdStartFile"}),
+    # These NIS+ exports in unistd_abi.rs always return fixed results,
+    # discard the operation or print an unsupported message. Local name
+    # parsing and error formatting still work in a files-and-DNS image.
+    "nisplus_service": frozenset("""
+        nis_add nis_add_entry nis_addmember nis_checkpoint nis_creategroup
+        nis_destroygroup nis_first_entry nis_getnames nis_getservlist nis_ismember
+        nis_list nis_local_directory nis_local_group nis_local_host nis_local_principal
+        nis_lookup nis_mkdir nis_modify nis_modify_entry nis_next_entry nis_ping
+        nis_remove nis_remove_entry nis_removemember nis_rmdir nis_servstate
+        nis_stats nis_verifygroup
+    """.split()),
+    "nisplus_object": frozenset("""
+        nis_clone_directory nis_clone_object nis_clone_result nis_destroy_object
+        nis_free_directory nis_free_object nis_free_request nis_freenames nis_freeresult
+        nis_freeservlist nis_freetags nis_lerror nis_print_directory nis_print_entry
+        nis_print_group nis_print_group_entry nis_print_link nis_print_object
+        nis_print_result nis_print_rights nis_print_table nis_read_obj nis_write_obj
+    """.split()),
+    "nisplus_private": frozenset("""
+        __create_ib_request __do_niscall3 __follow_path __free_fdresult
+        __nis_default_access __nis_default_group __nis_default_owner __nis_default_ttl
+        __nis_finddirectory __nis_hash __nisbind_connect __nisbind_create
+        __nisbind_destroy __nisbind_next __prepare_niscall _xdr_ib_request _xdr_nis_result
+    """.split()),
     "nis_xdr": frozenset("""
         xdr_cback_data xdr_domainname xdr_keydat xdr_mapname xdr_obj_p xdr_peername
         xdr_valdat xdr_yp_buf xdr_ypall xdr_ypbind_binding xdr_ypbind_resp
@@ -63,12 +87,7 @@ RESTRICTED_NIS = {
     """.split()),
 }
 NIS_REQUIREMENT = {symbol: group for group, names in RESTRICTED_NIS.items() for symbol in names}
-NIS_STATUS = {
-    "yp_service": "unavailable",
-    "yp_private": "unavailable",
-    "nis_cold_start": "unavailable",
-    "nis_xdr": "unverified",
-}
+NIS_STATUS = {group: "unverified" if group == "nis_xdr" else "unavailable" for group in RESTRICTED_NIS}
 
 
 def dynamic_symbol_rows(text):

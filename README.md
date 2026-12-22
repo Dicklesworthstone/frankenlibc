@@ -222,14 +222,14 @@ code for direct references to `__tls_get_addr`, including GOT operands. It does 
 indirect calls through other functions. It writes a separate report under `target/` and exits
 with status 3 on drift, including when `--json-only` prints just the report path.
 
-The files-and-DNS profile has no YP service or NIS+ cold-start store. Its 11 public
-`yp_*` operations, private `__yp_check` probe and two cold-start helpers provide link
-compatibility only. The ABI report separates these from 31 local NIS XDR operations
-under `nis_compatibility`. To check an executable and its application DSOs
-before running them, use `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
-The check reads ELF metadata without loading objects and reports weak imports separately.
-Required NIS imports and unsupported audit or filter tags cause exit 3. The installed linker driver
-and workload checks enforce both rules. The scan cannot see later string-based `dlsym` requests.
+The files-and-DNS profile has no YP or NIS+ provider. The ABI report lists 11 public `yp_*`
+operations, `__yp_check`, two cold-start helpers and 68 other NIS+ stubs as unavailable under
+`nis_compatibility`. It tracks the 31 local NIS XDR operations separately. Local name parsing
+and error formatting need no provider. Check an executable and its DSOs without loading them
+with `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
+Required unavailable or unverified NIS imports and unsupported audit or filter tags cause exit 3.
+The linker driver and workload checks enforce both rules. The audit reports weak imports
+separately. It cannot see later string-based `dlsym` requests.
 
 For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. The audit records
 `runtime_needed` and `runtime_dynamic_imports` and accepts a reference libc for comparison.
@@ -264,19 +264,19 @@ and maximum character width against the codecs supported by `setlocale`. Run the
 revision used to build the runtime. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales`
 and `image.files_sha256`. These checks are offline. Run the release ABI audit and live image tests separately.
 
-The NIS wire contract uses [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html)
-and the public GNU rpcsvc record layouts. It requires no server. Integers occupy four
-big-endian bytes. Strings and binary data carry a byte count and pad to a four-byte
-boundary. Responses put the value before the key. A binding carries four address
-bytes and two port bytes in network order. The callback reader `xdr_ypall` consumes
-records until the end marker or a nonzero callback result. It rejects encoding.
+The NIS codecs use [RFC 4506](https://www.rfc-editor.org/rfc/rfc4506.html) and GNU rpcsvc layouts
+without a server. Integers occupy four big-endian bytes. Strings and binary data carry a byte
+count and pad to a four-byte boundary. Responses put the value before the key. Bindings use four
+address bytes and two port bytes in network order. The decode-only reader `xdr_ypall` stops at
+the end marker or a nonzero callback result. Required wire imports await paired release verification.
 
-Use zero-initialized output records for decode. The decoder stages each record and
-releases partial allocations on failure. Free decoded records with `xdr_free` and
-the matching codec. The caller owns the outer record. The local limits are 1,024
-bytes per YP name, 16 MiB per record, and 4,096 map nodes or callback entries.
-The installed GNU libnsl accepts larger inputs for some variable-length fields.
-Keep required imports blocked pending paired release verification.
+Decode into zeroed records. The decoder stages each record and frees partial allocations on failure.
+Use `xdr_free` with the matching codec to release fields. The caller owns the outer record. Limits
+are 1,024 bytes per YP name, 16 MiB per record and 4,096 map nodes or callback entries. GNU libnsl
+accepts some larger fields. To check a Linux preload build, set the library as under **XDR tests**
+and run `python3 -m pytest -q tests/integration/test_preload_release.py -k no_nis`. In both modes
+the test checks YP outputs, callbacks and cold-start failures and uses `strace` to detect unexpected
+file access, domain discovery and network activity during the calls.
 
 Zero explicit `Stub` rows remain in the checked taxonomy snapshot: 11 of the former 14 SunRPC stubs (`clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcudp_enablecache`, `svcunix_create`, `svcunixfd_create`) and all 4 GNU printf-registration APIs (`register_printf_function`, `register_printf_modifier`, `register_printf_specifier`, `register_printf_type`) now carry `Implemented` classifications, while `_authenticate`, `callrpc`, and `clnt_create` carry `WrapsHostLibc` classifications due to interpose host-NSS `dlsym` reachability.
 
