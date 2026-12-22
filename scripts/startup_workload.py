@@ -7,7 +7,61 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
+
+
+def startup_plan(run_dir, hostname):
+    """Expand the smoke runner's commands without executing any of them."""
+    if not isinstance(run_dir, str) or not run_dir or "\0" in run_dir:
+        raise ValueError("invalid startup run directory")
+    if (not isinstance(hostname, str) or not hostname or hostname.startswith("-")
+            or re.search(r"[\s/\0]", hostname)):
+        raise ValueError("invalid startup hostname")
+    script = Path(__file__).with_name("ld_preload_smoke.sh")
+    # Keep the replay host's environment (including BASH_ENV, STRESS_ITERS
+    # and any compiler settings) and all recorded inputs out of the shell.
+    result = subprocess.run(
+        ["/bin/bash", str(script), "--print-startup-plan"],
+        env={"PATH": os.defpath, "LC_ALL": "C"}, stdout=subprocess.PIPE, timeout=15,
+    )
+    if result.returncode or not result.stdout.endswith(b"\0"):
+        raise ValueError("could not read startup plan")
+    fields = result.stdout[:-1].decode().split("\0")
+    plan = {"strict": {}, "hardened": {}}
+    pos = 0
+    while pos < len(fields):
+        size = int(fields[pos])
+        end = pos + 1 + size
+        if size < 3 or end > len(fields):
+            raise ValueError("truncated startup plan")
+        mode, name, *argv = fields[pos + 1:end]
+        if mode not in plan or not name or name in plan[mode]:
+            raise ValueError(f"unexpected or duplicate planned workload {mode}/{name}")
+        plan[mode][name] = command_spec([
+            hostname if arg == "@HOSTNAME@" else arg.replace("@RUN_DIR@", run_dir)
+            for arg in argv
+        ])
+        pos = end
+    return plan
+
+
+def startup_plan_conflicts(plan, commands, required):
+    """Check all named argv and pin each executable across the whole run."""
+    providers = {}
+    for mode, names in required.items():
+        for name in sorted(names):
+            command = commands[name]
+            argv = command["argv"]
+            if name not in plan[mode] or argv != plan[mode][name]["argv"]:
+                yield f"smoke {mode}/{name}: startup command differs from workload plan"
+                continue
+            for executable in command["executables"]:
+                program = argv[executable["index"]]
+                digest, first = providers.setdefault(program, (executable["sha256"], name))
+                if digest != executable["sha256"]:
+                    yield (f"smoke {mode}/{name}: startup executable {program!r} "
+                           f"differs from {first}")
 
 
 def executable_indices(argv):
@@ -32,11 +86,16 @@ def executable_indices(argv):
             raise ValueError("unsupported startup env option")
 
 
-def capture(argv):
+def command_spec(argv):
     if not argv:
         raise ValueError("empty startup command")
-    executables = []
-    for index in executable_indices(argv):
+    return {"argv": argv, "executables": [{"index": i} for i in executable_indices(argv)]}
+
+
+def capture(argv):
+    command = command_spec(argv)
+    for executable in command["executables"]:
+        index = executable["index"]
         program = shutil.which(argv[index])
         if not program or not Path(program).is_file():
             raise ValueError(f"missing startup executable {argv[index]!r}")
@@ -44,8 +103,8 @@ def capture(argv):
         with open(program, "rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
-        executables.append({"index": index, "sha256": digest.hexdigest()})
-    return {"argv": argv, "executables": executables}
+        executable["sha256"] = digest.hexdigest()
+    return command
 
 
 def workload_digest(command):
@@ -148,7 +207,9 @@ if __name__ == "__main__":
             print(record(Path(filename), args))
         elif action == "verify" and len(args) == 1:
             verify(Path(filename), args[0])
+        elif action == "plan" and len(args) == 1:
+            print(json.dumps(startup_plan(filename, args[0]), sort_keys=True))
         else:
-            raise ValueError("expected record FILE COMMAND... or verify FILE SHA256")
-    except (OSError, ValueError) as error:
+            raise ValueError("expected record FILE COMMAND..., verify FILE SHA256 or plan RUN_DIR HOSTNAME")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"startup_workload: {error}")

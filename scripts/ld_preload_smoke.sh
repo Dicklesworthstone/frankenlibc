@@ -9,8 +9,8 @@ set -euo pipefail
 # the selected library and mode only into the command on the preload arm.
 unset LD_PRELOAD LD_AUDIT FRANKENLIBC_MODE
 
-if [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" && "${1:-}" != "--allocator-work-only" ) ]]; then
-  echo "usage: $0 [--performance-only|--canary-only|--allocator-work-only]" >&2
+if [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" && "${1:-}" != "--allocator-work-only" && "${1:-}" != "--print-startup-plan" ) ]]; then
+  echo "usage: $0 [--performance-only|--canary-only|--allocator-work-only|--print-startup-plan]" >&2
   exit 2
 fi
 
@@ -24,6 +24,11 @@ case "${RUN_ID}" in
     ;;
 esac
 RUN_DIR="${OUT_ROOT}/${RUN_ID}"
+if [[ "${1:-}" == --print-startup-plan ]]; then
+  # Expand the actual suite with placeholders. Replay never feeds a report
+  # path, hostname or recorded command back to the shell.
+  RUN_DIR='@RUN_DIR@'
+fi
 BIN_DIR="${RUN_DIR}/bin"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-10}"
 STRESS_ITERS="${STRESS_ITERS:-5}"
@@ -65,6 +70,108 @@ ELF_GEOMETRY_FILE="${RUN_DIR}/elf_vm_geometry.json"
 TROUBLESHOOT_FILE="${RUN_DIR}/startup_troubleshooting.md"
 BEAD_ID="${BEAD_ID:-bd-1ah8}"
 FAILURE_SIGNATURE_DENYLIST="${FAILURE_SIGNATURE_DENYLIST:-startup_timeout,startup_segv,startup_abort,startup_symbol_lookup_error,startup_loader_missing_library,startup_glibc_version_mismatch,startup_elf_class_mismatch}"
+
+# The runner and the build-free command plan use the same fixture paths.
+CORPUS_DIR="${RUN_DIR}/corpus"
+MALLOC_SIGNAL_BIN="${BIN_DIR}/fixture_malloc_signal_reentry"
+INTEGRATION_BIN="${BIN_DIR}/link_test"
+CXX_BIN="${BIN_DIR}/fixture_cxx_runtime"
+CALLBACK_UNWIND_BIN="${BIN_DIR}/fixture_callback_unwind"
+CANCEL_UNWIND_BIN="${BIN_DIR}/fixture_cancel_forced_unwind"
+FIRST_HEAL_BIN="${BIN_DIR}/fixture_hardened_first_heal"
+ENVIRON_BIN="${BIN_DIR}/fixture_environ"
+STATIC_MUTEX_BIN="${BIN_DIR}/fixture_static_mutex"
+CATOPEN_BIN="${BIN_DIR}/fixture_catopen"
+GETOPT_DIAG_BIN="${BIN_DIR}/fixture_getopt_long_diag"
+SCANF_MALLOC_BIN="${BIN_DIR}/fixture_scanf_malloc"
+MAIN_NEG_BIN="${BIN_DIR}/fixture_main_negative_return"
+FILE_WINDOW_BIN="${BIN_DIR}/fixture_file_buffer_window"
+FLUSH_POINTS_BIN="${BIN_DIR}/fixture_stdio_flush_points"
+REALPATH_FD_BIN="${BIN_DIR}/fixture_realpath_fd_links"
+FCNTL64_BIN="${BIN_DIR}/fixture_fcntl64_args"
+CUSTOM_MALLOC_BIN="${BIN_DIR}/fixture_custom_malloc_init"
+RANDOM_MB_BIN="${BIN_DIR}/fixture_random_multibyte"
+TZ_GLOBALS_BIN="${BIN_DIR}/fixture_time_zone_globals"
+STDIO_POSITIONS_BIN="${BIN_DIR}/fixture_stdio_positions"
+KEY_DTOR_BIN="${BIN_DIR}/fixture_pthread_key_destructors"
+EXIT_SEQUENCE_BIN="${BIN_DIR}/fixture_exit_sequence"
+STRICT_STRING_OVERFLOW_BIN="${BIN_DIR}/fixture_strict_string_overflow"
+HARDENED_UAF_HEAL_BIN="${BIN_DIR}/fixture_hardened_uaf_heal"
+FIXTURE_MALLOC_PROBE_BIN="${BIN_DIR}/fixture_malloc_probe"
+MALLOC_MISUSE_BIN="${BIN_DIR}/fixture_malloc_misuse"
+SMALL_STACK_BIN="${BIN_DIR}/fixture_small_stack_threads"
+LOCALTIME_TZ_BIN="${BIN_DIR}/fixture_localtime_tz"
+ICONV_FLAGS_BIN="${BIN_DIR}/fixture_iconv_flags"
+STRFTIME_LOCALE_BIN="${BIN_DIR}/fixture_strftime_locale"
+QSORT_STABLE_BIN="${BIN_DIR}/fixture_qsort_stable"
+GLOB_RESET_BIN="${BIN_DIR}/fixture_glob_reset"
+MEMCHR_PAGE_BOUNDARY_BIN="${BIN_DIR}/fixture_memchr_page_boundary"
+REMOVE_DIR_FTELL_EBADF_BIN="${BIN_DIR}/fixture_remove_dir_ftell_ebadf"
+STDIO_OFFSETS_CLOSE_FLAGS_BIN="${BIN_DIR}/fixture_stdio_offsets_close_flags"
+COREUTILS_GNULIB_MISC_BIN="${BIN_DIR}/fixture_coreutils_gnulib_misc"
+STDIO_CLOSED_STD_READ_ERRORS_BIN="${BIN_DIR}/fixture_stdio_closed_std_read_errors"
+GETCWD_DEEP_BIN="${BIN_DIR}/fixture_getcwd_deep"
+RWLOCK_WRITER_PREFERENCE_BIN="${BIN_DIR}/fixture_rwlock_writer_preference"
+LOCALE_DECIMAL_COMMA_BIN="${BIN_DIR}/fixture_locale_decimal_comma"
+DECIMAL_COMMA_LOCPATH="${BIN_DIR}/locpath"
+LOCALE_L_VARIANTS_BIN="${BIN_DIR}/fixture_locale_l_variants"
+STDIO_READ_WINDOW_BIN="${BIN_DIR}/fixture_stdio_read_window"
+REGEX_UTF8_BIN="${BIN_DIR}/fixture_regex_utf8"
+APP_MALLOC_SPAWNS_THREAD_BIN="${BIN_DIR}/fixture_app_malloc_spawns_thread"
+LANGINFO_TIME_MBRTOWC_NULL_BIN="${BIN_DIR}/fixture_langinfo_time_mbrtowc_null"
+FPURGE_FREOPEN_BIN="${BIN_DIR}/fixture_fpurge_freopen"
+MALLOC_ENOMEM_BIN="${BIN_DIR}/fixture_malloc_enomem"
+GNU_REGEX_API_BIN="${BIN_DIR}/fixture_gnu_regex_api"
+APP_SBRK_MALLOC_BIN="${BIN_DIR}/fixture_app_sbrk_malloc"
+SIGNAL_HANDLER_REALLOC_BIN="${BIN_DIR}/fixture_signal_handler_realloc"
+LONG_DOUBLE_MATH_BIN="${BIN_DIR}/fixture_long_double_math"
+THREAD_KEY_DTOR_TEARDOWN_BIN="${BIN_DIR}/fixture_thread_key_dtor_teardown"
+SEM_TIMEDWAIT_WAKE_BIN="${BIN_DIR}/fixture_sem_timedwait_wake"
+ARG_PASSTHROUGH_BIN="${BIN_DIR}/fixture_arg_passthrough"
+VM_ADVICE_BIN="${BIN_DIR}/fixture_vm_advice"
+LSEEK_SPARSE_BIN="${BIN_DIR}/fixture_lseek_sparse"
+SOCKET_FAMILIES_BIN="${BIN_DIR}/fixture_socket_families"
+SIGNAL_BACKTRACE_BIN="${BIN_DIR}/fixture_signal_backtrace"
+SIGNAL_WAITS_BIN="${BIN_DIR}/fixture_signal_waits"
+THREAD_STACK_BOUNDS_BIN="${BIN_DIR}/fixture_thread_stack_bounds"
+WCSCOLL_LOCALE_BIN="${BIN_DIR}/fixture_wcscoll_locale"
+GETTEXT_CATALOGS_BIN="${BIN_DIR}/fixture_gettext_catalogs"
+WIDE_CTYPE_BIN="${BIN_DIR}/fixture_wide_ctype"
+FORK_MT_BIN="${BIN_DIR}/fixture_fork_mt"
+PTHREAD_ROBUST_BIN="${BIN_DIR}/fixture_pthread_robust"
+PTHREAD_PSHARED_IPC_BIN="${BIN_DIR}/fixture_pthread_pshared_ipc"
+PTHREAD_MUTEX_DESTROYED_BIN="${BIN_DIR}/fixture_pthread_mutex_destroyed"
+DLOPEN_CTOR_THREADS_BIN="${BIN_DIR}/fixture_dlopen_ctor_threads"
+DLOPEN_CTOR_THREADS_LIB="${BIN_DIR}/libfixture_dlopen_ctor_threads.so"
+DLCLOSE_TLS_SLOT_FREE_BIN="${BIN_DIR}/fixture_dlclose_tls_slot_free"
+DLCLOSE_TLS_SLOT_FREE_LIB="${BIN_DIR}/libfixture_dlclose_tls_slot_free.so"
+LIBM_SPECIAL_VALUES_BIN="${BIN_DIR}/fixture_libm_special_values"
+LIBM_F32_SAMPLE_BIN="${BIN_DIR}/fixture_libm_f32_sample"
+GNULIB_REGRESSIONS_BIN="${BIN_DIR}/fixture_gnulib_regressions"
+RLIMIT_AS_FIRST_BIN="${BIN_DIR}/fixture_rlimit_as_first"
+FLOCKFILE_THREADS_BIN="${BIN_DIR}/fixture_flockfile_threads"
+PTHREAD_CANCEL_BIN="${BIN_DIR}/fixture_pthread_cancel"
+PTHREAD_MAIN_HANDLE_BIN="${BIN_DIR}/fixture_pthread_main_handle"
+SETJMP_GUARD_BIN="${BIN_DIR}/fixture_setjmp_guard"
+ARGP_BIN="${BIN_DIR}/fixture_argp"
+FILE_LAYOUT_BIN="${BIN_DIR}/fixture_stdio_file_layout"
+REGEX_CTX_BIN="${BIN_DIR}/fixture_regex_search_context"
+SPAWN_FORK_BIN="${BIN_DIR}/fixture_spawn_concurrent_fork"
+
+if [[ "${1:-}" == --print-startup-plan ]]; then
+  # Include optional programs even on replay hosts where they are absent.
+  SMOKE_HOSTNAME='@HOSTNAME@'
+  NONTRIVIAL_BIN=python3
+  CORPUS_GIT_READY=1
+  LIB_PATH='@LIB_PATH@'
+  STRESS_ITERS=5
+  # NUL framing preserves empty arguments, quotes and multiline programs.
+  # Only commands with a host baseline belong in the paired startup plan.
+  run_case() { printf '%s\0' "$#" "$@"; }
+  run_optional_case() { shift; run_case "$@"; }
+  run_corpus_case() { run_case "$@"; }
+  run_preload_probe_case() { :; }
+else
 
 if [[ -e "${RUN_DIR}" || -L "${RUN_DIR}" ]]; then
   echo "ld_preload_smoke: a fresh run directory is required: ${RUN_DIR}" >&2
@@ -125,7 +232,6 @@ if [[ "${1:-}" == "--canary-only" ]]; then
   exit 0
 fi
 
-MALLOC_SIGNAL_BIN="${BIN_DIR}/fixture_malloc_signal_reentry"
 MALLOC_SIGNAL_SRC="${ROOT}/tests/integration/fixture_malloc_signal_reentry.c"
 
 # Link the very same optimized object with independent call counters. Counting
@@ -335,7 +441,6 @@ if [[ "${1:-}" == "--allocator-work-only" ]]; then
   exit 0
 fi
 
-INTEGRATION_BIN="${BIN_DIR}/link_test"
 cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${INTEGRATION_BIN}"
 
 # Real-world corpus (bd-rc0923-epic-eeuy4f.4). The curated battery above only
@@ -344,7 +449,6 @@ cc -O2 "${ROOT}/tests/integration/link_test.c" -o "${INTEGRATION_BIN}"
 # fork) were all broken under preload while it stayed green. Fixtures are
 # prepared once WITHOUT the preload so baseline and preload runs are
 # read-only and deterministic.
-CORPUS_DIR="${RUN_DIR}/corpus"
 mkdir -p "${CORPUS_DIR}/tree/sub"
 printf 'alpha one\nbravo two\nalpha three\n' > "${CORPUS_DIR}/tree/a.txt"
 printf 'caf\xc3\xa9 \xe2\x82\xac \xc2\xab ok \xc2\xbb \xef\xbc\xa1\n' > "${CORPUS_DIR}/tree/u8.txt"
@@ -369,183 +473,98 @@ if command -v git >/dev/null 2>&1; then
       printf 'alpha changed\n' >> a.txt
   ) >/dev/null 2>&1 && CORPUS_GIT_READY=1
 fi
-CXX_BIN=""
 if command -v c++ >/dev/null 2>&1; then
-  CXX_BIN="${BIN_DIR}/fixture_cxx_runtime"
   c++ -O2 -pthread "${ROOT}/tests/integration/fixture_cxx_runtime.cpp" -o "${CXX_BIN}" || CXX_BIN=""
-fi
-CALLBACK_UNWIND_BIN=""
-if command -v c++ >/dev/null 2>&1; then
-  CALLBACK_UNWIND_BIN="${BIN_DIR}/fixture_callback_unwind"
   c++ -O2 -pthread "${ROOT}/tests/integration/fixture_callback_unwind.cpp" -o "${CALLBACK_UNWIND_BIN}" || CALLBACK_UNWIND_BIN=""
-fi
-CANCEL_UNWIND_BIN=""
-if command -v c++ >/dev/null 2>&1; then
-  CANCEL_UNWIND_BIN="${BIN_DIR}/fixture_cancel_forced_unwind"
   c++ -O2 -pthread "${ROOT}/tests/integration/fixture_cancel_forced_unwind.cpp" -o "${CANCEL_UNWIND_BIN}" || CANCEL_UNWIND_BIN=""
+else
+  CXX_BIN=""
+  CALLBACK_UNWIND_BIN=""
+  CANCEL_UNWIND_BIN=""
 fi
-FIRST_HEAL_BIN="${BIN_DIR}/fixture_hardened_first_heal"
 cc -O2 "${ROOT}/tests/integration/fixture_hardened_first_heal.c" -o "${FIRST_HEAL_BIN}"
-ENVIRON_BIN="${BIN_DIR}/fixture_environ"
 cc -O2 "${ROOT}/tests/integration/fixture_environ.c" -o "${ENVIRON_BIN}"
-STATIC_MUTEX_BIN="${BIN_DIR}/fixture_static_mutex"
 cc -O2 "${ROOT}/tests/integration/fixture_static_mutex.c" -o "${STATIC_MUTEX_BIN}" -lpthread
-CATOPEN_BIN="${BIN_DIR}/fixture_catopen"
 cc -O2 "${ROOT}/tests/integration/fixture_catopen.c" -o "${CATOPEN_BIN}"
-GETOPT_DIAG_BIN="${BIN_DIR}/fixture_getopt_long_diag"
 cc -O2 "${ROOT}/tests/integration/fixture_getopt_long_diag.c" -o "${GETOPT_DIAG_BIN}"
-SCANF_MALLOC_BIN="${BIN_DIR}/fixture_scanf_malloc"
 cc -O2 "${ROOT}/tests/integration/fixture_scanf_malloc.c" -o "${SCANF_MALLOC_BIN}"
-MAIN_NEG_BIN="${BIN_DIR}/fixture_main_negative_return"
 cc -O2 "${ROOT}/tests/integration/fixture_main_negative_return.c" -o "${MAIN_NEG_BIN}"
-FILE_WINDOW_BIN="${BIN_DIR}/fixture_file_buffer_window"
 cc -O2 "${ROOT}/tests/integration/fixture_file_buffer_window.c" -o "${FILE_WINDOW_BIN}"
-FLUSH_POINTS_BIN="${BIN_DIR}/fixture_stdio_flush_points"
 cc -O2 "${ROOT}/tests/integration/fixture_stdio_flush_points.c" -o "${FLUSH_POINTS_BIN}"
-REALPATH_FD_BIN="${BIN_DIR}/fixture_realpath_fd_links"
 cc -O2 "${ROOT}/tests/integration/fixture_realpath_fd_links.c" -o "${REALPATH_FD_BIN}"
-FCNTL64_BIN="${BIN_DIR}/fixture_fcntl64_args"
 cc -O2 "${ROOT}/tests/integration/fixture_fcntl64_args.c" -o "${FCNTL64_BIN}"
-CUSTOM_MALLOC_BIN="${BIN_DIR}/fixture_custom_malloc_init"
 # Preserve the fixture's allocator bodies: folding malloc+memset into calloc
 # would turn its own calloc implementation into an infinite recursive call.
 cc -O2 -fno-builtin "${ROOT}/tests/integration/fixture_custom_malloc_init.c" -o "${CUSTOM_MALLOC_BIN}" -lpthread
-RANDOM_MB_BIN="${BIN_DIR}/fixture_random_multibyte"
 cc -O2 "${ROOT}/tests/integration/fixture_random_multibyte.c" -o "${RANDOM_MB_BIN}"
-TZ_GLOBALS_BIN="${BIN_DIR}/fixture_time_zone_globals"
 cc -O2 "${ROOT}/tests/integration/fixture_time_zone_globals.c" -o "${TZ_GLOBALS_BIN}"
-STDIO_POSITIONS_BIN="${BIN_DIR}/fixture_stdio_positions"
 cc -O2 "${ROOT}/tests/integration/fixture_stdio_positions.c" -o "${STDIO_POSITIONS_BIN}"
-KEY_DTOR_BIN="${BIN_DIR}/fixture_pthread_key_destructors"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_key_destructors.c" -o "${KEY_DTOR_BIN}"
-EXIT_SEQUENCE_BIN="${BIN_DIR}/fixture_exit_sequence"
 cc -O2 "${ROOT}/tests/integration/fixture_exit_sequence.c" -ldl -o "${EXIT_SEQUENCE_BIN}"
-STRICT_STRING_OVERFLOW_BIN="${BIN_DIR}/fixture_strict_string_overflow"
 cc -O0 -fno-builtin -D_FORTIFY_SOURCE=0 "${ROOT}/tests/integration/fixture_strict_string_overflow.c" -o "${STRICT_STRING_OVERFLOW_BIN}"
-HARDENED_UAF_HEAL_BIN="${BIN_DIR}/fixture_hardened_uaf_heal"
 cc -O0 -fno-builtin -D_FORTIFY_SOURCE=0 "${ROOT}/tests/integration/fixture_hardened_uaf_heal.c" -o "${HARDENED_UAF_HEAL_BIN}" -ldl
-FIXTURE_MALLOC_PROBE_BIN="${BIN_DIR}/fixture_malloc_probe"
 cc -O0 -fno-builtin -Wall -Wextra "${ROOT}/tests/integration/fixture_malloc.c" -ldl -o "${FIXTURE_MALLOC_PROBE_BIN}"
-MALLOC_MISUSE_BIN="${BIN_DIR}/fixture_malloc_misuse"
 cc -O2 "${ROOT}/tests/integration/fixture_malloc_misuse.c" -o "${MALLOC_MISUSE_BIN}"
-SMALL_STACK_BIN="${BIN_DIR}/fixture_small_stack_threads"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_small_stack_threads.c" -o "${SMALL_STACK_BIN}"
-LOCALTIME_TZ_BIN="${BIN_DIR}/fixture_localtime_tz"
 cc -O2 "${ROOT}/tests/integration/fixture_localtime_tz.c" -o "${LOCALTIME_TZ_BIN}"
-ICONV_FLAGS_BIN="${BIN_DIR}/fixture_iconv_flags"
 cc -O2 "${ROOT}/tests/integration/fixture_iconv_flags.c" -o "${ICONV_FLAGS_BIN}"
-STRFTIME_LOCALE_BIN="${BIN_DIR}/fixture_strftime_locale"
 cc -O2 "${ROOT}/tests/integration/fixture_strftime_locale.c" -o "${STRFTIME_LOCALE_BIN}"
-QSORT_STABLE_BIN="${BIN_DIR}/fixture_qsort_stable"
 cc -O2 "${ROOT}/tests/integration/fixture_qsort_stable.c" -o "${QSORT_STABLE_BIN}"
-GLOB_RESET_BIN="${BIN_DIR}/fixture_glob_reset"
 cc -O2 "${ROOT}/tests/integration/fixture_glob_reset.c" -ldl -o "${GLOB_RESET_BIN}"
-MEMCHR_PAGE_BOUNDARY_BIN="${BIN_DIR}/fixture_memchr_page_boundary"
 cc -O2 -fno-builtin "${ROOT}/tests/integration/fixture_memchr_page_boundary.c" -o "${MEMCHR_PAGE_BOUNDARY_BIN}"
-REMOVE_DIR_FTELL_EBADF_BIN="${BIN_DIR}/fixture_remove_dir_ftell_ebadf"
 cc -O2 -Wno-unused-result "${ROOT}/tests/integration/fixture_remove_dir_ftell_ebadf.c" -o "${REMOVE_DIR_FTELL_EBADF_BIN}"
-STDIO_OFFSETS_CLOSE_FLAGS_BIN="${BIN_DIR}/fixture_stdio_offsets_close_flags"
 cc -O2 "${ROOT}/tests/integration/fixture_stdio_offsets_close_flags.c" -o "${STDIO_OFFSETS_CLOSE_FLAGS_BIN}"
-COREUTILS_GNULIB_MISC_BIN="${BIN_DIR}/fixture_coreutils_gnulib_misc"
 cc -O2 -Wno-format "${ROOT}/tests/integration/fixture_coreutils_gnulib_misc.c" -o "${COREUTILS_GNULIB_MISC_BIN}"
-STDIO_CLOSED_STD_READ_ERRORS_BIN="${BIN_DIR}/fixture_stdio_closed_std_read_errors"
 cc -O2 -Wno-unused-result "${ROOT}/tests/integration/fixture_stdio_closed_std_read_errors.c" -o "${STDIO_CLOSED_STD_READ_ERRORS_BIN}"
-GETCWD_DEEP_BIN="${BIN_DIR}/fixture_getcwd_deep"
 cc -O2 "${ROOT}/tests/integration/fixture_getcwd_deep.c" -o "${GETCWD_DEEP_BIN}"
-RWLOCK_WRITER_PREFERENCE_BIN="${BIN_DIR}/fixture_rwlock_writer_preference"
 cc -O2 "${ROOT}/tests/integration/fixture_rwlock_writer_preference.c" -o "${RWLOCK_WRITER_PREFERENCE_BIN}" -lpthread
-LOCALE_DECIMAL_COMMA_BIN="${BIN_DIR}/fixture_locale_decimal_comma"
 cc -O2 "${ROOT}/tests/integration/fixture_locale_decimal_comma.c" -o "${LOCALE_DECIMAL_COMMA_BIN}"
 # A decimal-comma locale for it (glibc and fl both honor LOCPATH); without
 # localedef or the de_DE source the fixture prints its skip line on both sides.
-DECIMAL_COMMA_LOCPATH="${BIN_DIR}/locpath"
 mkdir -p "${DECIMAL_COMMA_LOCPATH}"
 localedef -i de_DE -f UTF-8 "${DECIMAL_COMMA_LOCPATH}/de_DE.UTF-8" >/dev/null 2>&1 || true
-LOCALE_L_VARIANTS_BIN="${BIN_DIR}/fixture_locale_l_variants"
 cc -O2 "${ROOT}/tests/integration/fixture_locale_l_variants.c" -o "${LOCALE_L_VARIANTS_BIN}"
-STDIO_READ_WINDOW_BIN="${BIN_DIR}/fixture_stdio_read_window"
 cc -O2 "${ROOT}/tests/integration/fixture_stdio_read_window.c" -o "${STDIO_READ_WINDOW_BIN}"
-REGEX_UTF8_BIN="${BIN_DIR}/fixture_regex_utf8"
 cc -O2 "${ROOT}/tests/integration/fixture_regex_utf8.c" -o "${REGEX_UTF8_BIN}"
-APP_MALLOC_SPAWNS_THREAD_BIN="${BIN_DIR}/fixture_app_malloc_spawns_thread"
 cc -O2 -fno-builtin "${ROOT}/tests/integration/fixture_app_malloc_spawns_thread.c" -o "${APP_MALLOC_SPAWNS_THREAD_BIN}" -lpthread
-LANGINFO_TIME_MBRTOWC_NULL_BIN="${BIN_DIR}/fixture_langinfo_time_mbrtowc_null"
 cc -O2 "${ROOT}/tests/integration/fixture_langinfo_time_mbrtowc_null.c" -o "${LANGINFO_TIME_MBRTOWC_NULL_BIN}"
-FPURGE_FREOPEN_BIN="${BIN_DIR}/fixture_fpurge_freopen"
 cc -O2 "${ROOT}/tests/integration/fixture_fpurge_freopen.c" -o "${FPURGE_FREOPEN_BIN}"
-MALLOC_ENOMEM_BIN="${BIN_DIR}/fixture_malloc_enomem"
 cc -O2 "${ROOT}/tests/integration/fixture_malloc_enomem.c" -o "${MALLOC_ENOMEM_BIN}"
-GNU_REGEX_API_BIN="${BIN_DIR}/fixture_gnu_regex_api"
 cc -O2 "${ROOT}/tests/integration/fixture_gnu_regex_api.c" -o "${GNU_REGEX_API_BIN}"
-APP_SBRK_MALLOC_BIN="${BIN_DIR}/fixture_app_sbrk_malloc"
 cc -O2 -fno-builtin "${ROOT}/tests/integration/fixture_app_sbrk_malloc.c" -o "${APP_SBRK_MALLOC_BIN}"
-SIGNAL_HANDLER_REALLOC_BIN="${BIN_DIR}/fixture_signal_handler_realloc"
 cc -O2 "${ROOT}/tests/integration/fixture_signal_handler_realloc.c" -o "${SIGNAL_HANDLER_REALLOC_BIN}"
-LONG_DOUBLE_MATH_BIN="${BIN_DIR}/fixture_long_double_math"
 cc -O2 -fno-builtin "${ROOT}/tests/integration/fixture_long_double_math.c" -o "${LONG_DOUBLE_MATH_BIN}" -lm
-THREAD_KEY_DTOR_TEARDOWN_BIN="${BIN_DIR}/fixture_thread_key_dtor_teardown"
 cc -O2 -fno-builtin -pthread "${ROOT}/tests/integration/fixture_thread_key_dtor_teardown.c" -o "${THREAD_KEY_DTOR_TEARDOWN_BIN}"
-SEM_TIMEDWAIT_WAKE_BIN="${BIN_DIR}/fixture_sem_timedwait_wake"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_sem_timedwait_wake.c" -o "${SEM_TIMEDWAIT_WAKE_BIN}"
-ARG_PASSTHROUGH_BIN="${BIN_DIR}/fixture_arg_passthrough"
 cc -O2 "${ROOT}/tests/integration/fixture_arg_passthrough.c" -o "${ARG_PASSTHROUGH_BIN}"
-VM_ADVICE_BIN="${BIN_DIR}/fixture_vm_advice"
 cc -O2 "${ROOT}/tests/integration/fixture_vm_advice.c" -o "${VM_ADVICE_BIN}"
-LSEEK_SPARSE_BIN="${BIN_DIR}/fixture_lseek_sparse"
 cc -O2 -Wall -Wextra -Werror "${ROOT}/tests/integration/fixture_lseek_sparse.c" -ldl -o "${LSEEK_SPARSE_BIN}"
-SOCKET_FAMILIES_BIN="${BIN_DIR}/fixture_socket_families"
 cc -O2 "${ROOT}/tests/integration/fixture_socket_families.c" -o "${SOCKET_FAMILIES_BIN}"
-SIGNAL_BACKTRACE_BIN="${BIN_DIR}/fixture_signal_backtrace"
 cc -O2 -rdynamic "${ROOT}/tests/integration/fixture_signal_backtrace.c" -o "${SIGNAL_BACKTRACE_BIN}"
-SIGNAL_WAITS_BIN="${BIN_DIR}/fixture_signal_waits"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_signal_waits.c" -o "${SIGNAL_WAITS_BIN}"
-THREAD_STACK_BOUNDS_BIN="${BIN_DIR}/fixture_thread_stack_bounds"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_thread_stack_bounds.c" -o "${THREAD_STACK_BOUNDS_BIN}"
-WCSCOLL_LOCALE_BIN="${BIN_DIR}/fixture_wcscoll_locale"
 cc -O2 "${ROOT}/tests/integration/fixture_wcscoll_locale.c" -o "${WCSCOLL_LOCALE_BIN}"
-GETTEXT_CATALOGS_BIN="${BIN_DIR}/fixture_gettext_catalogs"
 cc -O2 "${ROOT}/tests/integration/fixture_gettext_catalogs.c" -o "${GETTEXT_CATALOGS_BIN}"
-WIDE_CTYPE_BIN="${BIN_DIR}/fixture_wide_ctype"
 cc -O2 "${ROOT}/tests/integration/fixture_wide_ctype.c" -o "${WIDE_CTYPE_BIN}"
-FORK_MT_BIN="${BIN_DIR}/fixture_fork_mt"
 cc -O2 -pthread -fno-builtin-malloc -fno-builtin-free "${ROOT}/tests/integration/fixture_fork_mt.c" -ldl -o "${FORK_MT_BIN}"
-PTHREAD_ROBUST_BIN="${BIN_DIR}/fixture_pthread_robust"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_robust.c" -o "${PTHREAD_ROBUST_BIN}"
-PTHREAD_PSHARED_IPC_BIN="${BIN_DIR}/fixture_pthread_pshared_ipc"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_pshared_ipc.c" -o "${PTHREAD_PSHARED_IPC_BIN}"
-PTHREAD_MUTEX_DESTROYED_BIN="${BIN_DIR}/fixture_pthread_mutex_destroyed"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_mutex_destroyed.c" -o "${PTHREAD_MUTEX_DESTROYED_BIN}"
-DLOPEN_CTOR_THREADS_BIN="${BIN_DIR}/fixture_dlopen_ctor_threads"
-DLOPEN_CTOR_THREADS_LIB="${BIN_DIR}/libfixture_dlopen_ctor_threads.so"
 cc -O1 -fPIC -shared -pthread "${ROOT}/tests/integration/fixture_dlopen_ctor_threads_lib.c" -o "${DLOPEN_CTOR_THREADS_LIB}"
 cc -O1 -pthread "${ROOT}/tests/integration/fixture_dlopen_ctor_threads.c" -o "${DLOPEN_CTOR_THREADS_BIN}" -ldl
-DLCLOSE_TLS_SLOT_FREE_BIN="${BIN_DIR}/fixture_dlclose_tls_slot_free"
-DLCLOSE_TLS_SLOT_FREE_LIB="${BIN_DIR}/libfixture_dlclose_tls_slot_free.so"
 cc -O1 -fPIC -shared "${ROOT}/tests/integration/fixture_dlclose_tls_slot_free_lib.c" -o "${DLCLOSE_TLS_SLOT_FREE_LIB}" -lm
 cc -O1 "${ROOT}/tests/integration/fixture_dlclose_tls_slot_free.c" -o "${DLCLOSE_TLS_SLOT_FREE_BIN}" -ldl
-LIBM_SPECIAL_VALUES_BIN="${BIN_DIR}/fixture_libm_special_values"
 cc -O0 -fno-builtin "${ROOT}/tests/integration/fixture_libm_special_values.c" -o "${LIBM_SPECIAL_VALUES_BIN}" -lm -ldl
-LIBM_F32_SAMPLE_BIN="${BIN_DIR}/fixture_libm_f32_sample"
 cc -O0 -fno-builtin "${ROOT}/tests/integration/fixture_libm_f32_sample.c" -o "${LIBM_F32_SAMPLE_BIN}" -lm -ldl
-GNULIB_REGRESSIONS_BIN="${BIN_DIR}/fixture_gnulib_regressions"
 cc -O0 -fno-builtin -Wno-format -Wno-format-extra-args "${ROOT}/tests/integration/fixture_gnulib_regressions.c" -o "${GNULIB_REGRESSIONS_BIN}"
-RLIMIT_AS_FIRST_BIN="${BIN_DIR}/fixture_rlimit_as_first"
 cc -O0 -fno-builtin "${ROOT}/tests/integration/fixture_rlimit_as_first.c" -o "${RLIMIT_AS_FIRST_BIN}"
-FLOCKFILE_THREADS_BIN="${BIN_DIR}/fixture_flockfile_threads"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_flockfile_threads.c" -o "${FLOCKFILE_THREADS_BIN}"
-PTHREAD_CANCEL_BIN="${BIN_DIR}/fixture_pthread_cancel"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_cancel.c" -o "${PTHREAD_CANCEL_BIN}"
-PTHREAD_MAIN_HANDLE_BIN="${BIN_DIR}/fixture_pthread_main_handle"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_pthread_main_handle.c" -o "${PTHREAD_MAIN_HANDLE_BIN}"
-SETJMP_GUARD_BIN="${BIN_DIR}/fixture_setjmp_guard"
 cc -O2 -D_FORTIFY_SOURCE=2 "${ROOT}/tests/integration/fixture_setjmp_guard.c" -o "${SETJMP_GUARD_BIN}"
-ARGP_BIN="${BIN_DIR}/fixture_argp"
 cc -O2 "${ROOT}/tests/integration/fixture_argp.c" -o "${ARGP_BIN}"
-FILE_LAYOUT_BIN="${BIN_DIR}/fixture_stdio_file_layout"
 cc -O2 "${ROOT}/tests/integration/fixture_stdio_file_layout.c" -o "${FILE_LAYOUT_BIN}"
-REGEX_CTX_BIN="${BIN_DIR}/fixture_regex_search_context"
 cc -O2 "${ROOT}/tests/integration/fixture_regex_search_context.c" -o "${REGEX_CTX_BIN}"
-SPAWN_FORK_BIN="${BIN_DIR}/fixture_spawn_concurrent_fork"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_spawn_concurrent_fork.c" -o "${SPAWN_FORK_BIN}"
 
 NONTRIVIAL_BIN=""
@@ -560,6 +579,8 @@ else
   echo "ld_preload_smoke: requires python3 or busybox for non-trivial dynamic binary check" >&2
   exit 2
 fi
+
+SMOKE_HOSTNAME="$(hostname)"
 
 passes=0
 fails=0
@@ -1210,22 +1231,31 @@ PYX
   run_case "$@"
 }
 
-run_suite_for_mode() {
-  local mode="$1"
-  local mode_failed=0
-  local fixture="${RUN_DIR}/fixture.input.txt"
-  local ls_fixture_dir="${RUN_DIR}/ls_fixture"
-  cat > "${fixture}" <<'EOF'
+prepare_suite_inputs() {
+  local fixture="$1" ls_fixture_dir="$2"
+  cat > "${fixture}" <<'EOF' || return 1
 charlie
 alpha
 bravo
 alpha
 EOF
-  mkdir -p "${ls_fixture_dir}/nested"
-  printf 'fixture\n' > "${ls_fixture_dir}/alpha.txt"
-  printf 'second\n' > "${ls_fixture_dir}/nested/beta.txt"
+  mkdir -p "${ls_fixture_dir}/nested" || return 1
+  printf 'fixture\n' > "${ls_fixture_dir}/alpha.txt" || return 1
+  printf 'second\n' > "${ls_fixture_dir}/nested/beta.txt" || return 1
   touch -t 202603230101.01 "${ls_fixture_dir}" "${ls_fixture_dir}/alpha.txt" \
     "${ls_fixture_dir}/nested" "${ls_fixture_dir}/nested/beta.txt"
+}
+
+fi  # end measurement-only setup
+
+run_suite_for_mode() {
+  local mode="$1"
+  local mode_failed=0
+  local fixture="${RUN_DIR}/fixture.input.txt"
+  local ls_fixture_dir="${RUN_DIR}/ls_fixture"
+  if [[ "${2:-}" != --print-startup-plan ]]; then
+    prepare_suite_inputs "${fixture}" "${ls_fixture_dir}" || return 1
+  fi
 
   run_case "${mode}" "coreutils_ls_fixture" /bin/ls -la "${ls_fixture_dir}" || mode_failed=1
   run_case "${mode}" "coreutils_cat_hosts" /bin/cat /etc/hosts || mode_failed=1
@@ -1479,7 +1509,7 @@ print(eval("(" * 190 + ")" * 190))' || mode_failed=1
   run_corpus_case "${mode}" "getent_ahosts_localhost" /usr/bin/env LC_ALL=C getent ahosts localhost || mode_failed=1
   # Reverse, own-hostname, curl and ssh lookups through nsswitch hosts: (bd-rc0923-epic-eeuy4f.19).
   run_corpus_case "${mode}" "getent_hosts_reverse_loopback" /usr/bin/env LC_ALL=C getent hosts 127.0.0.1 || mode_failed=1
-  run_corpus_case "${mode}" "getent_ahostsv4_hostname" /usr/bin/env LC_ALL=C getent ahostsv4 "$(hostname)" || mode_failed=1
+  run_corpus_case "${mode}" "getent_ahostsv4_hostname" /usr/bin/env LC_ALL=C getent ahostsv4 "${SMOKE_HOSTNAME}" || mode_failed=1
   run_optional_case "curl" "${mode}" "curl_file_localhost" curl -fsS "file://localhost${tree}/a.txt" || mode_failed=1
   run_optional_case "ssh" "${mode}" "ssh_canonicalize_localhost" bash -c "LC_ALL=C ssh -G -o CanonicalizeHostname=always localhost | grep -E '^(hostname|port) '" || mode_failed=1
   run_corpus_case "${mode}" "getent_help" /usr/bin/env LC_ALL=C getent --help || mode_failed=1
@@ -1524,13 +1554,19 @@ print(eval("(" * 190 + ")" * 190))' || mode_failed=1
     run_case "${mode}" "stress_link_${i}" "${INTEGRATION_BIN}" || mode_failed=1
     run_case "${mode}" "stress_echo_${i}" /bin/echo "iteration_${i}" || mode_failed=1
     run_case "${mode}" "stress_sort_${i}" /usr/bin/env LC_ALL=C /bin/sort "${fixture}" || mode_failed=1
-    if command -v python3 >/dev/null 2>&1; then
+    if [[ "${NONTRIVIAL_BIN}" == "python3" ]]; then
       run_case "${mode}" "stress_python_${i}" python3 -c "print(sum(range(100)))" || mode_failed=1
     fi
   done
 
   return "${mode_failed}"
 }
+
+if [[ "${1:-}" == --print-startup-plan ]]; then
+  run_suite_for_mode strict --print-startup-plan
+  run_suite_for_mode hardened --print-startup-plan
+  exit 0
+fi
 
 echo "=== LD_PRELOAD smoke ==="
 echo "run_dir=${RUN_DIR}"
@@ -1693,6 +1729,8 @@ export LD_PRELOAD_SMOKE_PASSES="${passes}"
 export LD_PRELOAD_SMOKE_PERF_RATIO_MAX_PPM="${PERF_RATIO_MAX_PPM}"
 export LD_PRELOAD_SMOKE_REPORT_FILE="${REPORT_FILE}"
 export LD_PRELOAD_SMOKE_RUN_ID="${RUN_ID}"
+export LD_PRELOAD_SMOKE_RUN_DIR="${RUN_DIR}"
+export LD_PRELOAD_SMOKE_HOSTNAME="${SMOKE_HOSTNAME}"
 export LD_PRELOAD_SMOKE_SKIPS="${skips}"
 export LD_PRELOAD_SMOKE_XFAILS="${xfails}"
 export LD_PRELOAD_SMOKE_STRESS_ITERS="${STRESS_ITERS}"
@@ -1793,6 +1831,8 @@ payload = {
     "schema_version": "v1",
     "bead_id": env["LD_PRELOAD_SMOKE_BEAD_ID"],
     "run_id": env["LD_PRELOAD_SMOKE_RUN_ID"],
+    "startup_run_dir": env["LD_PRELOAD_SMOKE_RUN_DIR"],
+    "startup_hostname": env["LD_PRELOAD_SMOKE_HOSTNAME"],
     "lib_path": env["LD_PRELOAD_SMOKE_LIB_PATH"],
     "lib_sha256": env["LD_PRELOAD_SMOKE_LIB_SHA256"],
     "lib_sha256_after": env["LD_PRELOAD_SMOKE_LIB_SHA256_AFTER"],

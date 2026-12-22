@@ -2636,7 +2636,7 @@
           "snippet": "FRANKENLIBC_LOG='' FRANKENLIBC_LOG_FILE='' python3 -I /opt/frankenlibc/test-runner.py \\"
         },
         {
-          "line": 193,
+          "line": 299,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
@@ -7400,56 +7400,56 @@
           "snippet": "unset LD_PRELOAD LD_AUDIT FRANKENLIBC_MODE"
         },
         {
-          "line": 193,
+          "line": 299,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "if k not in (\"LD_PRELOAD\", \"LD_AUDIT\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\")}"
         },
         {
-          "line": 212,
+          "line": 318,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "child_env.update(LD_PRELOAD=library, FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 822,
+          "line": 843,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' \"${baseline}\" > \"${baseline%.txt}.normalized.txt\" || [[ \"$?\" == 1 ]] || return 1"
         },
         {
-          "line": 823,
+          "line": 844,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "grep -Ev '^(FRANKENLIBC_MODE|LD_PRELOAD)=' \"${preloaded}\" > \"${preloaded%.txt}.normalized.txt\" || [[ \"$?\" == 1 ]] || return 1"
         },
         {
-          "line": 889,
+          "line": 910,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 953,
+          "line": 974,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 1084,
+          "line": 1105,
           "operation": "write",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB_PATH}\" \"$@\" \\"
         },
         {
-          "line": 1581,
+          "line": 1617,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",
@@ -7610,7 +7610,7 @@
           "snippet": "for key in [\"FRANKENLIBC_MODE\", \"LD_PRELOAD\", \"PATH\", \"TMPDIR\"]:"
         },
         {
-          "line": 26,
+          "line": 80,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
@@ -12146,7 +12146,7 @@
           "snippet": "E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" \\"
         },
         {
-          "line": 88,
+          "line": 195,
           "operation": "reference",
           "path": "scripts/ld_preload_smoke.sh",
           "scope": "scripts",

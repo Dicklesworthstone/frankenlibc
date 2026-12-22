@@ -1337,9 +1337,22 @@ fn gate_script_rejects_stale_l1_crt_startup_tls_source_commit() {
 
 #[test]
 fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
--> serde_json::Result<()> {
+-> Result<(), Box<dyn std::error::Error>> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
+
+    #[derive(Clone, serde::Deserialize, serde::Serialize)]
+    struct Executable {
+        index: usize,
+        #[serde(default)]
+        sha256: String,
+    }
+
+    #[derive(Clone, serde::Deserialize, serde::Serialize)]
+    struct PlannedCommand {
+        argv: Vec<String>,
+        executables: Vec<Executable>,
+    }
 
     fn sha256(bytes: &[u8]) -> String {
         let mut hex = String::with_capacity(64);
@@ -1350,7 +1363,27 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
     }
 
     let root = workspace_root();
-    let changed_arg = serde_json::json!("changed");
+    let run_dir = "/remote fixture/isolated-run";
+    let hostname = "fixture-host";
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("scripts/startup_workload.py"))
+        .args(["plan", run_dir, hostname])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("cannot read startup command plan: {output:?}").into());
+    }
+    let mut plan: HashMap<String, HashMap<String, PlannedCommand>> =
+        serde_json::from_slice(&output.stdout)?;
+    for command in plan.values_mut().flat_map(HashMap::values_mut) {
+        for executable in &mut command.executables {
+            let program = command
+                .argv
+                .get(executable.index)
+                .ok_or("invalid executable index")?;
+            executable.sha256 = sha256(program.as_bytes());
+        }
+    }
     for scenario in [
         "consistent",
         "blocked",
@@ -1369,6 +1402,12 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
         "stale_sample",
         "stale_executable",
         "changed_argv",
+        "both_replaced",
+        "hardened_replaced",
+        "stress_replaced",
+        "short_stress",
+        "long_stress",
+        "mixed_program",
         "failed_confirmation",
         "stream_mismatch",
         "missing_pair",
@@ -1390,6 +1429,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
         std::fs::create_dir(dir.join("scripts")).unwrap();
         for path in [
             "scripts/check_replacement_levels.sh",
+            "scripts/ld_preload_smoke.sh",
             "scripts/startup_workload.py",
             "scripts/check_provenance_dag.py",
             "tests/conformance/semantic_promotion_receipts.v1.json",
@@ -1439,23 +1479,45 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
             assert_eq!(names.clone().count(), count);
             for name in names.take(if scenario == "partial" { 2 } else { count }) {
                 let first_hardened = mode == "hardened" && cases.len() == start;
-                let arg = if first_hardened && scenario == "changed_argv" {
-                    &changed_arg
-                } else {
-                    name
-                };
-                let command = |bytes: &[u8]| {
-                    serde_json::json!({
-                        "argv": ["fixture", arg],
-                        "executables": [{"index": 0, "sha256": sha256(bytes)}]
-                    })
-                };
-                // A changed argument has consistent samples within one mode.
-                // An executable swap leaves the original samples in place.
-                let mut startup_command = command(b"fixture");
+                let label = name.as_str().ok_or("non-string required workload")?;
+                let mut startup_command = plan
+                    .get(mode)
+                    .and_then(|commands| commands.get(label))
+                    .cloned()
+                    .ok_or_else(|| format!("no planned command for {mode}/{label}"))?;
+                // Rebind every sample to the modified command. Agreement across
+                // both modes alone must not qualify a substituted workload.
+                match (scenario, label) {
+                    ("changed_argv", _) if first_hardened => {
+                        startup_command.argv.push("changed".into());
+                    }
+                    ("both_replaced", "coreutils_echo")
+                    | ("hardened_replaced", "hardened_uaf_heal")
+                    | ("stress_replaced", "stress_link_5") => {
+                        startup_command = PlannedCommand {
+                            argv: vec!["/bin/true".into()],
+                            executables: vec![Executable {
+                                index: 0,
+                                sha256: sha256(b"/bin/true"),
+                            }],
+                        };
+                    }
+                    ("mixed_program", "coreutils_wc_fixture") => {
+                        let env = startup_command
+                            .executables
+                            .first_mut()
+                            .ok_or("missing env")?;
+                        env.sha256 = sha256(b"other env");
+                    }
+                    _ => {}
+                }
                 let workload_sha256 = sha256(&serde_json::to_vec(&startup_command)?);
                 if first_hardened && scenario == "stale_executable" {
-                    startup_command = command(b"other command");
+                    let exe = startup_command
+                        .executables
+                        .first_mut()
+                        .ok_or("missing executable")?;
+                    exe.sha256 = sha256(b"other command");
                 }
                 // The first pair exceeds the budget. The selected median
                 // must still come from a complete, successful triplet.
@@ -1493,6 +1555,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
         smoke["summary"]["passes"] = cases.len().into();
         let mut raw = serde_json::json!({
             "run_id":"isolated-run", "lib_path":"subject", "perf_ratio_max_ppm":2000000,
+            "startup_run_dir":run_dir, "startup_hostname":hostname,
             "lib_sha256":smoke["lib_sha256"], "lib_sha256_after":smoke["lib_sha256"],
             "summary":smoke["summary"], "stress_iters":smoke["stress_iters"],
             "timeout_seconds":smoke["timeout_seconds"],
@@ -1500,6 +1563,14 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
             "cases":cases
         });
         match scenario {
+            "short_stress" | "long_stress" => {
+                let count = if scenario == "short_stress" { 4 } else { 6 };
+                for report in [&mut raw, &mut smoke] {
+                    *report
+                        .get_mut("stress_iters")
+                        .ok_or("missing stress count")? = count.into();
+                }
+            }
             "strict_only" => raw["enforce_perf_modes"] = serde_json::json!(["strict"]),
             "timing_disabled" => raw["cases"][1]["perf_required"] = false.into(),
             "ratio_forged" => raw["cases"][1]["preload_latency_ns"] = 300.into(),
@@ -1646,6 +1717,15 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
             "stale_sample" => "sample 2 run_id mismatch",
             "stale_executable" => "sample 1 workload SHA-256 mismatch",
             "changed_argv" => "startup command differs between modes",
+            "both_replaced" => "strict/coreutils_echo: startup command differs from workload plan",
+            "hardened_replaced" => {
+                "hardened/hardened_uaf_heal: startup command differs from workload plan"
+            }
+            "stress_replaced" => "strict/stress_link_5: startup command differs from workload plan",
+            "short_stress" | "long_stress" => "workload rows disagree with stress_iters",
+            "mixed_program" => {
+                "strict/coreutils_wc_fixture: startup executable '/usr/bin/env' differs"
+            }
             "failed_confirmation" => "sample 3 invalid preload_rc",
             "stream_mismatch" => "sample 3 stream mismatch",
             "missing_pair" => "expected three startup pairs",

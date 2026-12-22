@@ -734,7 +734,9 @@ from pathlib import Path
 
 root = Path(os.environ["ROOT"])
 sys.path.insert(0, str(root / "scripts"))
-from startup_workload import startup_command_conflicts, workload_digest
+from startup_workload import (
+    startup_command_conflicts, startup_plan, startup_plan_conflicts, workload_digest,
+)
 
 levels_path = Path(os.environ["LEVELS"])
 matrix_path = Path(os.environ["MATRIX"])
@@ -1004,6 +1006,13 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
     limit = report.get("perf_ratio_max_ppm")
     if type(limit) is not int or not 0 < limit <= 2_000_000:
         return failures + ["smoke startup latency limit missing or above 2x"]
+    try:
+        run_dir = report.get("startup_run_dir")
+        plan = startup_plan(run_dir, report.get("startup_hostname"))
+        if Path(run_dir).name != report["run_id"]:
+            return failures + ["smoke startup directory does not match run_id"]
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return failures + [f"invalid smoke startup plan: {exc}"]
 
     # These are the preload-only probes in ld_preload_smoke.sh. They have
     # no baseline. Deployed overhead is a separate measurement as well.
@@ -1055,12 +1064,23 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
         else:
             timed[mode].add(name)
     # Additional workloads may run, but cannot take the place of missing ones.
+    covered = {}
     for mode, measured in timed.items():
         expected = smoke["modes"][mode]
         required = set(required_cases["both"]) | set(required_cases[mode])
         missing = sorted(required - measured)
-        for conflict in startup_command_conflicts(commands, required & measured):
+        covered[mode] = required & measured
+        for conflict in startup_command_conflicts(commands, covered[mode]):
             failures.append(f"smoke {mode}: {conflict}")
+        # A longer campaign is allowed. Check its declared count against
+        # every series without allocating a range from an untrusted count.
+        iterations = report.get("stress_iters")
+        for series in ("link", "echo", "sort", "python"):
+            prefix = f"stress_{series}_"
+            count = sum(name.startswith(prefix) for name in measured)
+            if (type(iterations) is not int or count != iterations
+                    or any(f"{prefix}{i}" not in measured for i in range(1, count + 1))):
+                failures.append(f"smoke {mode}/stress_{series}: workload rows disagree with stress_iters")
         if not measured:
             failures.append(f"zero measured startup comparisons for {mode}")
         elif missing:
@@ -1072,6 +1092,7 @@ def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:
                 or counts[mode, "skip"] != expected.get("skips")
                 or counts[mode, "pass"] + counts[mode, "skip"] != expected.get("total_cases")):
             failures.append(f"smoke source case totals disagree for {mode}")
+    failures.extend(startup_plan_conflicts(plan, commands, covered))
     for field, value in [("total_cases", len(seen)), ("passes", sum(
             counts[m, "pass"] for m in ("strict", "hardened"))),
             ("skips", sum(counts[m, "skip"] for m in ("strict", "hardened"))),

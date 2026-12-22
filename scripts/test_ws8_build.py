@@ -2993,6 +2993,66 @@ class WorkerCaller(unittest.TestCase):
 
 
 class StartupCommandCoverage(unittest.TestCase):
+    def test_runner_plan_covers_all_required_cases_without_running_them(self):
+        run_dir = "/remote build/@HOSTNAME@/isolated-run"
+        plan = startup_workload.startup_plan(run_dir, "remote-worker")
+        path = ROOT / "tests/conformance/replacement_levels.json"
+        try:
+            levels = json.loads(path.read_text())
+        except json.JSONDecodeError as exc:
+            self.fail(f"invalid replacement levels in {path}: {exc}")
+        obligations = levels["levels"][1]["objective_gate"]["obligations"]
+        scope = next(o["required_startup_cases"] for o in obligations
+                     if o["id"] == "hardened_smoke_battery")
+        for mode, other in [("strict", "hardened"), ("hardened", "strict")]:
+            expected = set(scope["both"] + scope[mode])
+            self.assertEqual(expected - plan[mode].keys(), set())
+            self.assertFalse(plan[mode].keys() & set(scope[other]))
+            self.assertNotIn("canary_case_intact", plan[mode])
+            self.assertEqual(plan[mode]["getent_ahostsv4_hostname"]["argv"][-1], "remote-worker")
+            self.assertIn("\nimport sys,", plan[mode]["python_thread_refcounts"]["argv"][2])
+            self.assertEqual(plan[mode]["stress_link_5"], plan[mode]["integration_link_test"])
+            self.assertEqual(plan[mode]["stress_sort_1"], {
+                "argv": ["/usr/bin/env", "LC_ALL=C", "/bin/sort", run_dir + "/fixture.input.txt"],
+                "executables": [{"index": 0}, {"index": 2}],
+            })
+        for name in scope["both"]:
+            self.assertEqual(plan["strict"][name], plan["hardened"][name], name)
+
+    def test_plan_rejects_consistently_substituted_workloads_and_mixed_programs(self):
+        plan = startup_workload.startup_plan("/remote/isolated-run", "other-host")
+        commands = {
+            "coreutils_echo": startup_workload.capture(["/bin/echo", "frankenlibc_smoke"]),
+            "coreutils_cat_hosts": startup_workload.capture(["/bin/cat", "/etc/hosts"]),
+            "stress_echo_4": startup_workload.capture(["/bin/echo", "iteration_4"]),
+        }
+        required = {mode: set(commands) for mode in plan}
+
+        def conflicts():
+            return list(startup_workload.startup_plan_conflicts(plan, commands, required))
+
+        self.assertEqual(conflicts(), [])
+        commands["stress_echo_4"]["executables"][0]["sha256"] = "0" * 64
+        self.assertEqual(conflicts(), [
+            f"smoke {mode}/stress_echo_4: startup executable '/bin/echo' differs from coreutils_echo"
+            for mode in plan
+        ])
+        commands["stress_echo_4"] = startup_workload.capture(["/bin/echo", "iteration_40"])
+        commands["coreutils_echo"], commands["coreutils_cat_hosts"] = (
+            commands["coreutils_cat_hosts"], commands["coreutils_echo"])
+        commands["hardened_uaf_heal"] = startup_workload.capture(["/bin/true"])
+        required["hardened"].add("hardened_uaf_heal")
+        self.assertEqual(conflicts(), [
+            f"smoke {mode}/{name}: startup command differs from workload plan"
+            for mode in plan for name in sorted(required[mode])
+        ])
+
+    def test_plan_rejects_missing_or_invalid_campaign_inputs(self):
+        for run_dir, host in [(None, "node"), ("", "node"), ("run", None), ("run", ""),
+                              ("run", "-v"), ("run", "bad host"), ("run", "a/b")]:
+            with self.subTest(run_dir=run_dir, host=host), self.assertRaises(ValueError):
+                startup_workload.startup_plan(run_dir, host)
+
     def test_equal_counts_and_distinct_labels_can_still_duplicate_a_command(self):
         cat = startup_workload.capture(["/bin/cat", "/etc/hosts"])
         commands = {"coreutils_cat_hosts": cat, "coreutils_echo": cat,
