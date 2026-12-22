@@ -7484,7 +7484,7 @@
           "snippet": "out_kernels=\"$(capture_bench_lines \"${mode}\" \"runtime_math_kernels_bench\" \"RUNTIME_MATH_KERNEL_BENCH\" \"FRANKENLIBC_MODE\")\""
         },
         {
-          "line": 276,
+          "line": 289,
           "operation": "read",
           "path": "scripts/probe_errno_channels.py",
           "scope": "scripts",
@@ -12188,7 +12188,7 @@
           "snippet": "assert not {\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_TEST_LIBRARY\"} & arm_env.keys()"
         },
         {
-          "line": 370,
+          "line": 373,
           "operation": "read",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",

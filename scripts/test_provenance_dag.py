@@ -364,6 +364,9 @@ def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
 def test_real_errno_probe():
     required = {"mbrlen", "mbrtowc", "mbrtoc8", "mbrtoc16", "mbrtoc32", "wcrtomb", "c8rtomb",
                 "c16rtomb", "c32rtomb", "mbsinit", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs"}
+    for stem in ("strto", "wcsto"):
+        for suffix in ("l", "ul", "ll", "ull", "imax", "umax", "l_l", "ul_l", "ll_l", "ull_l"):
+            required.update((stem + suffix, "__isoc23_" + stem + suffix))
     assert required <= dag.ERRNO_SYMBOLS
     # The release caller gate pins its interposer for the entire invocation.
     # Only use a separate retained probe artifact outside that gate.
@@ -386,6 +389,15 @@ def test_real_errno_probe():
             "mbrtoc32": {"glibc": "case 2 symbol mismatch"},
         }
         left[2], right[2] = right[2], left[2]
+        # A legacy call relabeled as C23 has matching decimal results.
+        # Its behavior on a binary prefix still gives away the substitution.
+        name = "__isoc23_wcstol_l"
+        actual = host[name]["cases"]
+        host[name]["cases"] = [dict(row, symbol=name) for row in host["wcstol_l"]["cases"]]
+        assert dag.errno_failures(observations, digest, owners) == {
+            name: {"glibc": "case 4 result mismatch"}
+        }
+        host[name]["cases"] = actual
         # A copied result still has the right values. Only identity differs.
         host["strtol"]["cases"] = observations["strict"]["symbols"]["strtol"]["cases"]
         assert dag.errno_failures(observations, digest, owners) == {
@@ -420,7 +432,9 @@ def test_cached_digest_still_checks_the_live_address():
                                     "terminator", "count", "wrong_family", "unsigned", "wide_skipped",
                                     "pending", "surrogate", "wrong_unit", "eilseq", "cursor", "short_write",
                                     "sizing", "nul_cursor", "encoder_guard", "mb_provider", "skipped_decoder",
-                                    "mbsinit_result", "mb_mode", "limit", "missing_continuation"])
+                                    "mbsinit_result", "mb_mode", "limit", "missing_continuation",
+                                    "c23_absent", "c23_errno", "c23_base", "c23_unsigned", "c23_wide_end",
+                                    "c23_prefix", "c23_locale", "c23_host", "legacy_binary", "legacy_range"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -438,6 +452,11 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "nul_cursor": "wcsnrtombs", "encoder_guard": "wcrtomb", "mb_provider": "c8rtomb",
         "skipped_decoder": "mbrtowc", "mbsinit_result": "mbsinit", "mb_mode": "mbrtoc32",
         "limit": "wcsnrtombs", "missing_continuation": "mbrtoc8",
+        "c23_absent": "__isoc23_strtoimax", "c23_errno": "__isoc23_wcstoumax",
+        "c23_base": "__isoc23_strtol", "c23_unsigned": "__isoc23_strtoull_l",
+        "c23_wide_end": "__isoc23_wcstol_l", "c23_prefix": "__isoc23_wcstoll",
+        "c23_locale": "__isoc23_wcstoul_l", "c23_host": "__isoc23_strtoul_l",
+        "legacy_binary": "wcstoq", "legacy_range": "strtoll_l",
     }.get(change, "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -467,13 +486,13 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         host[symbol] = candidate.copy()
     elif change == "copied_cases":
         host[symbol]["cases"] = candidate["cases"]
-    elif change in {"provider", "mb_provider"}:
+    elif change in {"provider", "mb_provider", "c23_host"}:
         host[symbol]["provider_sha256"] = "c" * 64
     elif change == "candidate_provider":
         candidate["provider_sha256"] = "c" * 64
     elif change == "missing_case":
         host[symbol]["cases"].pop()
-    elif change == "absent":
+    elif change in {"absent", "c23_absent"}:
         host.pop(symbol)
     elif change == "skipped":
         host[symbol] = dict(error="skipped")
@@ -536,6 +555,22 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["cases"][-1]["limit"] += 1
     elif change == "missing_continuation":
         host[symbol]["cases"].pop(4)
+    elif change == "c23_errno":
+        candidate["cases"][9]["errno"] = 7777  # binary overflow
+    elif change == "c23_base":
+        candidate["cases"][4]["base"] = 2  # same value, different operand
+    elif change == "c23_unsigned":
+        candidate["cases"][6]["result"] = -5
+    elif change == "c23_wide_end":
+        candidate["cases"][4]["end"] = 7  # characters instead of bytes
+    elif change == "c23_prefix":
+        candidate["cases"][10]["end"] = 8  # consumed the b in 0b2
+    elif change == "c23_locale":
+        host[symbol]["cases"][0].pop("locale")
+    elif change == "legacy_binary":
+        candidate["cases"][4].update(result=21, end=28)
+    elif change == "legacy_range":
+        candidate["cases"][-1]["errno"] = 7777
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)

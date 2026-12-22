@@ -62,22 +62,31 @@ def numeric_locale(process, candidate, digest):
 
 
 def conversions(function, result_type, handle):
-    wide = function.__name__.startswith("wcs")
+    wide = function.__name__.removeprefix("__isoc23_").startswith("wcs")
     floating = result_type in (c.c_float, c.c_double)
     arguments = [c.c_wchar_p if wide else c.c_char_p, c.POINTER(c.c_void_p)]
-    extra = []
-    if not floating:
+    if floating:
+        inputs = [(data, None) for data in (" -0!", "0x1.000001p0!", "-1e999!", "1e-999!")]
+    else:
         arguments.append(c.c_int)
-        extra.append(10)
+        # Exercise the same spellings through the legacy and C23 symbols.
+        # Include a binary overflow and a base where b is itself a digit.
+        inputs = [
+            (" -42!", 10), ("18446744073709551616!", 10),
+            ("0b10101!", 0), (" -0B1012", 2), ("0b1" + "0" * 64 + "!", 0),
+            ("0b2!", 0), ("0b11!", 16), ("017!", 0),
+            ("18446744073709551615!", 10), (" -9223372036854775808!", 10),
+            ("-9223372036854775809!", 10),
+        ]
     if handle is not None:
         arguments.append(c.c_void_p)
-        extra.append(handle)
     function.argtypes = arguments
     function.restype = result_type
-    inputs = ((" -0!", "0x1.000001p0!", "-1e999!", "1e-999!") if floating
-              else (" -42!", "18446744073709551616!"))
     cases = []
-    for data in inputs:
+    for data, base in inputs:
+        extra = [] if floating else [base]
+        if handle is not None:
+            extra.append(handle)
         for seed in (0, 7777):
             source = c.create_unicode_buffer(data) if wide else c.create_string_buffer(data.encode("ascii"))
             end = c.c_void_p()
@@ -91,7 +100,7 @@ def conversions(function, result_type, handle):
             if floating:
                 case["result_bits"] = struct.pack("!f" if result_type is c.c_float else "!d", value).hex()
             else:
-                case.update(base=10, result=value)
+                case.update(base=base, result=value)
             if handle is not None:
                 case["locale"] = "C"
             cases.append(case)
@@ -258,13 +267,17 @@ def multibyte(process, candidate, digest, function):
 
 def signatures():
     for stem in ("strto", "wcsto"):
-        for suffix, result in (("l", c.c_long), ("ul", c.c_ulong), ("ll", c.c_longlong),
-                               ("ull", c.c_ulonglong), ("f", c.c_float), ("d", c.c_double)):
+        for prefix in ("", "__isoc23_"):
+            for suffix, result in (("l", c.c_long), ("ul", c.c_ulong), ("ll", c.c_longlong),
+                                   ("ull", c.c_ulonglong), ("imax", c.c_int64), ("umax", c.c_uint64)):
+                yield prefix + stem + suffix, result
+                if suffix not in ("imax", "umax"):
+                    yield prefix + stem + suffix + "_l", result
+        for suffix, result in (("f", c.c_float), ("d", c.c_double)):
             yield stem + suffix, result
             yield stem + suffix + "_l", result
-        for suffix, result in (("imax", c.c_int64), ("umax", c.c_uint64),
-                               ("q", c.c_longlong), ("uq", c.c_ulonglong)):
-            yield stem + suffix, result
+        yield stem + "q", c.c_longlong
+        yield stem + "uq", c.c_ulonglong
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
     yield "posix_fadvise", None

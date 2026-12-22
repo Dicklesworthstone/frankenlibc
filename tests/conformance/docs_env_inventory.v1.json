@@ -1172,7 +1172,7 @@
     },
     {
       "env_key": "FRANKENLIBC_TEST_LIBRARY",
-      "mention_count": 4,
+      "mention_count": 5,
       "mentions": [
         {
           "line": 293,
@@ -1183,6 +1183,11 @@
           "line": 339,
           "path": "README.md",
           "snippet": "Set `FRANKENLIBC_TEST_LIBRARY` or `FRANKENLIBC_SMOKE_LIB_PATH` to test an existing build."
+        },
+        {
+          "line": 862,
+          "path": "README.md",
+          "snippet": "Run `FRANKENLIBC_TEST_LIBRARY=\"$PWD/target/release/libfrankenlibc_abi.so\" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` with a Linux LP64 interposer and glibc exposing the C23 symbols. Separate processes check the host and both candidate modes. For 24 legacy and 20 C23 integer parsers the probe checks the provider, return value, end pointer in bytes and `errno` seeded with zero and 7777."
         },
         {
           "line": 3992,
@@ -1285,6 +1290,6 @@
   "schema_version": "v1",
   "summary": {
     "total_keys": 71,
-    "total_mentions": 169
+    "total_mentions": 170
   }
 }

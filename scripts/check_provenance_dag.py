@@ -22,6 +22,11 @@ MULTIBYTE_SYMBOLS = {
     "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
 }
 ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | {
+    "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
+    "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
+    "__isoc23_strtoimax", "__isoc23_strtoumax", "__isoc23_wcstoimax", "__isoc23_wcstoumax",
+    "__isoc23_wcstol", "__isoc23_wcstoul", "__isoc23_wcstoll", "__isoc23_wcstoull",
+    "__isoc23_wcstol_l", "__isoc23_wcstoul_l", "__isoc23_wcstoll_l", "__isoc23_wcstoull_l",
     "strtol", "strtoul", "strtoll", "strtoull", "strtoimax", "strtoumax", "strtoq", "strtouq",
     "wcstol", "wcstoul", "wcstoll", "wcstoull", "wcstoimax", "wcstoumax", "wcstoq", "wcstouq",
     "strtol_l", "strtoul_l", "strtoll_l", "strtoull_l", "wcstol_l", "wcstoul_l", "wcstoll_l", "wcstoull_l",
@@ -266,8 +271,9 @@ def expected_errno_cases(symbol, mode):
     identity = dict(symbol=symbol, mode=mode)
     if symbol.endswith("_l"):
         identity["locale"] = "C"
-    width = 4 if symbol.startswith("wcs") else 1
-    name = symbol.removesuffix("_l")
+    c23 = symbol.startswith("__isoc23_")
+    name = symbol.removeprefix("__isoc23_").removesuffix("_l")
+    width = 4 if name.startswith("wcs") else 1
     if name.endswith(("tof", "tod")):
         # 1 + 2^-24 is exactly halfway to the next binary32 and exact
         # in binary64. Decimal formatting would hide the difference.
@@ -283,14 +289,27 @@ def expected_errno_cases(symbol, mode):
             for seed in seeds
         ]
     unsigned = name.startswith(("strtou", "wcstou"))
-    normal = (1 << 64) - 42 if unsigned else -42
     limit = (1 << (64 if unsigned else 63)) - 1
+    # Legacy base 0/2 consumes just the leading zero of a binary prefix.
+    # C23 requires a following binary digit. At base 16 both parse 0xb11.
+    # Applying a minus sign to an in-range unsigned magnitude wraps.
+    cases = (
+        (" -42!", 10, (1 << 64) - 42 if unsigned else -42, 4, False),
+        ("18446744073709551616!", 10, limit, 20, True),
+        ("0b10101!", 0, 21 if c23 else 0, 7 if c23 else 1, False),
+        (" -0B1012", 2, ((1 << 64) - 5 if unsigned else -5) if c23 else 0, 7 if c23 else 3, False),
+        ("0b1" + "0" * 64 + "!", 0, limit if c23 else 0, 67 if c23 else 1, c23),
+        ("0b2!", 0, 0, 1, False),
+        ("0b11!", 16, 0xb11, 4, False),
+        ("017!", 0, 15, 3, False),
+        ("18446744073709551615!", 10, limit, 20, not unsigned),
+        (" -9223372036854775808!", 10, 1 << 63 if unsigned else -(1 << 63), 21, False),
+        ("-9223372036854775809!", 10, (1 << 63) - 1 if unsigned else -(1 << 63), 20, not unsigned),
+    )
     return [
-        dict(**identity, input=" -42!", base=10, seed=seed, result=normal, end=4 * width, errno=seed)
-        for seed in seeds
-    ] + [
-        dict(**identity, input="18446744073709551616!", base=10,
-             seed=seed, result=limit, end=20 * width, errno=errno.ERANGE)
+        dict(**identity, input=data, base=base, seed=seed, result=result, end=consumed * width,
+             errno=errno.ERANGE if ranged else seed)
+        for data, base, result, consumed, ranged in cases
         for seed in seeds
     ]
 
