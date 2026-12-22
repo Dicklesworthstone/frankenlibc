@@ -7484,7 +7484,7 @@
           "snippet": "out_kernels=\"$(capture_bench_lines \"${mode}\" \"runtime_math_kernels_bench\" \"RUNTIME_MATH_KERNEL_BENCH\" \"FRANKENLIBC_MODE\")\""
         },
         {
-          "line": 138,
+          "line": 276,
           "operation": "read",
           "path": "scripts/probe_errno_channels.py",
           "scope": "scripts",
@@ -7593,7 +7593,7 @@
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "for key in (\"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
+          "snippet": "for key in (\"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
           "line": 86,
@@ -12171,24 +12171,24 @@
           "operation": "reference",
           "path": "scripts/run_live_differential_promotion.py",
           "scope": "scripts",
-          "snippet": "for key in (\"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
+          "snippet": "for key in (\"LD_PRELOAD\", \"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
           "line": 81,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
-          "snippet": "for key in (\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"):"
+          "snippet": "for key in (\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
           "line": 85,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
-          "snippet": "assert not {\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"} & arm_env.keys()"
+          "snippet": "assert not {\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"LOCPATH\", \"FRANKENLIBC_TEST_LIBRARY\"} & arm_env.keys()"
         },
         {
-          "line": 367,
+          "line": 370,
           "operation": "read",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",

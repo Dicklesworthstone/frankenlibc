@@ -1,4 +1,4 @@
-"""One process per provider and mode for Linux LP64 numeric and error-channel checks."""
+"""One process per provider and mode for Linux LP64 conversion and error-channel checks."""
 
 from contextlib import contextmanager, nullcontext
 import ctypes as c
@@ -8,6 +8,11 @@ import locale
 import os
 from pathlib import Path
 import struct
+
+
+# Each child lives for one probe. Check every function address against
+# /proc/self/maps but hash each unchanged, open provider file only once.
+_digests = {}
 
 
 def provider(function, candidate):
@@ -31,7 +36,10 @@ def provider(function, candidate):
             major, minor = (int(value, 16) for value in device.split(":"))
             if stat.st_ino != int(inode) or stat.st_dev != os.makedev(major, minor):
                 break
-            return hashlib.file_digest(stream, "sha256").hexdigest()
+            key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            if key not in _digests:
+                _digests[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+            return _digests[key]
     raise ValueError("unexpected function provider")
 
 
@@ -120,6 +128,134 @@ def advice(function):
     return cases
 
 
+# GNU mbstate_t is eight bytes with int alignment on both supported targets.
+# Only mbsinit and the following conversion observe its opaque contents.
+MbState = c.c_uint32 * 2
+ILLEGAL = c.c_size_t(-1).value
+ENCODERS = {"wcrtomb": c.c_int, "c32rtomb": c.c_uint32, "c16rtomb": c.c_uint16, "c8rtomb": c.c_uint8}
+DECODERS = ("mbrtowc", "mbrtoc32", "mbrtoc16", "mbrtoc8", "mbrlen")
+STRINGS = ("mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs")
+MULTIBYTE = (*DECODERS, *ENCODERS, *STRINGS, "mbsinit")
+
+
+def destination():
+    # Four guard bytes on both sides of 16 bytes aligned for wchar_t.
+    return (c.c_uint32 * 6)(*([0xa5a5a5a5] * 6))
+
+
+def conversion_step(function, arguments, state, initial, dest, seed):
+    c.set_errno(seed)
+    result = function(*arguments)
+    error = c.get_errno()
+    output = bytes(dest).hex() if dest is not None else None
+    # The conversion state is unspecified after EILSEQ. Never inspect it
+    # or use it for the next sequence.
+    ready = None if result == ILLEGAL else initial(state)
+    return dict(seed=seed, result=result, errno=error, buffer=output, initial=ready)
+
+
+def single_character(function, initial):
+    name = function.__name__
+    function.restype = c.c_size_t
+    if name in ENCODERS:
+        function.argtypes = (c.c_void_p, ENCODERS[name], c.c_void_p)
+        # Encode U+1F30D, NUL and a malformed sequence in the source encoding.
+        units = {"c16rtomb": (0xd83c, 0xdf0d, 0, 0xdf0d),
+                 "c8rtomb": (0xf0, 0x9f, 0x8c, 0x8d, 0, 0xff)}.get(name, (0x1f30d, 0, 0xd800))
+        for seed in (0, 7777):
+            state = MbState()
+            for unit in units:
+                dest = destination()
+                args = (c.byref(dest, 4), unit, state)
+                row = conversion_step(function, args, state, initial, dest, seed)
+                yield dict(unit=unit, **row)
+                if row["result"] == ILLEGAL:
+                    break
+        return
+
+    length_only = name == "mbrlen"
+    args = (c.c_char_p, c.c_size_t, c.c_void_p)
+    function.argtypes = args if length_only else (c.c_void_p, *args)
+    # Split the four-byte character. Pending UTF-8/16 output must be
+    # returned without consuming the next input byte.
+    pending = {"mbrtoc8": 3, "mbrtoc16": 1}.get(name, 0)
+    chunks = [b"", b"\xf0\x9f", b"\x8c\x8d"] + [b"x"] * pending + [b"\0", b"\xff"]
+    for seed in (0, 7777):
+        state = MbState()
+        for chunk in chunks:
+            dest = None if length_only else destination()
+            args = (chunk, len(chunk), state)
+            if not length_only:
+                args = (c.byref(dest, 4), *args)
+            row = conversion_step(function, args, state, initial, dest, seed)
+            yield dict(input=chunk.hex(), **row)
+            if row["result"] == ILLEGAL:
+                break
+
+
+def string_conversions(function, initial):
+    decode = function.__name__.startswith("mbs")
+    bounded = function.__name__ in ("mbsnrtowcs", "wcsnrtombs")
+    bounds = [c.c_size_t, c.c_size_t] if bounded else [c.c_size_t]
+    function.argtypes = [c.c_void_p, c.POINTER(c.c_void_p), *bounds, c.c_void_p]
+    function.restype = c.c_size_t
+    # A, euro sign, Z. The invalid case has one valid character before
+    # the error. A two-byte output must never get a partial euro sign.
+    if decode:
+        valid = c.create_string_buffer(b"A\xe2\x82\xacZ")
+        invalid = c.create_string_buffer(b"A\xff")
+    else:
+        valid = (c.c_uint32 * 4)(65, 0x20ac, 90, 0)
+        invalid = (c.c_uint32 * 3)(65, 0xd800, 0)
+    full = 4 if decode else 16
+    inputs = [(valid, capacity, len(valid)) for capacity in (None, 0, 2, full)]
+    inputs.append((invalid, full, len(invalid)))
+    if bounded:
+        inputs.append((valid, full, 2))
+    for seed in (0, 7777):
+        for source, capacity, limit in inputs:
+            state = MbState()
+            start = c.addressof(source)
+            cursor = c.c_void_p(start)
+            dest = destination() if capacity is not None else None
+            args = [c.byref(dest, 4) if dest is not None else None, c.byref(cursor)]
+            if bounded:
+                args.append(limit)
+            args.extend((capacity or 0, state))
+            row = conversion_step(function, args, state, initial, dest, seed)
+            offset = None if cursor.value is None else cursor.value - start
+            yield dict(input=bytes(source).hex(), capacity=capacity, limit=limit if bounded else None,
+                       end=offset, **row)
+
+
+def multibyte(process, candidate, digest, function):
+    select, initial = process.setlocale, process.mbsinit
+    if any(provider(fn, candidate) != digest for fn in (select, initial)):
+        raise ValueError("unexpected multibyte state provider")
+    select.argtypes, select.restype = (c.c_int, c.c_char_p), c.c_char_p
+    initial.argtypes, initial.restype = (c.c_void_p,), c.c_int
+    if select(locale.LC_CTYPE, b"C.UTF-8") != b"C.UTF-8":
+        raise ValueError("C.UTF-8 unavailable")
+    if function.__name__ == "mbsinit":
+        read = process.mbrtowc
+        if provider(read, candidate) != digest:
+            raise ValueError("unexpected state producer")
+        read.argtypes, read.restype = (c.c_void_p, c.c_char_p, c.c_size_t, c.c_void_p), c.c_size_t
+        for seed in (0, 7777):
+            pending = MbState()
+            if read(None, b"\xe2", 1, pending) != c.c_size_t(-2).value:
+                raise ValueError("could not prepare incomplete input")
+            for label, state in (("null", None), ("zero", MbState()), ("e2", pending)):
+                c.set_errno(seed)
+                result = function(state)
+                error = c.get_errno()
+                yield dict(input=label, seed=seed, result=result, errno=error)
+    elif function.__name__ in STRINGS:
+        yield from string_conversions(function, initial)
+    else:
+        yield from single_character(function, initial)
+
+
 def signatures():
     for stem in ("strto", "wcsto"):
         for suffix, result in (("l", c.c_long), ("ul", c.c_ulong), ("ll", c.c_longlong),
@@ -132,6 +268,8 @@ def signatures():
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
     yield "posix_fadvise", None
+    for name in MULTIBYTE:
+        yield name, None
 
 
 def main():
@@ -143,7 +281,9 @@ def main():
         try:
             function = getattr(process, name)
             digest = provider(function, candidate)
-            if name == "posix_fadvise":
+            if name in MULTIBYTE:
+                cases = [dict(locale="C.UTF-8", **row) for row in multibyte(process, candidate, digest, function)]
+            elif name == "posix_fadvise":
                 cases = advice(function)
             elif name.startswith("strfrom"):
                 cases = formatting(function, result_type)

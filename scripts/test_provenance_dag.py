@@ -78,11 +78,11 @@ def test_isolated_interpose_path_and_clean_oracle(tmp_path, bundle, monkeypatch)
     assert interpose_candidate(tmp_path, env, bundle["source_commit"]) == library
     monkeypatch.setenv("LD_PRELOAD", "/stale/candidate.so")
     monkeypatch.setenv("FRANKENLIBC_MODE", "hardened")
-    for key in ("LD_AUDIT", "LD_LIBRARY_PATH", "FRANKENLIBC_TEST_LIBRARY"):
+    for key in ("LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "FRANKENLIBC_TEST_LIBRARY"):
         monkeypatch.setenv(key, "/stale")
     modes = dict(suite_environments(library))
     for arm_env in modes.values():
-        assert not {"LD_AUDIT", "LD_LIBRARY_PATH", "FRANKENLIBC_TEST_LIBRARY"} & arm_env.keys()
+        assert not {"LD_AUDIT", "LD_LIBRARY_PATH", "LOCPATH", "FRANKENLIBC_TEST_LIBRARY"} & arm_env.keys()
     assert "LD_PRELOAD" not in modes["glibc"]
     assert "FRANKENLIBC_MODE" not in modes["glibc"]
     for mode in ("strict", "hardened"):
@@ -362,6 +362,9 @@ def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
 
 
 def test_real_errno_probe():
+    required = {"mbrlen", "mbrtowc", "mbrtoc8", "mbrtoc16", "mbrtoc32", "wcrtomb", "c8rtomb",
+                "c16rtomb", "c32rtomb", "mbsinit", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs"}
+    assert required <= dag.ERRNO_SYMBOLS
     # The release caller gate pins its interposer for the entire invocation.
     # Only use a separate retained probe artifact outside that gate.
     path = os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
@@ -374,6 +377,15 @@ def test_real_errno_probe():
         host = observations["glibc"]["symbols"]
         owners = {sym: row["provider_sha256"] for sym, row in host.items()}
         assert len(set(owners.values())) == 1
+        # These two decoders return identical bytes for U+1F30D. Swapping
+        # their real observations must still invalidate exactly both calls.
+        left, right = host["mbrtowc"]["cases"], host["mbrtoc32"]["cases"]
+        left[2], right[2] = right[2], left[2]
+        assert dag.errno_failures(observations, digest, owners) == {
+            "mbrtowc": {"glibc": "case 2 symbol mismatch"},
+            "mbrtoc32": {"glibc": "case 2 symbol mismatch"},
+        }
+        left[2], right[2] = right[2], left[2]
         # A copied result still has the right values. Only identity differs.
         host["strtol"]["cases"] = observations["strict"]["symbols"]["strtol"]["cases"]
         assert dag.errno_failures(observations, digest, owners) == {
@@ -389,11 +401,26 @@ def test_real_errno_probe():
         assert row["cases"] == dag.expected_errno_cases(symbol, "glibc")
 
 
+def test_cached_digest_still_checks_the_live_address():
+    import ctypes as c
+    import probe_errno_channels as probe
+
+    scope = c.CDLL(None)
+    # Even after a valid symbol populated the cache, this process's
+    # executable cannot be credited for a function provided by libc.
+    assert probe.provider(scope.mbrlen, None) == probe.provider(scope.mbsinit, None)
+    with pytest.raises(ValueError, match="unexpected function provider"):
+        probe.provider(scope.mbsinit, sys.executable)
+
+
 @pytest.mark.parametrize("change", ["errno", "end", "seed", "alias", "copied", "provider", "absent",
                                     "skipped", "duplicate", "swapped", "return_code", "boolean", "copied_cases",
                                     "reused_pid", "substituted_mode", "missing_case", "candidate_provider", "float",
                                     "signed_zero", "precision", "wide_end", "locale", "range_errno", "buffer",
-                                    "terminator", "count", "wrong_family", "unsigned", "wide_skipped"])
+                                    "terminator", "count", "wrong_family", "unsigned", "wide_skipped",
+                                    "pending", "surrogate", "wrong_unit", "eilseq", "cursor", "short_write",
+                                    "sizing", "nul_cursor", "encoder_guard", "mb_provider", "skipped_decoder",
+                                    "mbsinit_result", "mb_mode", "limit", "missing_continuation"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -406,6 +433,11 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "wide_end": "wcstoimax", "locale": "strtoull_l", "range_errno": "wcstod_l",
         "buffer": "strfromd", "terminator": "strfromf", "count": "strfromd",
         "wrong_family": "wcstoll_l", "unsigned": "strtouq", "wide_skipped": "wcstoul",
+        "pending": "mbrlen", "surrogate": "mbrtoc16", "wrong_unit": "c16rtomb", "eilseq": "c32rtomb",
+        "cursor": "wcsrtombs", "short_write": "mbsnrtowcs", "sizing": "mbsrtowcs",
+        "nul_cursor": "wcsnrtombs", "encoder_guard": "wcrtomb", "mb_provider": "c8rtomb",
+        "skipped_decoder": "mbrtowc", "mbsinit_result": "mbsinit", "mb_mode": "mbrtoc32",
+        "limit": "wcsnrtombs", "missing_continuation": "mbrtoc8",
     }.get(change, "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -435,7 +467,7 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         host[symbol] = candidate.copy()
     elif change == "copied_cases":
         host[symbol]["cases"] = candidate["cases"]
-    elif change == "provider":
+    elif change in {"provider", "mb_provider"}:
         host[symbol]["provider_sha256"] = "c" * 64
     elif change == "candidate_provider":
         candidate["provider_sha256"] = "c" * 64
@@ -475,8 +507,35 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["cases"] = arms["strict"]["symbols"]["strtoll_l"]["cases"]
     elif change == "unsigned":
         candidate["cases"][0]["result"] = -42
-    elif change == "wide_skipped":
+    elif change in {"wide_skipped", "skipped_decoder"}:
         host.pop(symbol)
+    elif change == "pending":
+        candidate["cases"][1]["initial"] = 1
+    elif change == "surrogate":
+        candidate["cases"][3]["result"] = 1
+    elif change == "wrong_unit":
+        candidate["cases"][0]["unit"] += 1
+    elif change == "eilseq":
+        candidate["cases"][-1]["errno"] = 7777
+    elif change == "cursor":
+        candidate["cases"][2]["end"] = 1  # elements instead of bytes
+    elif change == "short_write":
+        candidate["cases"][2]["buffer"] = candidate["cases"][3]["buffer"]
+    elif change == "sizing":
+        host[symbol]["cases"][0]["end"] = None
+    elif change == "nul_cursor":
+        candidate["cases"][3]["end"] = 12
+    elif change == "encoder_guard":
+        row = candidate["cases"][0]
+        row["buffer"] = row["buffer"][:-2] + "00"
+    elif change == "mbsinit_result":
+        candidate["cases"][-1]["result"] = 1
+    elif change == "mb_mode":
+        host[symbol]["cases"] = candidate["cases"]
+    elif change == "limit":
+        candidate["cases"][-1]["limit"] += 1
+    elif change == "missing_continuation":
+        host[symbol]["cases"].pop(4)
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)

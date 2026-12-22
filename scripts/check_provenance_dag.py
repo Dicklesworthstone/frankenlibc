@@ -17,7 +17,11 @@ SCHEMA = ROOT / "tests/conformance/build_provenance_envelope.schema.v1.json"
 MODES = ("strict", "hardened")
 # Kept independent of the caller's ctypes signatures. A skipped probe must
 # leave a hole in the comparison, even if the C fixture printed a match.
-ERRNO_SYMBOLS = {
+MULTIBYTE_SYMBOLS = {
+    "mbrtowc", "mbrlen", "mbrtoc8", "mbrtoc16", "mbrtoc32", "mbsinit",
+    "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
+}
+ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | {
     "strtol", "strtoul", "strtoll", "strtoull", "strtoimax", "strtoumax", "strtoq", "strtouq",
     "wcstol", "wcstoul", "wcstoll", "wcstoull", "wcstoimax", "wcstoumax", "wcstoq", "wcstouq",
     "strtol_l", "strtoul_l", "strtoll_l", "strtoull_l", "wcstol_l", "wcstoul_l", "wcstoll_l", "wcstoull_l",
@@ -168,9 +172,83 @@ def validate_logs(root, env, receipts):
     return host_by_symbol
 
 
+def expected_multibyte_cases(symbol, mode):
+    """Replay raw GNU LP64 return values, state transitions and little-endian writes."""
+    identity = dict(symbol=symbol, mode=mode, locale="C.UTF-8")
+    if symbol == "mbsinit":
+        return [dict(**identity, input=state, seed=seed, result=result, errno=seed)
+                for seed in (0, 7777) for state, result in (("null", 1), ("zero", 1), ("e2", 0))]
+
+    cases = []
+    for seed in (0, 7777):
+        def step(result, initial, written, **operands):
+            # Preserve the unsigned size_t sentinels (-1, -2, -3). A null
+            # destination differs from an untouched guarded destination.
+            buffer = None if written is None else (b"\xa5" * 4 + bytes.fromhex(written)).ljust(24, b"\xa5").hex()
+            cases.append(dict(**identity, **operands, seed=seed, result=result % (1 << 64),
+                              errno=errno.EILSEQ if result == -1 else seed,
+                              initial=initial, buffer=buffer))
+
+        if symbol.startswith("mbr"):
+            # U+1F30D split into two input windows. A pending code unit
+            # does not consume the 'x' supplied on the continuation call.
+            units = {
+                "mbrtowc": ("0df30100",), "mbrtoc32": ("0df30100",),
+                "mbrtoc16": ("3cd8", "0ddf"), "mbrtoc8": ("f0", "9f", "8c", "8d"),
+                "mbrlen": (None,),
+            }[symbol]
+            untouched = None if symbol == "mbrlen" else ""
+            step(-2, 1, untouched, input="")
+            step(-2, 0, untouched, input="f09f")
+            step(2, int(len(units) == 1), units[0], input="8c8d")
+            for index in range(1, len(units)):
+                step(-3, int(index == len(units) - 1), units[index], input="78")
+            step(0, 1, None if units[0] is None else "0" * len(units[0]), input="00")
+            step(-1, None, untouched, input="ff")
+        elif symbol in {"wcrtomb", "c32rtomb", "c16rtomb", "c8rtomb"}:
+            units, invalid = {
+                "c16rtomb": ((0xd83c, 0xdf0d), 0xdf0d),
+                "c8rtomb": ((0xf0, 0x9f, 0x8c, 0x8d), 0xff),
+            }.get(symbol, ((0x1f30d,), 0xd800))
+            for unit in units[:-1]:
+                step(0, 0, "", unit=unit)
+            step(4, 1, "f09f8c8d", unit=units[-1])
+            step(1, 1, "00", unit=0)
+            step(-1, None, "", unit=invalid)
+        else:
+            # Offsets are bytes from the original source. None means the
+            # function consumed the terminator and stored a null pointer.
+            narrow = "41e282ac5a00"
+            wide = "41000000ac2000005a00000000000000"
+            if symbol in {"mbsrtowcs", "mbsnrtowcs"}:
+                limited = symbol == "mbsnrtowcs"
+                source = dict(input=narrow, limit=6 if limited else None)
+                step(3, 1, None, capacity=None, end=0, **source)
+                step(0, 1, "", capacity=0, end=0, **source)
+                step(2, 1, wide[:16], capacity=2, end=4, **source)
+                step(3, 1, wide, capacity=4, end=None, **source)
+                step(-1, None, wide[:8], capacity=4, end=1, input="41ff00", limit=3 if limited else None)
+                if limited:
+                    step(1, 0, wide[:8], capacity=4, end=2, input=narrow, limit=2)
+            else:
+                limited = symbol == "wcsnrtombs"
+                source = dict(input=wide, limit=4 if limited else None)
+                step(5, 1, None, capacity=None, end=0, **source)
+                step(0, 1, "", capacity=0, end=0, **source)
+                step(1, 1, "41", capacity=2, end=4, **source)
+                step(5, 1, narrow, capacity=16, end=None, **source)
+                step(-1, None, "41", capacity=16, end=4, input="4100000000d8000000000000",
+                     limit=3 if limited else None)
+                if limited:
+                    step(4, 1, narrow[:8], capacity=16, end=8, input=wide, limit=2)
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in MULTIBYTE_SYMBOLS:
+        return expected_multibyte_cases(symbol, mode)
     seeds = (0, 7777)
     if symbol == "posix_fadvise":
         return [dict(symbol=symbol, mode=mode, fd=-1, offset=0, length=0, advice=0,
