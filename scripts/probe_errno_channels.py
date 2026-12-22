@@ -564,6 +564,14 @@ def main():
     except (AttributeError, OSError, ValueError) as exc:
         for name in ("iconv_open", "iconv", "iconv_close"):
             symbols[name] = dict(error=str(exc))
+    for family, fields in PTHREAD_ATTRIBUTES.items():
+        names = ["init", "destroy", *(op + field for field in fields for op in ("get", "set"))]
+        prefix = f"pthread_{family}_"
+        try:
+            symbols.update(pthread_attributes(process, candidate, mode, prefix, names, fields))
+        except (AttributeError, OSError, ValueError) as exc:
+            for name in names:
+                symbols[prefix + name] = dict(error=str(exc))
     arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
     if mode == "glibc":
         # All functions in this probe are provided by libc.so.6. Identify
@@ -781,6 +789,88 @@ def string_cases(function):
             yield from observe(size if op in ("strspn", "strcspn") else ptr, text, 0, 16, right=key)
     else:
         raise ValueError(f"unhandled string operation {name}")
+
+
+PTHREAD_ATTRIBUTES = {
+    "attr": ("detachstate", "inheritsched", "schedpolicy", "scope"),
+    "mutexattr": ("type", "protocol", "prioceiling", "pshared", "robust"),
+    "rwlockattr": ("kind_np", "pshared"),
+    "condattr": ("clock", "pshared"),
+    "barrierattr": ("pshared",),
+}
+
+
+def pthread_attributes(process, candidate, mode, prefix, names, fields):
+    """Keep each opaque attribute and every operation on it in one DSO."""
+    functions, rows = {}, {}
+    for op in names:
+        name = prefix + op
+        fn = getattr(process, name)
+        digest = provider(fn, candidate)
+        functions[op] = fn
+        fn.argtypes = [c.c_void_p]
+        if op.startswith("set"):
+            fn.argtypes = [c.c_void_p, c.c_int]
+        elif op.startswith("get"):
+            fn.argtypes = [c.c_void_p, c.POINTER(c.c_int)]
+        fn.restype = c.c_int
+        rows[name] = dict(provider_sha256=digest, cases=[])
+    if len({row["provider_sha256"] for row in rows.values()}) != 1:
+        raise ValueError(f"{prefix} mixed attribute providers")
+
+    # GNU LP64 pthreadtypes-arch.h. Guard the public extent, never compare
+    # private flags or padding between implementations.
+    arch = os.uname().machine
+    if arch not in ("x86_64", "aarch64"):
+        raise ValueError(f"unreviewed pthread attribute layout: {arch}")
+    if prefix == "pthread_attr_":
+        width = 56 if arch == "x86_64" else 64
+    else:
+        width = 8 if arch == "aarch64" or prefix == "pthread_rwlockattr_" else 4
+
+    def call(op, *args, **inputs):
+        fn = functions[op]
+        c.set_errno(seed)
+        result = fn(attr, *args)
+        saved = c.get_errno()
+        guard = bytes(storage)[:8] + bytes(storage)[8 + width:16 + width]
+        row = dict(symbol=prefix + op, mode=mode, seed=seed, result=result, errno=saved,
+                   guard=guard.hex(), **inputs)
+        rows[prefix + op]["cases"].append(row)
+        return row
+
+    def read(field, step, operand=None):
+        output = (c.c_int * 3)()
+        c.memset(output, 0xa5, c.sizeof(output))
+        slot = c.cast(c.byref(output, c.sizeof(c.c_int)), c.POINTER(c.c_int))
+        row = call("get" + field, slot, step=step, input=operand)
+        row.update(value=output[1], output_guard=(bytes(output)[:4] + bytes(output)[8:]).hex())
+        return output[1]
+
+    def write(field, operand):
+        row = call("set" + field, operand, input=operand)
+        row["readback"] = read(field, "after", operand)
+
+    for seed in (0, 7777):
+        storage = (c.c_uint64 * 10)()
+        c.memset(storage, 0xa5, c.sizeof(storage))
+        attr = c.byref(storage, 8)
+        if call("init")["result"] != 0:
+            continue
+        try:
+            for field in fields:
+                read(field, "default")
+            for field in fields:
+                for operand in (1, 2, 3, 99, 32767):
+                    write(field, operand)
+            # A setter that loses a different field can pass its own readback.
+            for field in fields:
+                read(field, "combined")
+            for field in fields:
+                write(field, 0)
+        finally:
+            call("destroy")
+    return rows
 
 
 if __name__ == "__main__":

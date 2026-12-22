@@ -496,7 +496,8 @@ def test_cached_digest_still_checks_the_live_address():
                                     "iconv_policy", "iconv_denial", "iconv_seed", "iconv_input", "iconv_in_left",
                                     "iconv_out_left", "iconv_in_cursor", "iconv_out_cursor", "iconv_flush",
                                     "iconv_guard", "iconv_retry", "iconv_source", "iconv_missing", "iconv_copied",
-                                    "iconv_errno", "iconv_close_errno", "iconv_close_result"])
+                                    "iconv_errno", "iconv_close_errno", "iconv_close_result",
+                                    "attr_result", "attr_errno", "attr_readback", "attr_value", "attr_guard"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -533,6 +534,9 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "iconv_provider": "iconv_open", "iconv_open_errno": "iconv_open",
         "iconv_policy": "iconv_open", "iconv_denial": "iconv_open",
         "iconv_close_errno": "iconv_close", "iconv_close_result": "iconv_close",
+        "attr_result": "pthread_attr_setscope", "attr_errno": "pthread_attr_setscope",
+        "attr_readback": "pthread_mutexattr_settype", "attr_value": "pthread_condattr_getclock",
+        "attr_guard": "pthread_rwlockattr_destroy",
     }.get(change, "iconv" if change.startswith("iconv_") else "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -770,6 +774,12 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
     elif change.startswith("iconv_"):
         field = change.removeprefix("iconv_").removeprefix("close_")
         candidate["cases"][1][field] += 1
+    elif change.startswith("attr_"):
+        field = change.removeprefix("attr_")
+        # Process scope fails with ENOTSUP and leaves 7777 in errno. Change
+        # just one channel, retaining all other evidence and the pass log.
+        index = {"result": 6, "errno": 6, "readback": 3, "value": 6, "guard": 0}[field]
+        candidate["cases"][index][field] = "" if field == "guard" else 0
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)
@@ -1192,4 +1202,68 @@ def test_live_string_replay():
     assert dag.errno_failures(arms, digest, {}) == {
         **failures, "wcscpy": {"glibc": "wrong host provider"},
         "memcpy": {"strict": "absent or incomplete execution"},
+    }
+
+
+def test_live_pthread_attributes():
+    import errno
+    import hmac
+
+    path = errno_test_library()
+    if path:
+        library = Path(path).resolve(strict=True)
+        digest = dag.digest(library)
+        arms = live.run_errno_probe(library)
+    else:
+        arms = {"glibc": host_errno_probe()}
+    reference = arms["glibc"]["symbols"]
+    names = {name for name in reference if name.startswith("pthread_") and "attr_" in name}
+    assert len(names) == 38
+    assert names == dag.PTHREAD_ATTR_SYMBOLS
+    for mode, arm in arms.items():
+        expected_digest = arm["errno_provider_sha256"] if mode == "glibc" else digest
+        assert sum(len(arm["symbols"][name]["cases"]) for name in names) == 412
+        for name in sorted(names):
+            entry = arm["symbols"][name]
+            assert hmac.compare_digest(entry["provider_sha256"], expected_digest)
+            cases = entry["cases"]
+            assert {row["seed"] for row in cases} == {0, 7777}
+            assert dag.errno_case_error(name, mode, cases) is None, (mode, name, cases)
+            assert [dict(row, mode="glibc") for row in cases] == reference[name]["cases"]
+            for index, row in enumerate(cases):
+                for field in ("result", "errno"):
+                    changed = cases.copy()
+                    changed[index] = dict(row, **{field: row[field] + 1})
+                    assert dag.errno_case_error(name, mode, changed) == f"case {index} {field} mismatch"
+
+    scope = reference["pthread_attr_setscope"]["cases"]
+    assert [(row["input"], row["result"], row["readback"]) for row in scope[:2]] == [
+        (1, errno.ENOTSUP, 0), (2, errno.EINVAL, 0)]
+    assert all(row["errno"] == row["seed"] for row in scope)
+
+
+def test_pthread_attribute_evidence_is_per_symbol(bundle):
+    arms = bundle["errno_observations"]
+    host = arms["glibc"]["symbols"]
+    strict = arms["strict"]["symbols"]
+    hardened = arms["hardened"]["symbols"]
+    # Identical signatures and values cannot make two pshared getters interchangeable.
+    left, right = "pthread_condattr_getpshared", "pthread_barrierattr_getpshared"
+    host[left], host[right] = host[right], host[left]
+    host["pthread_rwlockattr_getkind_np"]["provider_sha256"] = bundle["candidate_libc_sha256"]
+    strict["pthread_mutexattr_settype"]["cases"][3]["readback"] = 0
+    strict["pthread_mutexattr_gettype"]["cases"][-1]["output_guard"] = ""
+    hardened["pthread_attr_getschedpolicy"]["cases"][6]["value"] = 0
+    hardened["pthread_attr_setdetachstate"]["cases"][0]["input"] = 2
+    hardened["pthread_barrierattr_destroy"]["cases"][0]["guard"] = ""
+    hardened.pop("pthread_attr_init")
+    assert dag.errno_failures(arms, bundle["candidate_libc_sha256"], {}) == {
+        left: {"glibc": "case 0 symbol mismatch"}, right: {"glibc": "case 0 symbol mismatch"},
+        "pthread_rwlockattr_getkind_np": {"glibc": "wrong host provider"},
+        "pthread_mutexattr_settype": {"strict": "case 3 readback mismatch"},
+        "pthread_mutexattr_gettype": {"strict": "case 15 output_guard mismatch"},
+        "pthread_attr_getschedpolicy": {"hardened": "case 6 value mismatch"},
+        "pthread_attr_setdetachstate": {"hardened": "case 0 input mismatch"},
+        "pthread_barrierattr_destroy": {"hardened": "case 0 guard mismatch"},
+        "pthread_attr_init": {"hardened": "absent or incomplete execution"},
     }

@@ -37,7 +37,22 @@ STRING_SYMBOLS = {
     "wcslen", "wcsnlen", "wcscpy", "wcpcpy", "wcsncpy", "wcpncpy", "wcslcpy", "wcscat", "wcsncat", "wcslcat",
     "wcscmp", "wcsncmp", "wcschr", "wcsrchr", "wcschrnul", "wcsstr", "wcspbrk", "wcsspn", "wcscspn",
 }
-ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO | ADDRESS_SYMBOLS | STRING_SYMBOLS | {
+PTHREAD_ATTR_SYMBOLS = {
+    "pthread_attr_init", "pthread_attr_destroy", "pthread_attr_getdetachstate", "pthread_attr_setdetachstate",
+    "pthread_attr_getinheritsched", "pthread_attr_setinheritsched", "pthread_attr_getschedpolicy",
+    "pthread_attr_setschedpolicy", "pthread_attr_getscope", "pthread_attr_setscope",
+    "pthread_mutexattr_init", "pthread_mutexattr_destroy", "pthread_mutexattr_gettype", "pthread_mutexattr_settype",
+    "pthread_mutexattr_getprotocol", "pthread_mutexattr_setprotocol", "pthread_mutexattr_getprioceiling",
+    "pthread_mutexattr_setprioceiling", "pthread_mutexattr_getpshared", "pthread_mutexattr_setpshared",
+    "pthread_mutexattr_getrobust", "pthread_mutexattr_setrobust",
+    "pthread_rwlockattr_init", "pthread_rwlockattr_destroy", "pthread_rwlockattr_getkind_np",
+    "pthread_rwlockattr_setkind_np", "pthread_rwlockattr_getpshared", "pthread_rwlockattr_setpshared",
+    "pthread_condattr_init", "pthread_condattr_destroy", "pthread_condattr_getclock", "pthread_condattr_setclock",
+    "pthread_condattr_getpshared", "pthread_condattr_setpshared", "pthread_barrierattr_init",
+    "pthread_barrierattr_destroy", "pthread_barrierattr_getpshared", "pthread_barrierattr_setpshared",
+}
+ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO
+                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
@@ -615,9 +630,45 @@ def expected_string_cases(symbol, mode):
     return rows
 
 
+def expected_pthread_attr_cases(symbol, mode):
+    """Direct POSIX errors leave errno and the last accepted setting intact."""
+    op = symbol.split("attr_", 1)[1]
+    identity = dict(symbol=symbol, mode=mode, guard="a5" * 16)
+    if op in ("init", "destroy"):
+        return [dict(identity, seed=seed, result=0, errno=seed) for seed in (0, 7777)]
+
+    field = op[3:]
+    # Linux scheduling priorities range from 1 to 99. Kind 3 is the GNU
+    # adaptive mutex. PROCESS scope is recognized but unsupported on Linux.
+    low = 1 if field == "prioceiling" else 0
+    high = {"scope": 0, "prioceiling": 99, "type": 3, "protocol": 2, "kind_np": 2, "schedpolicy": 2}.get(field, 1)
+    getter = op.startswith("get")
+    cases = []
+    for seed in (0, 7777):
+        state = low
+        base = dict(identity, seed=seed, errno=seed)
+        read = dict(base, result=0, output_guard="a5" * 8)
+        if getter:
+            cases.append(dict(read, step="default", input=None, value=state))
+        for value in (1, 2, 3, 99, 32767, 0):
+            if getter and value == 0:
+                cases.append(dict(read, step="combined", input=None, value=state))
+            if low <= value <= high:
+                state, result = value, 0
+            else:
+                result = errno.ENOTSUP if field == "scope" and value == 1 else errno.EINVAL
+            if getter:
+                cases.append(dict(read, step="after", input=value, value=state))
+            else:
+                cases.append(dict(base, input=value, result=result, readback=state))
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in PTHREAD_ATTR_SYMBOLS:
+        return expected_pthread_attr_cases(symbol, mode)
     if symbol in STRING_SYMBOLS:
         return expected_string_cases(symbol, mode)
     if symbol in {"iconv_open", "iconv", "iconv_close"}:
