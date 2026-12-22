@@ -11128,7 +11128,9 @@ pub unsafe extern "C" fn pthread_barrier_init(
     attr: *const c_void,
     count: libc::c_uint,
 ) -> c_int {
-    if count == 0 {
+    // GNU barriers reject the half-range threshold itself. Reject before
+    // publishing any barrier state and return the error directly.
+    if count == 0 || count >= libc::c_uint::MAX / 2 {
         return libc::EINVAL;
     }
     if !attr.is_null() {

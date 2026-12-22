@@ -32,6 +32,23 @@ const BARRIER_SERIAL_THREAD: c_int = -1;
 const BARRIER_BYTES: usize = 256; // glibc pthread_barrier_t = 32B
 const SPIN_BYTES: usize = 64; // glibc pthread_spinlock_t = 4B
 
+type BarrierInit = unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> c_int;
+type BarrierOp = unsafe extern "C" fn(*mut c_void) -> c_int;
+const BARRIERS: [(&str, BarrierInit, BarrierOp, BarrierOp); 2] = [
+    (
+        "glibc",
+        pthread_barrier_init,
+        pthread_barrier_wait,
+        pthread_barrier_destroy,
+    ),
+    (
+        "frankenlibc",
+        fl::pthread_barrier_init,
+        fl::pthread_barrier_wait,
+        fl::pthread_barrier_destroy,
+    ),
+];
+
 #[test]
 fn diff_pthread_barrier_init_destroy_round_trip() {
     let mut b_fl = vec![0u8; BARRIER_BYTES];
@@ -56,61 +73,62 @@ fn diff_pthread_barrier_init_destroy_round_trip() {
 }
 
 #[test]
-fn diff_pthread_barrier_init_zero_count_einval() {
-    // POSIX: count must be > 0; both impls must fail with EINVAL.
-    let mut b_fl = vec![0u8; BARRIER_BYTES];
-    let r_fl =
-        unsafe { fl::pthread_barrier_init(b_fl.as_mut_ptr() as *mut c_void, std::ptr::null(), 0) };
-    let mut b_lc = vec![0u8; BARRIER_BYTES];
-    let r_lc =
-        unsafe { pthread_barrier_init(b_lc.as_mut_ptr() as *mut c_void, std::ptr::null(), 0) };
-    assert_eq!(
-        r_fl != 0,
-        r_lc != 0,
-        "barrier_init count=0 fail-match: fl={r_fl}, lc={r_lc}"
-    );
+fn diff_pthread_barrier_init_count_limits() {
+    const MARKER: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    for (count, expected) in [
+        (0, libc::EINVAL),
+        (1, 0),
+        (2, 0),
+        (2_147_483_646, 0),
+        (2_147_483_647, libc::EINVAL),
+        (2_147_483_648, libc::EINVAL),
+        (u32::MAX, libc::EINVAL),
+    ] {
+        for seed in [0, 7777] {
+            for (provider, init, _, destroy) in BARRIERS {
+                let mut storage = [MARKER; BARRIER_BYTES / 8];
+                let ptr = storage.as_mut_ptr().cast::<c_void>();
+                // SAFETY: Each provider receives separate, aligned storage
+                // and default attributes. errno belongs to this thread.
+                let (result, saved) = unsafe {
+                    let error = libc::__errno_location();
+                    *error = seed;
+                    let rc = init(ptr, std::ptr::null(), count);
+                    (rc, *error)
+                };
+                if result == 0 {
+                    // SAFETY: No participants entered the initialized barrier.
+                    assert_eq!(unsafe { destroy(ptr) }, 0);
+                } else {
+                    assert_eq!(storage, [MARKER; BARRIER_BYTES / 8]);
+                }
+                assert_eq!(
+                    (result, saved),
+                    (expected, seed),
+                    "{provider} count={count}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn diff_pthread_barrier_wait_count_one_releases_immediately() {
     // count=1 means a single wait() call returns BARRIER_SERIAL_THREAD
     // and the barrier resets.
-    let run = |use_fl: bool| -> (c_int, c_int) {
-        let mut b = vec![0u8; BARRIER_BYTES];
-        let _ = if use_fl {
-            unsafe { fl::pthread_barrier_init(b.as_mut_ptr() as *mut c_void, std::ptr::null(), 1) }
-        } else {
-            unsafe { pthread_barrier_init(b.as_mut_ptr() as *mut c_void, std::ptr::null(), 1) }
-        };
-        let r = if use_fl {
-            unsafe { fl::pthread_barrier_wait(b.as_mut_ptr() as *mut c_void) }
-        } else {
-            unsafe { pthread_barrier_wait(b.as_mut_ptr() as *mut c_void) }
-        };
-        let _ = if use_fl {
-            unsafe { fl::pthread_barrier_destroy(b.as_mut_ptr() as *mut c_void) }
-        } else {
-            unsafe { pthread_barrier_destroy(b.as_mut_ptr() as *mut c_void) }
-        };
-        // POSIX: exactly one waiter receives PTHREAD_BARRIER_SERIAL_THREAD;
-        // others get 0. Both impls should agree.
-        (
-            r,
-            if r == BARRIER_SERIAL_THREAD || r == 0 {
-                0
-            } else {
-                -1
-            },
-        )
-    };
-    let (r_fl, sane_fl) = run(true);
-    let (r_lc, sane_lc) = run(false);
-    assert_eq!(sane_fl, 0, "fl barrier_wait sane return: r={r_fl}");
-    assert_eq!(sane_lc, 0, "lc barrier_wait sane return: r={r_lc}");
-    assert_eq!(
-        r_fl, r_lc,
-        "barrier_wait return divergence: fl={r_fl}, lc={r_lc}"
-    );
+    for (provider, init, wait, destroy) in BARRIERS {
+        let mut storage = [0u64; BARRIER_BYTES / 8];
+        let ptr = storage.as_mut_ptr().cast::<c_void>();
+        // SAFETY: The aligned object stays live for both complete rounds.
+        // A single caller is the serial participant on every round.
+        unsafe {
+            assert_eq!(init(ptr, std::ptr::null(), 1), 0, "{provider}");
+            for _ in 0..2 {
+                assert_eq!(wait(ptr), BARRIER_SERIAL_THREAD, "{provider}");
+            }
+            assert_eq!(destroy(ptr), 0, "{provider}");
+        }
+    }
 }
 
 #[test]

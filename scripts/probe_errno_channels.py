@@ -572,6 +572,11 @@ def main():
         except (AttributeError, OSError, ValueError) as exc:
             for name in names:
                 symbols[prefix + name] = dict(error=str(exc))
+    try:
+        symbols.update(pthread_barriers(process, candidate, mode))
+    except (AttributeError, OSError, ValueError) as exc:
+        for op in ("init", "wait", "destroy"):
+            symbols["pthread_barrier_" + op] = dict(error=str(exc))
     arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
     if mode == "glibc":
         # All functions in this probe are provided by libc.so.6. Identify
@@ -800,44 +805,83 @@ PTHREAD_ATTRIBUTES = {
 }
 
 
+class PthreadProbe:
+    """Bind all users of an opaque object to one DSO before initializing it."""
+
+    def __init__(self, process, candidate, mode, prefix, width, signatures):
+        if os.uname().machine not in ("x86_64", "aarch64"):
+            raise ValueError(f"unreviewed pthread layout: {os.uname().machine}")
+        self.mode, self.width = mode, width
+        self.functions, self.rows = {}, {}
+        for op, args in signatures.items():
+            name = prefix + op
+            fn = getattr(process, name)
+            digest = provider(fn, candidate)
+            fn.argtypes, fn.restype = (c.c_void_p, *args), c.c_int
+            self.functions[op] = fn
+            self.rows[name] = dict(provider_sha256=digest, cases=[])
+        if len({row["provider_sha256"] for row in self.rows.values()}) != 1:
+            raise ValueError(f"{prefix} mixed pthread providers")
+
+    def reset(self, seed):
+        self.seed = seed
+        self.storage = (c.c_uint64 * (2 + (self.width + 7) // 8))()
+        c.memset(self.storage, 0xa5, c.sizeof(self.storage))
+        self.ptr = c.byref(self.storage, 8)
+
+    def call(self, op, *args, **inputs):
+        fn = self.functions[op]
+        c.set_errno(self.seed)
+        result = fn(self.ptr, *args)
+        saved = c.get_errno()
+        data = bytes(self.storage)
+        guard = data[:8] + data[8 + self.width:16 + self.width]
+        row = dict(symbol=fn.__name__, mode=self.mode, seed=self.seed, result=result, errno=saved,
+                   guard=guard.hex(), **inputs)
+        self.rows[fn.__name__]["cases"].append(row)
+        return row
+
+
+def pthread_barriers(process, candidate, mode):
+    probe = PthreadProbe(process, candidate, mode, "pthread_barrier_", 32, {
+        "init": (c.c_void_p, c.c_uint), "wait": (), "destroy": (),
+    })
+    for seed in (0, 7777):
+        for count in (0, 1, 2, 0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff):
+            probe.reset(seed)
+            before = bytes(probe.storage)
+            row = probe.call("init", None, count, count=count)
+            row["changed"] = int(bytes(probe.storage) != before)
+            if row["result"] != 0:
+                continue
+            if count == 1:
+                for cycle in (1, 2):
+                    probe.call("wait", count=count, cycle=cycle)
+            if count in (1, 2, 0x7fff_fffe):
+                probe.call("destroy", count=count)
+            else:
+                # Clean up an unexpected success without attributing the
+                # initializer's extra cases to a correct destroy operation.
+                probe.functions["destroy"](probe.ptr)
+    return probe.rows
+
+
 def pthread_attributes(process, candidate, mode, prefix, names, fields):
-    """Keep each opaque attribute and every operation on it in one DSO."""
-    functions, rows = {}, {}
-    for op in names:
-        name = prefix + op
-        fn = getattr(process, name)
-        digest = provider(fn, candidate)
-        functions[op] = fn
-        fn.argtypes = [c.c_void_p]
-        if op.startswith("set"):
-            fn.argtypes = [c.c_void_p, c.c_int]
-        elif op.startswith("get"):
-            fn.argtypes = [c.c_void_p, c.POINTER(c.c_int)]
-        fn.restype = c.c_int
-        rows[name] = dict(provider_sha256=digest, cases=[])
-    if len({row["provider_sha256"] for row in rows.values()}) != 1:
-        raise ValueError(f"{prefix} mixed attribute providers")
+    signatures = {op: () for op in names}
+    for field in fields:
+        signatures["set" + field] = (c.c_int,)
+        signatures["get" + field] = (c.POINTER(c.c_int),)
 
     # GNU LP64 pthreadtypes-arch.h. Guard the public extent, never compare
     # private flags or padding between implementations.
     arch = os.uname().machine
-    if arch not in ("x86_64", "aarch64"):
-        raise ValueError(f"unreviewed pthread attribute layout: {arch}")
     if prefix == "pthread_attr_":
         width = 56 if arch == "x86_64" else 64
     else:
         width = 8 if arch == "aarch64" or prefix == "pthread_rwlockattr_" else 4
 
-    def call(op, *args, **inputs):
-        fn = functions[op]
-        c.set_errno(seed)
-        result = fn(attr, *args)
-        saved = c.get_errno()
-        guard = bytes(storage)[:8] + bytes(storage)[8 + width:16 + width]
-        row = dict(symbol=prefix + op, mode=mode, seed=seed, result=result, errno=saved,
-                   guard=guard.hex(), **inputs)
-        rows[prefix + op]["cases"].append(row)
-        return row
+    probe = PthreadProbe(process, candidate, mode, prefix, width, signatures)
+    call = probe.call
 
     def read(field, step, operand=None):
         output = (c.c_int * 3)()
@@ -852,9 +896,7 @@ def pthread_attributes(process, candidate, mode, prefix, names, fields):
         row["readback"] = read(field, "after", operand)
 
     for seed in (0, 7777):
-        storage = (c.c_uint64 * 10)()
-        c.memset(storage, 0xa5, c.sizeof(storage))
-        attr = c.byref(storage, 8)
+        probe.reset(seed)
         if call("init")["result"] != 0:
             continue
         try:
@@ -870,7 +912,7 @@ def pthread_attributes(process, candidate, mode, prefix, names, fields):
                 write(field, 0)
         finally:
             call("destroy")
-    return rows
+    return probe.rows
 
 
 if __name__ == "__main__":

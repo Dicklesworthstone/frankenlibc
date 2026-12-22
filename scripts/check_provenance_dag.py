@@ -51,8 +51,9 @@ PTHREAD_ATTR_SYMBOLS = {
     "pthread_condattr_getpshared", "pthread_condattr_setpshared", "pthread_barrierattr_init",
     "pthread_barrierattr_destroy", "pthread_barrierattr_getpshared", "pthread_barrierattr_setpshared",
 }
+PTHREAD_BARRIER_SYMBOLS = {"pthread_barrier_init", "pthread_barrier_wait", "pthread_barrier_destroy"}
 ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO
-                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS) | {
+                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS | PTHREAD_BARRIER_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
@@ -630,6 +631,23 @@ def expected_string_cases(symbol, mode):
     return rows
 
 
+def expected_barrier_cases(symbol, mode):
+    """Linux GNU barriers return errors and the serial-thread token directly."""
+    cases = []
+    for seed in (0, 7777):
+        base = dict(symbol=symbol, mode=mode, seed=seed, errno=seed, guard="a5" * 16)
+        if symbol == "pthread_barrier_init":
+            for count, result in ((0, errno.EINVAL), (1, 0), (2, 0), (2147483646, 0),
+                                  (2147483647, errno.EINVAL), (2147483648, errno.EINVAL),
+                                  (4294967295, errno.EINVAL)):
+                cases.append(dict(base, count=count, result=result, changed=int(result == 0)))
+        elif symbol == "pthread_barrier_wait":
+            cases.extend(dict(base, count=1, cycle=cycle, result=-1) for cycle in (1, 2))
+        else:
+            cases.extend(dict(base, count=count, result=0) for count in (1, 2, 2147483646))
+    return cases
+
+
 def expected_pthread_attr_cases(symbol, mode):
     """Direct POSIX errors leave errno and the last accepted setting intact."""
     op = symbol.split("attr_", 1)[1]
@@ -669,6 +687,8 @@ def expected_errno_cases(symbol, mode):
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
     if symbol in PTHREAD_ATTR_SYMBOLS:
         return expected_pthread_attr_cases(symbol, mode)
+    if symbol in PTHREAD_BARRIER_SYMBOLS:
+        return expected_barrier_cases(symbol, mode)
     if symbol in STRING_SYMBOLS:
         return expected_string_cases(symbol, mode)
     if symbol in {"iconv_open", "iconv", "iconv_close"}:

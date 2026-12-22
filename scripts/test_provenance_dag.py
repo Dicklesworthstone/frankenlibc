@@ -1205,8 +1205,7 @@ def test_live_string_replay():
     }
 
 
-def test_live_pthread_attributes():
-    import errno
+def checked_pthread_cases(names, total):
     import hmac
 
     path = errno_test_library()
@@ -1217,12 +1216,9 @@ def test_live_pthread_attributes():
     else:
         arms = {"glibc": host_errno_probe()}
     reference = arms["glibc"]["symbols"]
-    names = {name for name in reference if name.startswith("pthread_") and "attr_" in name}
-    assert len(names) == 38
-    assert names == dag.PTHREAD_ATTR_SYMBOLS
     for mode, arm in arms.items():
         expected_digest = arm["errno_provider_sha256"] if mode == "glibc" else digest
-        assert sum(len(arm["symbols"][name]["cases"]) for name in names) == 412
+        assert sum(len(arm["symbols"][name]["cases"]) for name in names) == total
         for name in sorted(names):
             entry = arm["symbols"][name]
             assert hmac.compare_digest(entry["provider_sha256"], expected_digest)
@@ -1235,7 +1231,57 @@ def test_live_pthread_attributes():
                     changed = cases.copy()
                     changed[index] = dict(row, **{field: row[field] + 1})
                     assert dag.errno_case_error(name, mode, changed) == f"case {index} {field} mismatch"
+    return reference
 
+
+def test_live_pthread_barriers():
+    import errno
+
+    names = {"pthread_barrier_init", "pthread_barrier_wait", "pthread_barrier_destroy"}
+    assert dag.PTHREAD_BARRIER_SYMBOLS == names
+    reference = checked_pthread_cases(names, 24)
+    init = reference["pthread_barrier_init"]["cases"]
+    for seed in (0, 7777):
+        assert [(row["count"], row["result"], row["changed"], row["errno"])
+                for row in init if row["seed"] == seed] == [
+            (0, errno.EINVAL, 0, seed), (1, 0, 1, seed), (2, 0, 1, seed),
+            (2147483646, 0, 1, seed), (2147483647, errno.EINVAL, 0, seed),
+            (2147483648, errno.EINVAL, 0, seed), (4294967295, errno.EINVAL, 0, seed),
+        ]
+    assert [(row["cycle"], row["result"]) for row in reference["pthread_barrier_wait"]["cases"]] == [
+        (1, -1), (2, -1), (1, -1), (2, -1)]
+
+
+def test_barrier_replay_rejects_bad_inputs_and_stores_per_symbol(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    host = arms["glibc"]["symbols"]
+    strict = arms["strict"]["symbols"]
+    hardened = arms["hardened"]["symbols"]
+    host["pthread_barrier_init"]["cases"][4]["count"] -= 1
+    strict["pthread_barrier_init"]["cases"][11]["changed"] = 1
+    hardened["pthread_barrier_init"]["cases"][12]["errno"] = 0
+    host["pthread_barrier_wait"]["provider_sha256"] = digest
+    strict["pthread_barrier_wait"]["cases"][1]["cycle"] = 1
+    hardened["pthread_barrier_wait"]["cases"][0]["result"] = 0
+    host["pthread_barrier_destroy"]["cases"][1]["guard"] = ""
+    strict.pop("pthread_barrier_destroy")
+    assert dag.errno_failures(arms, digest, {}) == {
+        "pthread_barrier_init": {"glibc": "case 4 count mismatch", "strict": "case 11 changed mismatch",
+                                 "hardened": "case 12 errno mismatch"},
+        "pthread_barrier_wait": {"glibc": "wrong host provider", "strict": "case 1 cycle mismatch",
+                                 "hardened": "case 0 result mismatch"},
+        "pthread_barrier_destroy": {"glibc": "case 1 guard mismatch", "strict": "absent or incomplete execution"},
+    }
+
+
+def test_live_pthread_attributes():
+    import errno
+
+    reference = checked_pthread_cases(dag.PTHREAD_ATTR_SYMBOLS, 412)
+    names = {name for name in reference if name.startswith("pthread_") and "attr_" in name}
+    assert len(names) == 38
+    assert names == dag.PTHREAD_ATTR_SYMBOLS
     scope = reference["pthread_attr_setscope"]["cases"]
     assert [(row["input"], row["result"], row["readback"]) for row in scope[:2]] == [
         (1, errno.ENOTSUP, 0), (2, errno.EINVAL, 0)]
