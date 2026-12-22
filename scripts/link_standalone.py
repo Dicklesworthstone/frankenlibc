@@ -91,6 +91,25 @@ def dynamic_symbol_rows(text):
         yield row, fields, variant_pcs
 
 
+def dynamic_imports(table):
+    """Keep the versioned names from .dynsym. Ignore the local null symbol."""
+    imports = {"required": [], "weak": []}
+    for row, fields, _ in dynamic_symbol_rows(table):
+        if fields[6] != "UND" or fields[4] == "LOCAL":
+            continue
+        if len(fields) != 8 and not (len(fields) == 9 and re.fullmatch(r"\(\d+\)", fields[8])):
+            raise ValueError(f"invalid dynamic import: {row}")
+        imports["weak" if fields[4] == "WEAK" else "required"].append(fields[7])
+    return {group: sorted(names) for group, names in imports.items()}
+
+
+def require_freestanding_imports(table, path):
+    """A missing DT_NEEDED list alone does not establish self-containment."""
+    required = dynamic_imports(table)["required"]
+    if required:
+        raise ValueError(f"{path}: {len(required)} required dynamic imports: {', '.join(required[:8])}")
+
+
 class Export(NamedTuple):
     name: str
     version: str = ""
@@ -518,11 +537,12 @@ def interpreter_metadata(headers, path, *, machine=None):
     needed, soname = dynamic(headers, path)
     if needed:
         raise ValueError(f"interpreter has dynamic dependencies: {needed}")
+    require_freestanding_imports(headers, path)
     return arch, soname
 
 
 def inspect_interpreter(readelf, path, *, machine=None):
-    return interpreter_metadata(inspect(readelf, "-hldW", "--", path), path, machine=machine)
+    return interpreter_metadata(inspect(readelf, "-hldW", "--dyn-syms", "--", path), path, machine=machine)
 
 
 def check_arm_loader(readelf, path):
@@ -568,9 +588,11 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     for provider in [*libraries, libc]:
         path = provider.absolute()
         table = (inspect(readelf, "-hdW", "--dyn-syms", "--version-info", "--", path)
-                 if packaged else inspect(readelf, "-dW", path))
+                 if packaged or provider == libc else inspect(readelf, "-dW", path))
         needed, sonames = dynamic(table, path)
         name = sonames[0] if sonames else path.name
+        if provider == libc and not needed:
+            require_freestanding_imports(table, path)
         if packaged:
             if identity(table) != interp_identity:
                 raise ValueError(f"{path}: wrong architecture for {interp}")

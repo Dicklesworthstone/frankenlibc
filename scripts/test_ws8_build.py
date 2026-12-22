@@ -102,6 +102,7 @@ from ws8_build import (
 def release_elf():
     return dict(tls_bytes=128, tls_relocation="R_X86_64_TLSDESC", descriptor_count=2,
                 relro_bytes=1024, nx_stack=True, bind_now=True, needed=[],
+                dynamic_imports={"required": [], "weak": []},
                 allocator_symbols=["malloc", "calloc", "free", "realloc", "malloc_abi", "frankenlibc_membrane"],
                 allocator_tls_get_addr=[])
 
@@ -1544,6 +1545,16 @@ class StandalonePair(unittest.TestCase):
         inventory.write_text(json.dumps(dict(audit, release_elf=dict(release_elf(), needed=["libc.so.6"]))))
         with self.assertRaisesRegex(ValueError, "standalone_elf_audit_failed"):
             verify_standalone_build(self.root, self.identity, "x86_64", 4)
+        for imports in (None, {}, {"required": False, "weak": []},
+                        {"required": ["fopen"], "weak": []}, {"required": [], "weak": [None]}):
+            facts = release_elf()
+            if imports is None:
+                del facts["dynamic_imports"]
+            else:
+                facts["dynamic_imports"] = imports
+            inventory.write_text(json.dumps(dict(audit, release_elf=facts)))
+            with self.subTest(imports=imports), self.assertRaisesRegex(ValueError, "standalone_elf_audit_failed"):
+                verify_standalone_build(self.root, self.identity, "x86_64", 4)
         inventory.write_text(json.dumps(audit))
         for change in (dict(worker_id="other"), dict(peak_rss_kib=1), dict(codegen_units=1),
                        dict(target="aarch64-unknown-linux-gnu"), dict(status="blocked"), dict(exit_code=False),

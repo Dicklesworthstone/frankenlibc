@@ -55,7 +55,7 @@ from functools import cache
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
-    Export, companion_errors, dynamic_exports, dynamic_names, identity, interpreter_metadata,
+    Export, companion_errors, dynamic_exports, dynamic_imports, dynamic_names, identity, interpreter_metadata,
     nis_imports, provider_abi, startup_errors, unsupported_loader_requirements,
     version_graph, version_needs,
 )
@@ -712,6 +712,7 @@ def release_elf_evidence(table, arch, assembly):
         "relro_bytes": memsz("GNU_RELRO"),
         "nx_stack": len(stack) == 1 and "".join(stack[0][6:-1]) in {"R", "RW"},
         "bind_now": bind_now, "needed": needed,
+        "dynamic_imports": dynamic_imports(table),
         "allocator_symbols": checked, "allocator_tls_get_addr": violations,
     }
 
@@ -729,6 +730,13 @@ def release_elf_errors(facts, arch, profile):
             errors.append(f"release requires {field}")
     if not isinstance(facts["needed"], list) or (profile == "standalone-replace" and facts["needed"]):
         errors.append(f"unexpected DT_NEEDED: {facts['needed']}")
+    imports = facts.get("dynamic_imports")
+    if (not isinstance(imports, dict) or imports.keys() != {"required", "weak"}
+            or any(not isinstance(names, list) or not all(isinstance(s, str) and s for s in names)
+                   for names in imports.values())):
+        errors.append("missing or invalid dynamic import inventory")
+    elif profile == "standalone-replace" and imports["required"]:
+        errors.append(f"required dynamic imports: {', '.join(imports['required'])}")
     required = {"malloc", "free", "calloc", "realloc", "malloc_abi", "frankenlibc_membrane"}
     if not isinstance(facts["allocator_symbols"], list) or not required.issubset(facts["allocator_symbols"]):
         errors.append("incomplete allocator and membrane disassembly")
@@ -777,6 +785,11 @@ def linkage_changes(before: str, after: str) -> list[str]:
     previous, current = version_graph(before), version_graph(after)
     changes.extend(f"lost VERDEF {' '.join(row)}" for row in sorted(previous - current))
     changes.extend(f"added VERDEF {' '.join(row)}" for row in sorted(current - previous))
+    old_imports, new_imports = dynamic_imports(before), dynamic_imports(after)
+    for group in old_imports:
+        left, right = Counter(old_imports[group]), Counter(new_imports[group])
+        changes.extend(f"lost {group} import {name}" for name in sorted((left - right).elements()))
+        changes.extend(f"added {group} import {name}" for name in sorted((right - left).elements()))
     for tag in ("NEEDED", "SONAME"):
         pattern = rf"\({tag}\)[^\n]*?\[([^\]]+)\]"
         left, right = re.findall(pattern, before), re.findall(pattern, after)

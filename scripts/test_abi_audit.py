@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +23,7 @@ from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, executable_entry, identity, nis_imports,
-    INTERPRETER_ALIASES, LinkPlan, provider_abi, startup_errors,
+    INTERPRETER_ALIASES, LinkPlan, interpreter_metadata, link_providers, provider_abi, startup_errors,
     unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
@@ -680,6 +681,8 @@ Version needs section '.gnu.version_r' contains 2 entries:
             ("Parent 1: V1", "Parent 1: BASELINE", "lost VERDEF V2 none V1"),
             ("Flags: none", "Flags: WEAK", "added VERDEF V1 WEAK"),
             ("libc.so.6", "libm.so.6", "DT_NEEDED changed"),
+            ("WEAK DEFAULT UND imported", "GLOBAL DEFAULT UND imported", "added required import imported@V2"),
+            ("imported@V2", "imported@V1", "added weak import imported@V1"),
         ):
             with self.subTest(change=after):
                 changes = linkage_changes(baseline, changed_layout.replace(before, after))
@@ -904,7 +907,7 @@ Symbol table '.symtab' contains 3 entries:
                                   "frankenlibc_membrane::arena::allocate", "free@@GLIBC_2.17"])
 
     def test_release_elf_needs_target_relocations_and_complete_headers(self):
-        table = """
+        table = HEADER + """
   TLS       0x00 0x00 0x00 0x00 0x80 R    0x8
   GNU_RELRO 0x10 0x10 0x10 0x10 0x40 R    0x1
   GNU_STACK 0x00 0x00 0x00 0x00 0x00 RW   0x10
@@ -927,6 +930,38 @@ Symbol table '.symtab' contains 3 entries:
                 facts = release_elf_evidence(table.replace(before, after), "aarch64", [])
                 self.assertFalse(facts[key])
                 self.assertIn(key, " ".join(release_elf_errors(facts, "aarch64", "interpose")))
+
+    def test_strong_imports_block_freestanding_artifacts_without_needed(self):
+        table = HEADER.replace("  Class: ELF64", "  Class: ELF64\n  Data: 2's complement, little endian")
+        table += """  Entry point address: 0x1000
+ LOAD 0x0 0x1000 0x1000 0x40 0x40 R E 0x1000
+ TLS 0x00 0x00 0x00 0x00 0x80 R 0x8
+ GNU_RELRO 0x10 0x10 0x10 0x10 0x40 R 0x1
+ GNU_STACK 0x00 0x00 0x00 0x00 0x00 RW 0x10
+ 0x1e (FLAGS) BIND_NOW
+00000000001ff8 000000000407 R_X86_64_TLSDESC 0
+"""
+        functions = ("malloc", "calloc", "free", "realloc", "malloc_abi_lookup", "frankenlibc_membrane_lookup")
+        assembly = [f"0000000000001000 <{name}>:" for name in functions]
+        optional = table.replace("imported@V2 (2)", "__gmon_start__")
+        facts = release_elf_evidence(optional, "x86_64", assembly)
+        self.assertEqual(release_elf_errors(facts, "x86_64", "standalone-replace"), [])
+        interpreter_metadata(optional, "loader")
+        for kind, symbol in (("FUNC", "fopen"), ("TLS", "errno"), ("OBJECT", "stdin"),
+                             ("NOTYPE", "hook"), ("FUNC", "free@GLIBC_2.2.5 (2)")):
+            with self.subTest(symbol=symbol):
+                changed = optional.replace("FUNC WEAK DEFAULT UND __gmon_start__",
+                                           f"{kind} GLOBAL DEFAULT UND {symbol}")
+                self.assertEqual(parse_elf(optional), parse_elf(changed))
+                observed = release_elf_evidence(changed, "x86_64", assembly)
+                self.assertEqual(observed["needed"], [])
+                self.assertEqual(release_elf_errors(observed, "x86_64", "interpose"), [])
+                errors = release_elf_errors(observed, "x86_64", "standalone-replace")
+                self.assertEqual(len(errors), 1)
+                self.assertIn(symbol.split()[0], errors[0])
+                with self.assertRaisesRegex(ValueError, "required dynamic imports"):
+                    interpreter_metadata(changed, "loader")
+        self.assertEqual(facts["dynamic_imports"], {"required": [], "weak": ["__gmon_start__"]})
 
     @unittest.skipUnless(os.uname().machine == "x86_64", "GNU x86-64 TLS dialects")
     def test_real_link_distinguishes_allocator_tls_and_linker_flags_with_identical_exports(self):
