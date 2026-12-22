@@ -22,7 +22,8 @@ from link_replacement import MAP, arm_objcopy, partition, read_reference
 from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, executable_entry, identity, nis_imports,
-    provider_abi, unsupported_loader_requirements, version_needs,
+    INTERPRETER_ALIASES, LinkPlan, provider_abi, startup_errors, startup_object,
+    unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
 
@@ -886,6 +887,128 @@ Symbol table '.symtab' contains 3 entries:
                 errors = " ".join(release_elf_errors(facts, "x86_64", "interpose"))
                 for needle in expected:
                     self.assertIn(needle, errors)
+
+
+class StartupImports(unittest.TestCase):
+    def table(self, *needed, symbol="FUNC WEAK DEFAULT UND optional", definition="FUNC GLOBAL DEFAULT 1 api",
+              machine="Advanced Micro Devices X86-64"):
+        table = HEADER.partition("Version definition section")[0].replace(
+            "  Class: ELF64", "  Class: ELF64\n  Data: 2's complement, little endian")
+        table = table.replace("Advanced Micro Devices X86-64", machine)
+        table = table.replace("FUNC WEAK DEFAULT UND imported@V2 (2)", symbol)
+        table = table.replace("FUNC GLOBAL DEFAULT 1 convert@@V2", definition)
+        return table + "".join(f" 0x01 (NEEDED) Shared library: [{name}]\n" for name in needed)
+
+    def test_program_callbacks_and_shared_library_scopes(self):
+        plugin = self.table(symbol="FUNC GLOBAL DEFAULT UND callback")
+        app = self.table("plugin.so", symbol="FUNC GLOBAL DEFAULT UND api",
+                         definition="FUNC GLOBAL PROTECTED 1 callback").replace("Type: DYN", "Type: EXEC")
+        other = app.replace("PROTECTED", "HIDDEN")
+        libraries = {"plugin.so": Path("plugin")}
+        providers = {"plugin.so": provider_abi(plugin)}
+        for order in (("app", app, "other", other), ("other", other, "app", app)):
+            first, a, second, b = order
+            errors = startup_errors({Path(first): a, Path(second): b}, libraries, providers)
+            self.assertEqual(errors, {Path("plugin"): {"unresolved unversioned import callback in other"}})
+
+        # The installed driver must defer callback resolution until the PIE
+        # is known, then reject the incomplete program before publication.
+        plan = LinkPlan(identity(app), libraries, [], providers)
+        plan.check_imports(Path("plugin"), plugin, dependency=True)
+        plan.check_imports(Path("app"), app)
+        with self.assertRaisesRegex(ValueError, "plugin: unresolved unversioned import callback"):
+            plan.check_imports(Path("other"), other)
+
+    def test_breadth_first_scope_and_cycles(self):
+        app = self.table("a", "b", symbol="FUNC GLOBAL DEFAULT UND query")
+        a = self.table("leaf", symbol="FUNC GLOBAL DEFAULT UND query")
+        b = self.table(symbol="FUNC WEAK DEFAULT UND optional", definition="IFUNC WEAK DEFAULT 1 query@@V2")
+        leaf = self.table("a", symbol="NOTYPE GLOBAL DEFAULT UND api", definition="OBJECT GLOBAL DEFAULT 1 query")
+        dsos = {"leaf": leaf, "b": b, "a": a}
+        libraries = {name: Path(name) for name in dsos}
+        providers = {name: provider_abi(table) for name, table in dsos.items()}
+        self.assertEqual(startup_errors({Path("app"): app}, libraries, providers), {})
+        # A compatible definition in another program must not mask this
+        # program's incompatible first definition, even when both share a.
+        other = self.table("a", symbol="FUNC GLOBAL DEFAULT UND query")
+        errors = startup_errors({Path("app"): app, Path("other"): other}, libraries, providers)
+        failure = "leaf: incompatible unversioned import query in other"
+        self.assertEqual(errors, {Path("a"): {failure}, Path("other"): {failure}})
+        # An isolated cycle must not evade checks when there is no executable.
+        errors = startup_errors({}, {key: libraries[key] for key in ("leaf", "a")}, providers)
+        self.assertIn(Path("a"), errors)
+
+    def test_arm_variant_and_version_selection(self):
+        root = self.table("libm.so.6", symbol="FUNC GLOBAL DEFAULT [VARIANT_PCS] UND query", machine="AArch64")
+        for definition, valid in (("FUNC GLOBAL DEFAULT [VARIANT_PCS] 1 query", True),
+                                  ("IFUNC GLOBAL DEFAULT [VARIANT_PCS] 1 query@@CURRENT", True),
+                                  ("FUNC GLOBAL DEFAULT 1 query", False),
+                                  ("FUNC GLOBAL HIDDEN [VARIANT_PCS] 1 query", False),
+                                  ("FUNC GLOBAL DEFAULT [VARIANT_PCS] 1 query@PRIVATE", False),
+                                  ("TLS GLOBAL DEFAULT [VARIANT_PCS] 1 query", False)):
+            with self.subTest(definition=definition):
+                provider = self.table(definition=definition, machine="AArch64")
+                errors = startup_errors({Path("app"): root}, {}, {"libm.so.6": provider_abi(provider)})
+                self.assertEqual(not errors, valid)
+
+    def test_index_two_takes_priority_over_default(self):
+        app = self.table("libc.so.6", symbol="FUNC GLOBAL DEFAULT UND convert").replace(
+            "1 convert@V1", "1 local@V1")
+        runtime = HEADER.replace("8 FUNC GLOBAL", "8 OBJECT GLOBAL")
+        errors = startup_errors({Path("app"): app}, {}, {"libc.so.6": provider_abi(runtime)})
+        self.assertEqual(errors, {Path("app"): {"libc.so.6: incompatible unversioned import convert in app"}})
+        # Move the old nondefault symbol out of index 2. Now the default wins.
+        runtime = runtime.replace("Index: 2", "Index: 4")
+        self.assertEqual(startup_errors({Path("app"): app}, {}, {"libc.so.6": provider_abi(runtime)}), {})
+
+    def test_interpreter_scope_requires_an_explicit_dependency(self):
+        for machine, alias in INTERPRETER_ALIASES.items():
+            with self.subTest(machine=machine):
+                interpreter = startup_object(self.table(definition="FUNC GLOBAL DEFAULT 1 __tls_get_addr",
+                                                        machine=machine))
+                required = "FUNC GLOBAL DEFAULT UND __tls_get_addr"
+                for name in (alias, "ld-frankenlibc.so"):
+                    root = self.table(name, symbol=required, machine=machine)
+                    plan = LinkPlan(identity(root), {}, [], {}, interpreter)
+                    plan.check_imports(Path("app"), root)
+                    with self.assertRaisesRegex(ValueError, "unresolved unversioned import __tls_get_addr"):
+                        plan._replace(interpreter=None).check_imports(Path("app"), root)
+                with self.assertRaisesRegex(ValueError, "unresolved unversioned import __tls_get_addr"):
+                    plan.check_imports(Path("app"), self.table(symbol=required, machine=machine))
+                other = next(name for name in INTERPRETER_ALIASES.values() if name != alias)
+                with self.assertRaisesRegex(ValueError, "wrong interpreter dependency"):
+                    plan.check_imports(Path("app"), self.table(other, symbol=required, machine=machine))
+
+    def test_real_image_with_a_substituted_unversioned_library(self):
+        # Distro files are controls only. Never run either DSO.
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        consumer = libc.with_name("libselinux.so.1")
+        provider = libc.with_name("libpcre2-8.so.0")
+        substitute = libc.parent / "gconv/UTF-16.so"
+        if not all(path.is_file() for path in (consumer, provider, substitute)):
+            self.skipTest("requires distro libselinux, PCRE2 and gconv")
+        table = read_library(consumer)[1]
+        if (provider.name not in dynamic(table, consumer)[0] or
+                not re.search(r"UND\s+pcre2_match_8$", table, re.M) or
+                dynamic(read_library(substitute)[1], substitute)[1]):
+            self.skipTest("requires an unversioned PCRE2 consumer and SONAME-less gconv")
+        wrong = Path(tempfile.mkdtemp(prefix="abi-symbols-")) / provider.name
+        wrong.symlink_to(substitute)
+        for candidate, status in ((provider, 0), (wrong, 3)):
+            run = subprocess.run([sys.executable, "-B", Path(__file__).with_name("audit_abi_exports.py"),
+                                  "--frankenos-runtime", libc, "--consumer", consumer, "--consumer", candidate],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, status, run.stderr or run.stdout)
+            try:
+                requester, supplied = json.loads(run.stdout)["consumers"]
+            except json.JSONDecodeError as error:
+                self.fail(f"invalid audit response for {candidate}: {error}, stderr={run.stderr!r}")
+            self.assertFalse(supplied["blocked"])
+            self.assertEqual(requester["blocked"], bool(status))
+            if status:
+                self.assertIn(f"unresolved unversioned import pcre2_match_8 in {consumer}",
+                              requester["companion_errors"])
 
 
 class ImageDependencies(unittest.TestCase):

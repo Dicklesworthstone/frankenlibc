@@ -13,7 +13,7 @@ runtime search directories, so invoke the driver with the provider files in
 their intended install location.
 """
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 import os
 from pathlib import Path
 import re
@@ -176,9 +176,16 @@ def version_needs(table):
     return needs
 
 
+class StartupObject(NamedTuple):
+    needed: list[str]
+    imports: list[tuple[str, str, bool]]
+    exports: dict[str, set[tuple[str, bool]]]
+
+
 class ProviderAbi(NamedTuple):
     versions: set[str]
     symbols: dict[tuple[str, str], set[tuple[str, bool]]]
+    startup: StartupObject
 
 
 def provider_abi(table, *, allow_empty=False):
@@ -193,12 +200,115 @@ def provider_abi(table, *, allow_empty=False):
             symbols[key.name, key.version].add((key.kind, key.variant_pcs))
             if key.default:
                 symbols[key.name, ""].add((key.kind, key.variant_pcs))
-    return ProviderAbi({row[0] for row in version_graph(table)}, symbols)
+    return ProviderAbi({row[0] for row in version_graph(table)}, symbols, startup_object(table))
 
 
 def dynamic_names(table, tag):
     """Read NEEDED or SONAME rows in order, ignoring tag-like text in symbol names."""
     return re.findall(rf"^[ \t]*0x[0-9a-fA-F]+[ \t]+\({tag}\).*?\[(.*)\]$", table, re.M)
+
+
+def compatible_import(kind, variant, definitions):
+    return any(pcs == variant and (kind in ("NOTYPE", provided) or
+                                   (kind == "FUNC" and provided == "IFUNC"))
+               for provided, pcs in definitions)
+
+
+def startup_object(table):
+    """Keep only the lookup data needed after the executable is known."""
+    needed = dynamic_names(table, "NEEDED")
+    imports = []
+    exports = defaultdict(set)
+    # ld_frankenlibc::versions::match_symbol accepts version index 2
+    # before falling back to a visible default version for a bare name.
+    versions = table.partition("Version definition section")[2].partition("Version needs section")[0]
+    index_two = re.search(r"\bIndex:\s+2\s+Cnt:\s+\d+\s+Name:\s+(\S+)", versions)
+    fallback = defaultdict(list)
+    for row, fields, variant in dynamic_symbol_rows(table):
+        _, _, _, kind, binding, visibility, section, *names = fields
+        if binding == "LOCAL":
+            continue
+        if section == "UND":
+            if binding == "WEAK":
+                continue
+            if not names:
+                raise ValueError(f"unnamed dynamic import: {row}")
+            name = names[0]
+            # companion_errors checks these against a specific DSO.
+            if "@" not in name and not (name.startswith("_ZGV") and "libmvec.so.1" in needed):
+                imports.append((name, kind, variant))
+        elif section.isdecimal() and names and visibility in ("DEFAULT", "PROTECTED"):
+            name, separator, version = names[0].partition("@")
+            if not separator or (index_two and version.lstrip("@") == index_two[1]):
+                exports[name].add((kind, variant))
+            elif version.startswith("@"):
+                fallback[name].append((kind, variant))
+    for name, candidates in fallback.items():
+        if name not in exports and len(candidates) == 1:
+            exports[name].add(candidates[0])
+    return StartupObject(needed, imports, exports)
+
+
+def startup_errors(tables, library_paths, providers, interpreter=None):
+    """Resolve unversioned imports in each program's own startup scope.
+
+    Only supplied application DSOs have paths here. Runtime aliases are
+    terminal providers. An executable can supply callbacks to a DSO, and
+    two programs using that DSO need separate checks.
+    """
+    objects = {path: providers[name].startup for name, path in library_paths.items()}
+    roots = tables.keys() - objects.keys()
+    objects.update((path, startup_object(tables[path])) for path in roots)
+    errors = defaultdict(set)
+    if not any(obj.imports for obj in objects.values()):
+        return errors
+    visited = set()
+    # An isolated cycle of supplied DSOs has no incoming root. Check it
+    # once as a standalone group instead of dropping the entire component.
+    for root in [*sorted(roots), *sorted(objects.keys() - roots)]:
+        if root in visited:
+            continue
+        members = {root}
+        scope = [(str(root), objects[root].exports)]
+        queue = deque(objects[root].needed)
+        seen = set()
+        complete = True
+        while queue:
+            name = queue.popleft()
+            if name in seen:
+                continue
+            seen.add(name)
+            if name == "ld-frankenlibc.so" or name in INTERPRETER_ALIASES.values():
+                # The kernel maps PT_INTERP, but its exports enter scope
+                # only at the corresponding DT_NEEDED position.
+                if interpreter is not None:
+                    scope.append((name, interpreter.exports))
+                continue
+            if name not in providers:
+                # Missing DSOs are reported on their requester. Avoid
+                # guessing which imports the absent object would supply.
+                complete = False
+                continue
+            path = library_paths.get(name)
+            if path in members:
+                continue
+            scope.append((name, providers[name].startup.exports))
+            if path is not None:
+                members.add(path)
+                queue.extend(objects[path].needed)
+        visited.update(members)
+        if not complete:
+            continue
+        for path in sorted(members):
+            for name, kind, variant in objects[path].imports:
+                for source, symbols in scope:
+                    if definitions := symbols.get(name):
+                        if not compatible_import(kind, variant, definitions):
+                            errors[path].add(f"{source}: incompatible unversioned import {name} in {root}")
+                        break
+                else:
+                    errors[path].add(f"unresolved unversioned import {name} in {root}")
+    return errors
 
 
 def companion_errors(table, target, providers):
@@ -240,8 +350,7 @@ def companion_errors(table, target, providers):
         if library not in providers:
             continue
         definitions = providers[library].symbols.get((name, version), ())
-        if not any(pcs == variant and (fields[3] in ("NOTYPE", kind) or
-                                       (fields[3] == "FUNC" and kind == "IFUNC")) for kind, pcs in definitions):
+        if not compatible_import(fields[3], variant, definitions):
             errors.add(f"{library}: missing or incompatible {symbol}")
     return sorted(errors)
 
@@ -268,8 +377,9 @@ class LinkPlan(NamedTuple):
     providers: dict[str, Path]
     dirs: list[Path]
     abis: dict[str, ProviderAbi]
+    interpreter: StartupObject | None = None
 
-    def check_imports(self, path, table):
+    def check_imports(self, path, table, *, dependency=False):
         """Use the same installed definitions for input DSOs and the linked PIE."""
         imports = nis_imports(table)
         failures = []
@@ -279,6 +389,13 @@ class LinkPlan(NamedTuple):
             if required:
                 failures.append(f"{status} NIS requirements: {', '.join(required)}")
         failures.extend(companion_errors(table, self.target, self.abis))
+        # A DSO can import callbacks from the final PIE or another input.
+        # Check these references only once the linked program is available.
+        if not dependency and not failures:
+            libraries = {name: p for name, p in self.providers.items() if name != "libc.so.6"}
+            errors = startup_errors({path: table}, libraries, self.abis, self.interpreter)
+            for requester, issues in errors.items():
+                failures.extend(f"{requester}: {issue}" for issue in sorted(issues))
         if failures:
             raise ValueError(f"{path}: {'; '.join(failures)}")
 
@@ -348,9 +465,8 @@ def executable_entry(headers):
     return False
 
 
-def inspect_interpreter(readelf, path, *, machine=None):
+def interpreter_metadata(headers, path, *, machine=None):
     """A zero-dependency DSO alone cannot serve as a program interpreter."""
-    headers = inspect(readelf, "-hlW", path)
     if not re.search(r"^\s*Type:\s+DYN\b", headers, re.M) or re.search(r"^\s*INTERP\s", headers, re.M):
         raise ValueError(f"{path}: expected an ET_DYN interpreter without PT_INTERP")
     arch = identity(headers)
@@ -358,10 +474,14 @@ def inspect_interpreter(readelf, path, *, machine=None):
         raise ValueError(f"{path}: expected little-endian ELF64 {machine}, got {arch}")
     if not executable_entry(headers):
         raise ValueError(f"{path}: interpreter entry is outside executable code")
-    needed, soname = dynamic(inspect(readelf, "-dW", path), path)
+    needed, soname = dynamic(headers, path)
     if needed:
         raise ValueError(f"interpreter has dynamic dependencies: {needed}")
     return arch, soname
+
+
+def inspect_interpreter(readelf, path, *, machine=None):
+    return interpreter_metadata(inspect(readelf, "-hldW", "--", path), path, machine=machine)
 
 
 def check_arm_loader(readelf, path):
@@ -387,7 +507,8 @@ def installed_runtime(directory, sonames=PACKAGED_SONAMES):
 
 def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     """Validate the transitive requirements without adding extra direct DT_NEEDED entries."""
-    interp_identity, interp_soname = inspect_interpreter(readelf, interp)
+    interp_headers = inspect(readelf, "-hldW", "--dyn-syms", "--", interp)
+    interp_identity, interp_soname = interpreter_metadata(interp_headers, interp)
     names = set(interp_soname or [interp.name])
     if packaged:
         machine = interp_identity[2]
@@ -454,9 +575,9 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     abis = dict.fromkeys(PACKAGED_SONAMES, runtime)
     for name, table in tables.items():
         abis[name] = provider_abi(table, allow_empty=True)
-    plan = LinkPlan(interp_identity, providers, dirs, abis)
+    plan = LinkPlan(interp_identity, providers, dirs, abis, startup_object(interp_headers))
     for name, table in tables.items():
-        plan.check_imports(providers[name], table)
+        plan.check_imports(providers[name], table, dependency=True)
     return plan
 
 

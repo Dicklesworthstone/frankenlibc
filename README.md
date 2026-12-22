@@ -227,8 +227,13 @@ and workload checks enforce both rules. The scan cannot see later string-based `
 For FrankenOS, add `--frankenos-runtime ./libfrankenlibc_replace.so`. Use `--consumer` for every
 direct and transitive `DT_NEEDED` outside the runtime and interpreter aliases, including `libcrypt.so.1`,
 `libstdc++.so.6`, `libgcc_s.so.1` and constructor-only DSOs. The audit matches by SONAME and uses the
-basename for unversioned application DSOs without one. See `companion_errors` for missing providers,
-version mismatches, incompatible symbols, AArch64 calling convention errors and required NSS modules.
+basename for unversioned application DSOs without one. For each program it checks strong unversioned
+imports against the executable and its dependencies in breadth-first order. A shared library can
+use a callback exported by that program. A library supplied for a different program cannot fill a
+missing import. Include `--consumer ./ld-frankenlibc.so` if an unversioned import needs an interpreter
+export. Its symbols enter scope at the interpreter's `DT_NEEDED` entry. See `companion_errors` for
+missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
+required NSS modules.
 Add `--image-root ./rootfs --locale en_US.UTF-8` to check files and DNS sources and compiled locale data.
 Repeat `--locale` as needed. The default is `C.UTF-8`. External hosts modules and DNS without an explicit
 nameserver block this profile. Exit 3 flags ELF or image errors. See `image.errors`, `image.locales` and

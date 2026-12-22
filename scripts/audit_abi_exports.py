@@ -54,8 +54,9 @@ from dataclasses import replace
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS,
-    Export, companion_errors, dynamic_exports, dynamic_names, identity, nis_imports, provider_abi,
-    unsupported_loader_requirements, version_graph, version_needs,
+    Export, companion_errors, dynamic_exports, dynamic_names, identity, interpreter_metadata,
+    nis_imports, provider_abi, startup_errors, startup_object, unsupported_loader_requirements,
+    version_graph, version_needs,
 )
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1005,6 +1006,9 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     result = {"scope": "standalone_loader_and_nis_requirements", "consumers": reports}
     inputs = []
     providers = {}
+    library_paths = {}
+    tables = {}
+    interpreter = None
     required = set()
     require_soname = set(IMAGE_SONAMES)
     if runtime:
@@ -1026,6 +1030,7 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
             raise ValueError(f"{path}: expected a dynamic executable or shared object")
         inputs.append((path, digest, table))
         if runtime and identity(table) == target:
+            tables[path] = table
             required.update(dynamic_names(table, "NEEDED"))
             require_soname.update(name for name, _, _ in version_needs(table).values())
     if runtime:
@@ -1038,6 +1043,12 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
             names = dynamic_names(table, "SONAME")
             if len(names) > 1:
                 raise ValueError(f"{path}: multiple DT_SONAME entries")
+            if names == ["ld-frankenlibc.so"]:
+                if interpreter is not None or digest == runtime_hash:
+                    raise ValueError(f"{path}: duplicate or substituted interpreter")
+                interpreter_metadata(table, path, machine=target[2])
+                interpreter = startup_object(table)
+                continue
             # A SONAME-less application DSO linked with -l:filename is
             # requested by basename. An executable cannot supply a DSO.
             name = names[0] if names else path.name
@@ -1048,10 +1059,14 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
             if name in providers or digest == runtime_hash:
                 raise ValueError(f"{path}: duplicate or substituted image provider {name}")
             providers[name] = provider_abi(table, allow_empty=name not in require_soname)
+            library_paths[name] = path
+        unresolved = startup_errors(tables, library_paths, providers, interpreter)
     for path, digest, table in inputs:
         imports = nis_imports(table)
         unsupported = unsupported_loader_requirements(table)
         errors = companion_errors(table, target, providers) if runtime else []
+        if runtime:
+            errors.extend(sorted(unresolved.get(path, ())))
         report = {"path": str(path), "sha256": digest, "imports": imports,
                   "unsupported_loader_requirements": unsupported,
                   "blocked": bool(errors or unsupported) or any(item["required"] for item in imports)}
@@ -1137,7 +1152,7 @@ def main() -> int:
     parser.add_argument("--consumer", type=pathlib.Path, action="append",
                         help="check standalone loader requirements and NIS imports in an executable or DSO (repeatable)")
     parser.add_argument("--frankenos-runtime", type=pathlib.Path,
-                        help="check all consumer DT_NEEDED dependencies and versioned imports against supplied DSOs")
+                        help="check DT_NEEDED and required versioned and unversioned imports against supplied objects")
     parser.add_argument("--image-root", type=pathlib.Path,
                         help="also check the image's hosts policy, resolver configuration and locale data")
     parser.add_argument("--locale", action="append", help="required image locale (repeatable, default C.UTF-8)")
