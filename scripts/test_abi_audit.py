@@ -1287,6 +1287,102 @@ class StartupImports(unittest.TestCase):
         scopes = startup_scopes(tables, paths, providers)
         return {row["root"]: row for row in qualify_startup_scopes(reports, scopes, False)}
 
+    def test_dynamic_relocations_are_checked_per_machine_and_program(self):
+        source = (Path(__file__).resolve().parents[1] / "tools/ld_frankenlibc/src/lib.rs").read_text()
+        for arch, machine, bad, label in (("x86_64", "Advanced Micro Devices X86-64", 2, "R_X86_64_PC32"),
+                                           ("aarch64", "AArch64", 258, "R_AARCH64_ABS32")):
+            with self.subTest(machine=machine):
+                # Exercise every kind declared in the loader, including the
+                # x86-only SIZE pair. The symbol index occupies the high word.
+                module = source.split(f'#[cfg(target_arch = "{arch}")]\nmod arch_reloc {{', 1)[1].split("}", 1)[0]
+                kinds = re.findall(r"pub const R_\w+: u32 = (\d+);", module)
+                self.assertIn("0", kinds)
+                library = self.table(machine=machine)
+                library += f" 0x08 (RELASZ) {24 * len(kinds)} (bytes)\n"
+                library += f"'RELA' relocation section at offset 0x200 contains {24 * len(kinds)} bytes:\n"
+                for kind in kinds:
+                    library += f"0000000000001120  00000004{int(kind):08x} R_TEST  0000000000002000 api + 0\n"
+                self.assertEqual(unsupported_loader_requirements(library), [])
+                programs = {"using": self.table("wrapper", machine=machine), "other": self.table(machine=machine)}
+                for kind, name in ((bad, label), (0xffffffff, "unrecognized: ffffffff")):
+                    plugin = library + " 0x02 (PLTRELSZ) 24 (bytes)\n 0x14 (PLTREL) RELA\n"
+                    plugin += "'PLT' relocation section at offset 0x400 contains 24 bytes:\n"
+                    plugin += f"0000000000001220  00000004{kind:08x} {name}  0000000000002000 api + 0\n"
+                    with self.assertRaisesRegex(ValueError, "unsupported ELF requirements"):
+                        dynamic(plugin, "plugin")
+                    verdicts = self.verdicts(programs, {"wrapper": self.table("plugin", machine=machine),
+                                                        "plugin": plugin})
+                    self.assertFalse(verdicts["other"]["blocked"])
+                    self.assertTrue(verdicts["using"]["blocked"])
+                    blocker, = verdicts["using"]["blockers"]
+                    self.assertEqual(blocker["path"], "plugin")
+                    reason, = blocker["unsupported_loader_requirements"]
+                    self.assertIn(str(kind), reason)
+
+    def test_dynamic_relocation_formats_and_self_relocation(self):
+        for machine, relative, symbolic in (("Advanced Micro Devices X86-64", 8, 6), ("AArch64", 1027, 1025)):
+            with self.subTest(machine=machine):
+                table = self.table(machine=machine)
+                relr = table + " 0x24 (RELR) 0x400\n 0x23 (RELRSZ) 16 (bytes)\n 0x25 (RELRENT) 8 (bytes)\n"
+                self.assertEqual(unsupported_loader_requirements(relr), [])
+                for bad in (relr.replace("16 (bytes)", "15 (bytes)"), relr.replace("8 (bytes)", "4 (bytes)"),
+                            relr.replace("(RELR)", "(OTHER)"), table + " 0x12 (RELSZ) 16 (bytes)\n",
+                            table + " 0x02 (PLTRELSZ) 16 (bytes)\n 0x14 (PLTREL) REL\n",
+                            table + " 0x02 (PLTRELSZ) 24 (bytes)\n"):
+                    with self.assertRaisesRegex(ValueError, "unsupported ELF requirements"):
+                        dynamic(bad, "plugin")
+                rela = relr + " 0x08 (RELASZ) 24 (bytes)\n'RELA' relocation section at offset 0x200 contains 24 bytes:\n"
+                with self.assertRaisesRegex(ValueError, "incomplete RELA relocation evidence"):
+                    dynamic(rela, "plugin")
+                loader = rela + " 0x0e (SONAME) Library soname: [ld-frankenlibc.so]\n"
+                # The interpreter relocates itself before ordinary symbol lookup.
+                for kind in (relative, symbolic):
+                    row = f"0000000000001120  00000000{kind:08x} R_TEST  0\n"
+                    self.assertEqual(unsupported_loader_requirements(rela + row), [])
+                    self.assertEqual(bool(unsupported_loader_requirements(loader + row)), kind == symbolic)
+
+    def test_real_dynamic_relocations_exclude_retained_link_time_records(self):
+        app = Path("/usr/bin/locale")
+        original = app.read_bytes()
+        machine = struct.unpack_from("<H", original, 18)[0]
+        if machine not in (62, 183):
+            self.skipTest("requires x86-64 or AArch64 GNU locale")
+        bad, name = (2, "R_X86_64_PC32") if machine == 62 else (258, "R_AARCH64_ABS32")
+        sections = subprocess.check_output(["readelf", "-rW", app], env={**os.environ, "LC_ALL": "C"},
+                                           text=True, timeout=30)
+        self.assertEqual(unsupported_loader_requirements(read_library(app)[1]), [])
+        work = Path(tempfile.mkdtemp(prefix="abi-relocations-"))
+        for section in ("dyn", "plt"):
+            with self.subTest(section=section):
+                match = re.search(rf"Relocation section '\.rela\.{section}' at offset (0x\w+)", sections)
+                self.assertIsNotNone(match)
+                variant = bytearray(original)
+                struct.pack_into("<I", variant, int(match[1], 16) + 8, bad)
+                path = work / section
+                path.write_bytes(variant)
+                table = read_library(path)[1]
+                reason, = unsupported_loader_requirements(table)
+                self.assertIn(name, reason)
+                with self.assertRaisesRegex(ValueError, name):
+                    dynamic(table, path)
+        # Leave the unsupported relocation in .rela.plt but exclude it
+        # from DT_JMPREL. A section-based check would still reject the file.
+        dynamic_table = subprocess.check_output(["readelf", "-dW", app], env={**os.environ, "LC_ALL": "C"},
+                                                text=True, timeout=30)
+        header = re.search(r"Dynamic section at offset (0x\w+) contains (\d+) entries", dynamic_table)
+        base = int(header[1], 16)
+        variant = bytearray((work / "plt").read_bytes())
+        for offset in range(base, base + int(header[2]) * 16, 16):
+            if struct.unpack_from("<Q", variant, offset)[0] == 2:  # DT_PLTRELSZ
+                struct.pack_into("<Q", variant, offset + 8, 0)
+                break
+        else:
+            self.fail("missing DT_PLTRELSZ")
+        retained = work / "retained"
+        retained.write_bytes(variant)
+        self.assertIn(name, subprocess.check_output(["readelf", "-rW", retained], text=True, timeout=30))
+        self.assertEqual(unsupported_loader_requirements(read_library(retained)[1]), [])
+
     def test_static_tls_limit_matches_loader_and_thread_layout(self):
         root = Path(__file__).resolve().parents[1]
         for source in ("tools/ld_frankenlibc/src/lib.rs", "crates/frankenlibc-core/src/pthread/thread.rs"):

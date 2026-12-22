@@ -55,7 +55,7 @@ from functools import cache
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, MAX_STATIC_TLS_MODULES,
-    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, STARTUP_READELF_ARGS,
+    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, inspect_startup,
     Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
     StartupScope, identity, interpreter_metadata, nis_imports, provider_abi, startup_scopes, unsupported_loader_requirements,
     version_graph, version_needs,
@@ -761,13 +761,10 @@ def inspect_release_elf(library, digest, table, arch):
 
 def read_library(library: pathlib.Path) -> tuple[str, str]:
     digest = hashlib.sha256(library.read_bytes()).hexdigest()
-    result = subprocess.run(
-        ["readelf", "--syms", *STARTUP_READELF_ARGS, str(library)],
-        check=True, timeout=60, stdout=subprocess.PIPE, text=True, env={**os.environ, "LC_ALL": "C"},
-    )
+    table = inspect_startup(["readelf"], library, full_symbols=True, timeout=60)
     if hashlib.sha256(library.read_bytes()).hexdigest() != digest:
         raise ValueError("library changed during inspection")
-    return digest, result.stdout
+    return digest, table
 
 
 def linkage_changes(before: str, after: str) -> list[str]:

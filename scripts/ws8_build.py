@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 
 from audit_abi_exports import parse_elf, release_elf_errors
 from link_standalone import (
-    INTERPRETER_ALIASES, PACKAGED_SONAMES, STARTUP_READELF_ARGS, dynamic, executable_entry, inspect, inspect_interpreter,
+    INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter, inspect_startup,
     installed_runtime, link_providers, pie_command,
 )
 
@@ -2064,8 +2064,8 @@ def workload_link_inputs(compiler, arguments, runtime, libraries):
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", alias) or alias in inputs:
                 raise ValueError(f"invalid or ambiguous workload provider: {alias}")
             inputs[alias] = path
-        needed, _ = dynamic(inspect(reader, "-dW", path), path)
-        for dependency in needed:
+        # Reuse the exact DT_NEEDED list that passed the provider checks.
+        for dependency in plan.abis[name].startup.needed:
             if dependency in PACKAGED_SONAMES and dependency != "libc.so.6":
                 indirect = runtime / dependency
             elif dependency in (loader.name, INTERPRETER_ALIASES[plan.target[2]]):
@@ -2114,8 +2114,8 @@ def build_workload_probe(output, source, *flags, runtime=None, libraries=(), lib
     if runtime is not None:
         if (not matches_digest(digest(loader), loader_hash) or not valid_probe_elf(
                 binary, os.uname().machine, loader, packaged=plan)):
-            # Report exact requirements without a second readelf on successful links.
-            table = inspect(["readelf"], *STARTUP_READELF_ARGS, binary)
+            # Report exact requirements only on a failed check.
+            table = inspect_startup(["readelf"], binary)
             dynamic(table, binary)
             plan.check_imports(binary, table)
             raise ValueError("wrong installed workload ELF or interpreter")
@@ -2173,31 +2173,31 @@ def valid_probe_elf(probe, arch, loader, *, dependencies=("libfrankenlibc_replac
     env = {key: value for key, value in os.environ.items()
            if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"}}
     for is_probe, path in ((True, probe), (False, loader)):
-        run = subprocess.run(["readelf", *STARTUP_READELF_ARGS, str(path)],
-                             text=True, capture_output=True,
-                             env={**env, "LC_ALL": "C"}, timeout=30, check=False)
-        if (run.returncode or not re.search(rf"^\s*Machine:\s+{machine}\s*$", run.stdout, re.M)
-                or not re.search(r"^\s*Type:\s+DYN\b", run.stdout, re.M)
-                or not re.search(r"^\s*Class:\s+ELF64\b", run.stdout, re.M)
-                or not re.search(r"^\s*Data:\s+2's complement, little endian\s*$", run.stdout, re.M)
-                or not executable_entry(run.stdout)):
-            return False
-        interpreters = re.findall(r"\[Requesting program interpreter: (.*?)\]", run.stdout)
-        if len(re.findall(r"^\s*INTERP\s", run.stdout, re.M)) != int(is_probe):
-            return False
+        # Neither file may require a relocation the packaged loader lacks.
+        # Check both before allowing the caller to execute the probe.
         try:
-            needed, sonames = dynamic(run.stdout, path)
-        except ValueError:
+            table = inspect_startup(["readelf"], path, env=env)
+            needed, sonames = dynamic(table, path)
+        except (ValueError, subprocess.SubprocessError):
+            return False
+        if (not re.search(rf"^\s*Machine:\s+{machine}\s*$", table, re.M)
+                or not re.search(r"^\s*Type:\s+DYN\b", table, re.M)
+                or not re.search(r"^\s*Class:\s+ELF64\b", table, re.M)
+                or not re.search(r"^\s*Data:\s+2's complement, little endian\s*$", table, re.M)
+                or not executable_entry(table)):
+            return False
+        interpreters = re.findall(r"\[Requesting program interpreter: (.*?)\]", table)
+        if len(re.findall(r"^\s*INTERP\s", table, re.M)) != int(is_probe):
             return False
         if is_probe:
             if packaged is not None:
-                if "(RUNPATH)" in run.stdout:
+                if "(RUNPATH)" in table:
                     return False
                 try:
-                    packaged.check_imports(path, run.stdout)
+                    packaged.check_imports(path, table)
                 except ValueError:
                     return False
-            paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", run.stdout, re.M)
+            paths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[(.*)\]$", table, re.M)
             if interpreters != [str(loader)] or needed != list(dependencies) or paths != [search_path]:
                 return False
         elif interpreters or needed or sonames != ["ld-frankenlibc.so"]:

@@ -23,9 +23,12 @@ import subprocess
 import tempfile
 from typing import NamedTuple
 
-# A COPY destination appears defined in .dynsym. Read its relocation and
-# version information together in every startup preflight.
-STARTUP_READELF_ARGS = ("-hldW", "--dyn-syms", "--version-info", "--relocs", "--")
+# ELF64 r_info types handled by arch_reloc in tools/ld_frankenlibc/src/lib.rs.
+# Packed relative relocations have no r_info and use a separate loader path.
+STARTUP_RELOCATIONS = {
+    "Advanced Micro Devices X86-64": {0, 1, 5, 6, 7, 8, 16, 17, 18, 32, 33, 36, 37},
+    "AArch64": {0, 257, 1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032},
+}
 # Shared by ld_frankenlibc startup and the pthread static TLS layout.
 MAX_STATIC_TLS_MODULES = 128
 
@@ -313,7 +316,7 @@ def import_provider(row, fields, needs):
 
 def copy_relocations(table):
     """Map ELF64 COPY relocations to their destination indices in .dynsym."""
-    if ("Relocation section '" not in table
+    if ("'RELA' relocation section" not in table and "'REL' relocation section" not in table
             and re.search(r"^[ \t]*0x[\da-fA-F]+[ \t]+\(RELA?SZ\)[ \t]+[1-9]\d*\b", table, re.M)):
         raise ValueError("missing relocation evidence for COPY checks")
     copies = {}
@@ -636,10 +639,23 @@ def build_tool(name, default):
     return [str(Path(program).absolute()), *words[1:]]
 
 
-def inspect(readelf, *args):
+def inspect(readelf, *args, env=None, timeout=30):
     return subprocess.check_output(
-        [*readelf, *args], text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30
+        [*readelf, *args], text=True, env={**(os.environ if env is None else env), "LC_ALL": "C"}, timeout=timeout
     )
+
+
+def inspect_startup(readelf, path, *, full_symbols=False, env=None, timeout=30):
+    """Keep the symbol tables intact and follow only dynamic relocation tags."""
+    # --use-dynamic also changes symbol selection, dropping .symtab from
+    # release audits. Apply it only to relocations so --emit-relocs and
+    # debug sections cannot introduce spurious startup or COPY requirements.
+    symbols = ["--syms"] if full_symbols else []
+    table = inspect(readelf, "-hldW", *symbols, "--dyn-syms", "--version-info", "--", path,
+                    env=env, timeout=timeout)
+    if re.search(r"^[ \t]*0x[\da-fA-F]+[ \t]+\((?:RELA?|PLTREL)SZ\)[ \t]+[1-9]", table, re.M):
+        table += "\n\n" + inspect(readelf, "-rDW", "--", path, env=env, timeout=timeout)
+    return table
 
 
 def identity(headers):
@@ -649,11 +665,59 @@ def identity(headers):
     return tuple(fields[name].strip() for name in ("Class", "Data", "Machine"))
 
 
+def unsupported_relocations(text, tags):
+    """Match the standalone loader's ELF64 RELA, PLT and packed RELR paths."""
+    machine = identity(text)[2]
+    allowed = STARTUP_RELOCATIONS.get(machine)
+    if allowed is None:
+        return  # Foreign inputs have a separate target check.
+    if int(tags.get("RELSZ", 0)):
+        yield "DT_REL"
+    packed = int(tags.get("RELRSZ", 0))
+    if packed:
+        if "RELR" not in tags:
+            yield "missing DT_RELR"
+        if packed % 8 or int(tags.get("RELRENT", 0)) != 8:
+            yield "invalid DT_RELR entry size"
+
+    sizes = {"RELA": int(tags.get("RELASZ", 0)), "PLT": int(tags.get("PLTRELSZ", 0))}
+    if sizes["PLT"] and tags.get("PLTREL") != "RELA":
+        yield "DT_PLTREL=" + tags.get("PLTREL", "missing")
+        sizes.pop("PLT")
+    if sizes["RELA"] and int(tags.get("RELAENT", 24)) != 24:
+        yield "invalid DT_RELAENT"
+    # self_relocate runs before the interpreter can resolve any symbols.
+    # It visits DT_RELA and DT_RELR only. R_NONE needs no work.
+    interpreter = dynamic_names(text, "SONAME") == ["ld-frankenlibc.so"]
+    relative = 1027 if machine == "AArch64" else 8
+    # GNU readelf -rDW prints a separate block for each dynamic table.
+    # RELR rows contain packed offsets and must never be decoded as Rela.
+    blocks = re.split(r"^'(\w+)' relocation section [^\n]*\n", text, flags=re.M)
+    tables = dict(zip(blocks[1::2], blocks[2::2]))
+    for name, size in sizes.items():
+        if not size:
+            continue
+        supported = allowed
+        if interpreter:
+            supported = {0, relative} if name == "RELA" else {0}
+        count = 0
+        for row in re.finditer(r"^[ \t]*[\da-fA-F]{1,16}[ \t]+([\da-fA-F]{1,16})[ \t]+(\S+)",
+                               tables.get(name, ""), re.M):
+            count += 1
+            kind = int(row[1], 16) & 0xffffffff
+            if kind not in supported:
+                label = row[2] if row[2].startswith("R_") else machine
+                yield f"{label} (relocation type {kind})"
+        if count * 24 != size:
+            raise ValueError(f"incomplete {name} relocation evidence: {count} ELF64 Rela rows for {size} bytes")
+
+
 def unsupported_loader_requirements(text):
-    """Match GNU readelf -dW rows, never library names or dynamic symbol names."""
+    """Check dynamic tags and runtime relocations, never symbol or library names."""
     tags = {0x6FFFFEFB: "DT_DEPAUDIT", 0x6FFFFEFC: "DT_AUDIT",
             0x7FFFFFFD: "DT_AUXILIARY", 0x7FFFFFFF: "DT_FILTER"}
     unsupported = set()
+    relocations = {}
     for raw, kind, value in re.findall(
             r"^[ \t]*(0x[0-9a-fA-F]+)[ \t]+\(([^)\n]+)\)[ \t]*(.*)$", text, re.M):
         tag = int(raw, 16)
@@ -662,6 +726,10 @@ def unsupported_loader_requirements(text):
         elif tag == 0x6FFFFFFB and kind == "FLAGS_1":
             flags = {"LOADFLTR", "GLOBAUDIT", "WEAKFILTER"}.intersection(value.split())
             unsupported.update("DF_1_" + flag for flag in flags)
+        elif kind in ("RELASZ", "RELAENT", "PLTRELSZ", "PLTREL", "RELSZ", "RELR", "RELRSZ", "RELRENT"):
+            relocations[kind] = value.partition(" ")[0]
+    if relocations:
+        unsupported.update(unsupported_relocations(text, relocations))
     return sorted(unsupported)
 
 
@@ -706,7 +774,7 @@ def interpreter_metadata(headers, path, *, machine=None):
 
 
 def inspect_interpreter(readelf, path, *, machine=None):
-    return interpreter_metadata(inspect(readelf, *STARTUP_READELF_ARGS, path), path, machine=machine)
+    return interpreter_metadata(inspect_startup(readelf, path), path, machine=machine)
 
 
 def check_arm_loader(readelf, path):
@@ -732,7 +800,7 @@ def installed_runtime(directory, sonames=PACKAGED_SONAMES):
 
 def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     """Validate the transitive requirements without adding extra direct DT_NEEDED entries."""
-    interp_headers = inspect(readelf, *STARTUP_READELF_ARGS, interp)
+    interp_headers = inspect_startup(readelf, interp)
     interp_identity, interp_soname = interpreter_metadata(interp_headers, interp)
     names = set(interp_soname or [interp.name])
     if packaged:
@@ -751,8 +819,7 @@ def link_providers(readelf, interp, libc, libraries, *, packaged=False):
     tables = {}
     for provider in [*libraries, libc]:
         path = provider.absolute()
-        table = (inspect(readelf, *STARTUP_READELF_ARGS, path)
-                 if packaged or provider == libc else inspect(readelf, "-dW", path))
+        table = inspect_startup(readelf, path)
         needed, sonames = dynamic(table, path)
         name = sonames[0] if sonames else path.name
         if provider == libc and not needed:
@@ -866,7 +933,7 @@ def main():
         link = pie_command(cc, crt, inputs, interp, plan.providers.values(), plan.dirs, binary,
                            packaged=bool(args.runtime_dir))
         subprocess.run(link, check=True, timeout=600)
-        headers = inspect(readelf, *STARTUP_READELF_ARGS, binary)
+        headers = inspect_startup(readelf, binary)
         if not executable_entry(headers) or not re.search(r"Type:\s+DYN\b", headers) or (
                 f"[Requesting program interpreter: {interp}]" not in headers):
             parser.error("linked executable does not have the requested PIE/interpreter")
