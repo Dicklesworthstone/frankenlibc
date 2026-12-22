@@ -100,6 +100,35 @@ class ImageAudit(unittest.TestCase):
         self.assertEqual(set(image_configuration(missing, None)["errors"]),
                          {"missing image file etc/hosts", "unsupported hosts module libnss_absent.so.2"})
 
+    def test_only_runtime_nameserver_tokens_count_as_explicit(self):
+        # __res_ninit silently falls back to loopback if every directive
+        # is ignored. The image must actually supply a usable directive.
+        for separator in ("\r", "\f", "\v"):
+            with self.subTest(separator=separator):
+                ignored = f"nameserver{separator}192.0.2.111\n"
+                result = image_configuration(self.image("hosts: dns", resolver=ignored), None)
+                self.assertEqual(result["nameservers"], [])
+                self.assertTrue(result["blocked"])
+                self.assertIn("no explicit nameserver in etc/resolv.conf", result["errors"])
+                mixed = ignored + "\fnameserver \t192.0.2.112\r\nnameserver\t::1\n"
+                mixed += "nameserver 192.0.2.113\nnameserver 192.0.2.114\n"
+                result = image_configuration(self.image("hosts: dns", resolver=mixed), None)
+                self.assertFalse(result["blocked"], result)
+                self.assertEqual(result["nameservers"], ["192.0.2.112", "::1", "192.0.2.113"])
+        for line in ("\vnameserver 192.0.2.111", "nameserver 192.0.2.111\v"):
+            result = image_configuration(self.image("hosts: dns", resolver=line), None)
+            self.assertTrue(result["blocked"], result)
+            self.assertEqual(result["nameservers"], [])
+
+    def test_hosts_whitespace_cannot_hide_default_dns(self):
+        # The native scanner does not treat vertical tabs as whitespace.
+        for policy in ("\vhosts: files", "hosts:\vfiles", "hosts: files [SUCCESS=\vreturn]"):
+            with self.subTest(policy=policy):
+                result = image_configuration(self.image(policy), None)
+                self.assertTrue(result["blocked"], result)
+        override = self.image("hosts: dns\vfiles\n\fhosts:\tfiles # ignored\v")
+        self.assertFalse(image_configuration(override, None)["blocked"])
+
     def test_no_audit_host_fallback(self):
         root = self.image(hosts=False)
         (root / "etc/hosts").symlink_to("/etc/hosts")

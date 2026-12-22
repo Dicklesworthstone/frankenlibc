@@ -796,13 +796,22 @@ def nis_coverage(actual, expected):
     }
 
 
+# Rust u8::is_ascii_whitespace excludes vertical tabs. Both native
+# configuration parsers use this set when trimming lines.
+CONFIG_WHITESPACE = b" \t\n\r\f"
+
+
 def hosts_sources(config):
     """Inspect the effective hosts line, including status clauses, without loading modules."""
     policy = b"files dns"
     for line in config.split(b"\n"):
         key, sep, value = line.partition(b"#")[0].partition(b":")
-        if sep and key.strip() == b"hosts":
-            policy = value.strip()
+        if sep and key.strip(CONFIG_WHITESPACE) == b"hosts":
+            policy = value.strip(CONFIG_WHITESPACE)
+    # Python's bytes regex \s would accept this inside a service or status
+    # clause. A native parse failure can restore the files + DNS default.
+    if b"\v" in policy:
+        raise ValueError("invalid hosts policy")
     sources = []
     # Match the grammar in frankenlibc-core/src/addrinfo/hosts_policy.rs.
     # A merge action is unsupported for host lookups.
@@ -914,7 +923,9 @@ def image_hosts(read, report, errors):
     if "dns" in sources:
         servers = []
         for line in read("etc/resolv.conf").split(b"\n"):
-            words = line.split()
+            # ResolverConfig::parse_line separates fields only on spaces
+            # and tabs. Other separators can leave it with no nameservers.
+            words = re.split(rb"[ \t]+", line.strip(CONFIG_WHITESPACE), maxsplit=2)
             if words[:1] == [b"nameserver"]:
                 try:
                     servers.append(str(ipaddress.ip_address(words[1].decode("ascii"))))
