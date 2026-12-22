@@ -362,8 +362,11 @@ def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
 
 
 def test_real_errno_probe():
+    import hashlib
+
     required = {"mbrlen", "mbrtowc", "mbrtoc8", "mbrtoc16", "mbrtoc32", "wcrtomb", "c8rtomb",
-                "c16rtomb", "c32rtomb", "mbsinit", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs"}
+                "c16rtomb", "c32rtomb", "mbsinit", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
+                "posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64", "posix_madvise"}
     for stem in ("strto", "wcsto"):
         for suffix in ("l", "ul", "ll", "ull", "imax", "umax", "l_l", "ul_l", "ll_l", "ull_l"):
             required.update((stem + suffix, "__isoc23_" + stem + suffix))
@@ -380,6 +383,16 @@ def test_real_errno_probe():
         host = observations["glibc"]["symbols"]
         owners = {sym: row["provider_sha256"] for sym, row in host.items()}
         assert len(set(owners.values())) == 1
+        # A successful return alone cannot distinguish the POSIX advice
+        # from a destructive Linux MADV_DONTNEED on private memory.
+        page = next(case for case in observations["hardened"]["symbols"]["posix_madvise"]["cases"]
+                    if case["seed"] == 7777 and case["advice"] == 4 and case["offset"] == 0)
+        original = page["buffer_sha256"]
+        page["buffer_sha256"] = hashlib.sha256(bytes(page["length"])).hexdigest()
+        assert dag.errno_failures(observations, digest, owners) == {
+            "posix_madvise": {"hardened": "case 3 buffer_sha256 mismatch"}
+        }
+        page["buffer_sha256"] = original
         # These two decoders return identical bytes for U+1F30D. Swapping
         # their real observations must still invalidate exactly both calls.
         left, right = host["mbrtowc"]["cases"], host["mbrtoc32"]["cases"]
@@ -434,7 +447,10 @@ def test_cached_digest_still_checks_the_live_address():
                                     "sizing", "nul_cursor", "encoder_guard", "mb_provider", "skipped_decoder",
                                     "mbsinit_result", "mb_mode", "limit", "missing_continuation",
                                     "c23_absent", "c23_errno", "c23_base", "c23_unsigned", "c23_wide_end",
-                                    "c23_prefix", "c23_locale", "c23_host", "legacy_binary", "legacy_range"])
+                                    "c23_prefix", "c23_locale", "c23_host", "legacy_binary", "legacy_range",
+                                    "allocation_errno", "allocation_size", "allocation_bytes", "allocation_offset",
+                                    "advice_position", "advice_pipe", "advice_alias", "advice_skipped",
+                                    "page_advice", "page_error", "page_provider"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -457,6 +473,11 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "c23_wide_end": "__isoc23_wcstol_l", "c23_prefix": "__isoc23_wcstoll",
         "c23_locale": "__isoc23_wcstoul_l", "c23_host": "__isoc23_strtoul_l",
         "legacy_binary": "wcstoq", "legacy_range": "strtoll_l",
+        "allocation_errno": "posix_fallocate", "allocation_size": "posix_fallocate64",
+        "allocation_bytes": "posix_fallocate", "allocation_offset": "posix_fallocate64",
+        "advice_position": "posix_fadvise64", "advice_pipe": "posix_fadvise",
+        "advice_alias": "posix_fadvise64", "advice_skipped": "posix_fadvise64",
+        "page_advice": "posix_madvise", "page_error": "posix_madvise", "page_provider": "posix_madvise",
     }.get(change, "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -486,13 +507,13 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         host[symbol] = candidate.copy()
     elif change == "copied_cases":
         host[symbol]["cases"] = candidate["cases"]
-    elif change in {"provider", "mb_provider", "c23_host"}:
+    elif change in {"provider", "mb_provider", "c23_host", "page_provider"}:
         host[symbol]["provider_sha256"] = "c" * 64
     elif change == "candidate_provider":
         candidate["provider_sha256"] = "c" * 64
     elif change == "missing_case":
         host[symbol]["cases"].pop()
-    elif change in {"absent", "c23_absent"}:
+    elif change in {"absent", "c23_absent", "advice_skipped"}:
         host.pop(symbol)
     elif change == "skipped":
         host[symbol] = dict(error="skipped")
@@ -571,6 +592,25 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["cases"][4].update(result=21, end=28)
     elif change == "legacy_range":
         candidate["cases"][-1]["errno"] = 7777
+    elif change == "allocation_errno":
+        candidate["cases"][1]["errno"] = 9  # correct return code, clobbered errno
+    elif change == "allocation_size":
+        candidate["cases"][2]["size"] = 4
+    elif change == "allocation_bytes":
+        candidate["cases"][2]["buffer"] = "00" * 8
+    elif change == "allocation_offset":
+        negative = next(row for row in candidate["cases"] if row["offset"] < -(1 << 31))
+        negative["offset"] &= 0xffffffff
+    elif change == "advice_position":
+        candidate["cases"][2]["position"] = 0
+    elif change == "advice_pipe":
+        next(row for row in host[symbol]["cases"] if row["fd"] == "pipe")["result"] = 0
+    elif change == "advice_alias":
+        candidate["cases"] = arms["strict"]["symbols"]["posix_fadvise"]["cases"]
+    elif change == "page_advice":
+        candidate["cases"][2]["advice"] = 0  # outputs identical to POSIX_MADV_NORMAL
+    elif change == "page_error":
+        candidate["cases"][-1].update(result=-1, errno=22)
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)

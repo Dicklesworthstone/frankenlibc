@@ -5,6 +5,7 @@ import ctypes as c
 import hashlib
 import json
 import locale
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -124,17 +125,76 @@ def formatting(function, scalar):
     return cases
 
 
-def advice(function):
-    # posix_fadvise returns EBADF directly. errno must keep its incoming value.
-    function.argtypes = (c.c_int, c.c_int64, c.c_int64, c.c_int)
+FILE_OPERATIONS = ("posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64")
+
+
+@contextmanager
+def file_operand(kind):
+    """Use a fresh anonymous file or pipe for each call, including each errno seed."""
+    if kind == -1:
+        yield -1
+    elif kind == "pipe":
+        reader, writer = os.pipe()
+        try:
+            yield writer
+        finally:
+            os.close(writer)
+            os.close(reader)
+    else:
+        fd = os.memfd_create("posix-errno")
+        try:
+            if os.write(fd, b"A\0\xc5Z") != 4 or os.lseek(fd, 2, os.SEEK_SET) != 2:
+                raise ValueError("could not prepare file operand")
+            yield fd
+        finally:
+            os.close(fd)
+
+
+def file_operations(function):
+    allocate = function.__name__.startswith("posix_fallocate")
+    args = (c.c_int, c.c_int64, c.c_int64)
+    function.argtypes = args if allocate else (*args, c.c_int)
     function.restype = c.c_int
-    cases = []
-    for seed in (0, 7777):
-        c.set_errno(seed)
-        value = function(-1, 0, 0, 0)
-        saved = c.get_errno()
-        cases.append(dict(fd=-1, offset=0, length=0, advice=0, seed=seed, result=value, errno=saved))
-    return cases
+    # Negative offset with low 32 bits equal to 1 exposes a truncated off_t.
+    # Use a nonzero file position so unintended seeks are visible.
+    inputs = [(-1, 0, 0, 0), ("memfd", 1, 7, 0), ("pipe", 0, 4, 0)]
+    if allocate:
+        inputs.extend([("memfd", 1 - (1 << 32), 7, 0), ("memfd", 0, 0, 0), (-1, -1, -1, 0)])
+    else:
+        inputs.extend([("memfd", 0, 0, -1), ("memfd", 0, 0, os.POSIX_FADV_DONTNEED)])
+    for kind, offset, length, advice in inputs:
+        for seed in (0, 7777):
+            with file_operand(kind) as fd:
+                operands = (fd, offset, length) if allocate else (fd, offset, length, advice)
+                c.set_errno(seed)
+                result = function(*operands)
+                saved = c.get_errno()
+                row = dict(fd=kind, offset=offset, length=length, seed=seed, result=result, errno=saved)
+                if not allocate:
+                    row["advice"] = advice
+                if kind == "memfd":
+                    row.update(position=os.lseek(fd, 0, os.SEEK_CUR), size=os.fstat(fd).st_size,
+                               buffer=os.pread(fd, 8, 0).hex())
+            yield row
+
+
+def memory_advice(function):
+    function.argtypes = (c.c_void_p, c.c_size_t, c.c_int)
+    function.restype = c.c_int
+    # Linux LP64. POSIX_MADV_DONTNEED (4) must preserve private bytes,
+    # including when the start is not aligned. NORMAL rejects that address.
+    for offset, advice in ((0, 0), (0, 4), (1, 0), (1, 4), (0, 0x7fff)):
+        for seed in (0, 7777):
+            with mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as region:
+                region[:] = b"\xa5" * len(region)
+                address = c.addressof(c.c_char.from_buffer(region)) + offset
+                length = len(region) - offset
+                c.set_errno(seed)
+                result = function(address, length, advice)
+                saved = c.get_errno()
+                checksum = hashlib.sha256(region).hexdigest()
+            yield dict(offset=offset, length=length, advice=advice, seed=seed, result=result,
+                       errno=saved, buffer_sha256=checksum)
 
 
 # GNU mbstate_t is eight bytes with int alignment on both supported targets.
@@ -280,8 +340,7 @@ def signatures():
         yield stem + "uq", c.c_ulonglong
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
-    yield "posix_fadvise", None
-    for name in MULTIBYTE:
+    for name in (*FILE_OPERATIONS, "posix_madvise", *MULTIBYTE):
         yield name, None
 
 
@@ -296,8 +355,10 @@ def main():
             digest = provider(function, candidate)
             if name in MULTIBYTE:
                 cases = [dict(locale="C.UTF-8", **row) for row in multibyte(process, candidate, digest, function)]
-            elif name == "posix_fadvise":
-                cases = advice(function)
+            elif name in FILE_OPERATIONS:
+                cases = list(file_operations(function))
+            elif name == "posix_madvise":
+                cases = list(memory_advice(function))
             elif name.startswith("strfrom"):
                 cases = formatting(function, result_type)
             else:

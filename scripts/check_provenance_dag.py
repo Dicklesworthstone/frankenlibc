@@ -21,7 +21,8 @@ MULTIBYTE_SYMBOLS = {
     "mbrtowc", "mbrlen", "mbrtoc8", "mbrtoc16", "mbrtoc32", "mbsinit",
     "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
 }
-ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | {
+POSIX_FILE_SYMBOLS = {"posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64"}
+ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | {
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
     "__isoc23_strtoimax", "__isoc23_strtoumax", "__isoc23_wcstoimax", "__isoc23_wcstoumax",
@@ -31,7 +32,7 @@ ERRNO_SYMBOLS = MULTIBYTE_SYMBOLS | {
     "wcstol", "wcstoul", "wcstoll", "wcstoull", "wcstoimax", "wcstoumax", "wcstoq", "wcstouq",
     "strtol_l", "strtoul_l", "strtoll_l", "strtoull_l", "wcstol_l", "wcstoul_l", "wcstoll_l", "wcstoull_l",
     "strtof", "strtod", "strtof_l", "strtod_l", "wcstof", "wcstod", "wcstof_l", "wcstod_l",
-    "strfromf", "strfromd", "posix_fadvise",
+    "strfromf", "strfromd", "posix_madvise",
 }
 LIVE = re.compile(r"host_(?:glibc_exact_live|(?:glibc_wave3|libm(?:_x87)?)_ulp_le_[0-3])")
 
@@ -249,16 +250,51 @@ def expected_multibyte_cases(symbol, mode):
     return cases
 
 
+def expected_file_cases(symbol, mode):
+    """Direct error codes. Only successful allocation extends the four-byte file."""
+    allocate = symbol in {"posix_fallocate", "posix_fallocate64"}
+    cases = []
+
+    def operation(fd, offset, length, result, advice=0):
+        fields = dict(symbol=symbol, mode=mode, fd=fd, offset=offset, length=length, result=result)
+        if not allocate:
+            fields["advice"] = advice
+        if fd == "memfd":
+            size = 8 if allocate and result == 0 else 4
+            fields.update(position=2, size=size, buffer="4100c55a".ljust(2 * size, "0"))
+        for seed in (0, 7777):
+            cases.append(dict(**fields, seed=seed, errno=seed))
+
+    operation(-1, 0, 0, errno.EBADF)
+    operation("memfd", 1, 7, 0)
+    operation("pipe", 0, 4, errno.ESPIPE)
+    if allocate:
+        operation("memfd", -4294967295, 7, errno.EINVAL)
+        operation("memfd", 0, 0, errno.EINVAL)
+        operation(-1, -1, -1, errno.EBADF)  # descriptor check precedes range checks
+    else:
+        operation("memfd", 0, 0, errno.EINVAL, advice=-1)
+        operation("memfd", 0, 0, 0, advice=4)
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
     if symbol in MULTIBYTE_SYMBOLS:
         return expected_multibyte_cases(symbol, mode)
+    if symbol in POSIX_FILE_SYMBOLS:
+        return expected_file_cases(symbol, mode)
     seeds = (0, 7777)
-    if symbol == "posix_fadvise":
-        return [dict(symbol=symbol, mode=mode, fd=-1, offset=0, length=0, advice=0,
-                     seed=seed, result=errno.EBADF, errno=seed)
-                for seed in seeds]
+    if symbol == "posix_madvise":
+        intact = hashlib.sha256(b"\xa5" * 4096).hexdigest()
+        return [
+            dict(symbol=symbol, mode=mode, offset=offset, length=4096 - offset, advice=advice,
+                 seed=seed, result=result, errno=seed, buffer_sha256=intact)
+            for offset, advice, result in ((0, 0, 0), (0, 4, 0), (1, 0, errno.EINVAL),
+                                           (1, 4, 0), (0, 32767, errno.EINVAL))
+            for seed in seeds
+        ]
     if symbol in {"strfromd", "strfromf"}:
         # snprintf-style length excludes the NUL even when the result does
         # not fit. The caller pre-fills nine bytes and starts at offset one.
