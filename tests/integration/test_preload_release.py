@@ -1105,10 +1105,79 @@ def test_direct_files_host_status(tmp_path):
     assert not failures, (len(failures), failures[:8])
 
 
+NETDB_RECORDS = {
+    "services": "flc-demo 45231/tcp flc-alias",
+    "protocols": "flc-protocol 218 flc-p",
+    "networks": "flc-network 198.51.100.0",
+    "rpc": "flc-rpc 55219",
+    "ethers": "02:00:00:00:00:19 flc-host",
+    "netgroup": "flc-group (flc-host,flc-user,flc.test)",
+}
+
+
+def netdb_probe(provider, initial):
+    """Check direct files opens and named lookups in the same private image."""
+    seed = int(initial)
+    rows = {}
+
+    def call(name, returns, types, *args):
+        fn = abi(name, returns, *types, provider=provider)
+        c.set_errno(seed)
+        result = fn(*args)
+        saved = c.get_errno()
+        return [result, saved]
+
+    for db in ("serv", "proto", "net", "rpc", "ether"):
+        name = f"_nss_files_set{db}ent"
+        rows[name] = call(name, I, (I,), 0)
+        if rows[name][0] == 1:
+            abi(f"_nss_files_end{db}ent", I, provider=provider)()
+    # The private netgroup cursor is caller-owned, pointer-aligned storage.
+    # Only the matching provider may inspect it or release its contents.
+    state = (P * 128)()
+    opened = call("_nss_files_setnetgrent", I, (S, P), b"flc-group", state)
+    rows["_nss_files_setnetgrent"] = opened
+    if opened[0] == 1:
+        abi("_nss_files_endnetgrent", I, P, provider=provider)(state)
+
+    # All four result structs start with a pointer to the canonical name.
+    # Copy it before the next lookup can reuse the non-reentrant storage.
+    for name, args in (("getservbyname", (b"flc-alias", b"tcp")), ("getprotobyname", (b"flc-p",)),
+                       ("getnetbyname", (b"flc-network",)), ("getrpcbyname", (b"flc-rpc",))):
+        result, saved = call(name, c.POINTER(S), (S,) * len(args), *args)
+        rows[name] = [result[0].decode("ascii") if result else None, saved]
+    address = (c.c_ubyte * 6)()
+    rows["ether_hostton"] = call("ether_hostton", I, (S, P), b"flc-host", address) + [bytes(address).hex()]
+    rows["innetgr"] = call("innetgr", I, (S,) * 4, b"flc-group", b"flc-host", b"flc-user", b"flc.test")
+    return rows
+
+
+def test_netdb_image_files(tmp_path):
+    for present in (False, True):
+        etc = tmp_path / ("complete" if present else "missing")
+        etc.mkdir()
+        (etc / "nsswitch.conf").write_text("".join(f"{db}: files\n" for db in NETDB_RECORDS))
+        if present:
+            for db, record in NETDB_RECORDS.items():
+                (etc / db).write_text(record + "\n")
+        for seed in (0, 7777):
+            results = image_results("netdb", ["--ro-bind", str(etc), "/etc"], str(seed))
+            expected = {f"_nss_files_set{db}ent": [1, seed] if present else [-1, errno.ENOENT]
+                        for db in ("serv", "proto", "net", "rpc", "ether", "netgr")}
+            for name, canonical in (("getservbyname", "flc-demo"), ("getprotobyname", "flc-protocol"),
+                                    ("getnetbyname", "flc-network"), ("getrpcbyname", "flc-rpc")):
+                expected[name] = [canonical, 0] if present else [None, errno.ENOENT]
+            expected["ether_hostton"] = [0, seed, "020000000019"] if present else [-1, errno.ENOENT, "000000000000"]
+            expected["innetgr"] = [1, seed] if present else [0, errno.ENOENT]
+            assert results["glibc"] == expected, (present, seed, results)
+            for mode in MODES:
+                assert results[mode] == results["glibc"], (mode, present, seed, results)
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
-              "locale_names": locale_names_probe, "locale_width": locale_width_probe}
+              "locale_names": locale_names_probe, "locale_width": locale_width_probe, "netdb": netdb_probe}
     if workload in probes:
         probe = probes[workload]
         print(json.dumps(probe(*sys.argv[2:])))

@@ -837,6 +837,34 @@ DIRECT_HOSTS_IMPORTS = {
     "_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r", "_nss_files_gethostbyname3_r",
     "_nss_files_gethostbyname4_r", "_nss_files_gethostbyaddr_r", "_nss_files_gethostbyaddr2_r",
 }
+# NetdbIteration and the reentrant lookups share these files. The netgroup
+# getters only consume an existing cursor. Opening that cursor reads the file.
+NETDB_IMPORTS = {
+    symbol: database
+    for database, names in {
+        "services": """
+            setservent getservent getservent_r getservbyname getservbyname_r getservbyport getservbyport_r
+            _nss_files_setservent _nss_files_getservent_r _nss_files_getservbyname_r _nss_files_getservbyport_r
+        """,
+        "protocols": """
+            setprotoent getprotoent getprotoent_r getprotobyname getprotobyname_r getprotobynumber getprotobynumber_r
+            _nss_files_setprotoent _nss_files_getprotoent_r _nss_files_getprotobyname_r _nss_files_getprotobynumber_r
+        """,
+        "networks": """
+            setnetent getnetent getnetent_r getnetbyname getnetbyname_r getnetbyaddr getnetbyaddr_r
+            _nss_files_setnetent _nss_files_getnetent_r _nss_files_getnetbyname_r _nss_files_getnetbyaddr_r
+        """,
+        "rpc": """
+            setrpcent getrpcent getrpcent_r getrpcbyname getrpcbyname_r getrpcbynumber getrpcbynumber_r
+            _nss_files_setrpcent _nss_files_getrpcent_r _nss_files_getrpcbyname_r _nss_files_getrpcbynumber_r
+        """,
+        "ethers": """
+            ether_hostton ether_ntohost _nss_files_setetherent _nss_files_getetherent_r
+            _nss_files_gethostton_r _nss_files_getntohost_r
+        """,
+        "netgroup": "innetgr setnetgrent _nss_files_setnetgrent __internal_setnetgrent",
+    }.items() for symbol in names.split()
+}
 # These entry points can send queries independently of nsswitch.conf.
 # The stateful variants can initialize an unconfigured resolver as well.
 DIRECT_DNS_IMPORTS = {
@@ -1256,7 +1284,7 @@ def image_reader(root, hashes):
     if not root.is_dir():
         raise ValueError("image root must be a directory")
 
-    def read(relative, *, optional=False, max_bytes=None):
+    def read(relative, *, optional=False, max_bytes=None, digest_only=False):
         try:
             supplied = root / relative
             path = supplied.resolve(strict=False)
@@ -1267,6 +1295,9 @@ def image_reader(root, hashes):
             if not path.is_file():
                 raise ValueError(f"missing image file {relative}")
             with path.open("rb") as stream:
+                if digest_only and max_bytes is None:
+                    hashes[relative] = hashlib.file_digest(stream, "sha256").hexdigest()
+                    return None
                 data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
             if max_bytes is not None and len(data) > max_bytes:
                 raise ValueError(f"{relative} exceeds {max_bytes} bytes")
@@ -1305,7 +1336,7 @@ def image_binding_check(root, image, runtime):
     @cache
     def file_error(path, max_bytes=None):
         try:
-            read(path, max_bytes=max_bytes)
+            read(path, max_bytes=max_bytes, digest_only=True)
         except ValueError as error:
             return str(error)
         return None
@@ -1318,6 +1349,18 @@ def image_binding_check(root, image, runtime):
             error = resolver_error()
         elif symbol in DIRECT_HOSTS_IMPORTS and not hosts_checked:
             error = file_error("etc/hosts")
+        elif database := NETDB_IMPORTS.get(symbol):
+            # Database::default_services selects files for all six. An
+            # explicit empty list disables lookup. The standalone private
+            # netgroup opener and direct files callbacks bypass that list.
+            if not symbol.startswith("_nss_files_") and symbol != "__internal_setnetgrent":
+                configured = sources.get(database, ("files",))
+                if "files" not in configured:
+                    # DNS implements keyed network lookups but no enumeration.
+                    if database == "networks" and "dns" in configured and symbol.startswith("getnetby"):
+                        return None
+                    return f"{name}: requires {database}: files in etc/nsswitch.conf"
+            error = file_error(f"etc/{database}")
         elif symbol in RPC_IDENTITY_FILES:
             # Without an explicit selection the runtime defaults to nis nisplus.
             if "files" not in sources.get("publickey", ()):

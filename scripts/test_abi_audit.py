@@ -485,6 +485,42 @@ class ImageAudit(unittest.TestCase):
                     self.assertIn("authdes_getucred@GLIBC_", error)
                     self.assertIn(problem, error)
 
+    def test_netdb_files_of_unmodified_getent_are_scoped_and_hashed(self):
+        app = Path("/usr/bin/getent")
+        if not app.is_file():
+            self.skipTest("requires GNU getent")
+        databases = ("services", "protocols", "networks", "rpc", "ethers", "netgroup")
+        for case in ("missing", "complete", "outside"):
+            with self.subTest(case=case):
+                root = self.image()
+                digests = {}
+                if case != "missing":
+                    for db in databases:
+                        path = root / "etc" / db
+                        if case == "outside" and db == "services":
+                            path.symlink_to(self.work / "other-image-services")
+                            continue
+                        data = f"# image {db}\n".encode()
+                        path.write_bytes(data)
+                        digests[f"etc/{db}"] = hashlib.sha256(data).hexdigest()
+                result = self.audit_image(root, 0 if case == "complete" else 3, "--consumer", app)
+                self.assertFalse(result["image"]["blocked"])
+                hashes = result["image"]["files_sha256"]
+                self.assertEqual({k: v for k, v in hashes.items() if k not in ("etc/nsswitch.conf", "etc/hosts")},
+                                 digests)
+                scopes = {Path(row["root"]): row for row in result["startup_scopes"]}
+                self.assertFalse(scopes[Path("/usr/bin/locale")]["blocked"])
+                self.assertEqual(scopes[app]["blocked"], case != "complete")
+                if case != "complete":
+                    blocker, = scopes[app]["blockers"]
+                    self.assertEqual(blocker["path"], str(app))
+                    errors = blocker["companion_errors"]
+                    if case == "missing":
+                        self.assertEqual({s.split(": ")[-1] for s in errors},
+                                         {f"missing image file etc/{db}" for db in databases})
+                    else:
+                        self.assertTrue(all(s.endswith("etc/services resolves outside image") for s in errors))
+
     def test_configuration_alone_can_block_a_consumer(self):
         valid, archive = self.archive("qt_QT.utf8")
         broken = self.image()
@@ -1400,6 +1436,8 @@ class StartupImports(unittest.TestCase):
         (root / "etc").mkdir()
         (root / "etc/nsswitch.conf").write_text("hosts: dns\n")
         (root / "etc/resolv.conf").write_text("nameserver 192.0.2.53\n")
+        # gethostton reads ethers even when hosts is absent.
+        (root / "etc/ethers").write_text("02:00:00:00:00:19 flc-host\n")
         direct = ("_gethtent", "_gethtbyname", "_gethtbyname2", "_gethtbyaddr",
                   "_nss_files_sethostent", "_nss_files_gethostent_r", "_nss_files_getcanonname_r",
                   "_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r", "_nss_files_gethostbyname3_r",
@@ -1436,6 +1474,69 @@ class StartupImports(unittest.TestCase):
         rows = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)
         self.assertFalse(rows["app"]["blocked"])
         self.assertEqual(image["files_sha256"]["etc/hosts"], hashlib.sha256(data).hexdigest())
+
+    def test_netdb_files_follow_the_winning_binding(self):
+        root = Path(tempfile.mkdtemp(prefix="abi-netdb-"))
+        (root / "etc").mkdir()
+        (root / "etc/nsswitch.conf").write_text("hosts: files\n")
+        (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
+        cases = {
+            "services": "setservent getservent getservbyname getservbyport",
+            "protocols": "setprotoent getprotoent getprotobyname getprotobynumber",
+            "networks": "setnetent getnetent getnetbyname getnetbyaddr",
+            "rpc": "setrpcent getrpcent getrpcbyname getrpcbynumber",
+        }
+        expected = {"ethers": "ether_ntohost ether_hostton _nss_files_setetherent _nss_files_getetherent_r "
+                              "_nss_files_gethostton_r _nss_files_getntohost_r".split(),
+                    "netgroup": "innetgr setnetgrent _nss_files_setnetgrent __internal_setnetgrent".split()}
+        for database, names in cases.items():
+            rewind, *lookups = names.split()
+            reentrant = [name + "_r" for name in lookups]
+            expected[database] = [rewind, *lookups, *reentrant]
+            expected[database].extend("_nss_files_" + name for name in (rewind, *reentrant))
+        for machine in INTERPRETER_ALIASES:
+            for database, names in expected.items():
+                for name in names:
+                    with self.subTest(machine=machine, name=name):
+                        definition = f"FUNC GLOBAL DEFAULT 1 {name}"
+                        runtime = self.table(definition=definition, machine=machine)
+                        plugin = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
+                        programs = {"client": self.table("plugin", machine=machine),
+                                    "local": self.table("plugin", definition=definition, machine=machine),
+                                    "weak": self.table("libc.so.6", symbol=f"FUNC WEAK DEFAULT UND {name}",
+                                                       machine=machine)}
+                        image = image_configuration(root, None)
+                        rows = self.verdicts(programs, {"plugin": plugin}, runtime, image=image, image_root=root)
+                        self.assertFalse(image["blocked"])
+                        self.assertFalse(rows["local"]["blocked"])
+                        self.assertFalse(rows["weak"]["blocked"])
+                        blocker, = rows["client"]["blockers"]
+                        self.assertEqual(blocker["path"], "plugin")
+                        self.assertEqual(blocker["companion_errors"], [f"{name}: missing image file etc/{database}"])
+
+    def test_netdb_dns_disabled_sources_and_cursor_only_calls(self):
+        root = Path(tempfile.mkdtemp(prefix="abi-netdb-policy-"))
+        (root / "etc").mkdir()
+        (root / "etc/nsswitch.conf").write_text("hosts: dns\nnetworks: dns\nservices:\n")
+        (root / "etc/resolv.conf").write_text("nameserver 192.0.2.53\n")
+        for name, reason in (
+                ("getnetbyname", None), ("getnetbyaddr_r", None),
+                ("getnetent_r", "requires networks: files"),
+                ("_nss_files_getnetbyname_r", "missing image file etc/networks"),
+                ("getservbyname", "requires services: files"),
+                ("_nss_files_getservbyname_r", "missing image file etc/services"),
+                ("endservent", None), ("_nss_files_endprotoent", None), ("endrpcent", None),
+                ("ether_line", None), ("ether_aton_r", None), ("getnetgrent_r", None),
+                ("_nss_files_getnetgrent_r", None), ("__internal_endnetgrent", None)):
+            with self.subTest(name=name):
+                image = image_configuration(root, None)
+                self.assertFalse(image["blocked"])
+                runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}")
+                app = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}")
+                row = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)["app"]
+                self.assertEqual(row["blocked"], bool(reason), row)
+                if reason:
+                    self.assertIn(f"{name}: {reason}", row["blockers"][0]["companion_errors"][0])
 
     def test_dynamic_relocations_are_checked_per_machine_and_program(self):
         source = (Path(__file__).resolve().parents[1] / "tools/ld_frankenlibc/src/lib.rs").read_text()

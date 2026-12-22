@@ -248,16 +248,16 @@ describe individual files. The top-level `blocked` covers all supplied files and
 target loader cannot apply. The audit ignores link-time records outside these tables. For a COPY
 relocation such as `stdout`, the first matching provider outside the executable must cover the destination.
 
-Include `--consumer ./ld-frankenlibc.so` for programs or DSOs with strong imports
-from the interpreter, including versioned requests such as `__tls_get_addr@GLIBC_2.3`. The audit checks
-the interpreter's version definitions when present. Its symbols enter scope at the interpreter's
-`DT_NEEDED` entry. A named request can bind to a matching version in the runtime or a plain export
-in the loader. A default export at another version cannot satisfy it. See `companion_errors` for
-missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and
-required NSS modules.
+Include `--consumer ./ld-frankenlibc.so` for strong imports from the interpreter, such as `__tls_get_addr@GLIBC_2.3`. Its symbols enter scope at its `DT_NEEDED` entry.
+The audit checks interpreter version definitions when present. A named request can bind to a matching runtime version or a plain loader export.
+A default export at another version cannot satisfy it. See `companion_errors` for missing providers, version mismatches, incompatible symbols,
+AArch64 calling convention errors and required NSS modules.
 
 Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for inherited policies and active `compat` backends. External NSS modules and NSS use of DNS without an explicit nameserver block the image. Direct lookups bypass the hosts policy. For example, `res_query` needs a nameserver in the image’s `/etc/resolv.conf` even with `hosts: files`, and `_nss_files_gethostbyname_r` needs `/etc/hosts` even with `hosts: dns`.
-The audit reports missing resources per program in `startup_scopes`. Required bindings to runtime Secure RPC lookups need `publickey: files` and a readable file of at most 16 MiB. The audit checks `/etc/netid` for `netname2host`, `netname2user` and `authdes_getucred`, and `/etc/publickey` for `getpublickey`, `getsecretkey` and `authdes_create`. It records the file digest without validating individual records.
+
+The audit reports missing resources per program in `startup_scopes`. Required lookups for `services`, `protocols`, `networks`, `rpc`, `ethers` and `netgroup` default to files under `/etc`. DNS can answer keyed network lookups. Network enumeration needs `files`. Direct files calls bypass the configured sources. Run the `test_netdb_image_files` preload test to compare actual records and missing-file errors.
+
+Required bindings to runtime Secure RPC lookups need `publickey: files` and a readable file of at most 16 MiB. The audit checks `/etc/netid` for `netname2host`, `netname2user` and `authdes_getucred`, and `/etc/publickey` for `getpublickey`, `getsecretkey` and `authdes_create`. It records the file digest without validating individual records.
 
 Repeat `--locale` as needed (default `C.UTF-8`). The audit checks archive lookup and compiled `LC_CTYPE` codesets and widths against `setlocale` and the runtime's [`iconv` aliases](crates/frankenlibc-core/src/iconv/mod.rs). Named UTF-8 locales need `MB_CUR_MAX` of six.
 For `C.UTF-8` and `C.utf8`, `image.builtin_utf8_ctype` reports the wide character tables on the default search path. The runtime checks the `C.utf8` archive record first (`archive`), then `C.utf8/LC_CTYPE` (`directory`), then its own tables (`internal`). Unsupported data blocks qualification.
