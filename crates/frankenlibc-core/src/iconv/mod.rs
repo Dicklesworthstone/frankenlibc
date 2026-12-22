@@ -3375,6 +3375,9 @@ pub struct IconvDescriptor {
     utf7_hi: i32,
     utf7_shift_empty: bool,
     utf7_pending: i32,
+    /// An open output shift survives input boundaries, even when the last
+    /// scalar ended exactly on a six-bit boundary.
+    utf7_out: Option<Utf7Run>,
     /// ISO-2022-KR ENCODE state (to == Iso2022Kr): `iso2022kr_designated` =
     /// the `ESC $ ) C` designator has been emitted at the stream start;
     /// `iso2022kr_out_ksc` = currently in SO (KSC 5601) shift mode, so a reset
@@ -3524,6 +3527,7 @@ impl IconvDescriptor {
         self.utf7_hi = -1;
         self.utf7_shift_empty = false;
         self.utf7_pending = -1;
+        self.utf7_out = None;
         self.iso2022kr_designated = false;
         self.iso2022kr_in_ksc = false;
         self.iso2022kr_out_ksc = false;
@@ -41958,10 +41962,9 @@ fn decode_char(enc: Encoding, input: &[u8]) -> Result<(char, usize), DecodeError
         // glibc "UNICODE": UCS-2 with a BOM. Unmarked, so LE by default; the
         // convert loop swaps to Ucs2Be when a BE BOM was resolved (see `from_enc`).
         Encoding::Unicode => decode_ucs2le(input),
-        // UTF-7 is handled by the dedicated whole-buffer path in `iconv`; this
-        // per-char entry is never reached.
+        // UTF-7 decoding requires the descriptor's shift state.
         Encoding::Utf7 | Encoding::Utf7Imap => Err(DecodeError::Invalid),
-        // ISO-2022-KR is likewise handled by a dedicated whole-buffer path.
+        // ISO-2022-KR has a dedicated conversion path.
         Encoding::Iso2022Kr => Err(DecodeError::Invalid),
         // IBM EBCDIC DBCS pages (SO/SI) are handled by a dedicated whole-buffer path.
         Encoding::Ibm930
@@ -42429,10 +42432,9 @@ fn encode_char(enc: Encoding, ch: char, out: &mut [u8]) -> Result<usize, EncodeE
             out[1] = bytes[1];
             Ok(2)
         }
-        // UTF-7 is handled by the dedicated whole-buffer path in `iconv`; this
-        // per-char entry is never reached.
+        // UTF-7 encoding requires the descriptor's shift state.
         Encoding::Utf7 | Encoding::Utf7Imap => Err(EncodeError::Unrepresentable),
-        // ISO-2022-KR is likewise handled by a dedicated whole-buffer path.
+        // ISO-2022-KR has a dedicated conversion path.
         Encoding::Iso2022Kr => Err(EncodeError::Unrepresentable),
         // IBM EBCDIC DBCS pages (SO/SI) are handled by a dedicated whole-buffer path.
         Encoding::Ibm930
@@ -42862,6 +42864,7 @@ impl IconvOpenRequest {
             utf7_hi: -1,
             utf7_shift_empty: false,
             utf7_pending: -1,
+            utf7_out: None,
             iso2022kr_designated: false,
             iso2022kr_out_ksc: false,
             iso2022kr_in_ksc: false,
@@ -43033,69 +43036,79 @@ const UTF7_IMAP_CFG: Utf7Cfg = Utf7Cfg {
     is_direct: utf7imap_is_direct,
 };
 
-/// Encode a scalar sequence to UTF-7. Direct-set chars pass through; `+` becomes
-/// `+-`; any run of other chars becomes `+` <Modified-Base64 of their UTF-16BE
-/// code units> `-`. Matches glibc's gconv UTF-7 output (verified vs the host).
-fn utf7_encode(chars: &[char], cfg: &Utf7Cfg) -> Vec<u8> {
-    let shift = cfg.shift_in;
-    let mut out = Vec::with_capacity(chars.len() * 2);
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if (c as u32) < 0x80 && (cfg.is_direct)(c as u8) {
-            out.push(c as u8);
-            i += 1;
-        } else if (c as u32) < 0x80 && c as u8 == shift {
-            // The shift-in char itself is written as `<shift>-` (e.g. `+-`/`&-`).
-            out.push(shift);
-            out.push(b'-');
-            i += 1;
-        } else {
-            out.push(shift);
-            let mut bits: u32 = 0;
-            let mut nb: u32 = 0;
-            while i < chars.len()
-                && !((chars[i] as u32) < 0x80
-                    && ((cfg.is_direct)(chars[i] as u8) || chars[i] as u8 == shift))
-            {
-                let cp = chars[i] as u32;
-                let (units, n): ([u16; 2], usize) = if cp >= 0x10000 {
-                    let v = cp - 0x10000;
-                    (
-                        [(0xD800 + (v >> 10)) as u16, (0xDC00 + (v & 0x3FF)) as u16],
-                        2,
-                    )
-                } else {
-                    ([cp as u16, 0], 1)
-                };
-                for &unit in &units[..n] {
-                    bits = (bits << 16) | unit as u32;
-                    nb += 16;
-                    while nb >= 6 {
-                        nb -= 6;
-                        out.push(cfg.b64[((bits >> nb) & 0x3F) as usize]);
-                    }
-                }
-                i += 1;
-            }
-            if nb > 0 {
-                out.push(cfg.b64[((bits << (6 - nb)) & 0x3F) as usize]);
-            }
-            // The closing '-' is only required when it is needed to terminate the
-            // shift unambiguously: at end of input, when the next character's byte
-            // is itself in the Modified-Base64 alphabet, or when it is the shift-in
-            // char (which opens a fresh shift run — for UTF-7 the shift char '+' is
-            // already in the base64 alphabet, but IMAP's '&' is not). When the run
-            // is followed by a non-base64 direct char glibc omits the '-'.
-            let need_dash = i >= chars.len()
-                || ((chars[i] as u32) < 0x80
-                    && ((cfg.b64_val)(chars[i] as u8).is_some() || chars[i] as u8 == shift));
-            if need_dash {
-                out.push(b'-');
-            }
-        }
+/// Zero, two or four low bits remain after emitting all complete sextets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Utf7Run {
+    bits: u32,
+    count: u32,
+}
+
+fn utf7_config(encoding: Encoding) -> &'static Utf7Cfg {
+    if encoding == Encoding::Utf7Imap {
+        &UTF7_IMAP_CFG
+    } else {
+        &UTF7_CFG
     }
-    out
+}
+
+/// Finish a run into scratch storage. Callers commit the state change only
+/// after the entire terminator (and any following direct byte) fits.
+fn utf7_finish(run: Option<Utf7Run>, cfg: &Utf7Cfg, dash: bool, out: &mut [u8]) -> usize {
+    let Some(run) = run else { return 0 };
+    let mut n = 0;
+    if run.count != 0 {
+        out[0] = cfg.b64[(run.bits << (6 - run.count)) as usize];
+        n = 1;
+    }
+    if dash {
+        out[n] = b'-';
+        n += 1;
+    }
+    n
+}
+
+/// A supplementary character needs at most one shift byte and five sextets,
+/// or six sextets when continuing a run with four pending bits.
+fn utf7_encode_char(
+    ch: char,
+    cfg: &Utf7Cfg,
+    pending: &mut Option<Utf7Run>,
+    out: &mut [u8; 6],
+) -> usize {
+    let imap = cfg.shift_in == b'&';
+    // Inside a UTF-7 run '+' is encoded as another UTF-16 unit. IMAP always
+    // closes its run before a printable character, including a literal '&'.
+    let escape = ch == char::from(cfg.shift_in) && (imap || pending.is_none());
+    if escape || (ch.is_ascii() && (cfg.is_direct)(ch as u8)) {
+        let byte = ch as u8;
+        let dash = imap || byte == b'-' || (cfg.b64_val)(byte).is_some();
+        let mut n = utf7_finish(pending.take(), cfg, dash, out);
+        out[n] = byte;
+        n += 1;
+        if escape {
+            out[n] = b'-';
+            n += 1;
+        }
+        return n;
+    }
+
+    let mut n = 0;
+    if pending.is_none() {
+        out[0] = cfg.shift_in;
+        n = 1;
+    }
+    let run = pending.get_or_insert_default();
+    for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+        run.bits = (run.bits << 16) | u32::from(unit);
+        run.count += 16;
+        while run.count >= 6 {
+            run.count -= 6;
+            out[n] = cfg.b64[((run.bits >> run.count) & 63) as usize];
+            n += 1;
+        }
+        run.bits &= (1 << run.count) - 1;
+    }
+    n
 }
 
 /// Streaming UTF-7 SOURCE decoder (bd-s41n4a). Unlike the old whole-buffer path,
@@ -43330,57 +43343,41 @@ fn utf7_decode_flush(
     })
 }
 
-/// Whole-buffer UTF-7 conversion. A UTF-7 SOURCE is handled by the streaming
-/// [`utf7_decode_streaming`]; this remains for a UTF-7 TARGET, where the whole
-/// UTF-7 byte string is built and then written (E2BIG if it does not fit — fine
-/// for the usual generous-buffer single call).
+/// Commit each scalar separately so a short write leaves the descriptor and
+/// both cursors at the same conversion boundary.
 fn utf7_convert(
-    cd: &IconvDescriptor,
+    cd: &mut IconvDescriptor,
     input: &[u8],
     outbuf: &mut [u8],
-    cfg: &Utf7Cfg,
 ) -> Result<IconvResult, IconvError> {
-    // to == Utf7/Utf7Imap: decode all of `from`, then UTF-7-encode (whole buffer).
-    let mut chars: Vec<char> = Vec::new();
+    let cfg = utf7_config(cd.to);
     let mut in_pos = 0usize;
-    let mut err_after = None;
+    let mut out_pos = 0usize;
     while in_pos < input.len() {
-        match decode_char(cd.from, &input[in_pos..]) {
-            Ok((ch, consumed)) => {
-                chars.push(ch);
-                in_pos += consumed;
-            }
-            Err(DecodeError::Incomplete) => {
-                err_after = Some((ICONV_EINVAL, in_pos));
-                break;
-            }
-            Err(DecodeError::Invalid) => {
-                err_after = Some((ICONV_EILSEQ, in_pos));
-                break;
-            }
-        }
-    }
-    // Encode whatever decoded cleanly (glibc emits the good prefix before the error).
-    let u7 = utf7_encode(&chars, cfg);
-    if u7.len() > outbuf.len() {
-        return Err(IconvError {
-            code: ICONV_E2BIG,
-            in_consumed: 0,
-            out_written: 0,
-        });
-    }
-    outbuf[..u7.len()].copy_from_slice(&u7);
-    if let Some((code, pos)) = err_after {
-        return Err(IconvError {
+        let error = |code| IconvError {
             code,
-            in_consumed: pos,
-            out_written: u7.len(),
-        });
+            in_consumed: in_pos,
+            out_written: out_pos,
+        };
+        let (ch, consumed) = decode_char(cd.from, &input[in_pos..]).map_err(|e| match e {
+            DecodeError::Incomplete => error(ICONV_EINVAL),
+            DecodeError::Invalid => error(ICONV_EILSEQ),
+        })?;
+        let mut next = cd.utf7_out;
+        let mut bytes = [0; 6];
+        let n = utf7_encode_char(ch, cfg, &mut next, &mut bytes);
+        let dest = outbuf[out_pos..]
+            .get_mut(..n)
+            .ok_or_else(|| error(ICONV_E2BIG))?;
+        dest.copy_from_slice(&bytes[..n]);
+        cd.utf7_out = next;
+        in_pos += consumed;
+        out_pos += n;
     }
     Ok(IconvResult {
         non_reversible: 0,
         in_consumed: in_pos,
-        out_written: u7.len(),
+        out_written: out_pos,
     })
 }
 
@@ -43391,8 +43388,7 @@ const ISO2022KR_DESIGNATOR: [u8; 4] = [0x1B, 0x24, 0x29, 0x43];
 /// emit ISO-2022-KR. The designator is written once at stream start; SO (0x0E)
 /// opens a KSC 5601 run (= EUC-KR with the high bit cleared on each byte) and
 /// SI (0x0F) returns to ASCII. No trailing SI is emitted at end-of-input — only
-/// on a reset (NULL inbuf) — matching glibc. All-or-nothing on E2BIG, mirroring
-/// `utf7_convert`; shift state is committed only when the output is written.
+/// on a reset (NULL inbuf) — matching glibc. All-or-nothing on E2BIG.
 fn iso2022kr_convert(
     cd: &mut IconvDescriptor,
     input: &[u8],
@@ -48796,7 +48792,12 @@ fn iconv_core(
             return Ok(result);
         }
         let base = cd.dbcs_pending_base.map(|(_, key)| key.to_be_bytes());
+        let mut utf7_tail = [0; 2];
         let sequence: &[u8] = match cd.to {
+            Encoding::Utf7 | Encoding::Utf7Imap => {
+                let n = utf7_finish(cd.utf7_out, utf7_config(cd.to), true, &mut utf7_tail);
+                &utf7_tail[..n]
+            }
             Encoding::ShiftJisx0213 | Encoding::Big5Hkscs => base.as_slice().as_flattened(),
             Encoding::Iso2022Jp if cd.iso2022jp_out_set != 0 => b"\x1b(B",
             Encoding::Iso2022Jp3 if cd.iso2022jp3_out_set != 0 => b"\x1b(B",
@@ -48834,23 +48835,13 @@ fn iconv_core(
         });
     };
 
-    // UTF-7 / UTF-7-IMAP (either side) are stateful shift codecs handled by a
-    // dedicated whole-buffer path rather than the per-char decode/encode loop.
+    // UTF-7 and its IMAP variant keep shift state across input buffers.
     if cd.from == Encoding::Utf7 || cd.from == Encoding::Utf7Imap {
-        let cfg = if cd.from == Encoding::Utf7Imap {
-            &UTF7_IMAP_CFG
-        } else {
-            &UTF7_CFG
-        };
+        let cfg = utf7_config(cd.from);
         return utf7_decode_streaming(cd, input, outbuf, cfg);
     }
     if cd.to == Encoding::Utf7 || cd.to == Encoding::Utf7Imap {
-        let cfg = if cd.to == Encoding::Utf7Imap {
-            &UTF7_IMAP_CFG
-        } else {
-            &UTF7_CFG
-        };
-        return utf7_convert(cd, input, outbuf, cfg);
+        return utf7_convert(cd, input, outbuf);
     }
     // ISO-2022-KR (either side) is a stateful shift codec, handled whole-buffer.
     if cd.from == Encoding::Iso2022Kr {
@@ -51729,6 +51720,57 @@ mod tests {
             meta.from_dispatch_path,
             CodecDispatchPath::IncludedCanonical
         );
+    }
+
+    #[test]
+    fn utf7_target_retries_scalar_and_flush_without_losing_bits() {
+        for (to, prefix) in [("UTF-7", b"+AK"), ("UTF-7-IMAP", b"&AK")] {
+            let mut cd = iconv_open(to.as_bytes(), b"UTF-8").unwrap();
+            let mut out = [0xa5; 8];
+            let input = "£😀".as_bytes();
+            for cap in 0..3 {
+                let e = iconv(&mut cd, Some(input), &mut out[..cap]).unwrap_err();
+                assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 0, 0));
+                assert_eq!(out, [0xa5; 8]);
+            }
+            let e = iconv(&mut cd, Some(input), &mut out).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (ICONV_E2BIG, 2, 3));
+            assert_eq!(&out[..3], prefix);
+            assert_eq!(&out[3..], &[0xa5; 5]);
+            let r = iconv(&mut cd, Some(&input[2..]), &mut out[..6]).unwrap();
+            assert_eq!((r.in_consumed, r.out_written), (4, 6));
+            assert_eq!(&out[..6], b"PYPd4A");
+            // Three UTF-16 units leave zero pending bits but an open shift.
+            let e = iconv(&mut cd, None, &mut []).unwrap_err();
+            assert_eq!((e.code, e.out_written), (ICONV_E2BIG, 0));
+            assert_eq!(iconv(&mut cd, None, &mut out).unwrap().out_written, 1);
+            assert_eq!(out[0], b'-');
+            assert_eq!(iconv(&mut cd, None, &mut out).unwrap().out_written, 0);
+
+            iconv(&mut cd, Some(&input[..2]), &mut out).unwrap();
+            out.fill(0xa5);
+            let e = iconv(&mut cd, None, &mut out[..1]).unwrap_err();
+            assert_eq!((e.code, e.out_written), (ICONV_E2BIG, 0));
+            assert_eq!(out, [0xa5; 8]);
+            assert_eq!(iconv(&mut cd, None, &mut out).unwrap().out_written, 2);
+            assert_eq!(&out[..2], b"M-");
+            iconv(&mut cd, Some(&input[..2]), &mut out).unwrap();
+            cd.reset_without_output();
+            assert_eq!(iconv(&mut cd, None, &mut out).unwrap().out_written, 0);
+        }
+    }
+
+    #[test]
+    fn utf7_target_keeps_good_prefix_on_source_error() {
+        for (bad, code) in [(0xff, ICONV_EILSEQ), (0xe2, ICONV_EINVAL)] {
+            let mut cd = iconv_open(b"UTF-7", b"UTF-8").unwrap();
+            let mut out = [0xa5; 8];
+            let e = iconv(&mut cd, Some(&[0xc2, 0xa3, bad]), &mut out).unwrap_err();
+            assert_eq!((e.code, e.in_consumed, e.out_written), (code, 2, 3));
+            assert_eq!(&out[..3], b"+AK");
+            assert_eq!(iconv(&mut cd, Some(b"?"), &mut out).unwrap().out_written, 2);
+            assert_eq!(&out[..2], b"M?");
+        }
     }
 
     #[test]

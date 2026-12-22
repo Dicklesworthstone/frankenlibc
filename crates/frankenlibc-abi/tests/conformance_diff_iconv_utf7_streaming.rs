@@ -5,7 +5,8 @@
 //! at a time (growing prefix, carrying any incomplete tail forward — the real
 //! iconv chunked contract), then flushes, and asserts the accumulated UTF-8
 //! output + overall success matches glibc fed the SAME way, and fl's own
-//! whole-buffer result.
+//! whole-buffer result. For UTF-7 and IMAP targets compare each conversion
+//! and flush separately, including the state after a failed write.
 use std::ffi::{CString, c_char, c_void};
 unsafe extern "C" {
     fn iconv_open(to: *const c_char, from: *const c_char) -> *mut c_void;
@@ -19,6 +20,111 @@ unsafe extern "C" {
     fn iconv_close(cd: *mut c_void) -> i32;
 }
 use frankenlibc_abi::iconv_abi as fl;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Step {
+    result: usize,
+    errno: i32,
+    consumed: usize,
+    written: usize,
+    bytes: [u8; 16],
+}
+
+fn target_trace(host: bool, to: &str, prefix: &str, next: &str, capacity: usize) -> Vec<Step> {
+    let to = CString::new(to).unwrap();
+    // SAFETY: Both codec names are live C strings. Keep the descriptor and
+    // the calling thread's errno slot with their respective provider.
+    let (cd, errno) = unsafe {
+        if host {
+            (
+                iconv_open(to.as_ptr(), c"UTF-8".as_ptr()),
+                libc::__errno_location(),
+            )
+        } else {
+            (
+                fl::iconv_open(to.as_ptr(), c"UTF-8".as_ptr()),
+                frankenlibc_abi::errno_abi::__errno_location(),
+            )
+        }
+    };
+    assert!(!cd.is_null() && cd as usize != usize::MAX);
+    let call = |input: Option<&[u8]>, limit: usize| {
+        let mut src = input.unwrap_or_default().to_vec();
+        let mut left = src.len();
+        let len = left;
+        src.push(0); // Keep a live address even for an empty prefix.
+        let mut ip = src.as_mut_ptr().cast::<c_char>();
+        let mut bytes = [0xa5u8; 16];
+        let mut op = bytes.as_mut_ptr().cast::<c_char>();
+        let mut room = limit;
+        let (i, il) = if input.is_some() {
+            (&raw mut ip, &raw mut left)
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert!(limit <= bytes.len());
+        // SAFETY: The pointers describe the owned live buffers above, or a
+        // null input for a reset. Capture errno before making other calls.
+        let (result, error) = unsafe {
+            *errno = 7777;
+            let result = if host {
+                iconv(cd, i, il, &mut op, &mut room)
+            } else {
+                fl::iconv(cd, i, il, &mut op, &mut room)
+            };
+            (result, *errno)
+        };
+        assert!(left <= len && room <= limit);
+        let consumed = len - left;
+        let written = limit - room;
+        assert_eq!(ip.cast::<u8>(), src.as_mut_ptr().wrapping_add(consumed));
+        assert_eq!(op.cast::<u8>(), bytes.as_mut_ptr().wrapping_add(written));
+        Step {
+            result,
+            errno: error,
+            consumed,
+            written,
+            bytes,
+        }
+    };
+    let mut trace = vec![
+        call(Some(prefix.as_bytes()), 16),
+        call(Some(next.as_bytes()), capacity),
+    ];
+    let remaining = &next.as_bytes()[trace[1].consumed..];
+    if !remaining.is_empty() {
+        trace.push(call(Some(remaining), 16));
+    }
+    trace.push(call(None, 1));
+    trace.push(call(None, 2));
+    // SAFETY: Close exactly once with the provider that created cd.
+    let result = unsafe {
+        if host {
+            iconv_close(cd)
+        } else {
+            fl::iconv_close(cd)
+        }
+    };
+    assert_eq!(result, 0);
+    trace
+}
+
+#[test]
+fn utf7_target_matches_glibc_at_each_character_and_flush_boundary() {
+    for to in ["UTF-7", "UTF-7-IMAP"] {
+        for prefix in ["", "£", "££", "£££"] {
+            for next in ["£", "😀", "+", "&", "Z", "?", "-", ",", "/", "£?"] {
+                for cap in 0..=7 {
+                    assert_eq!(
+                        target_trace(false, to, prefix, next, cap),
+                        target_trace(true, to, prefix, next, cap),
+                        "{to} prefix={prefix:?} next={next:?} capacity={cap}"
+                    );
+                }
+            }
+        }
+    }
+}
 
 fn run(host: bool, src: &[u8], byte_at_a_time: bool) -> (bool, Vec<u8>) {
     let to = CString::new("UTF-8").unwrap();
