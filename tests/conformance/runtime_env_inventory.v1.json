@@ -7484,7 +7484,7 @@
           "snippet": "out_kernels=\"$(capture_bench_lines \"${mode}\" \"runtime_math_kernels_bench\" \"RUNTIME_MATH_KERNEL_BENCH\" \"FRANKENLIBC_MODE\")\""
         },
         {
-          "line": 66,
+          "line": 138,
           "operation": "read",
           "path": "scripts/probe_errno_channels.py",
           "scope": "scripts",
@@ -11338,7 +11338,7 @@
       "write_count": 2
     },
     {
-      "access_count": 138,
+      "access_count": 139,
       "accesses": [
         {
           "line": 93,
@@ -12181,6 +12181,13 @@
           "snippet": "assert not {\"LD_AUDIT\", \"LD_LIBRARY_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"} & arm_env.keys()"
         },
         {
+          "line": 367,
+          "operation": "read",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "path = os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FLC_ERRNO_TEST_LIBRARY\"))"
+        },
+        {
           "line": 343,
           "operation": "reference",
           "path": "scripts/test_ws8_build.py",
@@ -12319,7 +12326,7 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 14,
+      "read_count": 15,
       "reference_count": 53,
       "write_count": 71
     },

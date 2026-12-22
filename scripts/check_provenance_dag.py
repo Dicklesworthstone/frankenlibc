@@ -15,7 +15,15 @@ ROOT = Path(__file__).resolve().parents[1]
 RECEIPTS = Path("tests/conformance/semantic_promotion_receipts.v1.json")
 SCHEMA = ROOT / "tests/conformance/build_provenance_envelope.schema.v1.json"
 MODES = ("strict", "hardened")
-ERRNO_SYMBOLS = {"strtol", "strtoul", "strtoll", "strtoull", "posix_fadvise"}
+# Kept independent of the caller's ctypes signatures. A skipped probe must
+# leave a hole in the comparison, even if the C fixture printed a match.
+ERRNO_SYMBOLS = {
+    "strtol", "strtoul", "strtoll", "strtoull", "strtoimax", "strtoumax", "strtoq", "strtouq",
+    "wcstol", "wcstoul", "wcstoll", "wcstoull", "wcstoimax", "wcstoumax", "wcstoq", "wcstouq",
+    "strtol_l", "strtoul_l", "strtoll_l", "strtoull_l", "wcstol_l", "wcstoul_l", "wcstoll_l", "wcstoull_l",
+    "strtof", "strtod", "strtof_l", "strtod_l", "wcstof", "wcstod", "wcstof_l", "wcstod_l",
+    "strfromf", "strfromd", "posix_fadvise",
+}
 LIVE = re.compile(r"host_(?:glibc_exact_live|(?:glibc_wave3|libm(?:_x87)?)_ulp_le_[0-3])")
 
 
@@ -161,21 +169,50 @@ def validate_logs(root, env, receipts):
 
 
 def expected_errno_cases(symbol, mode):
-    """Defined LP64 outcomes, independent of both measured providers."""
+    """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
+    require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
     seeds = (0, 7777)
     if symbol == "posix_fadvise":
         return [dict(symbol=symbol, mode=mode, fd=-1, offset=0, length=0, advice=0,
                      seed=seed, result=errno.EBADF, errno=seed)
                 for seed in seeds]
-    unsigned = symbol in {"strtoul", "strtoull"}
+    if symbol in {"strfromd", "strfromf"}:
+        # snprintf-style length excludes the NUL even when the result does
+        # not fit. The caller pre-fills nine bytes and starts at offset one.
+        return [
+            dict(symbol=symbol, mode=mode, seed=seed, input="-12.5", format="%.2f", capacity=size,
+                 result=6, errno=seed, buffer=(b"\xa5" + data).ljust(9, b"\xa5").hex())
+            for size, data in ((0, b""), (4, b"-12\0"), (7, b"-12.50\0"))
+            for seed in seeds
+        ]
+    identity = dict(symbol=symbol, mode=mode)
+    if symbol.endswith("_l"):
+        identity["locale"] = "C"
+    width = 4 if symbol.startswith("wcs") else 1
+    name = symbol.removesuffix("_l")
+    if name.endswith(("tof", "tod")):
+        # 1 + 2^-24 is exactly halfway to the next binary32 and exact
+        # in binary64. Decimal formatting would hide the difference.
+        return [
+            dict(**identity, input=data, seed=seed, result_bits=f32 if name.endswith("f") else f64,
+                 end=consumed * width, errno=errno.ERANGE if ranged else seed)
+            for data, consumed, f32, f64, ranged in (
+                (" -0!", 3, "80000000", "8000000000000000", False),
+                ("0x1.000001p0!", 12, "3f800000", "3ff0000010000000", False),
+                ("-1e999!", 6, "ff800000", "fff0000000000000", True),
+                ("1e-999!", 6, "00000000", "0000000000000000", True),
+            )
+            for seed in seeds
+        ]
+    unsigned = name.startswith(("strtou", "wcstou"))
     normal = (1 << 64) - 42 if unsigned else -42
     limit = (1 << (64 if unsigned else 63)) - 1
     return [
-        dict(symbol=symbol, mode=mode, input=" -42!", base=10, seed=seed, result=normal, end=4, errno=seed)
+        dict(**identity, input=" -42!", base=10, seed=seed, result=normal, end=4 * width, errno=seed)
         for seed in seeds
     ] + [
-        dict(symbol=symbol, mode=mode, input="18446744073709551616!", base=10,
-             seed=seed, result=limit, end=20, errno=errno.ERANGE)
+        dict(**identity, input="18446744073709551616!", base=10,
+             seed=seed, result=limit, end=20 * width, errno=errno.ERANGE)
         for seed in seeds
     ]
 

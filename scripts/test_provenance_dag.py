@@ -362,10 +362,12 @@ def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
 
 
 def test_real_errno_probe():
-    # FLC_ERRNO_TEST_LIBRARY selects a retained RCH interpose artifact. Without
-    # one the real host still exercises the operand list and both error channels.
-    if path := os.environ.get("FLC_ERRNO_TEST_LIBRARY"):
+    # The release caller gate pins its interposer for the entire invocation.
+    # Only use a separate retained probe artifact outside that gate.
+    path = os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
+    if path is not None:
         candidate = Path(path).resolve(strict=True)
+        assert candidate.is_file()
         digest = dag.digest(candidate)
         observations = live.run_errno_probe(candidate)
         assert not dag.errno_failures(observations, digest, {})
@@ -389,7 +391,9 @@ def test_real_errno_probe():
 
 @pytest.mark.parametrize("change", ["errno", "end", "seed", "alias", "copied", "provider", "absent",
                                     "skipped", "duplicate", "swapped", "return_code", "boolean", "copied_cases",
-                                    "reused_pid", "substituted_mode", "missing_case", "candidate_provider", "float"])
+                                    "reused_pid", "substituted_mode", "missing_case", "candidate_provider", "float",
+                                    "signed_zero", "precision", "wide_end", "locale", "range_errno", "buffer",
+                                    "terminator", "count", "wrong_family", "unsigned", "wide_skipped"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -397,7 +401,12 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         sym: dict(provider_sha256="b" * 64 if mode == "glibc" else digest,
                   cases=dag.expected_errno_cases(sym, mode)) for sym in dag.ERRNO_SYMBOLS
     }) for pid, mode in enumerate(("glibc", *dag.MODES), start=1)}
-    symbol = "posix_fadvise" if change == "return_code" else "strtol"
+    symbol = {
+        "return_code": "posix_fadvise", "signed_zero": "wcstof_l", "precision": "strtod",
+        "wide_end": "wcstoimax", "locale": "strtoull_l", "range_errno": "wcstod_l",
+        "buffer": "strfromd", "terminator": "strfromf", "count": "strfromd",
+        "wrong_family": "wcstoll_l", "unsigned": "strtouq", "wide_skipped": "wcstoul",
+    }.get(change, "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
         rows = [dag.parse(line) for line in (tmp_path / key).read_bytes().splitlines()]
@@ -446,6 +455,28 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         candidate["cases"][0]["errno"] = False
     elif change == "float":
         candidate["cases"][0]["errno"] = 0.0
+    elif change == "signed_zero":
+        candidate["cases"][0]["result_bits"] = "00000000"
+    elif change == "precision":
+        candidate["cases"][2]["result_bits"] = "3ff0000000000000"
+    elif change == "wide_end":
+        candidate["cases"][0]["end"] += 1
+    elif change == "locale":
+        host[symbol]["cases"][0].pop("locale")
+    elif change == "range_errno":
+        candidate["cases"][7]["errno"] = 7777
+    elif change == "buffer":
+        candidate["cases"][0]["buffer"] = "a500" + "a5" * 7
+    elif change == "terminator":
+        candidate["cases"][2]["buffer"] = "a52d3132" + "a5" * 5
+    elif change == "count":
+        candidate["cases"][2]["result"] = 3
+    elif change == "wrong_family":
+        candidate["cases"] = arms["strict"]["symbols"]["strtoll_l"]["cases"]
+    elif change == "unsigned":
+        candidate["cases"][0]["result"] = -42
+    elif change == "wide_skipped":
+        host.pop(symbol)
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)
