@@ -193,17 +193,18 @@ class ImageAudit(unittest.TestCase):
         invalid = image_configuration(self.image(local + "group_compat: compat\n"), None)
         self.assertTrue(invalid["blocked"])
 
-    def archive(self, name):
+    def archive(self, *names):
         # Package existing GNU category files under a test-only name. No
         # locale source compilation or changes to the system archive.
         root = self.image()
-        source = self.work / name
-        shutil.copytree("/usr/lib/locale/C.utf8", source)
-        subprocess.run(["localedef", f"--prefix={root}", "--add-to-archive", source],
+        sources = [self.work / name for name in names]
+        for source in sources:
+            shutil.copytree("/usr/lib/locale/C.utf8", source)
+        subprocess.run(["localedef", f"--prefix={root}", "--add-to-archive", *sources],
                        check=True, capture_output=True, timeout=15)
         archive = root / "usr/lib/locale/locale-archive"
         listing = subprocess.check_output(["localedef", "--list-archive", archive], text=True, timeout=10)
-        self.assertEqual(listing.splitlines(), [name])
+        self.assertCountEqual(listing.splitlines(), names)
         return root, archive
 
     def test_distinct_image_archives_and_unpacked_data(self):
@@ -225,6 +226,40 @@ class ImageAudit(unittest.TestCase):
         self.assertFalse(result["blocked"], result)
         self.assertEqual(result["locales"], {"qt_QT.UTF-8": "directory"})
         self.assertEqual(len(result["files_sha256"]), 14)
+
+    def test_archive_lookup_follows_collisions_and_rejects_unreachable_names(self):
+        # With localedef's default 907 slots both names start at 404. The
+        # second remains reachable by following its probe step of 21.
+        root, archive = self.archive("qt_AA.utf8", "qt_XP.utf8")
+        requested = ["qt_AA.UTF-8", "qt_XP.UTF-8"]
+        result = image_configuration(root, requested)
+        self.assertFalse(result["blocked"], result)
+        self.assertEqual(result["locales"], dict.fromkeys(requested, "archive"))
+        data = archive.read_bytes()
+        table, _, slots = struct.unpack_from("<III", data, 8)
+        entries = [at for at in range(table, table + slots * 12, 12)
+                   if struct.unpack_from("<I", data, at + 4)[0]]
+        first, second = entries
+        if slots == 907:
+            self.assertEqual(entries, [table + 404 * 12, table + 425 * 12])
+        for problem in ("wrong hash", "moved entry"):
+            with self.subTest(problem=problem):
+                broken = bytearray(data)
+                if problem == "wrong hash":
+                    broken[second] ^= 1
+                else:
+                    empty = next(at for at in range(table, table + slots * 12, 12) if at not in entries)
+                    broken[empty:empty + 12] = data[first:first + 12]
+                    broken[first:first + 12] = bytes(12)
+                root = self.image()
+                (root / "usr/lib/locale/locale-archive").write_bytes(broken)
+                # The moved first name leaves a hole before the second.
+                # Test the otherwise intact second name by itself.
+                names = ["qt_XP.UTF-8"] if slots == 907 else requested
+                result = image_configuration(root, [*names, "C"])
+                self.assertTrue(result["blocked"], result)
+                self.assertIn("locale archive index", " ".join(result["errors"]))
+                self.assertEqual(result["locales"]["C"], "builtin")
 
     def test_rejects_bad_archive_before_reading_category_data(self):
         _, archive = self.archive("qt_QT.utf8")
@@ -255,10 +290,9 @@ class ImageAudit(unittest.TestCase):
             with self.subTest(label=label):
                 data = category(label, width)
                 check_category(data, 0, 0, len(data))
-                if label != b"uTf-8":
-                    wrong = category(label, width + 1)
-                    with self.assertRaisesRegex(ValueError, "MB_CUR_MAX"):
-                        check_category(wrong, 0, 0, len(wrong))
+                wrong = category(label, width + 1)
+                with self.assertRaisesRegex(ValueError, "MB_CUR_MAX"):
+                    check_category(wrong, 0, 0, len(wrong))
         for label in (b"", b"UNKNOWN", b"CP1258", b"TSCII", b"ISO-2022-JP", b"ASCII//IGNORE"):
             data = category(label, 1)
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "unsupported LC_CTYPE CODESET"):
@@ -269,14 +303,19 @@ class ImageAudit(unittest.TestCase):
         data = archive.read_bytes()
         records, = struct.unpack_from("<I", data, 32)
         start, length = struct.unpack_from("<II", data, records + 4)
-        _, name = struct.unpack_from("<II", data, start + 8 + 13 * 4)
-        for field, value, error in ((4, 14, "missing LC_CTYPE CODESET"),
-                                    (8 + 13 * 4, length - 2, "truncated LC_CTYPE MB_CUR_MAX"),
-                                    (8 + 14 * 4, length - 3, "unterminated LC_CTYPE CODESET")):
-            with self.subTest(error=error):
+        width, name = struct.unpack_from("<II", data, start + 8 + 13 * 4)
+        for codeset, field, value, error in (
+            (b"ASCII", 4, 14, "missing LC_CTYPE CODESET"),
+            (b"ASCII", 8 + 13 * 4, length - 2, "truncated LC_CTYPE MB_CUR_MAX"),
+            (b"ASCII", 8 + 14 * 4, length - 3, "unterminated LC_CTYPE CODESET"),
+            (b"UTF-8", 8 + 13 * 4, length - 2, "truncated LC_CTYPE MB_CUR_MAX"),
+            (b"UTF-8", width, 4, "MB_CUR_MAX 4 for b'UTF8', expected 6"),
+        ):
+            with self.subTest(codeset=codeset, error=error):
                 broken = bytearray(data)
-                broken[start + name:start + name + 6] = b"ASCII\0"
-                broken[start + length - 3:start + length] = b"GBK"
+                broken[start + name:start + name + 6] = codeset + b"\0"
+                if field == 8 + 14 * 4:
+                    broken[start + length - 3:start + length] = b"GBK"
                 struct.pack_into("<I", broken, start + field, value)
                 root = self.image()
                 (root / "usr/lib/locale/locale-archive").write_bytes(broken)
@@ -292,13 +331,16 @@ class ImageAudit(unittest.TestCase):
         ctype = directory / "LC_CTYPE"
         data = bytearray(ctype.read_bytes())
         width, name = struct.unpack_from("<II", data, 8 + 13 * 4)
-        data[name:name + 6] = b"CP932\0"
-        for size in (3, 2):
-            struct.pack_into("<I", data, width, size)
-            ctype.write_bytes(data)
-            result = image_configuration(root, ["qt_QT.UTF-8"])
-            self.assertEqual(result["blocked"], size != 2, result)
-            self.assertEqual(result["locales"]["qt_QT.UTF-8"], "directory" if size == 2 else "unsupported")
+        for codeset, actual, expected in ((b"UTF-8", 4, 6), (b"CP932", 3, 2)):
+            data[name:name + 6] = codeset + b"\0"
+            for size in (actual, expected):
+                with self.subTest(codeset=codeset, size=size):
+                    struct.pack_into("<I", data, width, size)
+                    ctype.write_bytes(data)
+                    result = image_configuration(root, ["qt_QT.UTF-8"])
+                    self.assertEqual(result["blocked"], size != expected, result)
+                    self.assertEqual(result["locales"]["qt_QT.UTF-8"],
+                                     "directory" if size == expected else "unsupported")
 
     def test_configuration_alone_can_block_a_consumer(self):
         # Distro files are controls for the audit, never candidate evidence.
@@ -306,9 +348,19 @@ class ImageAudit(unittest.TestCase):
                     if line.endswith("/libc.so.6"))
         command = [sys.executable, "-B", str(Path(__file__).with_name("audit_abi_exports.py")),
                    "--frankenos-runtime", libc, "--consumer", "/usr/bin/locale"]
+        valid, archive = self.archive("qt_QT.utf8")
+        broken = self.image()
+        data = bytearray(archive.read_bytes())
+        records, = struct.unpack_from("<I", data, 32)
+        ctype, = struct.unpack_from("<I", data, records + 4)
+        width, = struct.unpack_from("<I", data, ctype + 8 + 13 * 4)
+        struct.pack_into("<I", data, ctype + width, 4)
+        (broken / "usr/lib/locale/locale-archive").write_bytes(data)
         for root, expected in ((self.image(), 0), (self.image("hosts: remote"), 3),
-                               (self.image("hosts: files\npasswd: files externalusers"), 3)):
-            run = subprocess.run([*command, "--image-root", root], capture_output=True, timeout=15)
+                               (self.image("hosts: files\npasswd: files externalusers"), 3),
+                               (valid, 0), (broken, 3)):
+            args = ["--locale", "qt_QT.UTF-8"] if root in (valid, broken) else []
+            run = subprocess.run([*command, "--image-root", root, *args], capture_output=True, timeout=15)
             self.assertEqual(run.returncode, expected, run.stderr)
             try:
                 result = json.loads(run.stdout)
@@ -317,6 +369,8 @@ class ImageAudit(unittest.TestCase):
             self.assertEqual(result["runtime_needed"], dynamic(read_library(Path(libc))[1], libc)[0])
             self.assertTrue(result["runtime_dynamic_imports"]["required"])
             self.assertFalse(result["consumers"][0]["blocked"])
+            if root == broken:
+                self.assertIn("MB_CUR_MAX 4", " ".join(result["image"]["errors"]))
             self.assertEqual(result["image"]["blocked"], expected == 3)
             self.assertEqual(result["blocked"], expected == 3)
             scope, = result["startup_scopes"]

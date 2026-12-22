@@ -759,9 +759,29 @@ def resolver_probe(provider, operation):
         return [answer, len(questions)]
 
 
-def compare_resolver(tmp_path, cases):
+def image_results(workload, mounts, *arguments):
+    """Run the same caller in three fresh processes with identical image files."""
     host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
                 if line.endswith("/libc.so.6"))
+    results = {}
+    for mode in ("glibc", *MODES):
+        provider = host if mode == "glibc" else candidate()
+        command = ["--die-with-parent", "--ro-bind", "/", "/", "--unshare-net",
+                   "--tmpfs", "/run", *mounts]
+        if mode != "glibc":
+            command.extend(["--setenv", "LD_PRELOAD", provider, "--setenv", "FRANKENLIBC_MODE", mode])
+        command.extend(["--", sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
+                        workload, provider, *arguments])
+        run = subprocess.run(["bwrap", *command], env=BASE, capture_output=True, timeout=10)
+        assert run.returncode == 0, (mode, workload, arguments, mounts, run.returncode, run.stderr[-2048:])
+        try:
+            results[mode] = json.loads(run.stdout)
+        except ValueError as exc:
+            raise AssertionError((mode, workload, arguments, mounts, run.stdout, run.stderr)) from exc
+    return results
+
+
+def compare_resolver(tmp_path, cases):
     failures = []
     for index, (policy, operation, expected, packets) in enumerate(cases):
         etc = tmp_path / str(index)
@@ -769,23 +789,10 @@ def compare_resolver(tmp_path, cases):
         (etc / "hosts").write_text("192.0.2.81 image.test\n")
         (etc / "nsswitch.conf").write_text(f"hosts: {policy}\n")
         (etc / "resolv.conf").write_text("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
-        results = {}
-        for mode in ("glibc", *MODES):
-            provider = host if mode == "glibc" else candidate()
-            command = ["--die-with-parent", "--ro-bind", "/", "/", "--unshare-net", "--tmpfs", "/run",
-                       "--ro-bind", str(etc), "/etc"]
-            if operation == "interfaces":
-                command.extend(["--tmpfs", "/sys"])
-            if mode != "glibc":
-                command.extend(["--setenv", "LD_PRELOAD", provider, "--setenv", "FRANKENLIBC_MODE", mode])
-            command.extend(["--", sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
-                            "resolver", provider, operation])
-            run = subprocess.run(["bwrap", *command], env=BASE, capture_output=True, timeout=10)
-            assert run.returncode == 0, (mode, policy, operation, run.returncode, run.stderr[-2048:])
-            try:
-                results[mode] = json.loads(run.stdout)
-            except ValueError as exc:
-                raise AssertionError((mode, policy, operation, run.stdout, run.stderr)) from exc
+        mounts = ["--ro-bind", str(etc), "/etc"]
+        if operation == "interfaces":
+            mounts.extend(["--tmpfs", "/sys"])
+        results = image_results("resolver", mounts, operation)
         if results["glibc"] != [expected, packets] or any(results[m] != results["glibc"] for m in MODES):
             failures.append((policy, operation, results))
     assert not failures, failures
@@ -819,10 +826,77 @@ def test_resolver_timeout_actions(tmp_path):
     ])
 
 
+def locale_probe(provider, present, absent):
+    import _locale
+    from functools import partial
+
+    bind = partial(abi, provider=provider)
+    select = bind("setlocale", S, I, S)
+    info = bind("nl_langinfo", S, I)
+    width = bind("__ctype_get_mb_cur_max", N)
+    # decimal_point is the first field of struct lconv.
+    conventions = bind("localeconv", c.POINTER(S))
+    parse = bind("strtod", c.c_double, S, c.POINTER(P))
+    number = c.create_string_buffer(b"12,5end")
+    rows = []
+    for seed in (0, 897):
+        for request in ("C", "POSIX", "C.UTF-8", present, absent, "C"):
+            c.set_errno(seed)
+            result = select(_locale.LC_ALL, request.encode("ascii"))
+            error = c.get_errno()
+            # A successful setlocale may leave errno from directory probes.
+            # Only a failed selection has an error to compare.
+            current = select(_locale.LC_ALL, None)
+            end = P()
+            c.set_errno(seed)
+            value = parse(number, c.byref(end))
+            parse_error = c.get_errno()
+            rows.append([result.decode() if result is not None else None, error if result is None else None,
+                         current.decode(), info(_locale.CODESET).decode(), width(), info(_locale.RADIXCHAR).decode(),
+                         conventions()[0].decode(), value, end.value - c.addressof(number), parse_error])
+    return rows
+
+
+def test_locale_image_archives(tmp_path):
+    import struct
+
+    for present, absent, radix in (("qt_QT", "qz_QZ", ","), ("qz_QZ", "qt_QT", ".")):
+        root = tmp_path / present
+        locales = root / "usr/lib/locale"
+        source = root / (present + ".utf8")
+        # Package the host's compiled categories under a private name. Supply
+        # both narrow and wide radix items so the first image differs from C.
+        shutil.copytree("/usr/lib/locale/C.utf8", locales / "C.utf8")
+        shutil.copytree(locales / "C.utf8", source)
+        numeric = source / "LC_NUMERIC"
+        data = bytearray(numeric.read_bytes())
+        narrow, _, _, wide = struct.unpack_from("<4I", data, 8)
+        assert data[narrow:narrow + 2] == b".\0" and data[wide:wide + 4] == b".\0\0\0"
+        data[narrow] = data[wide] = ord(radix)
+        numeric.write_bytes(data)
+        subprocess.run(["localedef", f"--prefix={root}", "--add-to-archive", source],
+                       env=BASE, check=True, capture_output=True, timeout=15)
+        name = present + ".UTF-8"
+        results = image_results("locale", ["--ro-bind", str(locales), "/usr/lib/locale"],
+                                name, absent + ".UTF-8")
+        expected = []
+        for seed in (0, 897):
+            basic = ["C", None, "C", "ANSI_X3.4-1968", 1, ".", ".", 12, 2, seed]
+            utf8 = ["C.UTF-8", None, "C.UTF-8", "UTF-8", 6, ".", ".", 12, 2, seed]
+            parsed = [12.5, 4] if radix == "," else [12, 2]
+            selected = [name, None, name, "UTF-8", 6, radix, radix, *parsed, seed]
+            # Missing data must fail without changing any of the active categories.
+            expected.extend([basic, basic, utf8, selected, [None, errno.ENOENT, *selected[2:]], basic])
+        assert results["glibc"] == expected, (name, results)
+        for mode in MODES:
+            assert results[mode] == results["glibc"], (mode, name, results)
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
-    if workload == "resolver":
-        print(json.dumps(resolver_probe(*sys.argv[2:])))
+    if workload in ("resolver", "locale"):
+        probe = resolver_probe if workload == "resolver" else locale_probe
+        print(json.dumps(probe(*sys.argv[2:])))
         sys.exit(0)
     operations = {fn.__name__: fn for fn in (grow, clamp, persist, join, move, inherit, convert,
                                              domain, fromfp, speeds, no_nis)}

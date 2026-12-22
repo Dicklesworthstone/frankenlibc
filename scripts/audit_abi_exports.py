@@ -913,6 +913,26 @@ def locale_spellings(name):
     return tuple(dict.fromkeys((name, base + dot + normalized + sep + modifier)))
 
 
+def check_archive_index(data, table, slots, name, entry, stored):
+    # A linear scan can see a record that GNU setlocale cannot reach.
+    # localedef starts with the byte length, rotates by nine bits per
+    # byte, then uses double hashing for collisions in the name table.
+    value = len(name)
+    for byte in name:
+        value = (((value << 9) | (value >> 23)) + byte) & 0xffffffff
+    if stored == value:
+        slot = value % slots
+        step = 1 + value % (slots - 2)
+        for _ in range(slots):  # bound probing even for a malformed table
+            at = table + 12 * slot
+            if at == entry:
+                return
+            if struct.unpack_from("<I", data, at + 4)[0] == 0:
+                break
+            slot = (slot + step) % slots
+    raise ValueError(f"invalid locale archive index for {name!r}")
+
+
 def archive_records(data, spellings):
     """Locate only the requested records in the little-endian LocaleArchive layout."""
     if len(data) < 56:
@@ -921,7 +941,7 @@ def archive_records(data, spellings):
     stride = 4 + 8 * len(LOCALE_FILES)
     if magic != 0xde020109:
         raise ValueError("unsupported locale archive format")
-    if (used > slots or size > capacity or count > limit or table < 56
+    if (slots < 3 or used >= slots or size > capacity or count > limit or table < 56
             or table + slots * 12 > strings or strings + capacity > records
             or records + count * stride > len(data)):
         raise ValueError("invalid locale archive tables")
@@ -929,7 +949,7 @@ def archive_records(data, spellings):
     found = {}
     occupied = 0
     for at in range(table, table + slots * 12, 12):
-        _, start, record = struct.unpack_from("<III", data, at)
+        stored, start, record = struct.unpack_from("<III", data, at)
         if not start:
             continue
         occupied += 1
@@ -938,9 +958,11 @@ def archive_records(data, spellings):
         end = data.find(b"\0", start, strings + size)
         if end < 0:
             raise ValueError("unterminated locale archive name")
-        name = wanted.get(data[start:end])
+        key = data[start:end]
+        name = wanted.get(key)
         if name is None:
             continue
+        check_archive_index(data, table, slots, key, at, stored)
         if (name in found or not records <= record < records + count * stride
                 or (record - records) % stride):
             raise ValueError(f"invalid locale record for {name}")
@@ -1013,8 +1035,8 @@ def locale_codec_widths():
 
 
 def check_ctype(data, start, length, items):
-    # locale_abi::load_category uses item 14 as a NUL-terminated CODESET
-    # and item 13 as a u32 MB_CUR_MAX for all non-UTF-8 conversion engines.
+    # glibc reports the image's MB_CUR_MAX (item 13). For UTF-8,
+    # locale_abi::mb_cur_max always reports six, even if the image differs.
     if items <= 14:
         raise ValueError("missing LC_CTYPE CODESET")
     width_at, name_at = struct.unpack_from("<II", data, start + 8 + 13 * 4)
@@ -1022,13 +1044,11 @@ def check_ctype(data, start, length, items):
     if end < 0:
         raise ValueError("unterminated LC_CTYPE CODESET")
     codeset = data[start + name_at:end]
-    if codeset.upper() == b"UTF-8":
-        return
     if width_at + 4 > length:
         raise ValueError("truncated LC_CTYPE MB_CUR_MAX")
     width, = struct.unpack_from("<I", data, start + width_at)
     label = codeset.translate(None, b"-_ \t").upper()
-    expected = locale_codec_widths().get(label)
+    expected = 6 if codeset.upper() == b"UTF-8" else locale_codec_widths().get(label)
     if expected is None:
         raise ValueError(f"unsupported LC_CTYPE CODESET {codeset[:64]!r}")
     if width != expected:
