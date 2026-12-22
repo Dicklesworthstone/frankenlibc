@@ -1042,9 +1042,72 @@ def test_locale_builtin_names(tmp_path):
         assert installed[mode] == empty[mode] == reference, (mode, installed, empty)
 
 
+def files_host_probe(provider):
+    import socket
+
+    name = b"image.test"
+    v4 = socket.inet_pton(socket.AF_INET, "192.0.2.81")
+    v6 = socket.inet_pton(socket.AF_INET6, "2001:db8::81")
+    calls = [
+        ("gethostbyname_r", (S,), (name,)),
+        ("gethostbyname2_r", (S, I), (name, socket.AF_INET)),
+        ("gethostbyname2_r", (S, I), (name, socket.AF_INET6)),
+        ("gethostbyname3_r", (S, I), (name, socket.AF_INET)),
+        ("gethostbyaddr_r", (P, c.c_uint, I), (v4, len(v4), socket.AF_INET)),
+        ("gethostbyaddr_r", (P, c.c_uint, I), (v6, len(v6), socket.AF_INET6)),
+    ]
+    rows = []
+    for symbol, types, key in calls:
+        extended = symbol == "gethostbyname3_r"
+        fn = abi("_nss_files_" + symbol, I, *types, P, P, N, P, P, *((P, P) if extended else ()),
+                 provider=provider)
+        for capacity in (1, 34, 4096):
+            for seed in (0, 897):
+                entry, buf = (P * 8)(), c.create_string_buffer(capacity)
+                err, herr, ttl = I(seed), I(seed + 1), I(899)
+                canon = P(c.addressof(buf))
+                extra = (c.byref(ttl), c.byref(canon)) if extended else ()
+                c.set_errno(seed)
+                status = fn(*key, entry, buf, capacity, c.byref(err), c.byref(herr), *extra)
+                saved = c.get_errno()
+                canonical_ok = not extended or canon.value == (entry[0] if status == 1 else c.addressof(buf))
+                answer = c.string_at(entry[0]).decode("ascii") if status == 1 and entry[0] else None
+                rows.append([symbol, key[-1] if len(key) > 1 else 0, capacity, seed,
+                             status, err.value, herr.value, saved, answer, ttl.value, canonical_ok])
+    return rows
+
+
+def test_direct_files_host_status(tmp_path):
+    failures = []
+    for case, data in (("unavailable", None), ("miss", "192.0.2.99 other.test\n"),
+                       ("hit", "192.0.2.81 image.test\n2001:db8::81 image.test\n")):
+        etc = tmp_path / case
+        etc.mkdir()
+        (etc / "nsswitch.conf").write_text("hosts: dns\n")
+        if data is not None:
+            (etc / "hosts").write_text(data)
+        results = image_results("files_host", ["--ro-bind", str(etc), "/etc"])
+        assert all(len(rows) == 36 for rows in results.values())
+        for index, row in enumerate(results["glibc"]):
+            capacity, seed = row[2:4]
+            if case == "unavailable":
+                expected = [-1, seed, seed + 1, errno.ENOENT, None]
+            elif capacity < 4096:
+                expected = [-2, errno.ERANGE, -1, seed if capacity == 1 else errno.ERANGE, None]
+            elif case == "miss":
+                expected = [0, seed, 1, seed, None]
+            else:
+                expected = [1, seed, seed + 1, seed, "image.test"]
+            assert row[4:] == [*expected, 899, True], (case, row, expected)
+            for mode in MODES:
+                if results[mode][index] != row:
+                    failures.append((case, mode, row, results[mode][index]))
+    assert not failures, (len(failures), failures[:8])
+
+
 if __name__ == "__main__":
     workload = sys.argv[1]
-    probes = {"resolver": resolver_probe, "locale": locale_probe,
+    probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
               "locale_names": locale_names_probe, "locale_width": locale_width_probe}
     if workload in probes:
         probe = probes[workload]

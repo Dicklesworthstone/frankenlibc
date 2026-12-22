@@ -12712,29 +12712,25 @@ unsafe fn nss_finish_hostent_lookup(
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    if rc == 0 && !resolved.is_null() {
-        unsafe { nss_set_errnop(errnop, 0) };
-        unsafe { nss_set_herr(h_errnop, 0) };
-        return NSS_STATUS_SUCCESS;
+    // The files-only path distinguishes an inaccessible database from a
+    // successful search with no matching record (zero and a null result).
+    if rc == libc::ENOENT {
+        return NSS_STATUS_UNAVAIL;
     }
-
-    match rc {
-        0 | libc::ENOENT => {
-            unsafe { nss_set_errnop_enoent(errnop) };
-            unsafe { nss_set_herr_host_not_found(h_errnop) };
-            NSS_STATUS_NOTFOUND
+    let outcome = match rc {
+        0 => Ok(!resolved.is_null()),
+        libc::ERANGE | libc::EAGAIN | libc::ENOMEM => Err(rc),
+        _ => {
+            // SAFETY: retain the resolver's invalid-input and denial contract.
+            unsafe {
+                nss_set_errnop(errnop, rc);
+                nss_set_herr(h_errnop, NSS_NO_RECOVERY);
+            }
+            return NSS_STATUS_UNAVAIL;
         }
-        libc::ERANGE => {
-            unsafe { nss_set_errnop(errnop, libc::ERANGE) };
-            unsafe { nss_set_herr(h_errnop, NSS_NETDB_INTERNAL) };
-            NSS_STATUS_TRYAGAIN
-        }
-        code => {
-            unsafe { nss_set_errnop(errnop, code) };
-            unsafe { nss_set_herr(h_errnop, NSS_NO_RECOVERY) };
-            NSS_STATUS_UNAVAIL
-        }
-    }
+    };
+    // SAFETY: optional NSS error slots are writable under the caller contract.
+    unsafe { nss_files_host_status(outcome, errnop, h_errnop) }
 }
 
 unsafe fn nss_hostent_notfound(errnop: *mut c_int, h_errnop: *mut c_int) -> c_int {
@@ -13798,17 +13794,10 @@ pub unsafe extern "C" fn _nss_files_gethostbyname3_r(
     buflen: usize,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
-    ttlp: *mut i32,
+    _ttlp: *mut i32,
     canonp: *mut *mut c_char,
 ) -> c_int {
-    if !ttlp.is_null() {
-        // SAFETY: optional NSS TTL output slot.
-        unsafe { *ttlp = 0 };
-    }
-    if !canonp.is_null() {
-        // SAFETY: optional NSS canonical-name output slot.
-        unsafe { *canonp = std::ptr::null_mut() };
-    }
+    // The files database supplies no TTL. Publish a canonical name only on a hit.
     let status =
         unsafe { _nss_files_gethostbyname2_r(name, af, result, buffer, buflen, errnop, h_errnop) };
     if status == NSS_STATUS_SUCCESS && !canonp.is_null() && !result.is_null() {
@@ -25413,7 +25402,7 @@ pub unsafe extern "C" fn getprotoent() -> *mut c_void {
 // GNU's observed files-iterator minimum is 35 bytes on LP64, regardless of
 // caller alignment, even at EOF. Keep that preflight allowance separate from
 // our bounded hostent packer so an empty source still gives the same retries.
-const HOSTS_READ_BUFFER_OVERHEAD: usize = 16 + 2 * core::mem::size_of::<*mut c_char>();
+pub(crate) const HOSTS_READ_BUFFER_OVERHEAD: usize = 16 + 2 * core::mem::size_of::<*mut c_char>();
 
 struct HostIterState {
     iteration: NetdbIteration,

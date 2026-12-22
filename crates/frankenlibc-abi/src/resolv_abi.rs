@@ -2303,8 +2303,8 @@ unsafe fn native_reentrant_host_backend(
 /// would erase TRY_AGAIN, change callback counts and replace provider storage
 /// with a second packing pass. Keep the exact callback outcome in the source
 /// state machine, including a previous answer when a later module is absent.
-/// Pure native policies, numeric shortcuts and internal files-only operations
-/// continue through their existing paths.
+/// Direct files callers must also see the native status before the public
+/// resolver collapses unavailable sources and negative answers to EAI_NONAME.
 #[allow(clippy::too_many_arguments)]
 unsafe fn reentrant_host_modules(
     key: crate::nss_module::HostLookup<'_>,
@@ -2319,7 +2319,46 @@ unsafe fn reentrant_host_modules(
     use frankenlibc_core::addrinfo::hosts_policy::BackendResult;
     use frankenlibc_core::nss::{Action, Status};
     if files_only {
-        return None;
+        use crate::unistd_abi::{HOSTS_READ_BUFFER_OVERHEAD, tracked_output_capacity};
+
+        if !tracked_object_fits(result)
+            || !tracked_object_fits(record.cast::<libc::hostent>())
+            || buffer.is_null()
+        {
+            return Some(libc::EINVAL);
+        }
+        // SAFETY: the calling thread owns the live errno cell.
+        let saved_errno = unsafe { *crate::errno_abi::__errno_location() };
+        let capacity = tracked_output_capacity(buffer, capacity);
+        let output = ReentrantHostOutput {
+            record,
+            buffer,
+            capacity,
+            result,
+        };
+        // SAFETY: the caller initialized *result to null. The native packer
+        // bounds each write and publishes the record only on success.
+        let outcome = unsafe { native_reentrant_host_backend(key, false, output) };
+        let code = match outcome {
+            // Only the private files veneers request this path. ENOENT
+            // denotes an unavailable database to nss_finish_hostent_lookup.
+            // Keep the underlying I/O errno and leave both NSS slots alone.
+            BackendResult::Unavailable(_) => return Some(libc::ENOENT),
+            BackendResult::TryAgain(_) => libc::EAGAIN,
+            BackendResult::Success(Err(error)) => error,
+            BackendResult::NotFound(_) if capacity < HOSTS_READ_BUFFER_OVERHEAD + 3 => libc::ERANGE,
+            BackendResult::Success(Ok(())) | BackendResult::NotFound(_) => 0,
+        };
+        // As for gethostent_r, the earliest buffer preflight only changes
+        // errnop. Subsequent read retries also publish ERANGE in errno.
+        let reported = if code == libc::ERANGE && capacity >= HOSTS_READ_BUFFER_OVERHEAD + 2 {
+            libc::ERANGE
+        } else {
+            saved_errno
+        };
+        // SAFETY: publish errno before an NSS output slot that may alias it.
+        unsafe { set_abi_errno(reported) };
+        return Some(code);
     }
     let name = match key {
         HostLookup::Name(name) | HostLookup::NameFamily(name, libc::AF_INET) => {
