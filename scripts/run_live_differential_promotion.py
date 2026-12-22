@@ -77,17 +77,46 @@ def interpose_candidate(root: Path, envelope: dict, commit: str) -> Path:
 
 
 def suite_environments(candidate: Path):
-    # Keep an inherited preload or mode out of the host oracle in every suite.
+    # Use the same clean loader environment for comparisons and provider probes.
     host = os.environ.copy()
-    host.pop("LD_PRELOAD", None)
-    host.pop("FRANKENLIBC_MODE", None)
+    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "FRANKENLIBC_MODE", "FRANKENLIBC_TEST_LIBRARY"):
+        host.pop(key, None)
     yield "glibc", host.copy()
-    for mode in ("strict", "hardened"):
+    for mode in provenance.MODES:
         yield mode, dict(host, LD_PRELOAD=str(candidate), FRANKENLIBC_MODE=mode)
 
 
+def run_errno_probe(candidate: Path) -> dict:
+    probe = Path(__file__).with_name("probe_errno_channels.py")
+    observations = {}
+    for mode, env in suite_environments(candidate):
+        output = subprocess.check_output([sys.executable, "-I", "-S", "-B", str(probe)],
+                                         env=env, timeout=30)
+        observations[mode] = provenance.parse(output)
+    return observations
+
+
+def verified_providers(output: str, mode: str, candidate: Path) -> set[str]:
+    providers = defaultdict(list)
+    for line in output.splitlines():
+        if line.startswith("PROV "):
+            sym, _, fname = line[5:].partition(" ")
+            providers[sym].append(Path(fname))
+    verified = set()
+    for sym, paths in providers.items():
+        if len(paths) != 1 or not paths[0].is_absolute() or not paths[0].is_file():
+            continue
+        path = paths[0]
+        if mode == "glibc":
+            if provider_matches(mode, path.name) and not candidate.samefile(path):
+                verified.add(sym)
+        elif candidate.samefile(path):
+            verified.add(sym)
+    return verified
+
+
 def verify_symbols_dladdr(work_dir: Path, candidate: Path, symbols: list[str], link_flags: list[str]) -> set[str]:
-    """Verify via live dladdr() that each symbol resolves to libfrankenlibc_abi.so in both modes."""
+    """Verify live dladdr() ownership in the host and both candidate processes."""
     probe_c = work_dir / "dladdr_probe.c"
     probe_bin = work_dir / "dladdr_probe"
     lines = [
@@ -109,20 +138,11 @@ def verify_symbols_dladdr(work_dir: Path, candidate: Path, symbols: list[str], l
         ["cc", "-O2", "-Wl,--no-as-needed", "-o", str(probe_bin), str(probe_c), *link_flags, "-ldl"],
         check=True,
     )
-    ok_sets: list[set[str]] = []
-    for mode in ("strict", "hardened"):
-        env = os.environ.copy()
-        env["LD_PRELOAD"] = str(candidate)
-        env["FRANKENLIBC_MODE"] = mode
+    verified = set(symbols)
+    for mode, env in suite_environments(candidate):
         r = subprocess.run([str(probe_bin)], env=env, capture_output=True, text=True, timeout=30, check=True)
-        mode_ok = set()
-        for line in r.stdout.splitlines():
-            if line.startswith("PROV "):
-                _, sym, fname = line.split(" ", 2)
-                if Path(fname).is_file() and candidate.samefile(fname):
-                    mode_ok.add(sym)
-        ok_sets.append(mode_ok)
-    return ok_sets[0] & ok_sets[1]
+        verified &= verified_providers(r.stdout, mode, candidate)
+    return verified
 
 
 def run_exact_stdout_suite(
@@ -135,9 +155,9 @@ def run_exact_stdout_suite(
     for label, env in suite_environments(candidate):
         env["FLC_WAVE_TMP"] = str(work_dir)
         env.update(extra_env)
-        res = subprocess.run([str(bin_path), *extra_args], env=env, capture_output=True, text=True, timeout=60, check=True)
+        res = subprocess.run([str(bin_path), *extra_args], env=env, capture_output=True, timeout=60, check=True)
         outs[label] = res.stdout
-    if outs["strict"] != outs["glibc"] or outs["hardened"] != outs["glibc"]:
+    if not outs["glibc"].strip() or any(outs[mode] != outs["glibc"] for mode in provenance.MODES):
         raise RuntimeError(f"Exact-stdout differential mismatch in suite {name}")
     dladdr_ok_syms = verify_symbols_dladdr(work_dir, candidate, symbols, [])
     missing_prov = sorted(set(symbols) - dladdr_ok_syms)
@@ -357,10 +377,146 @@ def compare_math_token(a: str, b: str, max_ulp_override: int | None = None) -> t
     return True, max_u
 
 
-def providers_match(host: str, strict: str, hardened: str) -> bool:
+def provider_matches(mode: str, name: str) -> bool:
     # These probes emit dladdr basenames. File digests are checked separately
     # against the retained provider log before publishing the promotions.
-    return host in {"libc.so.6", "libm.so.6"} and strict == hardened == LIB_NAME
+    if mode == "glibc":
+        return name in {"libc.so.6", "libm.so.6"}
+    return mode in provenance.MODES and name == LIB_NAME
+
+
+REQUIRED_INVARIANTS = {
+    "buffer_shift_invariance", "commutativity_antisymmetry", "idempotence",
+    "locale_switch_roundtrip", "errno_preservation",
+}
+
+
+def parse_suite_output(output: str, mode: str, require_metamorphic: bool):
+    rows = defaultdict(list)
+    invariants = set()
+    for line in output.split("\n"):
+        if line.startswith("SYM "):
+            sym, _, rest = line[4:].partition(" ")
+            if not sym:
+                raise RuntimeError(f"{mode}: unnamed SYM observation")
+            rows[sym].append(rest)
+        elif require_metamorphic and line.startswith("META "):
+            fields = line.split()
+            if len(fields) != 3 or fields[2] != "PASS" or fields[1] in invariants:
+                raise RuntimeError(f"{mode}: invalid or duplicate invariant {line}")
+            invariants.add(fields[1])
+    if require_metamorphic and not REQUIRED_INVARIANTS <= invariants:
+        raise RuntimeError(f"{mode}: missing invariants {sorted(REQUIRED_INVARIANTS - invariants)}")
+    return rows
+
+
+FLOAT_FIELD = re.compile(
+    r"f32:[0-9a-f]{8}|f64:[0-9a-f]{16}|f128:[0-9a-f]{32}|ld:[0-9a-f]{4}:[0-9a-f]{16}"
+)
+
+
+def valid_token(token: str) -> bool:
+    if token.removeprefix("| ").strip() in {"", "|", "SKIP", "SKIPPED", "MISSING", "?"}:
+        return False
+    # Equal malformed encodings must not bypass decoding via the equality shortcut.
+    for field in token.split(","):
+        if field.startswith(("f32:", "f64:", "f128:", "ld:")):
+            if not FLOAT_FIELD.fullmatch(field):
+                return False
+            if field.startswith("ld:") and ulp_x87(field[3:], field[3:]) != 0:
+                return False
+    return True
+
+
+def parse_observation(raw: str, *, tokenized: bool, math_live: bool):
+    if not tokenized:
+        provider, _, payload = raw.partition(" ")
+        return provider, "", [payload]
+    head, *tokens = raw.split(" |")
+    provider, _, shape = head.partition(" ")
+    if math_live:
+        # diff_math_live.c emits the ABI shape followed by three operands.
+        if not re.fullmatch("[0-9]+", shape) or len(tokens) != 3:
+            raise ValueError("missing shape or operands")
+    elif shape:
+        raise ValueError("unexpected shape")
+    return provider, shape, tokens
+
+
+def compare_observations(outputs: dict[str, str], *, tokenized=False, math_live=False,
+                         require_metamorphic=False) -> tuple[list[tuple[str, int, int]], list[dict]]:
+    """Reconcile the union of symbol identities, never a last-writer-wins map."""
+    modes = ("glibc", *provenance.MODES)
+    runs = {mode: parse_suite_output(outputs[mode], mode, require_metamorphic) for mode in modes}
+    symbols = set().union(*runs.values())
+    if not symbols:
+        raise RuntimeError("suite emitted zero SYM observations")
+    passed, diverged = [], []
+    for sym in sorted(symbols):
+        if math_live and is_x87_or_f64mapped_math(sym):
+            continue  # Covered by the separate x87 suite.
+        problems, status, values, shapes = {}, {}, {}, {}
+        for mode, rows in runs.items():
+            if len(rows.get(sym, ())) != 1:
+                status[mode] = "unverified" if sym in rows else "absent"
+                problems[mode] = "duplicate" if sym in rows else "absent"
+                continue
+            try:
+                provider, shape, tokens = parse_observation(rows[sym][0], tokenized=tokenized, math_live=math_live)
+            except ValueError as exc:
+                problems[mode] = str(exc)
+                status[mode] = "unverified"
+                continue
+            if not tokens or any(not valid_token(t) for t in tokens):
+                problems[mode] = f"empty or invalid observation ({provider})"
+                status[mode] = "absent"
+                continue
+            shapes[mode] = shape
+            values[mode] = tokens
+            if not provider_matches(mode, provider):
+                problems[mode] = f"unexpected provider {provider}"
+                status[mode] = "unverified"
+        max_u = 0
+        for mode in provenance.MODES:
+            if mode in problems:
+                continue
+            if "glibc" in problems:
+                status[mode] = "unverified"
+                continue
+            host = values["glibc"]
+            if shapes[mode] != shapes["glibc"] or len(host) != len(values[mode]):
+                problems[mode] = "ABI shape mismatch or operand count mismatch"
+                status[mode] = "unverified"
+                continue
+            status[mode] = "matched"
+            for index, (expected, actual) in enumerate(zip(host, values[mode])):
+                if tokenized:
+                    # The provenance contract only admits ULP bounds from 0 to 3.
+                    cap = 0 if is_exact_zero_ulp_math(sym) else 3
+                    ok, ulp = compare_math_token(expected, actual, max_ulp_override=cap)
+                    max_u = max(max_u, ulp)
+                else:
+                    ok = expected == actual
+                if not ok:
+                    problems[mode] = f"[{index}] host={expected!r} candidate={actual!r}"
+                    status[mode] = "mismatch"
+                    break
+        if problems:
+            reason = "; ".join(f"{mode}: {error}" for mode, error in problems.items())
+            diverged.append({"symbol": sym, "reason": reason, "status": status})
+        else:
+            passed.append((sym, max_u, len(values["glibc"])))
+    return passed, diverged
+
+
+def suite_outputs(bin_path: Path, candidate: Path) -> dict[str, str]:
+    outputs = {}
+    for mode, env in suite_environments(candidate):
+        env["FLC_WAVE_TMP"] = str(bin_path.parent)
+        result = subprocess.run([str(bin_path)], env=env, capture_output=True, timeout=60, check=True)
+        # Preserve CR and non-UTF8 bytes, including in otherwise identical results.
+        outputs[mode] = result.stdout.decode("utf-8", "surrogateescape")
+    return outputs
 
 
 def run_sym_table_suite(
@@ -379,60 +535,10 @@ def run_sym_table_suite(
         ["cc", "-O2", *cflags, "-Wl,--no-as-needed", "-o", str(bin_path), str(src), *link_flags],
         check=True,
     )
-    runs = {}
-    meta_runs = {}
-    for label, env in suite_environments(candidate):
-        env["FLC_WAVE_TMP"] = str(work_dir)
-        r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
-        parsed = {}
-        metas = {}
-        for line in r.stdout.splitlines():
-            if line.startswith("META "):
-                mp = line.split()
-                if len(mp) >= 3:
-                    metas[mp[1]] = mp[2]
-                continue
-            if not line.startswith("SYM "):
-                continue
-            rest = line[4:]
-            if " | " in rest:
-                head, _, val = rest.partition(" | ")
-                hp = head.split(" ", 1)
-                if len(hp) == 2:
-                    parsed[hp[0]] = (hp[1], val.strip())
-            else:
-                parts = line.split(" ", 3)
-                sym, prov = parts[1], parts[2]
-                val = parts[3] if len(parts) > 3 else ""
-                parsed[sym] = (prov, val)
-        runs[label] = parsed
-        meta_runs[label] = metas
-
-    if require_metamorphic:
-        if not meta_runs["glibc"]:
-            raise RuntimeError(f"Suite {name} emitted zero META invariant lines")
-        for mname, g_st in sorted(meta_runs["glibc"].items()):
-            s_st = meta_runs["strict"].get(mname, "MISSING")
-            h_st = meta_runs["hardened"].get(mname, "MISSING")
-            if g_st != "PASS" or s_st != "PASS" or h_st != "PASS":
-                raise RuntimeError(
-                    f"Metamorphic invariant {mname} failed in {name}: glibc={g_st} strict={s_st} hardened={h_st}"
-                )
-
-    passed = []
-    diverged = []
-    for sym in sorted(runs["glibc"]):
-        g_prov, g_val = runs["glibc"][sym]
-        s_prov, s_val = runs["strict"].get(sym, ("ABSENT", ""))
-        h_prov, h_val = runs["hardened"].get(sym, ("ABSENT", ""))
-        if not providers_match(g_prov, s_prov, h_prov):
-            diverged.append({"symbol": sym, "reason": f"provider g={g_prov} s={s_prov} h={h_prov}"})
-            continue
-        if s_val == g_val and h_val == g_val:
-            passed.append(sym)
-        else:
-            diverged.append({"symbol": sym, "glibc": g_val, "strict": s_val, "hardened": h_val})
-    return passed, diverged
+    passed, diverged = compare_observations(
+        suite_outputs(bin_path, candidate), require_metamorphic=require_metamorphic,
+    )
+    return [sym for sym, _, _ in passed], diverged
 
 
 def run_x87_math_burndown_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
@@ -456,49 +562,7 @@ def run_x87_math_burndown_suite(work_dir: Path, candidate: Path) -> tuple[list[t
         ],
         check=True,
     )
-    runs = {}
-    for label, env in suite_environments(candidate):
-        r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
-        parsed = {}
-        for line in r.stdout.splitlines():
-            if not line.startswith("SYM "):
-                continue
-            parts = line.split(" |")
-            head = parts[0].split()
-            if len(head) < 3:
-                continue
-            sym, prov = head[1], head[2]
-            parsed[sym] = (prov, parts[1:] if prov != "MISSING" else [])
-        runs[label] = parsed
-
-    passed = []
-    diverged = []
-    for sym in sorted(runs["glibc"]):
-        g_prov, g_vals = runs["glibc"][sym]
-        s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
-        h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
-        if not providers_match(g_prov, s_prov, h_prov):
-            diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
-            continue
-        ok, max_u, reason = True, 0, ""
-        for mode, vals in [("strict", s_vals), ("hardened", h_vals)]:
-            if len(vals) != len(g_vals) or not vals:
-                ok, reason = False, f"{mode}:len"
-                break
-            ulp_cap = 0 if is_exact_zero_ulp_math(sym) else None
-            for k, (gv, mv) in enumerate(zip(g_vals, vals)):
-                tok_ok, u = compare_math_token(gv, mv, max_ulp_override=ulp_cap)
-                if not tok_ok:
-                    ok, reason = False, f"{mode}[{k}]: g={gv} m={mv} ulp={u}"
-                    break
-                max_u = max(max_u, u)
-            if not ok:
-                break
-        if ok:
-            passed.append((sym, max_u, len(g_vals)))
-        else:
-            diverged.append({"symbol": sym, "reason": reason})
-    return passed, diverged
+    return compare_observations(suite_outputs(bin_path, candidate), tokenized=True)
 
 
 def run_math_live_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
@@ -510,51 +574,7 @@ def run_math_live_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str
         ["cc", "-O2", "-Wl,--no-as-needed", "-o", str(bin_path), str(src_path), "-lm", "-ldl"],
         check=True,
     )
-    runs = {}
-    for label, env in suite_environments(candidate):
-        r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
-        parsed = {}
-        for line in r.stdout.splitlines():
-            if not line.startswith("SYM "):
-                continue
-            parts = line.split(" |")
-            head = parts[0].split()
-            if len(head) < 3:
-                continue
-            sym, prov = head[1], head[2]
-            parsed[sym] = (prov, parts[1:] if prov != "MISSING" else [])
-        runs[label] = parsed
-
-    passed = []
-    diverged = []
-    for sym in sorted(runs["glibc"]):
-        if is_x87_or_f64mapped_math(sym):
-            continue
-        g_prov, g_vals = runs["glibc"][sym]
-        s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
-        h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
-        if not providers_match(g_prov, s_prov, h_prov):
-            diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
-            continue
-        ok, max_u, reason = True, 0, ""
-        for mode, vals in [("strict", s_vals), ("hardened", h_vals)]:
-            if len(vals) != len(g_vals) or not vals:
-                ok, reason = False, f"{mode}:len"
-                break
-            ulp_cap = 0 if is_exact_zero_ulp_math(sym) else None
-            for k, (gv, mv) in enumerate(zip(g_vals, vals)):
-                tok_ok, u = compare_math_token(gv, mv, max_ulp_override=ulp_cap)
-                if not tok_ok:
-                    ok, reason = False, f"{mode}[{k}]: g={gv} m={mv} ulp={u}"
-                    break
-                max_u = max(max_u, u)
-            if not ok:
-                break
-        if ok:
-            passed.append((sym, max_u, len(g_vals)))
-        else:
-            diverged.append({"symbol": sym, "reason": reason})
-    return passed, diverged
+    return compare_observations(suite_outputs(bin_path, candidate), tokenized=True, math_live=True)
 
 
 def run_wave3_live_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[str, int, int]], list[dict]]:
@@ -580,49 +600,7 @@ def run_wave3_live_suite(work_dir: Path, candidate: Path) -> tuple[list[tuple[st
         ],
         check=True,
     )
-    runs = {}
-    for label, env in suite_environments(candidate):
-        r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, timeout=60, check=True)
-        parsed = {}
-        for line in r.stdout.splitlines():
-            if not line.startswith("SYM "):
-                continue
-            parts = line.split(" |")
-            head = parts[0].split()
-            if len(head) < 3:
-                continue
-            sym, prov = head[1], head[2]
-            parsed[sym] = (prov, parts[1:] if prov != "MISSING" else [])
-        runs[label] = parsed
-
-    passed = []
-    diverged = []
-    for sym in sorted(runs["glibc"]):
-        g_prov, g_vals = runs["glibc"][sym]
-        s_prov, s_vals = runs["strict"].get(sym, ("MISSING", []))
-        h_prov, h_vals = runs["hardened"].get(sym, ("MISSING", []))
-        if not providers_match(g_prov, s_prov, h_prov):
-            diverged.append({"symbol": sym, "reason": f"prov g={g_prov} s={s_prov} h={h_prov}"})
-            continue
-        ok, max_u, reason = True, 0, ""
-        for mode, vals in [("strict", s_vals), ("hardened", h_vals)]:
-            if len(vals) != len(g_vals) or not vals:
-                ok, reason = False, f"{mode}:len"
-                break
-            ulp_cap = 0 if is_exact_zero_ulp_math(sym) else None
-            for k, (gv, mv) in enumerate(zip(g_vals, vals)):
-                tok_ok, u = compare_math_token(gv, mv, max_ulp_override=ulp_cap)
-                if not tok_ok:
-                    ok, reason = False, f"{mode}[{k}]: g={gv} m={mv} ulp={u}"
-                    break
-                max_u = max(max_u, u)
-            if not ok:
-                break
-        if ok:
-            passed.append((sym, max_u, len(g_vals)))
-        else:
-            diverged.append({"symbol": sym, "reason": reason})
-    return passed, diverged
+    return compare_observations(suite_outputs(bin_path, candidate), tokenized=True)
 
 
 def ensure_nonutf8_locales(locale_dir: Path) -> None:
@@ -661,6 +639,23 @@ def main() -> int:
         return _run_with_dirs(work_dir, locale_dir, candidate, envelope, args.trace_id)
 
 
+def comparison_suite(suite_id: str, source: str, passed: list, diverged: list[dict]) -> dict:
+    count = sum(1 if isinstance(row, str) else row[2] for row in passed)
+    excluded = {mode: Counter(row["status"][mode] for row in diverged) for mode in provenance.MODES}
+    return {
+        "suite_id": suite_id,
+        "source": source,
+        "strict_passed": count,
+        "hardened_passed": count,
+        "strict_failed": excluded["strict"]["mismatch"],
+        "hardened_failed": excluded["hardened"]["mismatch"],
+        "excluded_by_mode": excluded,
+        "symbols_passed": len(passed),
+        "symbols_diverged_excluded": len(diverged),
+        "excluded": diverged,
+    }
+
+
 def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: dict, trace_id: str) -> int:
     source_commit = git_head()
     libc_sha = sha256_file(candidate)
@@ -672,6 +667,10 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: 
     direct_host = {row["symbol"] for row in census.get("symbol_census", [])}
 
     # 1. Execute all live differential suites
+    errno_observations = run_errno_probe(candidate)
+    # These are additional checks on the C fixtures, never standalone promotions.
+    # The final verifier also binds each host digest to the retained dladdr log.
+    errno_failures = provenance.errno_failures(errno_observations, libc_sha, {})
     s_nonutf8 = run_exact_stdout_suite(
         work_dir, candidate,
         "nonutf8_ctype_multibyte",
@@ -805,6 +804,22 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: 
     ]
     w8a_passed = [(s, u, cnt) for s, u, cnt in w8a_passed if s not in explicit_exclusions]
 
+    suites = [
+        s_nonutf8, s_argp_parse, s_argp_help, s_argp_exit, s_libio,
+        comparison_suite("live_math_exact_abi_diff", "tests/integration/diff_math_live.c",
+                         math_passed, math_diverged),
+        comparison_suite("wraps_burndown_wave1", "tests/integration/diff_wraps_burndown_live.c",
+                         w1_passed, w1_diverged),
+        comparison_suite("wraps_burndown_wave2", "tests/integration/diff_wraps_burndown_wave2.c",
+                         w2_passed, w2_diverged),
+        comparison_suite("wraps_burndown_wave3_x87_f128_stdio", "tests/integration/diff_wraps_burndown_wave3.c",
+                         w3_passed, w3_diverged),
+        *(comparison_suite(*wave) for wave in burndown_waves),
+        comparison_suite("burndown_wave8a_x87_math", "tests/integration/diff_burndown_x87_math.c",
+                         w8a_passed, w8a_diverged),
+    ]
+    explicit_exclusions.update(provenance.comparison_exclusions(suites))
+    explicit_exclusions.update(errno_failures)
     receipts: dict[str, dict] = {}
 
     def add_receipt(
@@ -885,20 +900,6 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: 
             allow_x87=True,
         )
 
-    # Compute exact WrapsHostLibc -> Implemented promotion list (live-verified only!)
-    live_verified_syms = (
-        {s for s, _, _ in math_passed}
-        | set(w1_passed)
-        | set(w2_passed)
-        | {s for s, _, _ in w3_passed}
-        | {s for _, _, wp, _ in burndown_waves for s in wp}
-        | {s for s, _, _ in w8a_passed}
-        | set(s_nonutf8["symbols"])
-        | set(s_argp_parse["symbols"])
-        | set(s_argp_help["symbols"])
-        | set(s_argp_exit["symbols"])
-        | set(s_libio["symbols"])
-    )
     # Deterministic from live-verified receipts + current support_matrix.json
     # (never retains Stub/non-Implemented entries, active-blocker symbols, or
     # symbols whose ABI source still transitively calls host helpers).
@@ -935,9 +936,8 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: 
 
     wraps_promoted = sorted(
         sym
-        for sym in live_verified_syms
-        if sym in receipts
-        and receipts[sym].get("dladdr_verified") is True
+        for sym in receipts
+        if receipts[sym].get("dladdr_verified") is True
         and sym in mat_by_sym
         and sym not in explicit_exclusions
         and mat_by_sym[sym]["status"] == "Implemented"
@@ -963,81 +963,9 @@ def _run_with_dirs(work_dir: Path, locale_dir: Path, candidate: Path, envelope: 
             "exclude_x87_long_double_f64_mapped_math_shims": True,
             "require_true_x87_abi_for_wave3_long_double_math": True,
         },
-        "suites": [
-            s_nonutf8,
-            s_argp_parse,
-            s_argp_help,
-            s_argp_exit,
-            s_libio,
-            {
-                "suite_id": "live_math_exact_abi_diff",
-                "source": "tests/integration/diff_math_live.c",
-                "strict_passed": sum(cnt for _, _, cnt in math_passed),
-                "hardened_passed": sum(cnt for _, _, cnt in math_passed),
-                "strict_failed": 0,
-                "hardened_failed": 0,
-                "symbols_passed": len(math_passed),
-                "symbols_diverged_excluded": len(math_diverged),
-                "excluded_sample": [d["symbol"] for d in math_diverged[:15]],
-            },
-            {
-                "suite_id": "wraps_burndown_wave1",
-                "source": "tests/integration/diff_wraps_burndown_live.c",
-                "strict_passed": len(w1_passed),
-                "hardened_passed": len(w1_passed),
-                "strict_failed": 0,
-                "hardened_failed": 0,
-                "symbols_passed": len(w1_passed),
-                "symbols_diverged_excluded": len(w1_diverged),
-            },
-            {
-                "suite_id": "wraps_burndown_wave2",
-                "source": "tests/integration/diff_wraps_burndown_wave2.c",
-                "strict_passed": len(w2_passed),
-                "hardened_passed": len(w2_passed),
-                "strict_failed": 0,
-                "hardened_failed": 0,
-                "symbols_passed": len(w2_passed),
-                "symbols_diverged_excluded": len(w2_diverged),
-                "excluded_sample": [d["symbol"] for d in w2_diverged],
-            },
-            {
-                "suite_id": "wraps_burndown_wave3_x87_f128_stdio",
-                "source": "tests/integration/diff_wraps_burndown_wave3.c",
-                "strict_passed": sum(cnt for _, _, cnt in w3_passed),
-                "hardened_passed": sum(cnt for _, _, cnt in w3_passed),
-                "strict_failed": 0,
-                "hardened_failed": 0,
-                "symbols_passed": len(w3_passed),
-                "symbols_diverged_excluded": len(w3_diverged),
-                "excluded_sample": [f"{d['symbol']}:{d['reason']}" for d in w3_diverged[:20]],
-            },
-            *[
-                {
-                    "suite_id": wid,
-                    "source": rel_src,
-                    "strict_passed": len(wp),
-                    "hardened_passed": len(wp),
-                    "strict_failed": 0,
-                    "hardened_failed": 0,
-                    "symbols_passed": len(wp),
-                    "symbols_diverged_excluded": len(wd),
-                    "excluded_sample": [d["symbol"] for d in wd[:15]],
-                }
-                for wid, rel_src, wp, wd in burndown_waves
-            ],
-            {
-                "suite_id": "burndown_wave8a_x87_math",
-                "source": "tests/integration/diff_burndown_x87_math.c",
-                "strict_passed": sum(cnt for _, _, cnt in w8a_passed),
-                "hardened_passed": sum(cnt for _, _, cnt in w8a_passed),
-                "strict_failed": 0,
-                "hardened_failed": 0,
-                "symbols_passed": len(w8a_passed),
-                "symbols_diverged_excluded": len(w8a_diverged),
-                "excluded_sample": [f"{d['symbol']}:{d['reason']}" for d in w8a_diverged[:15]],
-            },
-        ],
+        "suites": suites,
+        "errno_observations": errno_observations,
+        "errno_failures": errno_failures,
         "summary": {
             "total_receipt_symbols": len(receipts),
             "wraps_host_promoted_count": len(wraps_promoted),

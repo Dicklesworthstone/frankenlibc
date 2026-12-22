@@ -2,6 +2,7 @@
 """Verify the build and executed strict/hardened evidence behind semantic claims."""
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RECEIPTS = Path("tests/conformance/semantic_promotion_receipts.v1.json")
 SCHEMA = ROOT / "tests/conformance/build_provenance_envelope.schema.v1.json"
 MODES = ("strict", "hardened")
+ERRNO_SYMBOLS = {"strtol", "strtoul", "strtoll", "strtoull", "posix_fadvise"}
 LIVE = re.compile(r"host_(?:glibc_exact_live|(?:glibc_wave3|libm(?:_x87)?)_ulp_le_[0-3])")
 
 
@@ -77,7 +79,8 @@ def check_build(root, doc, env):
     # or the differential fixtures invalidates it, including unstaged changes.
     subprocess.run([*git, "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "build.rs",
-              "crates", "tests/integration", "scripts/run_live_differential_promotion.py"]
+              "crates", "tests/integration", "scripts/run_live_differential_promotion.py",
+              "scripts/probe_errno_channels.py"]
     subprocess.run([*git, "diff", "--quiet", head, "--", *inputs], check=True)
     require(not subprocess.check_output([*git, "ls-files", "--others", "--exclude-standard",
                                          "--", *inputs]), "untracked build inputs")
@@ -121,6 +124,7 @@ def check_build(root, doc, env):
 
 def validate_logs(root, env, receipts):
     expected = {(symbol, mode) for symbol in receipts for mode in MODES}
+    host_by_symbol = {}
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
         seen = set()
         with artifact(root, env, key).open("rb") as stream:
@@ -141,6 +145,8 @@ def validate_logs(root, env, receipts):
                             and row.get("candidate_provider_sha256") == env["elf_sha256"]
                             and isinstance(host, str) and re.fullmatch("[0-9a-f]{64}", host)
                             and host != env["elf_sha256"], f"{identity} invalid providers")
+                    require(host_by_symbol.setdefault(symbol, host) == host,
+                            f"{identity} inconsistent host provider across modes")
                 else:
                     require(row.get("oracle_provider_dladdr_sha256") == env["oracle_provider_dladdr_sha256"]
                             and row.get("fixture_id") == rec["fixture_id"]
@@ -151,6 +157,93 @@ def validate_logs(root, env, receipts):
                                     for k in ("failed", "skipped", "errors")),
                             f"{identity} incomplete live execution")
         require(seen == expected, f"{key} missing {len(expected - seen)} mode results")
+    return host_by_symbol
+
+
+def expected_errno_cases(symbol, mode):
+    """Defined LP64 outcomes, independent of both measured providers."""
+    seeds = (0, 7777)
+    if symbol == "posix_fadvise":
+        return [dict(symbol=symbol, mode=mode, fd=-1, offset=0, length=0, advice=0,
+                     seed=seed, result=errno.EBADF, errno=seed)
+                for seed in seeds]
+    unsigned = symbol in {"strtoul", "strtoull"}
+    normal = (1 << 64) - 42 if unsigned else -42
+    limit = (1 << (64 if unsigned else 63)) - 1
+    return [
+        dict(symbol=symbol, mode=mode, input=" -42!", base=10, seed=seed, result=normal, end=4, errno=seed)
+        for seed in seeds
+    ] + [
+        dict(symbol=symbol, mode=mode, input="18446744073709551616!", base=10,
+             seed=seed, result=limit, end=20, errno=errno.ERANGE)
+        for seed in seeds
+    ]
+
+
+def errno_case_error(symbol, mode, cases):
+    expected = expected_errno_cases(symbol, mode)
+    if not isinstance(cases, list) or len(cases) != len(expected):
+        return "missing or extra cases"
+    for i, (actual, wanted) in enumerate(zip(cases, expected)):
+        if not isinstance(actual, dict) or actual.keys() != wanted.keys():
+            return f"case {i} has missing or extra fields"
+        for field, value in wanted.items():
+            # A JSON boolean can compare equal to a Python integer.
+            observed = actual[field]
+            if isinstance(observed, bool) or not isinstance(observed, type(value)) or observed != value:
+                return f"case {i} {field} mismatch"
+    return None
+
+
+def errno_failures(arms, candidate_sha, hosts):
+    """Replay the measured outcomes without loading any library from the report."""
+    require(isinstance(arms, dict) and set(arms) == {"glibc", *MODES}, "missing errno probe arms")
+    failures = {}
+    pids = set()
+    for mode, arm in arms.items():
+        require(isinstance(arm, dict) and arm.get("mode") == mode
+                and type(arm.get("pid")) is int and arm["pid"] > 0 and arm["pid"] not in pids
+                and isinstance(arm.get("symbols"), dict) and arm["symbols"].keys() <= ERRNO_SYMBOLS,
+                f"{mode} invalid errno probe identity")
+        pids.add(arm["pid"])
+        for symbol in sorted(ERRNO_SYMBOLS):
+            row = arm["symbols"].get(symbol)
+            reason = None
+            if not isinstance(row, dict) or set(row) != {"provider_sha256", "cases"}:
+                reason = "absent or incomplete execution"
+            elif mode == "glibc":
+                digest = row["provider_sha256"]
+                if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                        or digest == candidate_sha or (symbol in hosts and digest != hosts[symbol])):
+                    reason = "wrong host provider"
+            elif row["provider_sha256"] != candidate_sha:
+                reason = "wrong candidate provider"
+            if not reason:
+                reason = errno_case_error(symbol, mode, row["cases"])
+            if reason:
+                failures.setdefault(symbol, {})[mode] = reason
+    return failures
+
+
+def comparison_exclusions(suites):
+    """A match in one fixture cannot cancel a failure in another."""
+    require(isinstance(suites, list), "invalid comparison suites")
+    excluded = set()
+    for suite in suites:
+        require(isinstance(suite, dict), "invalid comparison suite")
+        count = suite.get("symbols_diverged_excluded", 0)
+        rows = suite.get("excluded", [])
+        require(isinstance(rows, list) and type(count) is int and count == len(rows),
+                "incomplete comparison exclusions")
+        seen = set()
+        for row in rows:
+            require(isinstance(row, dict) and isinstance(row.get("symbol"), str)
+                    and row["symbol"] and row["symbol"] not in seen
+                    and isinstance(row.get("reason"), str) and row["reason"].strip(),
+                    "invalid comparison exclusion")
+            seen.add(row["symbol"])
+        excluded.update(seen)
+    return excluded
 
 
 def validate(root, doc, *, require_live=True):
@@ -169,6 +262,8 @@ def validate(root, doc, *, require_live=True):
         require(isinstance(doc.get("quarantined_receipts"), dict) and doc["quarantined_receipts"]
                 and "build_provenance" not in doc, "expected explicit quarantine")
         return receipts
+    conflicts = comparison_exclusions(doc.get("suites", [])) & receipts.keys()
+    require(not conflicts, f"receipts for divergent symbols {sorted(conflicts)}")
     for sym, rec in receipts.items():
         require(isinstance(rec, dict) and rec.get("dladdr_verified") is True
                 and isinstance(rec.get("oracle"), str) and LIVE.fullmatch(rec["oracle"])
@@ -186,7 +281,12 @@ def validate(root, doc, *, require_live=True):
     require(isinstance(env, dict), "missing build provenance envelope")
     require(len({rec["trace_id"] for rec in receipts.values()}) == 1, "mixed execution traces")
     check_build(root, doc, env)
-    validate_logs(root, env, receipts)
+    hosts = validate_logs(root, env, receipts)
+    if ERRNO_SYMBOLS.intersection(receipts) or "errno_observations" in doc:
+        failures = errno_failures(doc.get("errno_observations"), env["elf_sha256"], hosts)
+        invalid = failures.keys() & receipts.keys()
+        require(not invalid, f"invalid errno comparisons {sorted(invalid)}")
+        require(doc.get("errno_failures", {}) == failures, "incorrect errno failure report")
     return receipts
 
 

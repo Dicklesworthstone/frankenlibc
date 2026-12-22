@@ -4,14 +4,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import pytest
 
 import check_provenance_dag as dag
 import claim_reconciliation as claims
+import run_live_differential_promotion as live
 import subsystem_advancement as phase4
-from run_live_differential_promotion import interpose_candidate, providers_match, suite_environments
+from run_live_differential_promotion import interpose_candidate, provider_matches, suite_environments
 from ws8_build import MAX_RELEASE_RSS_KIB
 
 
@@ -76,7 +78,11 @@ def test_isolated_interpose_path_and_clean_oracle(tmp_path, bundle, monkeypatch)
     assert interpose_candidate(tmp_path, env, bundle["source_commit"]) == library
     monkeypatch.setenv("LD_PRELOAD", "/stale/candidate.so")
     monkeypatch.setenv("FRANKENLIBC_MODE", "hardened")
+    for key in ("LD_AUDIT", "LD_LIBRARY_PATH", "FRANKENLIBC_TEST_LIBRARY"):
+        monkeypatch.setenv(key, "/stale")
     modes = dict(suite_environments(library))
+    for arm_env in modes.values():
+        assert not {"LD_AUDIT", "LD_LIBRARY_PATH", "FRANKENLIBC_TEST_LIBRARY"} & arm_env.keys()
     assert "LD_PRELOAD" not in modes["glibc"]
     assert "FRANKENLIBC_MODE" not in modes["glibc"]
     for mode in ("strict", "hardened"):
@@ -201,6 +207,21 @@ def test_rehashed_host_alias(tmp_path, bundle):
         dag.validate(tmp_path, bundle)
 
 
+def test_rehashed_host_substitution_in_one_mode(tmp_path, bundle):
+    env = bundle["build_provenance"]
+    key = "oracle_provider_dladdr"
+    providers = [dag.parse(line) for line in (tmp_path / key).read_bytes().splitlines()]
+    providers[0]["host_provider_sha256"] = "c" * 64
+    retain(tmp_path, env, key, jsonl(providers))
+    key = "execution_log_jsonl"
+    results = [dag.parse(line) for line in (tmp_path / key).read_bytes().splitlines()]
+    for row in results:
+        row["oracle_provider_dladdr_sha256"] = env["oracle_provider_dladdr_sha256"]
+    retain(tmp_path, env, key, jsonl(results))
+    with pytest.raises(ValueError, match="strlen.*inconsistent host provider"):
+        dag.validate(tmp_path, bundle)
+
+
 def test_envelope_checks_tree_path_and_loader(tmp_path, bundle):
     env = bundle["build_provenance"]
     tree = env["git_tree_sha"]
@@ -221,9 +242,213 @@ def test_duplicate_fields_and_provider_lookalikes():
     with pytest.raises(ValueError, match="duplicate"):
         dag.parse('{"passed":0,"passed":1}')
     candidate = "libfrankenlibc_abi.so"
-    assert providers_match("libc.so.6", candidate, candidate)
-    assert not providers_match("libc.so.6", candidate + ".old", candidate)
-    assert not providers_match(candidate, candidate, candidate)
+    assert provider_matches("glibc", "libc.so.6")
+    assert not provider_matches("glibc", candidate)
+    for mode in dag.MODES:
+        assert provider_matches(mode, candidate)
+        assert not provider_matches(mode, candidate + ".old")
+
+
+def test_provider_probes_reject_duplicate_and_aliased_owners(tmp_path):
+    candidate = tmp_path / live.LIB_NAME
+    candidate.write_bytes(b"candidate")
+    alias = tmp_path / "libc.so.6"
+    alias.hardlink_to(candidate)
+    assert not live.verified_providers(f"PROV strlen {alias}\n", "glibc", candidate)
+    output = f"PROV strlen {candidate}\nPROV memcpy MISSING\nPROV memcpy {candidate}\n"
+    assert live.verified_providers(output, "strict", candidate) == {"strlen"}
+
+
+def observations(body, *, host="libc.so.6"):
+    return {mode: body.replace("@", host if mode == "glibc" else live.LIB_NAME)
+            for mode in ("glibc", *dag.MODES)}
+
+
+@pytest.mark.parametrize("arm,change,reason", [
+    ("strict", "duplicate", "duplicate"),
+    ("glibc", "duplicate", "duplicate"),
+    ("hardened", "drop", "absent"),
+    ("glibc", "drop", "absent"),
+    ("strict", "provider", "provider"),
+    ("glibc", "provider", "provider"),
+    ("hardened", "errno", "e=34"),
+    ("strict", "whitespace", "candidate="),
+    ("strict", "cr", "candidate="),
+])
+def test_only_affected_symbol_excluded(arm, change, reason):
+    runs = observations("SYM strtol @ | r=42,e=0\nSYM strtoul @ 42,!,0\n")
+    first, second = runs[arm].splitlines(keepends=True)
+    bad = first.replace("e=0", "e=34")
+    runs[arm] = {
+        "duplicate": bad + first,
+        "drop": "",
+        "provider": first.replace(" |", ".old |"),
+        "errno": bad,
+        "whitespace": first.replace("\n", " \n"),
+        "cr": first.replace("\n", "\r\n"),
+    }[change] + second
+    passed, excluded = live.compare_observations(runs)
+    assert passed == [("strtoul", 0, 1)]
+    failure, = excluded
+    assert failure["symbol"] == "strtol" and reason in failure["reason"]
+    report = live.comparison_suite("test", "fixture.c", passed, excluded)
+    mismatch = change in {"errno", "whitespace", "cr"}
+    for mode in dag.MODES:
+        assert report[mode + "_failed"] == int(mismatch and mode == arm)
+        assert sum(report["excluded_by_mode"][mode].values()) == 1
+        if arm == "glibc":
+            assert failure["status"][mode] == "unverified"
+        elif mode != arm:
+            assert failure["status"][mode] == "matched"
+
+
+@pytest.mark.parametrize("payload", ["", " | ", " SKIP", " | MISSING", " | ?"])
+def test_equal_empty_or_unexecuted_rows_never_agree(payload):
+    passed, excluded = live.compare_observations(observations(f"SYM getc @{payload}\n"))
+    assert not passed and [row["symbol"] for row in excluded] == ["getc"]
+
+
+def test_empty_suite_and_missing_or_repeated_invariants():
+    with pytest.raises(RuntimeError, match="zero SYM"):
+        live.compare_observations(observations(""))
+    header = "SYM fstat @ ok\n"
+    meta = "".join(f"META {name} PASS\n" for name in sorted(live.REQUIRED_INVARIANTS))
+    runs = observations(header + meta)
+    assert live.compare_observations(runs, require_metamorphic=True) == ([("fstat", 0, 1)], [])
+    for malformed in (header, header + "META idempotence FAIL\n" + meta, header + meta * 2):
+        with pytest.raises(RuntimeError, match="invariant"):
+            live.compare_observations(dict(runs, strict=malformed), require_metamorphic=True)
+
+
+def test_math_shape_tokens_and_admissible_ulp_bounds():
+    unit = " |f64:3ff0000000000000"
+
+    def row(sym, *, shape=0, count=3, ulp=0):
+        return f"SYM {sym} @ {shape}{(unit * count)[:-1]}{ulp}\n"
+
+    runs = observations("".join(map(row, ("sin", "cos", "sqrt", "atan", "log"))), host="libm.so.6")
+    runs["strict"] = observations(row("sin", ulp=1) + row("cos", shape=1) + row("sqrt", ulp=1)
+                                  + row("atan", ulp=4) + row("log", count=2))["strict"]
+    passed, failed = live.compare_observations(runs, tokenized=True, math_live=True)
+    assert passed == [("sin", 1, 3)]
+    assert [row["symbol"] for row in failed] == ["atan", "cos", "log", "sqrt"]
+    assert "shape mismatch" in failed[1]["reason"]
+
+
+def test_variable_math_payloads_reject_bad_encodings_and_repeated_rows():
+    runs = observations("SYM sinl @ |ld:3fff:8000000000000000 |ld:4000:8000000000000000\n"
+                        "SYM logl @ |ld:0001:0000000000000001\nSYM acosf @ |f32:0000000g\n"
+                        "SYM atan @ |f64:bad\nSYM fadvise @ |9,7777\nSYM fadvise @ |9,7777\n")
+    passed, failed = live.compare_observations(runs, tokenized=True)
+    assert passed == [("sinl", 0, 2)]
+    assert [row["symbol"] for row in failed] == ["acosf", "atan", "fadvise", "logl"]
+
+
+def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
+    ok = live.comparison_suite("fixture", "diff.c", ["strlen"], [])
+    other = live.comparison_suite("other", "other.c", [], [
+        dict(symbol="memcpy", reason="strict: absent", status=dict(strict="absent", hardened="matched"))
+    ])
+    bundle["suites"] = [ok, other]
+    assert list(dag.validate(tmp_path, bundle)) == ["strlen"]
+    other["excluded"][0]["symbol"] = "strlen"
+    for suites in ([ok, other], [other, ok]):
+        assert dag.comparison_exclusions(suites) == {"strlen"}
+        with pytest.raises(ValueError, match="divergent symbols.*strlen"):
+            dag.validate(tmp_path, dict(bundle, suites=suites))
+    other["excluded"] = []
+    with pytest.raises(ValueError, match="incomplete comparison"):
+        dag.validate(tmp_path, bundle)
+
+
+def test_real_errno_probe():
+    # FLC_ERRNO_TEST_LIBRARY selects a retained RCH interpose artifact. Without
+    # one the real host still exercises the operand list and both error channels.
+    if path := os.environ.get("FLC_ERRNO_TEST_LIBRARY"):
+        candidate = Path(path).resolve(strict=True)
+        digest = dag.digest(candidate)
+        observations = live.run_errno_probe(candidate)
+        assert not dag.errno_failures(observations, digest, {})
+        host = observations["glibc"]["symbols"]
+        owners = {sym: row["provider_sha256"] for sym, row in host.items()}
+        assert len(set(owners.values())) == 1
+        # A copied result still has the right values. Only identity differs.
+        host["strtol"]["cases"] = observations["strict"]["symbols"]["strtol"]["cases"]
+        assert dag.errno_failures(observations, digest, owners) == {
+            "strtol": {"glibc": "case 0 mode mismatch"}
+        }
+        return
+    env = dict(suite_environments(Path("unused")))["glibc"]
+    probe = Path(__file__).with_name("probe_errno_channels.py")
+    arm = dag.parse(subprocess.check_output([sys.executable, "-I", "-S", "-B", str(probe)],
+                                            env=env, timeout=30))
+    assert arm["mode"] == "glibc" and set(arm["symbols"]) == dag.ERRNO_SYMBOLS
+    for symbol, row in arm["symbols"].items():
+        assert row["cases"] == dag.expected_errno_cases(symbol, "glibc")
+
+
+@pytest.mark.parametrize("change", ["errno", "end", "seed", "alias", "copied", "provider", "absent",
+                                    "skipped", "duplicate", "swapped", "return_code", "boolean", "copied_cases",
+                                    "reused_pid", "substituted_mode", "missing_case", "candidate_provider", "float"])
+def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
+    env = bundle["build_provenance"]
+    digest = env["elf_sha256"]
+    arms = {mode: dict(mode=mode, pid=pid, symbols={
+        sym: dict(provider_sha256="b" * 64 if mode == "glibc" else digest,
+                  cases=dag.expected_errno_cases(sym, mode)) for sym in dag.ERRNO_SYMBOLS
+    }) for pid, mode in enumerate(("glibc", *dag.MODES), start=1)}
+    symbol = "posix_fadvise" if change == "return_code" else "strtol"
+    bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
+    for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
+        rows = [dag.parse(line) for line in (tmp_path / key).read_bytes().splitlines()]
+        for row in rows:
+            row["symbol"] = symbol
+            if key == "execution_log_jsonl":
+                row["oracle_provider_dladdr_sha256"] = env["oracle_provider_dladdr_sha256"]
+        retain(tmp_path, env, key, jsonl(rows))
+    with pytest.raises(ValueError, match="missing errno probe"):
+        dag.validate(tmp_path, bundle)
+    bundle["errno_observations"] = arms
+    assert set(dag.validate(tmp_path, bundle)) == {symbol}
+    if change in {"reused_pid", "substituted_mode"}:
+        field = "pid" if change == "reused_pid" else "mode"
+        arms["glibc"][field] = arms["strict"][field]
+        with pytest.raises(ValueError, match="invalid errno probe identity"):
+            dag.validate(tmp_path, bundle)
+        return
+    host = arms["glibc"]["symbols"]
+    candidate = arms["strict"]["symbols"][symbol]
+    if change in {"errno", "end", "seed"}:
+        candidate["cases"][1][change] += 1
+    elif change == "alias":
+        host[symbol]["provider_sha256"] = digest
+    elif change == "copied":
+        host[symbol] = candidate.copy()
+    elif change == "copied_cases":
+        host[symbol]["cases"] = candidate["cases"]
+    elif change == "provider":
+        host[symbol]["provider_sha256"] = "c" * 64
+    elif change == "candidate_provider":
+        candidate["provider_sha256"] = "c" * 64
+    elif change == "missing_case":
+        host[symbol]["cases"].pop()
+    elif change == "absent":
+        host.pop(symbol)
+    elif change == "skipped":
+        host[symbol] = dict(error="skipped")
+    elif change == "duplicate":
+        candidate["cases"][1] = candidate["cases"][0]
+    elif change == "swapped":
+        candidate["cases"] = arms["strict"]["symbols"]["strtoll"]["cases"]
+    elif change == "return_code":
+        candidate["cases"][0].update(result=-1, errno=9)
+    elif change == "boolean":
+        candidate["cases"][0]["errno"] = False
+    elif change == "float":
+        candidate["cases"][0]["errno"] = 0.0
+    assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
+    with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
+        dag.validate(tmp_path, bundle)
 
 
 TABLE = """## Mode-Specific Parity Matrix
