@@ -808,7 +808,7 @@
       ],
       "module": "frankenlibc-abi::malloc_abi",
       "source_path": "crates/frankenlibc-abi/src/malloc_abi.rs",
-      "source_line": 13503,
+      "source_line": 13440,
       "line_marker": "pub unsafe extern \"C\" fn mallopt(",
       "support_matrix_status": "Implemented",
       "semantic_class": "compat_noop",
@@ -1016,10 +1016,10 @@
         }
       }
     },
-    "source_tree_sha256": "b51777fe0b703a031d32f8b7b03e72a81e6aaacdff4a95590c6d9c2a3f3baccb",
+    "source_tree_sha256": "1f5632aa16710e47ea06b2065f0c3dfc309d6ccb7b8960b927e37af3375a6d4c",
     "version_script_sha256": "25db58d9641de62797793c58efc40bf9175128498aee1e744f5af57611d200d3",
     "support_rows_sha256": "acba7c26eb5a0a47e6b6050030dc1e245f05ead51684e621d5b8ebd1d2cae51e",
-    "contract_rows_sha256": "afc83d86e10ede50ec9a0bc7d2ce8d5b79f8c138ce3b204919fa3f775d8edc26",
+    "contract_rows_sha256": "35ad225bc47e0dc2700bd5fbcbe072d0a3380594c98207332a8080448f36e036",
     "summary": {
       "declared_symbol_count": 4750,
       "raw_source_symbol_count": 4744,

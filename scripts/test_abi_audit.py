@@ -748,16 +748,19 @@ Symbol table '.symtab' contains 3 entries:
     def test_inventory_must_describe_the_reviewed_inputs(self):
         reality = {"source_commit": "a" * 40, "generated_at_utc": "2026-01-01T00:00:00Z"}
         matrix = {**reality, "symbols": [{"symbol": "printf"}]}
+        contracts = [{"symbol": "mallopt", "source_line": 13440, "semantic_class": "compat_noop"}]
         surface = {
             "source_tree_sha256": "b" * 64, "version_script_sha256": "c" * 64,
             "support_rows_sha256": hashlib.sha256(json.dumps(matrix["symbols"]).encode()).hexdigest(),
+            "contract_rows_sha256": hashlib.sha256(json.dumps(contracts, sort_keys=True).encode()).hexdigest(),
         }
         site = {"path": "crates/frankenlibc-abi/src/test.rs", "line": 7, "operation": "read"}
         row = {"env_key": "KEY", "accesses": [site], "metadata": {"default_value": "strict"}}
         live = {"inventory": [row], "unknown_or_ambiguous": []}
 
-        def issues(*, reviewed=matrix, semantic=surface, recorded=live):
-            return inventory_errors(reviewed, reality, semantic, recorded, live, "b" * 64, "c" * 64)
+        def issues(*, reviewed=matrix, semantic=surface, entries=contracts, recorded=live):
+            inventory = {"export_surface": semantic, "entries": entries}
+            return inventory_errors(reviewed, reality, inventory, recorded, live, "b" * 64, "c" * 64)
 
         self.assertEqual(issues(), [])
         self.assertIn("source_commit", issues(reviewed={**matrix, "source_commit": "d" * 40})[0])
@@ -765,6 +768,10 @@ Symbol table '.symtab' contains 3 entries:
             with self.subTest(field=field):
                 self.assertEqual(issues(semantic={**surface, field: "e" * 64}),
                                  [f"stale semantic inventory {field}"])
+        for change in ({"source_line": 13503}, {"semantic_class": "full_semantics"}):
+            with self.subTest(change=change):
+                self.assertEqual(issues(entries=[{**contracts[0], **change}]),
+                                 ["stale semantic inventory contract_rows_sha256"])
         for rows in ([], [{**row, "metadata": {"default_value": "hardened"}}],
                      [{**row, "accesses": [{**site, "line": 8}]}]):
             self.assertEqual(issues(recorded={"inventory": rows}),

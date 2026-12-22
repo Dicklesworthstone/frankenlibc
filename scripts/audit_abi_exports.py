@@ -373,7 +373,7 @@ def abi_environment(inventory: dict) -> dict:
     return result
 
 
-def inventory_errors(matrix: dict, reality: dict, surface: dict, environment: dict,
+def inventory_errors(matrix: dict, reality: dict, semantic: dict, environment: dict,
                      live_environment: dict, source_digest: str, map_digest: str) -> list[str]:
     """Keep provenance failures distinct from discrepancies in the inspected ELF."""
     errors = []
@@ -382,10 +382,12 @@ def inventory_errors(matrix: dict, reality: dict, surface: dict, environment: di
         errors.append("support_matrix.json source_commit disagrees with reality_report.v1.json")
     if matrix["generated_at_utc"] != reality["generated_at_utc"]:
         errors.append("support_matrix.json generated_at_utc disagrees with reality_report.v1.json")
+    surface = semantic["export_surface"]
     rows_digest = hashlib.sha256(json.dumps(matrix["symbols"], sort_keys=True).encode()).hexdigest()
+    contract_digest = hashlib.sha256(json.dumps(semantic["entries"], sort_keys=True).encode()).hexdigest()
     for field, digest in (("source_tree_sha256", source_digest), ("version_script_sha256", map_digest),
-                          ("support_rows_sha256", rows_digest)):
-        if surface[field] != digest:
+                          ("support_rows_sha256", rows_digest), ("contract_rows_sha256", contract_digest)):
+        if surface.get(field) != digest:
             errors.append(f"stale semantic inventory {field}")
     recorded, live = abi_environment(environment), abi_environment(live_environment)
     for key in sorted(recorded.keys() | live.keys()):
@@ -433,13 +435,14 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
     validate_matrix_rollups(matrix)
     conformance = ROOT / "tests" / "conformance"
     reality = read_json(conformance / "reality_report.v1.json")
-    surface = read_json(conformance / "semantic_contract_inventory.v1.json")["export_surface"]
+    semantic = read_json(conformance / "semantic_contract_inventory.v1.json")
+    surface = semantic["export_surface"]
     environment = read_json(conformance / "runtime_env_inventory.v1.json")
     maps = SRC.parent / "version_scripts"
     base_map = parse_version_script(read(maps / "libc.map"))
     source_digest = source_tree_sha256(sorted(SRC.rglob("*.rs")), ROOT)
     live_environment = build_inventory(scan_sources(ROOT, ABI_ENV_ROOTS))
-    issues = inventory_errors(matrix, reality, surface, environment, live_environment, source_digest,
+    issues = inventory_errors(matrix, reality, semantic, environment, live_environment, source_digest,
                               hashes[str((maps / "libc.map").relative_to(ROOT))])
     groups = {}
     for group in surface["groups"]:
