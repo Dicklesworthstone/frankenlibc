@@ -502,29 +502,70 @@ static void run_part1_libc_nss_db_syscalls(const char *tmpd) {
         printf("SYM __res_context_hostalias %s", prov);
         if (f_rcha && rctx) { char b[64]; unsetenv("HOSTALIASES"); printf(" | null=%d", f_rcha(rctx, "noalias", b, 64) == NULL); }
         putchar('\n');
-        typedef int (*rcmk_t)(void *, int, const char *, int, int, const unsigned char *, int, const unsigned char *, unsigned char *, int);
+        /* GNU resolv-internal.h puts the output immediately after data. */
+        typedef int (*rcmk_t)(void *, int, const char *, int, int, const unsigned char *, unsigned char *, int);
         rcmk_t f_rcmk = (rcmk_t)resolve_sym("__res_context_mkquery", NULL, &prov);
-        unsigned char mqb[128] = {0};
         printf("SYM __res_context_mkquery %s", prov);
-        if (f_rcmk && rctx) { int n = f_rcmk(rctx, 0, "example.com", 1, 1, NULL, 0, NULL, mqb, 128); printf(" | gt0=%d", n > 0); }
+        if (f_rcmk && rctx) {
+            for (int cap = 28; cap <= 29; ++cap) {
+                unsigned char storage[31];
+                memset(storage, 0xa5, sizeof(storage));
+                unsigned char *packet = storage + 1;
+                errno = 7777;
+                int n = f_rcmk(rctx, 0, "example.com", 1, 1, NULL, packet, cap);
+                int error = errno;
+                printf(" | cap=%d,n=%d,guards=%02x%02x", cap, n, storage[0], storage[cap + 1]);
+                if (n < 0) {
+                    printf(",errno=%d", error);
+                } else if (n <= cap) {
+                    /* Only the first two bytes (transaction ID) are random. */
+                    printf(",packet=");
+                    for (int i = 2; i < n; ++i) printf("%02x", packet[i]);
+                }
+            }
+        }
         putchar('\n');
         char over[300]; memset(over, 'a', 290); over[290] = 0;
         typedef int (*rcq_t)(void *, const char *, int, int, unsigned char *, int, unsigned char **, unsigned char **, int *, int *, int *);
         rcq_t f_rcq = (rcq_t)resolve_sym("__res_context_query", NULL, &prov);
         printf("SYM __res_context_query %s", prov);
-        if (f_rcq && rctx) { unsigned char a[64]; printf(" | r=%d", f_rcq(rctx, over, 1, 1, a, 64, NULL, NULL, NULL, NULL, NULL)); }
+        if (f_rcq && rctx) {
+            unsigned char a[64];
+            h_errno = 898;
+            errno = 897;
+            int rc = f_rcq(rctx, over, 1, 1, a, sizeof(a), NULL, NULL, NULL, NULL, NULL);
+            int error = errno;
+            int host_error = h_errno;
+            printf(" | r=%d,errno=%d,h_errno=%d", rc, error, host_error);
+        }
         putchar('\n');
         rcq_t f_rcs = (rcq_t)resolve_sym("__res_context_search", NULL, &prov);
         printf("SYM __res_context_search %s", prov);
-        if (f_rcs && rctx) { unsigned char a[64]; printf(" | r=%d", f_rcs(rctx, over, 1, 1, a, 64, NULL, NULL, NULL, NULL, NULL)); }
+        if (f_rcs && rctx) {
+            unsigned char a[64];
+            h_errno = 898;
+            errno = 897;
+            int rc = f_rcs(rctx, over, 1, 1, a, sizeof(a), NULL, NULL, NULL, NULL, NULL);
+            int error = errno;
+            int host_error = h_errno;
+            printf(" | r=%d,errno=%d,h_errno=%d", rc, error, host_error);
+        }
         putchar('\n');
         typedef int (*rcsn_t)(void *, const unsigned char *, int, const unsigned char *, int, unsigned char *, int, unsigned char **, unsigned char **, int *, int *, int *);
         rcsn_t f_rcsn = (rcsn_t)resolve_sym("__res_context_send", NULL, &prov);
         printf("SYM __res_context_send %s", prov);
         if (f_rcsn && rctx) {
-            fflush(NULL); pid_t c = fork();
-            if (c == 0) { alarm(1); unsigned char a[64]; int r = f_rcsn(rctx, (const unsigned char *)"\0", 1, NULL, 0, a, 64, NULL, NULL, NULL, NULL, NULL); _exit(r < 0 ? 1 : 0); }
-            int st = 0; waitpid(c, &st, 0); printf(" | done=%d", WIFEXITED(st) || WIFSIGNALED(st));
+            /* A valid IN A query with room for less than a DNS header in
+             * the reply must fail before any network access. */
+            static const unsigned char request[] =
+                "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                "\x05image\x04test\x00\x00\x01\x00\x01";
+            unsigned char answer[11];
+            errno = 897;
+            int rc = f_rcsn(rctx, request, sizeof(request) - 1, NULL, 0, answer,
+                            sizeof(answer), NULL, NULL, NULL, NULL, NULL);
+            int error = errno;
+            printf(" | r=%d,errno=%d", rc, error);
         }
         putchar('\n');
         typedef int (*rno_t)(void *, int, unsigned char *, int, int);

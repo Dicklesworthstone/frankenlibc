@@ -17623,7 +17623,9 @@ fn res_context_hostalias_uses_hostaliases_file() {
 fn res_context_mkquery_builds_query_packet() {
     use frankenlibc_abi::unistd_abi::__res_context_mkquery;
     let dname = CString::new("example.com").unwrap();
-    let mut buf = [0u8; 512];
+    let mut storage = [0xa5u8; 31];
+    // SAFETY: the name is live and the output has exactly 29 writable bytes
+    // between sentinels. A null context selects the thread's resolver.
     let rc = unsafe {
         __res_context_mkquery(
             std::ptr::null_mut(),
@@ -17632,13 +17634,13 @@ fn res_context_mkquery_builds_query_packet() {
             1,
             1,
             std::ptr::null(),
-            0,
-            std::ptr::null(),
-            buf.as_mut_ptr() as *mut c_void,
-            buf.len() as c_int,
+            storage.as_mut_ptr().add(1).cast(),
+            29,
         )
     };
     assert_eq!(rc, 29);
+    assert_eq!((storage[0], storage[30]), (0xa5, 0xa5));
+    let buf = &storage[1..30];
     assert_eq!(buf[2] & 0x80, 0, "QR should be 0 for a query");
     assert_eq!(buf[2] & 0x01, 1, "RD should be set");
     assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 1);
@@ -17650,6 +17652,25 @@ fn res_context_mkquery_builds_query_packet() {
     );
     assert_eq!(u16::from_be_bytes([buf[25], buf[26]]), 1);
     assert_eq!(u16::from_be_bytes([buf[27], buf[28]]), 1);
+
+    storage.fill(0xa5);
+    // SAFETY: identical inputs with one byte less output capacity. Read
+    // errno on the same thread before any assertions.
+    let (rc, error) = unsafe {
+        let rc = __res_context_mkquery(
+            std::ptr::null_mut(),
+            0,
+            dname.as_ptr(),
+            1,
+            1,
+            std::ptr::null(),
+            storage.as_mut_ptr().add(1).cast(),
+            28,
+        );
+        (rc, *frankenlibc_abi::errno_abi::__errno_location())
+    };
+    assert_eq!((rc, error), (-1, libc::EMSGSIZE));
+    assert_eq!((storage[0], storage[29]), (0xa5, 0xa5));
 }
 
 #[test]
@@ -17658,6 +17679,7 @@ fn res_context_query_rejects_null_answer_before_network() {
     use frankenlibc_abi::unistd_abi::__res_context_query;
     let name = CString::new("example.com").unwrap();
     unsafe { *__errno_location() = 0 };
+    // SAFETY: a null answer is rejected before use. No optional outputs.
     let rc = unsafe {
         __res_context_query(
             std::ptr::null_mut(),
@@ -17666,6 +17688,11 @@ fn res_context_query_rejects_null_answer_before_network() {
             1,
             std::ptr::null_mut(),
             512,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(rc, -1);
@@ -17678,6 +17705,7 @@ fn res_context_search_rejects_non_utf8_name_before_network() {
     use frankenlibc_abi::unistd_abi::__res_context_search;
     let mut buf = [0u8; 512];
     unsafe { *__errno_location() = 0 };
+    // SAFETY: this entry point rejects a null name before dereferencing it.
     let rc_null = unsafe {
         __res_context_search(
             std::ptr::null_mut(),
@@ -17686,6 +17714,11 @@ fn res_context_search_rejects_non_utf8_name_before_network() {
             1,
             buf.as_mut_ptr() as *mut c_void,
             buf.len() as c_int,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(rc_null, -1);
@@ -17695,6 +17728,7 @@ fn res_context_search_rejects_non_utf8_name_before_network() {
     // construction before any network socket I/O occurs.
     let malformed = CString::new("a..b.").unwrap();
     unsafe { *__errno_location() = 0 };
+    // SAFETY: the malformed name is NUL-terminated and buf is writable.
     let rc_malformed = unsafe {
         __res_context_search(
             std::ptr::null_mut(),
@@ -17703,6 +17737,11 @@ fn res_context_search_rejects_non_utf8_name_before_network() {
             1,
             buf.as_mut_ptr() as *mut c_void,
             buf.len() as c_int,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(rc_malformed, -1);
@@ -17716,6 +17755,7 @@ fn res_context_send_rejects_short_query_before_network() {
     let mut answer = [0u8; 512];
     let mut ansp: *mut c_void = std::ptr::null_mut();
     let mut ansp2: *mut c_void = std::ptr::null_mut();
+    // SAFETY: all spans have the stated sizes. There is no second packet.
     let rc = unsafe {
         __res_context_send(
             std::ptr::null_mut(),
@@ -17727,6 +17767,9 @@ fn res_context_send_rejects_short_query_before_network() {
             answer.len() as c_int,
             &mut ansp,
             &mut ansp2,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(rc, -1);
@@ -17741,6 +17784,8 @@ fn res_context_mkquery_accepts_allocated_resolv_context_and_nss_alias_erange() {
     assert!(!ctx.is_null(), "__resolv_context_get must succeed");
     let dname = CString::new("example.com").unwrap();
     let mut packet = [0u8; 512];
+    // SAFETY: ctx is live on this thread, and the name and packet span
+    // remain valid until the builder returns.
     let len = unsafe {
         __res_context_mkquery(
             ctx,
@@ -17748,8 +17793,6 @@ fn res_context_mkquery_accepts_allocated_resolv_context_and_nss_alias_erange() {
             dname.as_ptr(),
             1,
             1,
-            std::ptr::null(),
-            0,
             std::ptr::null(),
             packet.as_mut_ptr() as *mut c_void,
             packet.len() as c_int,
@@ -17848,6 +17891,7 @@ fn res_nopt_appends_edns0_opt_record() {
     use frankenlibc_abi::unistd_abi::{__res_context_mkquery, __res_nopt};
     let mut buf = [0u8; 512];
     let dname = CString::new("example.com").unwrap();
+    // SAFETY: the thread resolver receives a live C string and output span.
     let query_len = unsafe {
         __res_context_mkquery(
             std::ptr::null_mut(),
@@ -17855,8 +17899,6 @@ fn res_nopt_appends_edns0_opt_record() {
             dname.as_ptr(),
             1,
             1,
-            std::ptr::null(),
-            0,
             std::ptr::null(),
             buf.as_mut_ptr() as *mut c_void,
             buf.len() as c_int,

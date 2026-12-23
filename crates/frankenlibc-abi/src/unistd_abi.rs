@@ -16103,9 +16103,8 @@ pub unsafe extern "C" fn __res_context_hostalias(
     unsafe { crate::resolv_abi::__res_hostalias(statp.cast(), name, buf, buflen) }
 }
 
-/// `__res_context_mkquery(*ctx, op, *dname, class, type, *data,
-/// datalen, *newrr, *buf, buflen) -> int` — build a DNS query
-/// packet using the per-context resolver query builder.
+/// GNU's private context builder takes the destination immediately after
+/// `data`. Only the public res_mkquery/res_nmkquery APIs have datalen and newrr.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __res_context_mkquery(
@@ -16115,40 +16114,43 @@ pub unsafe extern "C" fn __res_context_mkquery(
     class: c_int,
     type_: c_int,
     data: *const c_void,
-    datalen: c_int,
-    newrr: *const c_void,
     buf: *mut c_void,
     buflen: c_int,
 ) -> c_int {
+    // SAFETY: resolve the caller's context on its owning thread before use.
     let Some((statp, use_global)) =
         (unsafe { crate::glibc_internal_abi::extract_resolv_context_statp(ctx) })
     else {
+        // SAFETY: this updates only the calling thread's errno.
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
+    let newrr = std::ptr::null();
     if use_global {
+        // SAFETY: the global builder validates the caller's strings and output.
         return unsafe {
             crate::resolv_state::global::mkquery(
                 op,
                 dname,
                 class,
                 type_,
-                (data, datalen, newrr),
+                (data, 0, newrr),
                 buf,
                 buflen,
             )
         };
     }
+    // SAFETY: the live context supplies statp. The stateful builder checks
+    // the same inputs and output span as the global path.
     unsafe {
-        crate::glibc_internal_abi::__res_nmkquery(
-            statp, op, dname, class, type_, data, datalen, newrr, buf, buflen,
-        )
+        crate::resolv_state::mkquery(statp, op, dname, class, type_, data, 0, newrr, buf, buflen)
     }
 }
 
-/// `__res_context_query(*ctx, name, class, type, *answer,
-/// anslen) -> int` — perform a DNS query through a resolver context.
+/// Query through a resolver context. Only the single caller-owned answer
+/// buffer is supported. Preserve the GNU slots for optional dynamic replies.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __res_context_query(
     ctx: *mut c_void,
     name: *const c_char,
@@ -16156,23 +16158,32 @@ pub unsafe extern "C" fn __res_context_query(
     type_: c_int,
     answer: *mut c_void,
     anslen: c_int,
+    _ansp: *mut *mut c_void,
+    _ansp2: *mut *mut c_void,
+    _nansp2: *mut c_int,
+    _resplen2: *mut c_int,
+    _ansp2_malloced: *mut c_int,
 ) -> c_int {
+    // SAFETY: resolve the caller's context on its owning thread before use.
     let Some((statp, use_global)) =
         (unsafe { crate::glibc_internal_abi::extract_resolv_context_statp(ctx) })
     else {
+        // SAFETY: this updates only the calling thread's errno.
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
     if use_global {
+        // SAFETY: the global query checks the name and answer span.
         return unsafe { crate::resolv_state::global::query(name, class, type_, answer, anslen) };
     }
+    // SAFETY: the live context supplies statp for the checked query.
     unsafe { crate::glibc_internal_abi::__res_nquery(statp, name, class, type_, answer, anslen) }
 }
 
-/// `__res_context_search(*ctx, name, class, type, *answer,
-/// anslen) -> int` — DNS query with search-list expansion through a
-/// resolver context.
+/// Search-list expansion with the same single-answer contract as
+/// `__res_context_query`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __res_context_search(
     ctx: *mut c_void,
     name: *const c_char,
@@ -16180,24 +16191,30 @@ pub unsafe extern "C" fn __res_context_search(
     type_: c_int,
     answer: *mut c_void,
     anslen: c_int,
+    _ansp: *mut *mut c_void,
+    _ansp2: *mut *mut c_void,
+    _nansp2: *mut c_int,
+    _resplen2: *mut c_int,
+    _ansp2_malloced: *mut c_int,
 ) -> c_int {
+    // SAFETY: resolve the caller's context on its owning thread before use.
     let Some((statp, use_global)) =
         (unsafe { crate::glibc_internal_abi::extract_resolv_context_statp(ctx) })
     else {
+        // SAFETY: this updates only the calling thread's errno.
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
     if use_global {
+        // SAFETY: the global search checks the name and answer span.
         return unsafe { crate::resolv_state::global::search(name, class, type_, answer, anslen) };
     }
+    // SAFETY: the live context supplies statp for the checked search.
     unsafe { crate::glibc_internal_abi::__res_nsearch(statp, name, class, type_, answer, anslen) }
 }
 
-/// `__res_context_send(*ctx, *buf, buflen, *buf2, buflen2,
-/// *answer, anslen, *anssiz, *thishreply) -> int` — send a
-/// pre-built DNS query through a resolver context. The primary query
-/// path is native; the optional secondary query buffer is ignored
-/// until dual-question replies are modeled.
+/// Send a pre-built DNS query through a resolver context. Only the primary
+/// query and caller-owned answer are supported.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __res_context_send(
@@ -16210,16 +16227,23 @@ pub unsafe extern "C" fn __res_context_send(
     anslen: c_int,
     _ansp: *mut *mut c_void,
     _ansp2: *mut *mut c_void,
+    _nansp2: *mut c_int,
+    _resplen2: *mut c_int,
+    _ansp2_malloced: *mut c_int,
 ) -> c_int {
+    // SAFETY: resolve the caller's context on its owning thread before use.
     let Some((statp, use_global)) =
         (unsafe { crate::glibc_internal_abi::extract_resolv_context_statp(ctx) })
     else {
+        // SAFETY: this updates only the calling thread's errno.
         unsafe { set_abi_errno(libc::EINVAL) };
         return -1;
     };
     if use_global {
+        // SAFETY: the global sender checks the query and answer spans.
         return unsafe { crate::resolv_state::global::send(buf, buflen, answer, anslen) };
     }
+    // SAFETY: the live context supplies statp for the checked send.
     unsafe { crate::glibc_internal_abi::__res_nsend(statp, buf, buflen, answer, anslen) }
 }
 

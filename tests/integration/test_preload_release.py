@@ -980,6 +980,21 @@ def resolver_context_call(bind, operation, name):
     ctx = acquire()
     assert ctx
     try:
+        if operation == "context_mkquery":
+            # The private builder omits datalen and newrr. The only variable
+            # bytes in this image's IN A question are its transaction ID.
+            build = bind("__res_context_mkquery", I, P, I, S, I, I, P, P, I)
+            rows = []
+            for capacity in (27, 28):
+                storage = (c.c_ubyte * (capacity + 2))()
+                c.memset(storage, 0xa5, len(storage))
+                c.set_errno(897)
+                size = build(ctx, 0, name, 1, 1, None, c.byref(storage, 1), capacity)
+                saved = c.get_errno()
+                assert storage[0] == storage[-1] == 0xa5
+                assert size <= capacity
+                rows.append([size, saved if size < 0 else bytes(storage[3:size + 1]).hex()])
+            return rows
         if operation in ("context_only", "context_send"):
             # Use the public packet builder so the send check depends only
             # on a real context and a well-formed wire question.
@@ -1002,6 +1017,13 @@ def resolver_context_call(bind, operation, name):
         return [rc, c.get_errno(), herr[0]]
     finally:
         release(ctx)
+
+
+def test_resolver_context_packet_builder(tmp_path):
+    wire = b"\x01\x00\x00\x01" + bytes(6) + b"\x05image\x04test\0\0\1\0\1"
+    compare_resolver(tmp_path, [
+        ("files", "context_mkquery", [[-1, errno.EMSGSIZE], [28, wire.hex()]], 0),
+    ])
 
 
 def test_resolver_context_under_files_only(tmp_path):
