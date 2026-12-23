@@ -639,12 +639,13 @@ def test_no_nis_service_or_ambient_lookup(tmp_path):
         assert end == begin + 1, (mode, rows[begin:end + 1])
 
 
+class Addrinfo(c.Structure):
+    _fields_ = [("flags", I), ("family", I), ("socktype", I), ("protocol", I),
+                ("length", c.c_uint), ("address", P), ("canonname", P), ("next", P)]
+
+
 def resolver_call(bind, operation):
     import socket
-
-    class Addrinfo(c.Structure):
-        _fields_ = [("flags", I), ("family", I), ("socktype", I), ("protocol", I),
-                    ("length", c.c_uint), ("address", P), ("canonname", P), ("next", P)]
 
     name = b"absent.test" if operation == "missing" else b"image.test"
     ip = socket.inet_aton("192.0.2.81")
@@ -808,6 +809,82 @@ def compare_resolver(tmp_path, cases):
         if results["glibc"] != [expected, packets] or any(results[m] != results["glibc"] for m in MODES):
             failures.append((policy, operation, results))
     assert not failures, failures
+
+
+def hosts_multi_probe(provider):
+    import socket
+
+    class Hostent(c.Structure):
+        _fields_ = [("name", S), ("aliases", P), ("family", I), ("length", I),
+                    ("addresses", c.POINTER(P))]
+
+    lookup = abi("getaddrinfo", I, S, S, P, P, provider=provider)
+    free = abi("freeaddrinfo", None, P, provider=provider)
+    by_name = abi("gethostbyname2", c.POINTER(Hostent), S, I, provider=provider)
+    herr = abi("__h_errno_location", c.POINTER(I), provider=provider)()
+    rows = []
+    for family, offset, size, length in ((socket.AF_INET, 4, 4, 16), (socket.AF_INET6, 8, 16, 28)):
+        hints = Addrinfo(0, family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        out = c.POINTER(Addrinfo)()
+        rc = lookup(b"image.test", None, c.byref(hints), c.byref(out))
+        error = c.get_errno()
+        assert rc == 0 and out, (family, rc, error)
+        addresses = []
+        try:
+            current = out
+            while current:
+                row = current.contents
+                assert row.family == family and row.length == length and row.address
+                assert len(addresses) < 2, "unexpected or cyclic addrinfo list"
+                addresses.append(socket.inet_ntop(family, c.string_at(row.address + offset, size)))
+                current = c.cast(row.next, c.POINTER(Addrinfo))
+        finally:
+            free(out)
+        rows.append(addresses)
+
+        for seed in (0, 897):
+            for name in (b"image.test", b"absent.test"):
+                herr[0] = seed
+                c.set_errno(seed)
+                answer = by_name(name, family)
+                saved, host_error = c.get_errno(), herr[0]
+                # The error channel for a failed lookup is h_errno. Neither
+                # errno nor h_errno after success is an address oracle.
+                if name == b"absent.test":
+                    assert not answer and host_error == 1, (family, seed, saved, host_error)
+                    continue
+                assert answer, (family, seed, saved, host_error)
+                host = answer.contents
+                assert host.name == name and host.family == family and host.length == size
+                values = []
+                while host.addresses[len(values)]:
+                    assert len(values) < 2, "unexpected hostent address count"
+                    values.append(socket.inet_ntop(family, c.string_at(host.addresses[len(values)], size)))
+                assert values == addresses, (family, seed, values, addresses)
+    return rows
+
+
+def test_image_host_conf_multi(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from audit_abi_exports import image_configuration
+
+    for index, (config, multi) in enumerate(((None, False), ("multi off", False), ("multi on", True),
+                                             ("multi on\nmulti off", False), ("MULTI ON # enabled", True))):
+        root = tmp_path / str(index)
+        etc = root / "etc"
+        etc.mkdir(parents=True)
+        (etc / "nsswitch.conf").write_text("hosts: files\n")
+        (etc / "hosts").write_text("192.0.2.81 image.test\n2001:db8::81 image.test\n"
+                                   "192.0.2.82 image.test\n2001:db8::82 image.test\n")
+        if config is not None:
+            (etc / "host.conf").write_text(config + "\n")
+        image = image_configuration(root, None)
+        assert not image["blocked"] and image["hosts_multi"] is multi, image
+        results = image_results("hosts_multi", ["--ro-bind", str(etc), "/etc"])
+        count = 2 if multi else 1
+        assert results["glibc"] == [["192.0.2.81", "192.0.2.82"][:count],
+                                    ["2001:db8::81", "2001:db8::82"][:count]], (config, results)
+        assert all(results[mode] == results["glibc"] for mode in MODES), (config, results)
 
 
 def test_resolver_interfaces_without_sysfs(tmp_path):
@@ -1526,6 +1603,7 @@ def test_nis_errors_release(record_testsuite_property):
 if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
+              "hosts_multi": hosts_multi_probe,
               "locale_names": locale_names_probe, "locale_width": locale_width_probe,
               "netdb": netdb_probe, "accounts": account_probe, "nis_xdr": nis_xdr_probe,
               "nis_errors": nis_errors_probe}

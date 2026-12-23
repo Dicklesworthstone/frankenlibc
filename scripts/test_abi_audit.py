@@ -84,6 +84,44 @@ class ImageAudit(unittest.TestCase):
         self.assertNotIn("etc/hosts", result["files_sha256"])
         self.assertEqual(result["locales"], {"C.UTF-8": "builtin"})
 
+    def test_host_conf_multi_uses_only_the_image(self):
+        root = self.image()
+        path = root / "etc/host.conf"
+        result = image_configuration(root, None)
+        self.assertFalse(result["hosts_multi"])
+        self.assertNotIn("etc/host.conf", result["files_sha256"])
+        for data, multi in (
+            (b"", False),
+            (b"# multi on\nreorder off\n", False),
+            (b"multi off\n\tMULTI\tOn # both addresses\r\n", True),
+            (b"multi on\nmulti off", False),
+        ):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                result = image_configuration(root, None)
+                self.assertEqual(result["errors"], [])
+                self.assertIs(result["hosts_multi"], multi)
+                self.assertEqual(result["files_sha256"]["etc/host.conf"], hashlib.sha256(data).hexdigest())
+
+    def test_host_conf_rejects_unqualified_policy_and_external_paths(self):
+        for directive in (b"multi", b"multi yes", b"multi on extra", b"multi\von", b"reorder on", b"trim .test"):
+            with self.subTest(directive=directive):
+                root = self.image()
+                (root / "etc/host.conf").write_bytes(b"multi on\n" + directive)
+                result = image_configuration(root, None)
+                self.assertTrue(result["blocked"])
+                self.assertNotIn("hosts_multi", result)
+                self.assertIn("etc/host.conf:2", result["errors"][0])
+        for target in ("missing", "../../../host.conf"):
+            with self.subTest(target=target):
+                root = self.image(hosts=False)
+                (root / "etc/host.conf").symlink_to(target)
+                result = image_configuration(root, None)
+                self.assertTrue(result["blocked"])
+                self.assertIn("missing image file etc/hosts", result["errors"])
+                self.assertTrue(any("etc/host.conf" in err for err in result["errors"]))
+                self.assertNotIn("etc/host.conf", result["files_sha256"])
+
     def test_missing_and_unavailable_sources_remain_visible(self):
         for policy, resolver, expected in (
             (None, None, "missing image file etc/resolv.conf"),
@@ -1460,6 +1498,21 @@ class StartupImports(unittest.TestCase):
                     self.assertFalse(rows["app"]["blocked"])
                     self.assertNotIn("etc/resolv.conf", image["files_sha256"])
 
+    def files_binding(self, root, machine, name):
+        definition = f"FUNC GLOBAL DEFAULT 1 {name}"
+        runtime = self.table(definition=definition, machine=machine)
+        plugin = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
+        programs = {"client": self.table("plugin", machine=machine),
+                    "local": self.table("plugin", definition=definition, machine=machine),
+                    "weak": self.table("libc.so.6", symbol=f"FUNC WEAK DEFAULT UND {name}", machine=machine)}
+        image = image_configuration(root, None)
+        self.assertFalse(image["blocked"])
+        self.assertNotIn("etc/host.conf", image["files_sha256"])
+        rows = self.verdicts(programs, {"plugin": plugin}, runtime, image=image, image_root=root)
+        self.assertFalse(rows["local"]["blocked"])
+        self.assertFalse(rows["weak"]["blocked"])
+        return rows["client"], image
+
     def test_direct_hosts_file_bindings_in_a_dns_only_image(self):
         root = Path(tempfile.mkdtemp(prefix="abi-dns-only-"))
         (root / "etc").mkdir()
@@ -1476,20 +1529,10 @@ class StartupImports(unittest.TestCase):
         for machine in INTERPRETER_ALIASES:
             for name in direct + ordinary:
                 with self.subTest(machine=machine, name=name):
-                    definition = f"FUNC GLOBAL DEFAULT 1 {name}"
-                    runtime = self.table(definition=definition, machine=machine)
-                    plugin = self.table("libc.so.6", symbol=f"FUNC GLOBAL DEFAULT UND {name}", machine=machine)
-                    programs = {"client": self.table("plugin", machine=machine),
-                                "local": self.table("plugin", definition=definition, machine=machine),
-                                "weak": self.table("libc.so.6", symbol=f"FUNC WEAK DEFAULT UND {name}", machine=machine)}
-                    image = image_configuration(root, None)
-                    self.assertFalse(image["blocked"])
-                    rows = self.verdicts(programs, {"plugin": plugin}, runtime, image=image, image_root=root)
-                    self.assertFalse(rows["local"]["blocked"])
-                    self.assertFalse(rows["weak"]["blocked"])
-                    self.assertEqual(rows["client"]["blocked"], name in direct)
+                    client, _ = self.files_binding(root, machine, name)
+                    self.assertEqual(client["blocked"], name in direct)
                     if name in direct:
-                        blocker, = rows["client"]["blockers"]
+                        blocker, = client["blockers"]
                         self.assertEqual(blocker["path"], "plugin")
                         self.assertEqual(blocker["companion_errors"], [f"{name}: missing image file etc/hosts"])
 
@@ -1503,6 +1546,35 @@ class StartupImports(unittest.TestCase):
         rows = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)
         self.assertFalse(rows["app"]["blocked"])
         self.assertEqual(image["files_sha256"]["etc/hosts"], hashlib.sha256(data).hexdigest())
+
+    def test_direct_host_conf_only_for_files_name_lookups(self):
+        root = Path(tempfile.mkdtemp(prefix="abi-host-conf-"))
+        (root / "etc").mkdir()
+        (root / "etc/nsswitch.conf").write_text("hosts: dns\n")
+        (root / "etc/resolv.conf").write_text("nameserver 192.0.2.53\n")
+        (root / "etc/hosts").write_text("192.0.2.81 image.test\n")
+        conf = root / "etc/host.conf"
+        conf.write_text("multi yes\n")
+        uses_multi = ("_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r",
+                      "_nss_files_gethostbyname3_r", "_nss_files_gethostbyname4_r")
+        for machine in INTERPRETER_ALIASES:
+            for name in (*uses_multi, "getaddrinfo", "_gethtbyname2", "_nss_files_gethostbyaddr_r",
+                         "_nss_files_getcanonname_r", "_nss_files_gethostent_r"):
+                with self.subTest(machine=machine, name=name):
+                    client, image = self.files_binding(root, machine, name)
+                    self.assertEqual(client["blocked"], name in uses_multi)
+                    self.assertEqual("etc/host.conf" in image["files_sha256"], name in uses_multi)
+                    if name in uses_multi:
+                        blocker, = client["blockers"]
+                        self.assertEqual(blocker["path"], "plugin")
+                        self.assertIn("etc/host.conf:1", blocker["companion_errors"][0])
+
+        conf.write_bytes(b"multi on\n")
+        for machine in INTERPRETER_ALIASES:
+            client, image = self.files_binding(root, machine, "_nss_files_gethostbyname4_r")
+            self.assertFalse(client["blocked"])
+            self.assertTrue(image["hosts_multi"])
+            self.assertEqual(image["files_sha256"]["etc/host.conf"], hashlib.sha256(conf.read_bytes()).hexdigest())
 
     def test_netdb_files_follow_the_winning_binding(self):
         root = Path(tempfile.mkdtemp(prefix="abi-netdb-"))

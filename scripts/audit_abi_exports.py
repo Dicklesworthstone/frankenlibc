@@ -837,11 +837,14 @@ RPC_IDENTITY_FILES = {
 }
 # These functions go straight to the hosts file even with "hosts: dns".
 # _sethtent only resets a cursor. _nss_files_gethostton_r reads /etc/ethers.
-DIRECT_HOSTS_IMPORTS = {
+DIRECT_HOSTS_MULTI_IMPORTS = {
+    "_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r",
+    "_nss_files_gethostbyname3_r", "_nss_files_gethostbyname4_r",
+}
+DIRECT_HOSTS_IMPORTS = DIRECT_HOSTS_MULTI_IMPORTS | {
     "_gethtent", "_gethtbyname", "_gethtbyname2", "_gethtbyaddr",
     "_nss_files_sethostent", "_nss_files_gethostent_r", "_nss_files_getcanonname_r",
-    "_nss_files_gethostbyname_r", "_nss_files_gethostbyname2_r", "_nss_files_gethostbyname3_r",
-    "_nss_files_gethostbyname4_r", "_nss_files_gethostbyaddr_r", "_nss_files_gethostbyaddr2_r",
+    "_nss_files_gethostbyaddr_r", "_nss_files_gethostbyaddr2_r",
 }
 # NetdbIteration and the reentrant lookups share these files. The netgroup
 # getters only consume an existing cursor. Opening that cursor reads the file.
@@ -1218,6 +1221,29 @@ def nss_uses_dns(report):
     return any("dns" in sources.get(database, ()) for database in ("hosts", "networks"))
 
 
+def image_host_conf_error(read, report):
+    """Qualify the file policy used by nss_files_hosts_multi without process overrides."""
+    try:
+        data = read("etc/host.conf", optional=True) or b""
+    except ValueError as error:
+        return str(error)
+    multi = False
+    for number, line in enumerate(data.split(b"\n"), 1):
+        line = line.partition(b"#")[0].strip(CONFIG_WHITESPACE)
+        if not line:
+            continue
+        fields = re.split(rb"[ \t\r\f]+", line.lower(), maxsplit=2)
+        if fields == [b"reorder", b"off"]:
+            continue
+        if fields[0] != b"multi":
+            return f"etc/host.conf:{number}: unsupported hosts directive"
+        if len(fields) != 2 or fields[1] not in (b"on", b"off"):
+            return f"etc/host.conf:{number}: expected multi on or multi off"
+        multi = fields[1] == b"on"
+    report["hosts_multi"] = multi
+    return None
+
+
 def image_hosts(read, report, errors):
     sources = image_nss(read("etc/nsswitch.conf", optional=True) or b"", report, errors)
     for source in dict.fromkeys(sources):
@@ -1225,9 +1251,11 @@ def image_hosts(read, report, errors):
             errors.append(f"unsupported hosts module libnss_{source}.so.2")
     if "files" in sources:
         try:
-            read("etc/hosts")
+            read("etc/hosts", digest_only=True)
         except ValueError as error:
             errors.append(str(error))
+        if error := image_host_conf_error(read, report):
+            errors.append(error)
     if nss_uses_dns(report):
         errors.extend(image_nameservers(read, report))
 
@@ -1369,6 +1397,10 @@ def image_binding_check(root, image, runtime):
         return ", ".join(image_nameservers(read, image))
 
     @cache
+    def host_conf_error():
+        return image_host_conf_error(read, image)
+
+    @cache
     def file_error(path, max_bytes=None):
         try:
             read(path, max_bytes=max_bytes, digest_only=True)
@@ -1384,6 +1416,8 @@ def image_binding_check(root, image, runtime):
             error = resolver_error()
         elif symbol in DIRECT_HOSTS_IMPORTS and not hosts_checked:
             error = file_error("etc/hosts")
+            if not error and symbol in DIRECT_HOSTS_MULTI_IMPORTS:
+                error = host_conf_error()
         elif database := NSS_FILE_IMPORTS.get(symbol):
             # initgroups has its own policy but uses the group file.
             filename = "group" if database == "initgroups" else database

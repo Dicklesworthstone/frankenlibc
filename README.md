@@ -249,11 +249,11 @@ target loader cannot apply. The audit ignores link-time records outside these ta
 relocation such as `stdout`, the first matching provider outside the executable must cover the destination.
 
 Include `--consumer ./ld-frankenlibc.so` for strong imports from the interpreter, such as `__tls_get_addr@GLIBC_2.3`. Its symbols enter scope at its `DT_NEEDED` entry.
-The audit checks interpreter version definitions when present. A named request can bind to a matching runtime version or a plain loader export.
-A default export at another version cannot satisfy it. See `companion_errors` for missing providers, version mismatches, incompatible symbols,
-AArch64 calling convention errors and required NSS modules.
+The audit checks interpreter version definitions when present. A named request can bind to a matching runtime version or a plain loader export. A default export at another version cannot satisfy it. See `companion_errors` for missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and required NSS modules.
 
 Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for inherited policies and active `compat` backends. External NSS modules and NSS use of DNS without an explicit nameserver block the image. Direct lookups bypass the hosts policy. For example, `res_query` needs a nameserver in the image’s `/etc/resolv.conf` even with `hosts: files`, and `_nss_files_gethostbyname_r` needs `/etc/hosts` even with `hosts: dns`.
+
+For files lookups by name, `image.hosts_multi` reports whether a family-specific lookup returns all matching addresses. The last `multi on` or `multi off` in the image’s `/etc/host.conf` wins. The default is off. The audit hashes the optional file, accepts `reorder off` and flags malformed or unsupported directives. It ignores process overrides. Run `test_image_host_conf_multi` to compare IPv4 and IPv6 results in isolated images.
 
 The audit reports missing resources per program in `startup_scopes`. Lookups for `services`, `protocols`, `networks`, `rpc`, `ethers`, `netgroup`, `passwd`, `group`, `shadow`, `gshadow` and `aliases` default to files under `/etc`. The audit checks that it can open the two shadow files without reading their contents. The `initgroups` policy selects sources for supplementary groups in `/etc/group`. Direct files calls bypass public policies. Direct `compat` calls need a `files` backend in `image.compat_sources`. DNS supports keyed network lookups. Enumeration needs `files`. Run `test_netdb_image_files` to compare real lookups in isolated images.
 
@@ -3471,7 +3471,7 @@ A few design choices in this trace are worth pointing out:
 
 - **`nsswitch.conf`-ordered resolution**: `files`, native UDP/TCP `dns`, and installed `libnss_*` modules share one source-ordering and `[STATUS=action]` policy (`addrinfo/hosts_policy.rs`). Standalone builds report dynamic module sources unavailable while keeping `files` and native `dns`.
 - **`/etc/hosts` and `/etc/nsswitch.conf` caching**: configuration reloads when file metadata (`len`, `mtime`, `ino`) changes; `FRANKENLIBC_HOSTS_PATH`, `FRANKENLIBC_NSSWITCH_CONF`, and `FRANKENLIBC_RESOLV_CONF` override paths for isolated tests.
-- **Multi-address support**: a hostname with multiple `/etc/hosts` or DNS/NSS records produces an `addrinfo` chain with all matching addresses, preserving `AI_CANONNAME` and IPv6 scope IDs.
+- **Multi-address support** for `addrinfo` chains preserves `AI_CANONNAME` and IPv6 scope IDs. For family-specific `/etc/hosts` lookups, set `multi on` in `/etc/host.conf` to include additional matching addresses.
 - **Service parsing** handles both numeric strings ("80") and named services ("http") via `/etc/services` lookup.
 - **`gai_strerror` text** is byte-aligned with glibc (Phase 16) because some programs key error-handling on the exact string.
 
