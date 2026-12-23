@@ -55,7 +55,7 @@ from functools import cache
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, MAX_STATIC_TLS_MODULES,
-    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, inspect_startup,
+    NIS_STATUS, RESTRICTED_NIS, inspect_startup,
     Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
     StartupScope, identity, interpreter_metadata, nis_imports, provider_abi, startup_scopes, unsupported_loader_requirements,
     version_graph, version_needs,
@@ -68,6 +68,12 @@ RUST_FN = re.compile(
     r'\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern "Rust" )?fn (\w+)\s*[(<]'
 )
 EXPORT_ATTR = re.compile(r'[\[(,]\s*(?:no_mangle\b|export_name\s*=)')
+
+# Report local diagnostics alongside the service surface, but never include
+# them in the linker's set of imports that require a live provider.
+NIS_EXPORT_GROUPS = {**RESTRICTED_NIS, "yp_diagnostics": {"yperr_string", "ypbinderr_string", "ypprot_err"}}
+NIS_EXPORT_STATUS = {**NIS_STATUS, "yp_diagnostics": "local_only"}
+NIS_EXPORT_CAPABILITY = {name: group for group, names in NIS_EXPORT_GROUPS.items() for name in names}
 
 # Deliberately internal: bench drivers, test hooks, x87 asm-shim helpers, and
 # native-loader internal entrypoints that are `extern "C"` for call-shape
@@ -542,9 +548,9 @@ def expected_exports(arch: str, mode: str) -> tuple[dict[Export, dict], dict]:
                 "semantic_status": group["semantic_status"], "semantic_group": group["id"],
                 "libc_map": base_map.get(name, []),
             }
-            if name in NIS_REQUIREMENT:
-                capability = NIS_REQUIREMENT[name]
-                entry.update(capability=capability, operational_status=NIS_STATUS[capability])
+            if name in NIS_EXPORT_CAPABILITY:
+                capability = NIS_EXPORT_CAPABILITY[name]
+                entry.update(capability=capability, operational_status=NIS_EXPORT_STATUS[capability])
             if (name, version) in same_address:
                 entry["alias_of"] = same_address[name, version]
             if (name, version) in distinct_address:
@@ -799,10 +805,10 @@ def nis_coverage(actual, expected):
     present = {key.name for key in actual}
     declared = {key.name for key in expected}
     return {
-        group: {"operational_status": NIS_STATUS[group], "reviewed": len(names),
+        group: {"operational_status": NIS_EXPORT_STATUS[group], "reviewed": len(names),
                 "expected": len(names & declared), "exported": len(names & present),
                 "symbols": sorted(names & present)}
-        for group, names in RESTRICTED_NIS.items()
+        for group, names in NIS_EXPORT_GROUPS.items()
     }
 
 

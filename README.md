@@ -224,8 +224,8 @@ with status 3 on drift, including when `--json-only` prints just the report path
 
 The files-and-DNS profile has no YP or NIS+ provider. The ABI report lists 11 public `yp_*`
 operations, `__yp_check`, two cold-start helpers and 68 other NIS+ stubs as unavailable under
-`nis_compatibility`. It tracks the 31 local NIS XDR operations separately. Local name parsing
-and error formatting need no provider. Check an executable and its DSOs without loading them
+`nis_compatibility`. It counts the 31 NIS XDR operations separately. The three `yp_diagnostics`
+helpers are `local_only` and need no service. Check an executable and its DSOs without loading them
 with `python3 scripts/audit_abi_exports.py --consumer ./app --consumer ./libapp.so`.
 Exit 3 flags required unavailable or unverified NIS imports, unsupported audit or filter tags,
 or unsupported startup relocations. The linker and workload checks enforce these rules too.

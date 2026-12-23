@@ -658,7 +658,7 @@ Version needs section '.gnu.version_r' contains 2 entries:
                     {**item, "required": True}])
                 self.assertEqual(nis_imports(table.replace("GLOBAL DEFAULT UND", "WEAK DEFAULT UND")), [
                     {**item, "required": False}])
-        for local in ("getaddrinfo", "yperr_string", "ypbinderr_string", "xdr_string", "yp_master_copy",
+        for local in ("getaddrinfo", "yperr_string", "ypbinderr_string", "ypprot_err", "xdr_string", "yp_master_copy",
                       "nis_domain_of", "nis_leaf_of_r", "nis_sperror", "nis_dir_cmp", "nis_lookup_copy"):
             self.assertEqual(nis_imports(strong.replace("yp_master", local)), [])
         self.assertEqual(nis_imports(HEADER.replace("convert", "yp_master")), [])
@@ -697,6 +697,24 @@ Version needs section '.gnu.version_r' contains 2 entries:
         self.assertEqual(report["nis_cold_start"]["operational_status"], "unavailable")
         self.assertEqual(report["yp_service"], {"expected": 2, "exported": 1, "reviewed": 11,
                                                 "operational_status": "unavailable", "symbols": ["yp_bind"]})
+
+    def test_yp_diagnostics_are_independent_of_live_service_coverage(self):
+        helpers = {"yperr_string", "ypbinderr_string", "ypprot_err"}
+        expected = {Export(name) for name in helpers | RESTRICTED_NIS["yp_service"]}
+        actual = {Export("yperr_string", "V1"), Export("yperr_string", "V2", True),
+                  Export("ypbinderr_string"), Export("yp_bind"), Export("yp_other")}
+        report = nis_coverage(actual, expected)
+        self.assertEqual(report["yp_diagnostics"], {
+            "expected": 3, "exported": 2, "reviewed": 3, "operational_status": "local_only",
+            "symbols": ["ypbinderr_string", "yperr_string"],
+        })
+        self.assertEqual(report["yp_service"]["symbols"], ["yp_bind"])
+        self.assertEqual(report["yp_service"]["operational_status"], "unavailable")
+        for missing in helpers:
+            reduced = expected - {Export(missing)}
+            coverage = nis_coverage(reduced, expected)
+            self.assertEqual(coverage["yp_diagnostics"]["symbols"], sorted(helpers - {missing}))
+            self.assertEqual(coverage["yp_service"], nis_coverage(expected, expected)["yp_service"])
 
     @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 libgcc symbol versions")
     def test_gcc_consumer_exercises_every_owned_helper_against_host(self):
@@ -1126,6 +1144,12 @@ Symbol table '.symtab' contains 3 entries:
                                if data.get("operational_status") == "unavailable"}
                 unverified = {key.name for key, data in profile.items()
                               if data.get("operational_status") == "unverified"}
+                diagnostics = {key.name for key, data in profile.items()
+                               if data.get("capability") == "yp_diagnostics"
+                               and data.get("operational_status") == "local_only"}
+                self.assertEqual(diagnostics, {"yperr_string", "ypbinderr_string", "ypprot_err"})
+                self.assertEqual({key.name for key in profile if key.name.startswith("yp")},
+                                 RESTRICTED_NIS["yp_service"] | diagnostics)
                 self.assertEqual(unverified, RESTRICTED_NIS["nis_xdr"])
                 self.assertEqual(unavailable, set().union(*RESTRICTED_NIS.values()) - unverified)
             self.assertIn("FRANKENLIBC_CLOSURE_REEXEC_ACTIVE",
