@@ -117,12 +117,18 @@ fn execute_case(case: &FixtureCase, active_mode: &str) -> RunnerCaseEvidence {
                 notes.push(note.to_string());
             }
             let host_match_kind = expected_output_match(&case.expected_output, &run.host_output);
-            let report_host_output = report_actual_output(
-                &case.function,
-                &case.expected_output,
-                &report_note_output(&run.host_output),
-                host_match_kind,
-            );
+            // Typed comparisons must replay the original bytes. For example,
+            // memcpy can copy "-nan" without performing floating point work.
+            let report_host_output = if observed.host_observation.is_some() {
+                run.host_output
+            } else {
+                report_actual_output(
+                    &case.function,
+                    &case.expected_output,
+                    &report_note_output(&run.host_output),
+                    host_match_kind,
+                )
+            };
 
             let mut diff_out = None;
             if match_kind.is_none() {

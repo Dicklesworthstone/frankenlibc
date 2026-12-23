@@ -590,6 +590,22 @@ pub struct HostObservation {
     /// or an element offset. Writers return 1 for dst and 0 otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wmem: Option<WideMemoryObservation>,
+    /// Full byte operands and effects, including the untouched destination tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ByteMemoryObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteMemoryObservation {
+    pub source: Vec<u8>,
+    pub second_source: Vec<u8>,
+    pub character: Option<u8>,
+    /// Source and destination offsets in one buffer for overlapping memmove.
+    pub offsets: Option<(usize, usize)>,
+    pub host_destination: Vec<u8>,
+    pub candidate_destination: Vec<u8>,
+    pub host_errno_before: i32,
+    pub host_errno_after: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,7 +636,15 @@ impl HostObservation {
         function.starts_with("stdc_")
             || ctype_entry(function).is_some()
             || inet_function(function)
+            || byte_memory_function(function)
             || wmem_function(function)
+    }
+
+    /// A local bounds-policy case has no C call and hence no errno slot.
+    #[must_use]
+    pub fn undefined_memory_request(function: &str, inputs: &serde_json::Value) -> bool {
+        byte_memory_function(function)
+            && ByteMemoryCase::parse(function, inputs).is_ok_and(|case| !case.defined())
     }
 
     /// A repeated close has a local policy result only. Revalidate this
@@ -663,6 +687,41 @@ impl HostObservation {
                 return Err("invalid repeated dlclose evidence".into());
             }
             return Ok(None);
+        }
+        if byte_memory_function(function) {
+            let case = ByteMemoryCase::parse(function, inputs)?;
+            if !case.defined() {
+                if recorded.is_some()
+                    || candidate.is_some()
+                    || host_output != "UB"
+                    || impl_output != case.local_output(mode)?
+                {
+                    return Err(format!("invalid undefined memory request for {function}"));
+                }
+                return Ok(None);
+            }
+            if !process.is_some_and(|p| p.matches(mode)) {
+                return Err(format!("byte memory ABI mode mismatch for {function}"));
+            }
+            let call = recorded.ok_or("missing byte memory reference")?;
+            let buffers = call.memory.as_ref().ok_or("missing byte memory buffers")?;
+            let reference = case.measure(true)?;
+            let abi = candidate.ok_or("missing byte memory ABI observation")?;
+            let result = abi.return_value.ok_or("missing byte memory return")?;
+            let after = abi.errno_after.ok_or("missing byte memory errno")?;
+            let dst = &buffers.candidate_destination;
+            if abi.provider != ErrorProvider::FrankenlibcAbi
+                || abi.channel != ErrorChannel::Preserved
+                || abi.thread_id.is_none_or(|tid| tid <= 0)
+                || abi.errno_before != Some(case.seed)
+                || dst.len() != case.dst_len
+                || case.host_record(mode, &reference, dst)? != *call
+                || case.output(reference.result, &reference.destination)? != host_output
+                || case.output(result, dst)? != impl_output
+            {
+                return Err(format!("invalid byte memory observation for {function}"));
+            }
+            return Ok(Some(case.agrees(&reference, result, after, dst)));
         }
         if wmem_function(function) {
             if !process.is_some_and(|p| p.matches(mode)) {
@@ -757,6 +816,14 @@ impl ObservedExecution {
     pub fn symbol_host_parity(&self) -> Option<bool> {
         match self.printf.as_deref() {
             Some(observed) => observed.symbol_parity(),
+            // Text fixtures can legitimately copy the literal bytes "UB" or "SKIP".
+            None if self
+                .host_observation
+                .as_ref()
+                .is_some_and(|h| h.memory.is_some()) =>
+            {
+                Some(self.run.host_parity)
+            }
             None => self.run.observed_host_parity(),
         }
     }
@@ -797,9 +864,7 @@ impl ObservedExecution {
             self.observation,
             (&self.run.impl_output, &self.run.host_output),
         )?;
-        if self.run.observed_host_parity() != parity
-            || self.run.host_parity != parity.unwrap_or(false)
-        {
+        if self.symbol_host_parity() != parity || self.run.host_parity != parity.unwrap_or(false) {
             return Err(format!("invalid host comparison for {function}"));
         }
         Ok(())
@@ -1081,13 +1146,10 @@ fn execute_with_reference(
     }
 
     match function {
-        "memcpy" => execute_memcpy_case(inputs, mode),
-        "memmove" => execute_memmove_case(inputs, mode),
+        name if byte_memory_function(name) => {
+            ByteMemoryCase::parse(name, inputs)?.execute(mode, host_observation)
+        }
         "strlen" => execute_strlen_case(inputs, mode),
-        "memset" => execute_memset_case(inputs, mode),
-        "memcmp" => execute_memcmp_case(inputs, mode),
-        "memchr" => execute_memchr_case(inputs, mode),
-        "memrchr" => execute_memrchr_case(inputs, mode),
         "__memcmpeq" => execute_memcmpeq_case(inputs, mode),
         "mempcpy" | "__mempcpy" => execute_mempcpy_case(inputs, mode),
         "rawmemchr" | "__rawmemchr" => execute_rawmemchr_case(inputs, mode),
@@ -3626,6 +3688,7 @@ fn host_stdbit(
         result: i128::from(result),
         inet: None,
         wmem: None,
+        memory: None,
     })))
 }
 
@@ -3666,7 +3729,7 @@ fn versioned_libc_symbol(
         // glibc IFUNCs such as wmemcmp resolve to private implementations
         // with no dladdr name. Verify the exact versioned address through
         // the already-loaded libc as well as the process-wide lookup.
-        if wmem_function(function) {
+        if wmem_function(function) || byte_memory_function(function) {
             let handle = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_NOW);
             if handle.is_null() {
                 return Err("cannot verify loaded libc.so.6".into());
@@ -10966,247 +11029,399 @@ fn execute_ftell_case(
     })
 }
 
-fn execute_memcpy_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let requested_len = parse_usize(inputs, "n")?;
-    let string_fixture = inputs
-        .get("src")
-        .and_then(serde_json::Value::as_str)
-        .is_some()
-        && inputs.get("dst_len").is_none();
-    let src = if string_fixture {
-        parse_u8_vec_or_string(inputs, "src")?
-    } else {
-        parse_u8_vec(inputs, "src")?
-    };
-    let dst_len = if string_fixture {
-        requested_len
-    } else {
-        parse_usize(inputs, "dst_len")?
-    };
-
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let defined = requested_len <= src.len() && requested_len <= dst_len;
-    let mut impl_dst = vec![0_u8; dst_len];
-    let _copied = frankenlibc_core::string::mem::memcpy(&mut impl_dst, &src, requested_len);
-    let impl_output = if string_fixture {
-        fixture_text_output(&impl_dst)
-    } else {
-        format!("{impl_dst:?}")
-    };
-
-    if strict && !defined {
-        return Ok(DifferentialExecution {
-            host_output: String::from("UB"),
-            impl_output: String::from("UB"),
-            host_parity: true,
-            note: Some(String::from(
-                "strict mode leaves undefined behavior undefined",
-            )),
-        });
-    }
-
-    let host_output = if defined {
-        let host_dst = run_host_memcpy(&src, dst_len, requested_len);
-        if string_fixture {
-            fixture_text_output(&host_dst)
-        } else {
-            format!("{host_dst:?}")
-        }
-    } else {
-        String::from("UB")
-    };
-
-    let host_parity = defined && host_output == impl_output;
-    let note = if hardened && !defined {
-        Some(String::from(
-            "hardened mode intentionally clamps undefined host behavior into deterministic output",
-        ))
-    } else if !host_parity && defined {
-        Some(String::from(
-            "defined host behavior diverged from Rust implementation",
-        ))
-    } else {
-        None
-    };
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note,
-    })
+fn byte_memory_function(name: &str) -> bool {
+    matches!(
+        name,
+        "memcpy" | "memmove" | "memset" | "memcmp" | "memchr" | "memrchr"
+    )
 }
 
-fn run_host_memmove(src: &[u8], dst_len: usize, requested_len: usize) -> Vec<u8> {
-    let mut dst = vec![0_u8; dst_len];
-    let effective_len = requested_len.min(src.len()).min(dst.len());
-
-    if effective_len > 0 {
-        unsafe {
-            libc::memmove(
-                dst.as_mut_ptr().cast::<c_void>(),
-                src.as_ptr().cast::<c_void>(),
-                effective_len,
-            );
-        }
-    }
-    dst
+struct ByteMemoryCase<'a> {
+    function: &'a str,
+    n: usize,
+    seed: i32,
+    text: bool,
+    source: Vec<u8>,
+    second: Vec<u8>,
+    character: Option<u8>,
+    offsets: Option<(usize, usize)>,
+    dst_len: usize,
 }
 
-fn run_host_memmove_in_buffer(
-    buffer: &[u8],
-    src_offset: usize,
-    dst_offset: usize,
-    requested_len: usize,
-) -> Vec<u8> {
-    let mut dst = buffer.to_vec();
-    if requested_len > 0 {
-        // SAFETY: Callers only invoke this for in-bounds ranges in one allocation.
-        unsafe {
-            let src = dst.as_ptr().add(src_offset).cast::<c_void>();
-            let dst_ptr = dst.as_mut_ptr().add(dst_offset).cast::<c_void>();
-            libc::memmove(dst_ptr, src, requested_len);
-        }
-    }
-    dst
+struct ByteMemoryCall {
+    library: Option<String>,
+    result: i64,
+    destination: Vec<u8>,
+    before: i32,
+    after: i32,
 }
 
-fn execute_memmove_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    if inputs
-        .get("buffer")
-        .and_then(serde_json::Value::as_str)
-        .is_some()
-    {
-        let buffer = parse_u8_vec_or_string(inputs, "buffer")?;
-        let src_offset = parse_usize(inputs, "src_offset")?;
-        let dst_offset = parse_usize(inputs, "dst_offset")?;
-        let requested_len = parse_usize(inputs, "n")?;
-
-        let strict = mode_is_strict(mode);
-        let hardened = mode_is_hardened(mode);
-        if !strict && !hardened {
-            return Err(format!("unsupported mode: {mode}"));
-        }
-
-        let src_remaining = buffer.len().saturating_sub(src_offset);
-        let dst_remaining = buffer.len().saturating_sub(dst_offset);
-        let defined = src_offset <= buffer.len()
-            && dst_offset <= buffer.len()
-            && requested_len <= src_remaining
-            && requested_len <= dst_remaining;
-
-        let mut impl_dst = buffer.clone();
-        let effective_len = requested_len.min(src_remaining).min(dst_remaining);
-        if effective_len > 0 {
-            impl_dst.copy_within(src_offset..src_offset + effective_len, dst_offset);
-        }
-        let impl_output = fixture_text_output(&impl_dst);
-
-        if strict && !defined {
-            return Ok(DifferentialExecution {
-                host_output: String::from("UB"),
-                impl_output: String::from("UB"),
-                host_parity: true,
-                note: Some(String::from(
-                    "strict mode leaves undefined behavior undefined",
-                )),
-            });
-        }
-
-        let host_output = if defined {
-            fixture_text_output(&run_host_memmove_in_buffer(
-                &buffer,
-                src_offset,
-                dst_offset,
-                requested_len,
-            ))
-        } else {
-            String::from("UB")
+impl<'a> ByteMemoryCase<'a> {
+    fn parse(function: &'a str, inputs: &serde_json::Value) -> Result<Self, String> {
+        let n = parse_usize(inputs, "n")?;
+        let mut case = Self {
+            function,
+            n,
+            seed: inputs
+                .get("preset_errno")
+                .map_or(Ok(0), |_| parse_i32(inputs, "preset_errno"))?,
+            text: false,
+            source: Vec::new(),
+            second: Vec::new(),
+            character: None,
+            offsets: None,
+            dst_len: 0,
         };
+        let byte = |keys: &[&str]| {
+            u8::try_from(parse_usize_any(inputs, keys)?)
+                .map_err(|_| format!("{function} byte out of range"))
+        };
+        match function {
+            "memmove" if inputs.get("buffer").is_some() => {
+                case.text = inputs["buffer"].is_string();
+                case.source = parse_u8_vec_or_string(inputs, "buffer")?;
+                case.dst_len = case.source.len();
+                case.offsets = Some((
+                    parse_usize(inputs, "src_offset")?,
+                    parse_usize(inputs, "dst_offset")?,
+                ));
+            }
+            "memcpy" | "memmove" | "memset" => {
+                case.text = inputs.get("dst_len").is_none();
+                case.dst_len = if case.text {
+                    n
+                } else {
+                    parse_usize(inputs, "dst_len")?
+                };
+                if function == "memset" {
+                    case.character = Some(byte(&["value", "c"])?);
+                } else {
+                    if case.text && !inputs["src"].is_string() {
+                        return Err("missing destination length".into());
+                    }
+                    case.source = parse_u8_vec_or_string(inputs, "src")?;
+                }
+            }
+            "memcmp" => {
+                case.text = has_string_field_any(inputs, &["s1", "a", "lhs", "s2", "b", "rhs"]);
+                case.source = parse_u8_vec_or_string_any(inputs, &["s1", "a", "lhs"])?;
+                case.second = parse_u8_vec_or_string_any(inputs, &["s2", "b", "rhs"])?;
+            }
+            "memchr" | "memrchr" => {
+                case.text = has_string_field_any(inputs, &["s", "haystack"]);
+                case.source = parse_u8_vec_or_string_any(inputs, &["s", "haystack"])?;
+                case.character = Some(byte(&["c", "needle"])?);
+            }
+            _ => return Err(format!("unknown byte memory function {function}")),
+        }
+        if case.dst_len > 1024 * 1024 {
+            return Err("byte memory fixture exceeds 1 MiB destination limit".into());
+        }
+        Ok(case)
+    }
 
-        let host_parity = defined && host_output == impl_output;
-        let note = if hardened && !defined {
-            Some(String::from(
-                "hardened mode intentionally clamps undefined host behavior",
-            ))
-        } else if !host_parity && defined {
-            Some(String::from(
-                "defined host behavior diverged from Rust implementation",
-            ))
+    fn defined(&self) -> bool {
+        let (src, dst) = self.offsets.unwrap_or_default();
+        let fits = |offset: usize, len: usize| offset <= len && self.n <= len - offset;
+        match self.function {
+            "memcpy" | "memmove" => fits(src, self.source.len()) && fits(dst, self.dst_len),
+            "memset" => self.n <= self.dst_len,
+            "memcmp" => self.n <= self.source.len() && self.n <= self.second.len(),
+            _ => self.n <= self.source.len(),
+        }
+    }
+
+    fn output(&self, result: i64, dst: &[u8]) -> Result<String, String> {
+        match self.function {
+            "memcpy" | "memmove" | "memset" if matches!(result, 0 | 1) => Ok(if self.text {
+                fixture_text_output(dst)
+            } else {
+                format!("{dst:?}")
+            }),
+            "memcmp" if i32::try_from(result).is_ok() => Ok(if self.text {
+                fixture_memcmp_output(result.signum() as i32)
+            } else {
+                result.signum().to_string()
+            }),
+            "memchr" | "memrchr" => {
+                let position = match result {
+                    -1 => None,
+                    i if usize::try_from(i).is_ok_and(|i| i < self.n) => Some(i as usize),
+                    _ => return Err("out-of-range memory search result".into()),
+                };
+                Ok(if self.text {
+                    fixture_memchr_output(position)
+                } else {
+                    format!("{position:?}")
+                })
+            }
+            _ => Err(format!("invalid {} return {result}", self.function)),
+        }
+    }
+
+    // Out-of-bounds inputs are local policy fixtures. Never invoke either
+    // C ABI with them or report the shortened request as a host comparison.
+    fn local_output(&self, mode: &str) -> Result<String, String> {
+        use frankenlibc_core::string::mem;
+        if mode_is_strict(mode) {
+            return Ok("UB".into());
+        }
+        let mut dst = vec![0; self.dst_len];
+        let result = match self.function {
+            "memcpy" => {
+                let _ = mem::memcpy(&mut dst, &self.source, self.n);
+                1
+            }
+            "memmove" => {
+                if let Some((from, to)) = self.offsets {
+                    dst.clone_from(&self.source);
+                    let len = self.n.min(dst.len().saturating_sub(from.max(to)));
+                    if len > 0 {
+                        dst.copy_within(from..from + len, to);
+                    }
+                } else {
+                    mem::memmove(&mut dst, &self.source, self.n);
+                }
+                1
+            }
+            "memset" => {
+                mem::memset(&mut dst, self.character.ok_or("missing fill byte")?, self.n);
+                1
+            }
+            "memcmp" => mem::memcmp(&self.source, &self.second, self.n) as i64,
+            _ => {
+                let byte = self.character.ok_or("missing search byte")?;
+                let search = if self.function == "memchr" {
+                    mem::memchr
+                } else {
+                    mem::memrchr
+                };
+                search(&self.source, byte, self.n).map_or(-1, |i| i as i64)
+            }
+        };
+        self.output(result, &dst)
+    }
+
+    fn version(&self) -> &'static CStr {
+        if self.function == "memcpy" && cfg!(target_arch = "x86_64") {
+            c"GLIBC_2.14"
+        } else {
+            baseline_glibc_version()
+        }
+    }
+
+    fn measure(&self, host: bool) -> Result<ByteMemoryCall, String> {
+        use frankenlibc_abi::string_abi as abi;
+        if !self.defined() {
+            return Err("cannot measure an out-of-bounds memory request".into());
+        }
+        let provider = if host {
+            Some(
+                versioned_libc_symbol(self.function, self.version())?
+                    .ok_or_else(|| format!("missing versioned {}", self.function))?,
+            )
         } else {
             None
         };
+        macro_rules! entry {
+            ($ty:ty, $candidate:expr) => {
+                match &provider {
+                    // SAFETY: the match below binds each checked host symbol
+                    // to its corresponding Linux C prototype.
+                    Some((ptr, _)) => unsafe { std::mem::transmute::<*mut c_void, $ty>(*ptr) },
+                    None => $candidate,
+                }
+            };
+        }
 
-        return Ok(DifferentialExecution {
-            host_output,
-            impl_output,
+        // Supply storage even for zero counts. For overlap, derive both
+        // pointers from the same fresh mutable allocation on each arm.
+        let bytes = |data: &[u8]| {
+            if data.is_empty() {
+                std::ptr::from_ref(&0_u8)
+            } else {
+                data.as_ptr()
+            }
+        };
+        let mut destination = vec![0_u8; self.dst_len + 2];
+        destination[0] = 0xa5;
+        destination[self.dst_len + 1] = 0x5a;
+        let (src, dst) = if let Some((from, to)) = self.offsets {
+            destination[1..self.dst_len + 1].copy_from_slice(&self.source);
+            let base = destination.as_mut_ptr().wrapping_add(1);
+            (base.wrapping_add(from).cast_const(), base.wrapping_add(to))
+        } else {
+            (
+                bytes(&self.source),
+                destination.as_mut_ptr().wrapping_add(1),
+            )
+        };
+        let src = src.cast::<c_void>();
+        let dst = dst.cast::<c_void>();
+        let n = self.n;
+        let (result, before, after) = match self.function {
+            "memcpy" | "memmove" => {
+                type CopyFn =
+                    unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void;
+                let copy: CopyFn = entry!(
+                    CopyFn,
+                    if self.function == "memcpy" {
+                        abi::memcpy
+                    } else {
+                        abi::memmove
+                    }
+                );
+                // SAFETY: defined() checked both extents. Only memmove uses
+                // two offsets into one allocation.
+                let (ptr, before, after) =
+                    measure_errno(host, self.seed, || unsafe { copy(dst, src, n) });
+                (i64::from(ptr == dst), before, after)
+            }
+            "memset" => {
+                type Fill = unsafe extern "C" fn(*mut c_void, c_int, usize) -> *mut c_void;
+                let fill = entry!(Fill, abi::memset);
+                let byte = i32::from(self.character.ok_or("missing fill byte")?);
+                // SAFETY: the destination covers n writable bytes.
+                let (ptr, before, after) =
+                    measure_errno(host, self.seed, || unsafe { fill(dst, byte, n) });
+                (i64::from(ptr == dst), before, after)
+            }
+            "memcmp" => {
+                type Compare = unsafe extern "C" fn(*const c_void, *const c_void, usize) -> c_int;
+                let compare = entry!(Compare, abi::memcmp);
+                let rhs = bytes(&self.second);
+                // SAFETY: both sources are readable for n bytes.
+                let (rc, before, after) =
+                    measure_errno(host, self.seed, || unsafe { compare(src, rhs.cast(), n) });
+                (i64::from(rc), before, after)
+            }
+            "memchr" | "memrchr" => {
+                type Search = unsafe extern "C" fn(*const c_void, c_int, usize) -> *mut c_void;
+                let search: Search = entry!(
+                    Search,
+                    if self.function == "memchr" {
+                        abi::memchr
+                    } else {
+                        abi::memrchr
+                    }
+                );
+                let byte = i32::from(self.character.ok_or("missing search byte")?);
+                // SAFETY: the search is bounded by the initialized input.
+                let (ptr, before, after) =
+                    measure_errno(host, self.seed, || unsafe { search(src, byte, n) });
+                let offset = if ptr.is_null() {
+                    -1
+                } else {
+                    (ptr as usize)
+                        .checked_sub(src as usize)
+                        .filter(|&i| i < n)
+                        .ok_or("search returned a pointer outside the input")?
+                        as i64
+                };
+                (offset, before, after)
+            }
+            _ => return Err("invalid byte memory call".into()),
+        };
+        if destination.pop() != Some(0x5a) || destination.remove(0) != 0xa5 {
+            return Err("memory call changed the destination guard".into());
+        }
+        Ok(ByteMemoryCall {
+            library: provider.map(|(_, library)| library),
+            result,
+            destination,
+            before,
+            after,
+        })
+    }
+
+    fn host_record(
+        &self,
+        mode: &str,
+        host: &ByteMemoryCall,
+        candidate: &[u8],
+    ) -> Result<HostObservation, String> {
+        Ok(HostObservation {
+            library: host.library.clone().ok_or("missing byte memory provider")?,
+            symbol_version: self.version().to_string_lossy().into_owned(),
+            symbol: self.function.into(),
+            mode: mode.into(),
+            input: self.n as i128,
+            result: host.result.into(),
+            inet: None,
+            wmem: None,
+            memory: Some(ByteMemoryObservation {
+                source: self.source.clone(),
+                second_source: self.second.clone(),
+                character: self.character,
+                offsets: self.offsets,
+                host_destination: host.destination.clone(),
+                candidate_destination: candidate.to_vec(),
+                host_errno_before: host.before,
+                host_errno_after: host.after,
+            }),
+        })
+    }
+
+    fn agrees(&self, host: &ByteMemoryCall, result: i64, after: i32, dst: &[u8]) -> bool {
+        // Keep both raw returns. Only the sign of memcmp is specified.
+        let same_return = if self.function == "memcmp" {
+            host.result.signum() == result.signum()
+        } else {
+            host.result == result
+        };
+        same_return
+            && host.destination == dst
+            && host.before == self.seed
+            && host.after == self.seed
+            && after == self.seed
+    }
+
+    fn execute(
+        &self,
+        mode: &str,
+        observation: &mut Option<Box<HostObservation>>,
+    ) -> Result<DifferentialExecution, String> {
+        ensure_supported_mode(mode)?;
+        if !self.defined() {
+            return Ok(DifferentialExecution {
+                host_output: "UB".into(),
+                impl_output: self.local_output(mode)?,
+                host_parity: false,
+                note: Some("out-of-bounds memory request, local policy only".into()),
+            });
+        }
+        if !resolve_process_mode().is_some_and(|active| active.eq_ignore_ascii_case(mode)) {
+            return Err(format!("{} requires a {mode} process", self.function));
+        }
+        let host = self.measure(true)?;
+        let actual = self.measure(false)?;
+        record_error(ErrorObservation {
+            provider: ErrorProvider::FrankenlibcAbi,
+            channel: ErrorChannel::Preserved,
+            thread_id: Some(observation_tid()),
+            return_value: Some(actual.result),
+            errno_before: Some(actual.before),
+            errno_after: Some(actual.after),
+        });
+        *observation = Some(Box::new(self.host_record(
+            mode,
+            &host,
+            &actual.destination,
+        )?));
+        let host_parity = actual.before == self.seed
+            && self.agrees(&host, actual.result, actual.after, &actual.destination);
+        Ok(DifferentialExecution {
+            host_output: self.output(host.result, &host.destination)?,
+            impl_output: self.output(actual.result, &actual.destination)?,
             host_parity,
-            note,
-        });
+            note: (!host_parity).then(|| {
+                format!(
+                    "{} mismatch: host rc={} errno={}, ABI rc={} errno={}",
+                    self.function, host.result, host.after, actual.result, actual.after
+                )
+            }),
+        })
     }
-
-    let src = parse_u8_vec(inputs, "src")?;
-    let dst_len = parse_usize(inputs, "dst_len")?;
-    let requested_len = parse_usize(inputs, "n")?;
-
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let defined = requested_len <= src.len() && requested_len <= dst_len;
-    let mut impl_dst = vec![0_u8; dst_len];
-    frankenlibc_core::string::mem::memmove(&mut impl_dst, &src, requested_len);
-    let impl_output = format!("{impl_dst:?}");
-
-    if strict && !defined {
-        return Ok(DifferentialExecution {
-            host_output: String::from("UB"),
-            impl_output: String::from("UB"),
-            host_parity: true,
-            note: Some(String::from(
-                "strict mode leaves undefined behavior undefined",
-            )),
-        });
-    }
-
-    let host_output = if defined {
-        format!("{:?}", run_host_memmove(&src, dst_len, requested_len))
-    } else {
-        String::from("UB")
-    };
-
-    let host_parity = defined && host_output == impl_output;
-    let note = if hardened && !defined {
-        Some(String::from(
-            "hardened mode intentionally clamps undefined host behavior",
-        ))
-    } else if !host_parity && defined {
-        Some(String::from(
-            "defined host behavior diverged from Rust implementation",
-        ))
-    } else {
-        None
-    };
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note,
-    })
 }
 
 fn run_host_strlen(bytes_with_nul: &[u8]) -> usize {
@@ -11253,340 +11468,6 @@ fn execute_strlen_case(
             "hardened mode returns bounded length where host behavior is undefined",
         ))
     } else if !host_parity && has_nul {
-        Some(String::from(
-            "defined host behavior diverged from Rust implementation",
-        ))
-    } else {
-        None
-    };
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note,
-    })
-}
-
-fn run_host_memset(dst_len: usize, c: i32, n: usize) -> Vec<u8> {
-    let mut dst = vec![0_u8; dst_len];
-    let effective_len = n.min(dst.len());
-
-    if effective_len > 0 {
-        // SAFETY: We enforce bounded length and valid pointers.
-        unsafe {
-            libc::memset(dst.as_mut_ptr().cast::<c_void>(), c, effective_len);
-        }
-    }
-    dst
-}
-
-fn execute_memset_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let value = parse_usize(inputs, "value").or_else(|_| parse_usize(inputs, "c"))?;
-    if value > u8::MAX as usize {
-        return Err(format!("memset value out of range: {value}"));
-    }
-    let c = value as i32;
-    let n = parse_usize(inputs, "n")?;
-    let string_fixture = inputs.get("dst_len").is_none();
-    let dst_len = if string_fixture {
-        n
-    } else {
-        parse_usize(inputs, "dst_len")?
-    };
-
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let defined = n <= dst_len;
-    let mut impl_dst = vec![0_u8; dst_len];
-    frankenlibc_core::string::mem::memset(&mut impl_dst, c as u8, n);
-    let impl_output = if string_fixture {
-        fixture_text_output(&impl_dst)
-    } else {
-        format!("{impl_dst:?}")
-    };
-
-    if strict && !defined {
-        return Ok(DifferentialExecution {
-            host_output: String::from("UB"),
-            impl_output: String::from("UB"),
-            host_parity: true,
-            note: Some(String::from(
-                "strict mode leaves undefined behavior undefined",
-            )),
-        });
-    }
-
-    let host_output = if defined {
-        let host_dst = run_host_memset(dst_len, c, n);
-        if string_fixture {
-            fixture_text_output(&host_dst)
-        } else {
-            format!("{host_dst:?}")
-        }
-    } else {
-        String::from("UB")
-    };
-
-    let host_parity = defined && host_output == impl_output;
-    let note = if hardened && !defined {
-        Some(String::from(
-            "hardened mode intentionally clamps undefined host behavior into deterministic output",
-        ))
-    } else if !host_parity && defined {
-        Some(String::from(
-            "defined host behavior diverged from Rust implementation",
-        ))
-    } else {
-        None
-    };
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note,
-    })
-}
-
-fn run_host_memcmp(s1: &[u8], s2: &[u8], n: usize) -> i32 {
-    // SAFETY: We enforce valid pointers and length.
-    unsafe {
-        libc::memcmp(
-            s1.as_ptr().cast::<c_void>(),
-            s2.as_ptr().cast::<c_void>(),
-            n,
-        )
-    }
-}
-
-fn execute_memcmp_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let string_fixture = has_string_field_any(inputs, &["s1", "a", "lhs", "s2", "b", "rhs"]);
-    let s1 = if string_fixture {
-        parse_u8_vec_or_string_any(inputs, &["s1", "a", "lhs"])?
-    } else {
-        parse_u8_vec_any(inputs, &["s1", "a", "lhs"])?
-    };
-    let s2 = if string_fixture {
-        parse_u8_vec_or_string_any(inputs, &["s2", "b", "rhs"])?
-    } else {
-        parse_u8_vec_any(inputs, &["s2", "b", "rhs"])?
-    };
-    let n = parse_usize(inputs, "n")?;
-
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let defined = n <= s1.len() && n <= s2.len();
-    let ordering = frankenlibc_core::string::mem::memcmp(&s1, &s2, n);
-    let impl_val = match ordering {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
-    };
-    let impl_output = if string_fixture {
-        fixture_memcmp_output(impl_val)
-    } else {
-        format!("{impl_val}")
-    };
-
-    if strict && !defined {
-        return Ok(DifferentialExecution {
-            host_output: String::from("UB"),
-            impl_output: String::from("UB"),
-            host_parity: true,
-            note: Some(String::from(
-                "strict mode leaves undefined behavior undefined",
-            )),
-        });
-    }
-
-    let host_output = if defined {
-        let val = run_host_memcmp(&s1, &s2, n);
-        if string_fixture {
-            fixture_memcmp_output(val.signum())
-        } else {
-            format!("{}", val.signum())
-        }
-    } else {
-        String::from("UB")
-    };
-
-    let host_parity = defined && host_output == impl_output;
-    let note = if hardened && !defined {
-        Some(String::from(
-            "hardened mode intentionally clamps undefined host behavior",
-        ))
-    } else if !host_parity && defined {
-        Some(String::from(
-            "defined host behavior diverged from Rust implementation",
-        ))
-    } else {
-        None
-    };
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note,
-    })
-}
-
-fn run_host_memchr(s: &[u8], c: i32, n: usize) -> Option<usize> {
-    // SAFETY: We enforce valid pointers and length.
-    unsafe {
-        let ptr = libc::memchr(s.as_ptr().cast::<c_void>(), c, n);
-        if ptr.is_null() {
-            None
-        } else {
-            Some(ptr as usize - s.as_ptr() as usize)
-        }
-    }
-}
-
-fn execute_memchr_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let string_fixture = has_string_field_any(inputs, &["s", "haystack"]);
-    let s = if string_fixture {
-        parse_u8_vec_or_string_any(inputs, &["s", "haystack"])?
-    } else {
-        parse_u8_vec_any(inputs, &["s", "haystack"])?
-    };
-    let c = parse_usize(inputs, "c").or_else(|_| parse_usize(inputs, "needle"))?;
-    if c > u8::MAX as usize {
-        return Err(format!("memchr needle out of range: {c}"));
-    }
-    let n = parse_usize(inputs, "n")?;
-
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let defined = n <= s.len();
-    let impl_val = frankenlibc_core::string::mem::memchr(&s, c as u8, n);
-    let impl_output = if string_fixture {
-        fixture_memchr_output(impl_val)
-    } else {
-        format!("{impl_val:?}")
-    };
-
-    if strict && !defined {
-        return Ok(DifferentialExecution {
-            host_output: String::from("UB"),
-            impl_output: String::from("UB"),
-            host_parity: true,
-            note: Some(String::from(
-                "strict mode leaves undefined behavior undefined",
-            )),
-        });
-    }
-
-    let host_output = if defined {
-        let host_val = run_host_memchr(&s, c as i32, n);
-        if string_fixture {
-            fixture_memchr_output(host_val)
-        } else {
-            format!("{host_val:?}")
-        }
-    } else {
-        String::from("UB")
-    };
-
-    let host_parity = defined && host_output == impl_output;
-    let note = if hardened && !defined {
-        Some(String::from(
-            "hardened mode intentionally clamps undefined host behavior",
-        ))
-    } else if !host_parity && defined {
-        Some(String::from(
-            "defined host behavior diverged from Rust implementation",
-        ))
-    } else {
-        None
-    };
-
-    Ok(DifferentialExecution {
-        host_output,
-        impl_output,
-        host_parity,
-        note,
-    })
-}
-
-fn run_host_memrchr(s: &[u8], c: i32, n: usize) -> Option<usize> {
-    // SAFETY: We enforce valid pointers and length.
-    unsafe {
-        let ptr = libc::memrchr(s.as_ptr().cast::<c_void>(), c, n);
-        if ptr.is_null() {
-            None
-        } else {
-            Some(ptr as usize - s.as_ptr() as usize)
-        }
-    }
-}
-
-fn execute_memrchr_case(
-    inputs: &serde_json::Value,
-    mode: &str,
-) -> Result<DifferentialExecution, String> {
-    let s = parse_u8_vec_any(inputs, &["s", "haystack"])?;
-    let c = parse_usize(inputs, "c").or_else(|_| parse_usize(inputs, "needle"))?;
-    if c > u8::MAX as usize {
-        return Err(format!("memrchr needle out of range: {c}"));
-    }
-    let n = parse_usize(inputs, "n")?;
-
-    let strict = mode_is_strict(mode);
-    let hardened = mode_is_hardened(mode);
-    if !strict && !hardened {
-        return Err(format!("unsupported mode: {mode}"));
-    }
-
-    let defined = n <= s.len();
-    let impl_val = frankenlibc_core::string::mem::memrchr(&s, c as u8, n);
-    let impl_output = format!("{impl_val:?}");
-
-    if strict && !defined {
-        return Ok(DifferentialExecution {
-            host_output: String::from("UB"),
-            impl_output: String::from("UB"),
-            host_parity: true,
-            note: Some(String::from(
-                "strict mode leaves undefined behavior undefined",
-            )),
-        });
-    }
-
-    let host_output = if defined {
-        format!("{:?}", run_host_memrchr(&s, c as i32, n))
-    } else {
-        String::from("UB")
-    };
-
-    let host_parity = defined && host_output == impl_output;
-    let note = if hardened && !defined {
-        Some(String::from(
-            "hardened mode intentionally clamps undefined host behavior",
-        ))
-    } else if !host_parity && defined {
         Some(String::from(
             "defined host behavior diverged from Rust implementation",
         ))
@@ -14665,6 +14546,7 @@ impl WideMemoryCall {
             input: self.n as i128,
             result: self.result.into(),
             inet: None,
+            memory: None,
             wmem: Some(WideMemoryObservation {
                 source: self.source.clone(),
                 second_source: self.second_source.clone(),
@@ -15989,6 +15871,7 @@ fn host_ctype(function: &str, c: c_int, mode: &str) -> Result<Box<HostObservatio
         result: i128::from(raw),
         inet: None,
         wmem: None,
+        memory: None,
     }))
 }
 
@@ -16907,6 +16790,7 @@ impl InetCall {
             input: self.input,
             result: self.effects.result.into(),
             wmem: None,
+            memory: None,
             inet: Some(InetObservation {
                 source: self.source.clone(),
                 host_destination: self.effects.destination.clone(),
@@ -35438,8 +35322,9 @@ mod tests {
             "dst_len": 4,
             "n": 4
         });
-        let result = execute_fixture_case("memcpy", &inputs, "strict")
-            .expect("memcpy execution should succeed");
+        let mode = resolve_process_mode().expect("published memory fixture mode");
+        let result =
+            execute_fixture_case("memcpy", &inputs, mode).expect("memcpy execution should succeed");
         assert_eq!(result.host_output, "[65, 66, 67, 68]");
         assert_eq!(result.impl_output, "[65, 66, 67, 68]");
         assert!(result.host_parity);
@@ -38242,8 +38127,24 @@ mod tests {
         }
     }
 
+    // Both families include strict and hardened requests. libtest must
+    // publish the requested mode before the first ABI call in each child.
+    fn memory_fixture_mode() -> Option<&'static str> {
+        for mode in ["strict", "hardened"] {
+            if fresh_process_partition_in(Some(mode)) {
+                let active = resolve_process_mode().expect("published memory fixture mode");
+                assert_eq!(std::env::var("FRANKENLIBC_MODE").as_deref(), Ok(active));
+                return Some(active);
+            }
+        }
+        None
+    }
+
     #[test]
     fn memcpy_strict_fixture_cases_match_execute_fixture_case() {
+        let Some(active) = memory_fixture_mode() else {
+            return;
+        };
         #[derive(Deserialize)]
         struct FixtureCaseLite {
             name: String,
@@ -38262,23 +38163,19 @@ mod tests {
         let fixture: FixtureSetLite =
             serde_json::from_str(raw).expect("memcpy_strict fixture should parse");
 
+        assert!(fixture.cases.iter().any(|case| case.mode == active));
         for case in fixture.cases {
-            let modes = if case.mode == "both" {
-                vec!["strict", "hardened"]
-            } else {
-                vec![case.mode.as_str()]
-            };
-            for mode in modes {
-                let result = execute_fixture_case(&case.function, &case.inputs, mode)
+            if case.mode == "both" || case.mode == active {
+                let result = execute_fixture_case(&case.function, &case.inputs, active)
                     .unwrap_or_else(|err| {
                         panic!(
-                            "fixture case {} ({mode}) failed to execute: {err}",
+                            "fixture case {} ({active}) failed to execute: {err}",
                             case.name
                         )
                     });
                 assert_eq!(
                     result.impl_output, case.expected_output,
-                    "fixture expected_output mismatch for {} ({mode})",
+                    "fixture expected_output mismatch for {} ({active})",
                     case.name
                 );
             }
@@ -40073,6 +39970,9 @@ mod tests {
 
     #[test]
     fn memory_ops_fixture_cases_match_execute_fixture_case() {
+        let Some(active) = memory_fixture_mode() else {
+            return;
+        };
         #[derive(Deserialize)]
         struct FixtureCaseLite {
             name: String,
@@ -40099,10 +39999,15 @@ mod tests {
         let fixture: FixtureSetLite =
             serde_json::from_str(raw).expect("memory_ops fixture should parse");
 
-        for case in fixture.cases {
+        assert!(fixture.cases.iter().any(|case| case.mode == active));
+        for case in fixture
+            .cases
+            .into_iter()
+            .filter(|case| case.mode == active || case.mode == "both")
+        {
             let expected = normalize_expected(&case.expected_output);
-            let result = execute_fixture_case(&case.function, &case.inputs, &case.mode)
-                .unwrap_or_else(|err| {
+            let result =
+                execute_fixture_case(&case.function, &case.inputs, active).unwrap_or_else(|err| {
                     panic!("fixture case {} failed to execute: {err}", case.name)
                 });
             assert_eq!(

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fixtures::{CaptureHost, FixtureSet};
-use frankenlibc_fixture_exec::execute_fixture_case;
+use frankenlibc_fixture_exec::execute_observed_fixture_case;
 use serde::{Deserialize, Serialize};
 
 /// Optional UTC timestamp override for reproducible fixture capture runs.
@@ -295,17 +295,25 @@ fn recapture_fixture_set(
             ));
             continue;
         }
-        match execute_fixture_case(&case.function, &case.inputs, "strict") {
-            Ok(run) if run.observed_host_parity().is_some() => {
-                case.expectations.expected_output = Some(run.host_output.clone().into());
-                case.expected_output = run.host_output;
+        // A byte copy can produce any of the legacy non-observation markers.
+        // Check the typed reference before deciding whether it was captured.
+        let captured = execute_observed_fixture_case(&case.function, &case.inputs, "strict")
+            .and_then(|observed| {
+                observed.validate_host_observation(&case.function, &case.inputs, "strict")?;
+                Ok(observed)
+            });
+        match captured {
+            Ok(observed) if observed.symbol_host_parity().is_some() => {
+                let output = observed.run.host_output;
+                case.expectations.expected_output = Some(output.clone().into());
+                case.expected_output = output;
                 stats.refreshed_cases += 1;
             }
-            Ok(run) => {
+            Ok(observed) => {
                 stats.skipped_cases += 1;
                 stats.warnings.push(format!(
                     "{}:{} host capture skipped ({})",
-                    source.family, case.name, run.host_output
+                    source.family, case.name, observed.run.host_output
                 ));
             }
             Err(err) => {
@@ -375,6 +383,24 @@ mod tests {
         assert_eq!(recaptured.cases[0].expected_output, "[65, 66, 67, 68]");
         assert_eq!(recaptured.captured_at, metadata.captured_at);
         assert_eq!(recaptured.capture_host, Some(metadata.capture_host));
+        Ok(())
+    }
+
+    #[test]
+    fn recapture_distinguishes_literal_ub_from_an_undefined_copy() -> Result<(), serde_json::Error>
+    {
+        let mut fixture = fixture_set_from_case("strict", "memcpy", "stale")?;
+        fixture.cases[0].inputs = serde_json::json!({"src":"UB", "n":2});
+        let mut overflow = fixture.cases[0].clone();
+        overflow.name = "overflow".into();
+        overflow.inputs["n"] = 3.into();
+        fixture.cases.push(overflow);
+        let (captured, stats) = recapture_fixture_set(&fixture, &test_metadata());
+        assert_eq!(stats.refreshed_cases, 1);
+        assert_eq!(stats.skipped_cases, 1);
+        assert_eq!(stats.failed_cases, 0);
+        assert_eq!(captured.cases[0].expected_output, "UB");
+        assert_eq!(captured.cases[1].expected_output, "stale");
         Ok(())
     }
 

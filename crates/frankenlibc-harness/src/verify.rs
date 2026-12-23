@@ -134,6 +134,15 @@ impl ErrnoCheck {
             }
         } else if inet_failure {
             ErrorContract::Exact
+        } else if expected == 0
+            && observation.is_none()
+            && frankenlibc_fixture_exec::HostObservation::undefined_memory_request(
+                &case.function,
+                &case.inputs,
+            )
+        {
+            // A local bounds-policy fixture never calls either ABI.
+            ErrorContract::Unspecified
         } else if preserves_errno(&case.function) {
             ErrorContract::Preserved
         } else if input_key.is_some() {
@@ -1336,18 +1345,22 @@ mod tests {
 
     #[test]
     fn summary_reports_families_without_host_parity_oracle() {
-        let mut with_oracle = make_result("memcpy", true);
-        with_oracle.family = "string/memcpy".into();
+        let mut with_oracle = make_result("strcpy", true);
+        with_oracle.family = "string/strcpy".into();
+
+        let mut unverified = make_result("memcpy", true);
+        unverified.family = "string/memcpy".into();
 
         let mut missing_oracle = make_result("strlen", true);
         missing_oracle.family = "string/strlen".into();
         missing_oracle.host_output = None;
         missing_oracle.host_parity = None;
 
-        let summary = VerificationSummary::from_results(vec![with_oracle, missing_oracle]);
+        let summary =
+            VerificationSummary::from_results(vec![with_oracle, missing_oracle, unverified]);
         assert_eq!(
             summary.families_without_host_parity_oracle(),
-            vec!["string/strlen".to_string()]
+            vec!["string/memcpy".to_string(), "string/strlen".to_string()]
         );
     }
 }

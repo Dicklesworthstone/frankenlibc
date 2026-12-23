@@ -76,6 +76,7 @@ fn execute_case_via_harness(
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("FRANKENLIBC_MODE", mode)
         .arg("conformance-matrix-case")
         .arg("--function")
         .arg(function)
