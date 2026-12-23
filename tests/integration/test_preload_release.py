@@ -649,6 +649,8 @@ def resolver_call(bind, operation):
 
     name = b"absent.test" if operation == "missing" else b"image.test"
     ip = socket.inet_aton("192.0.2.81")
+    if operation.startswith("context_"):
+        return resolver_context_call(bind, operation, name)
     if operation == "direct_query":
         query = bind("res_query", I, S, I, I, P, I)
         herr = bind("__h_errno_location", c.POINTER(I))()
@@ -965,6 +967,49 @@ def test_resolver_direct_query_under_files_only(tmp_path):
     compare_resolver(tmp_path, [
         ("files", "forward", [0, "192.0.2.81"], 0),
         ("files", "direct_query", [-1, errno.ETIMEDOUT, 2], 1),
+    ])
+
+
+def resolver_context_call(bind, operation, name):
+    acquire = bind("__resolv_context_get", P)
+    release = bind("__resolv_context_put", None, P)
+    answer = c.create_string_buffer(512)
+    # GNU's private context calls accept optional dynamic and secondary
+    # answers. Use a single IN A question with caller-owned storage.
+    optional = (None,) * 5
+    ctx = acquire()
+    assert ctx
+    try:
+        if operation in ("context_only", "context_send"):
+            # Use the public packet builder so the send check depends only
+            # on a real context and a well-formed wire question.
+            make = bind("res_mkquery", I, I, S, I, I, P, I, P, P, I)
+            packet = c.create_string_buffer(512)
+            size = make(0, name, 1, 1, None, 0, None, packet, len(packet))
+            assert size == 28 and packet.raw[12:size] == b"\x05image\x04test\0\0\1\0\1"
+            if operation == "context_only":
+                return [size]
+            send = bind("__res_context_send", I, P, P, I, P, I, P, I, P, P, P, P, P)
+            c.set_errno(897)
+            rc = send(ctx, packet, size, None, 0, answer, len(answer), *optional)
+            return [rc, c.get_errno()]
+        assert operation in ("context_query", "context_search")
+        query = bind("__res_" + operation, I, P, S, I, I, P, I, P, P, P, P, P)
+        herr = bind("__h_errno_location", c.POINTER(I))()
+        herr[0] = 898
+        c.set_errno(897)
+        rc = query(ctx, name, 1, 1, answer, len(answer), *optional)
+        return [rc, c.get_errno(), herr[0]]
+    finally:
+        release(ctx)
+
+
+def test_resolver_context_under_files_only(tmp_path):
+    compare_resolver(tmp_path, [
+        ("files", "context_only", [28], 0),
+        ("files", "context_query", [-1, errno.ETIMEDOUT, 2], 1),
+        ("files", "context_search", [-1, errno.ETIMEDOUT, 2], 1),
+        ("files", "context_send", [-1, errno.ETIMEDOUT], 1),
     ])
 
 

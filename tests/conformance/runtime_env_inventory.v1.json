@@ -8058,14 +8058,14 @@
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 842,
+          "line": 844,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 1675,
+          "line": 1720,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",

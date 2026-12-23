@@ -1505,6 +1505,7 @@ class StartupImports(unittest.TestCase):
             (root / "etc/nsswitch.conf").write_text("hosts: files\n")
             (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
             for name in ("res_query", "__res_search", "res_nsend", "__res_nquerydomain",
+                         "__res_context_query", "__res_context_search", "__res_context_send",
                          "_nss_dns_gethostbyname4_r", "_nss_dns_getnetbyaddr_r"):
                 with self.subTest(machine=machine, name=name):
                     definition = f"FUNC GLOBAL DEFAULT 1 {name}"
@@ -1523,6 +1524,8 @@ class StartupImports(unittest.TestCase):
             # independently require DNS. Neither does a weak reference.
             (root / "etc/resolv.conf").write_text("nameserver ::1\n")
             for binding, name in (("WEAK", "res_query"), ("GLOBAL", "res_mkquery"), ("GLOBAL", "__res_ninit"),
+                                  ("WEAK", "__res_context_query"), ("GLOBAL", "__res_context_mkquery"),
+                                  ("GLOBAL", "__res_context_hostalias"), ("GLOBAL", "__resolv_context_get"),
                                   ("GLOBAL", "getaddrinfo"), ("GLOBAL", "_nss_dns_getcanonname_r")):
                 with self.subTest(machine=machine, name=name):
                     runtime = self.table(definition=f"FUNC GLOBAL DEFAULT 1 {name}", machine=machine)
@@ -1531,6 +1534,47 @@ class StartupImports(unittest.TestCase):
                     rows = self.verdicts({"app": app}, {}, runtime, image=image, image_root=root)
                     self.assertFalse(rows["app"]["blocked"])
                     self.assertNotIn("etc/resolv.conf", image["files_sha256"])
+
+    def test_native_libresolv_context_imports(self):
+        libc = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+        self.check_libresolv_context(libc.parent)
+
+    def test_aarch64_libresolv_context_imports(self):
+        self.check_libresolv_context(Path("/usr/aarch64-linux-gnu/lib"))
+
+    def check_libresolv_context(self, directory):
+        # Inspect the unmodified GNU DSO as a consumer of libc's private
+        # resolver API. Supply the actual target loader for its other imports.
+        consumer = directory / "libresolv.so.2"
+        if not consumer.is_file():
+            self.skipTest(f"missing {consumer}")
+        table = read_library(consumer)[1]
+        required = {"__res_context_query@GLIBC_PRIVATE", "__res_context_search@GLIBC_PRIVATE"}
+        if not required.issubset(dynamic_imports(table)["required"]):
+            self.skipTest("requires GNU libresolv with resolver context imports")
+        loader = directory / INTERPRETER_ALIASES[identity(table)[2]]
+        interpreter = provider_abi(read_library(loader)[1])
+        runtime = provider_abi(read_library(directory / "libc.so.6")[1])
+        root = Path(tempfile.mkdtemp(prefix="abi-libresolv-"))
+        (root / "etc").mkdir()
+        (root / "etc/nsswitch.conf").write_text("hosts: files\n")
+        (root / "etc/hosts").write_text("127.0.0.1 localhost\n")
+        for data, reason in ((None, "missing image file etc/resolv.conf"),
+                             (b"# empty\n", "no explicit nameserver in etc/resolv.conf"),
+                             (b"nameserver 192.0.2.53\n", None)):
+            with self.subTest(data=data):
+                if data:
+                    (root / "etc/resolv.conf").write_bytes(data)
+                image = image_configuration(root, None)
+                self.assertFalse(image["blocked"])
+                check = image_binding_check(root, image, runtime)
+                scope, = startup_scopes({consumer: table}, {}, {"libc.so.6": runtime}, interpreter,
+                                        check_binding=check)
+                expected = {consumer: {f"{name}: {reason}" for name in required}} if reason else {}
+                self.assertEqual(scope.errors, expected)
+                if data:
+                    self.assertEqual(image["files_sha256"]["etc/resolv.conf"], hashlib.sha256(data).hexdigest())
 
     def files_binding(self, root, machine, name):
         definition = f"FUNC GLOBAL DEFAULT 1 {name}"

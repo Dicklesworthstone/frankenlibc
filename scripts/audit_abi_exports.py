@@ -902,6 +902,9 @@ DIRECT_DNS_IMPORTS = {
     f"{prefix}res_{state}{op}" for prefix in ("", "__") for state in ("", "n")
     for op in ("query", "querydomain", "search", "send")
 } | {
+    # GNU libresolv imports these directly. Context creation, hostalias
+    # and mkquery alone do not send packets.
+    "__res_context_query", "__res_context_search", "__res_context_send",
     "_nss_dns_gethostbyname_r", "_nss_dns_gethostbyname2_r", "_nss_dns_gethostbyname3_r",
     "_nss_dns_gethostbyname4_r", "_nss_dns_gethostbyaddr_r", "_nss_dns_gethostbyaddr2_r",
     "_nss_dns_getnetbyname_r", "_nss_dns_getnetbyaddr_r",
