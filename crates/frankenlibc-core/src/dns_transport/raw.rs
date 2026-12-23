@@ -21,6 +21,14 @@ pub enum Transport {
     Tcp,
 }
 
+impl Transport {
+    /// UDP tries another server on these codes. The same TCP responses
+    /// are final replies, including after a truncated UDP exchange.
+    pub fn retries_rcode(self, code: u8) -> bool {
+        self == Self::Udp && matches!(code, rcode::SERVFAIL | rcode::NOTIMP | rcode::REFUSED)
+    }
+}
+
 #[derive(Debug)]
 pub struct Reply {
     pub packet: Vec<u8>,
@@ -174,9 +182,9 @@ pub fn send(query: &[u8], config: &Config) -> Result<Reply, QueryError> {
     send_with(query, config, start, exchange)
 }
 
-/// Higher-level query/search needs the last validated server rejection to
-/// distinguish SERVFAIL from a transport timeout. Keep raw res_send's existing
-/// error contract unchanged; never treat an unvalidated packet as a rejection.
+/// Preserve the last validated UDP rejection when retries are exhausted.
+/// The C ABI copies it even on failure, and search needs its SERVFAIL bit.
+/// Callers that only need the transport error can use `send`.
 pub fn send_for_query(query: &[u8], config: &Config) -> Result<Reply, QueryError> {
     static NEXT_SERVER: AtomicUsize = AtomicUsize::new(0);
     let start = if config.rotate && !config.nameservers.is_empty() {
@@ -235,12 +243,7 @@ where
                 Ok(mut reply) => {
                     let header =
                         DnsHeader::decode(&reply.packet).ok_or(QueryError::InvalidResponse)?;
-                    if reply.transport == Transport::Udp
-                        && matches!(
-                            header.rcode(),
-                            rcode::SERVFAIL | rcode::NOTIMP | rcode::REFUSED
-                        )
-                    {
+                    if reply.transport.retries_rcode(header.rcode()) {
                         // A malformed rejection must not influence failover.
                         DnsMessage::decode(&reply.packet).ok_or(QueryError::InvalidResponse)?;
                         last_error = QueryError::Io(io::ErrorKind::TimedOut.into());

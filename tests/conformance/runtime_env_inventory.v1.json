@@ -3134,7 +3134,7 @@
       "write_count": 12
     },
     {
-      "access_count": 709,
+      "access_count": 710,
       "accesses": [
         {
           "line": 196,
@@ -4250,7 +4250,7 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 232,
+          "line": 234,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/stateful_resolver_test.rs",
           "scope": "abi",
@@ -7666,28 +7666,28 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1261,
+          "line": 1262,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=mode))"
         },
         {
-          "line": 1540,
+          "line": 1541,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 2413,
+          "line": 2414,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2617,
+          "line": 2618,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -8058,14 +8058,21 @@
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 868,
+          "line": 883,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 1766,
+          "line": 901,
+          "operation": "write",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "env = BASE if mode == \"glibc\" else dict(BASE, LD_PRELOAD=provider, FRANKENLIBC_MODE=mode)"
+        },
+        {
+          "line": 1924,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -8120,7 +8127,7 @@
       },
       "read_count": 63,
       "reference_count": 229,
-      "write_count": 422
+      "write_count": 423
     },
     {
       "access_count": 3,
@@ -11116,7 +11123,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2586,
+          "line": 2597,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -12279,7 +12286,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2586,
+          "line": 2597,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -12293,21 +12300,21 @@
           "snippet": "keys = [\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"]"
         },
         {
-          "line": 1250,
+          "line": 1251,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "wrong = run(\"no-preload\", {\"FRANKENLIBC_TEST_LIBRARY\": str(library)})"
         },
         {
-          "line": 1260,
+          "line": 1261,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "result = run(mode, dict(LD_PRELOAD=str(library), FRANKENLIBC_TEST_LIBRARY=str(library),"
         },
         {
-          "line": 1540,
+          "line": 1541,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use frankenlibc_core::dns_transport::{LookupConfig, QueryError, QueryOptions, raw};
 use frankenlibc_core::resolv::config::{MAX_SORT_RULES, ResolverConfig, SortRule};
-use frankenlibc_core::resolv::dns::{DNS_HEADER_SIZE, encode_domain_name};
+use frankenlibc_core::resolv::dns::{DNS_HEADER_SIZE, encode_domain_name, rcode};
 use frankenlibc_core::resolv::dns_name::NS_MAXDNAME;
 
 use crate::errno_abi::set_abi_errno;
@@ -1025,11 +1025,25 @@ pub unsafe fn send(
         unsafe { ensure_initialized(pointer)? };
         let config = unsafe { transport_config(pointer)? };
         let query = unsafe { std::slice::from_raw_parts(message.cast(), length as usize) };
-        let reply = raw::send(query, &config).map_err(|e| transport_errno(&e))?;
-        // SAFETY: raw::send has finished borrowing message, which may alias answer.
-        unsafe { copy_reply(&reply, answer, capacity) }
+        // Even a rejected UDP response belongs in the output buffer. Raw
+        // sends report the transport error without changing h_errno.
+        let reply = raw::send_for_query(query, &config).map_err(|e| transport_errno(&e))?;
+        // SAFETY: the exchange no longer borrows message, which may alias answer.
+        let length = unsafe { copy_reply(&reply, answer, capacity)? };
+        if reply.transport.retries_rcode(reply.packet[3] & 15) {
+            return Err(libc::ETIMEDOUT);
+        }
+        Ok(length)
     })();
-    result.unwrap_or_else(fail)
+    result.map_or_else(fail, complete_reply)
+}
+
+fn complete_reply(length: c_int) -> c_int {
+    // GNU clears errno on a completed exchange. In particular a successful
+    // TCP connect must not leak its intermediate EINPROGRESS to the caller.
+    // SAFETY: only the calling thread's errno is written.
+    unsafe { set_abi_errno(0) };
+    length
 }
 
 #[derive(Clone, Copy)]
@@ -1102,17 +1116,24 @@ unsafe fn lookup(
 
 fn reply_status(reply: &raw::Reply) -> Result<(), LookupFailure> {
     let code = reply.packet[3] & 15;
+    if reply.transport.retries_rcode(code) {
+        return Err(LookupFailure {
+            host: TRY_AGAIN,
+            os: libc::ETIMEDOUT,
+            servfail: code == rcode::SERVFAIL,
+        });
+    }
     let host = match code {
-        0 if reply.packet[6] != 0 || reply.packet[7] != 0 => return Ok(()),
-        0 => NO_DATA,
-        2 => TRY_AGAIN,
-        3 => HOST_NOT_FOUND,
+        rcode::NOERROR if reply.packet[6] != 0 || reply.packet[7] != 0 => return Ok(()),
+        rcode::NOERROR => NO_DATA,
+        rcode::SERVFAIL => TRY_AGAIN,
+        rcode::NXDOMAIN => HOST_NOT_FOUND,
         _ => NO_RECOVERY,
     };
     Err(LookupFailure {
         host,
         os: 0,
-        servfail: code == 2,
+        servfail: code == rcode::SERVFAIL,
     })
 }
 
@@ -1122,32 +1143,28 @@ unsafe fn finish_lookup(
     answer: *mut c_void,
     capacity: c_int,
 ) -> c_int {
-    match result {
+    let failure = match result {
         Ok(reply) => {
             // A valid negative DNS packet is still copied for the caller.
             // SAFETY: caller output and state remain live through this call.
             match unsafe { copy_reply(&reply, answer, capacity) } {
                 Err(error) => {
+                    // SAFETY: lookup_inputs validated the caller's state.
                     unsafe { record_host_error(pointer, NO_RECOVERY) };
-                    fail(error)
+                    return fail(error);
                 }
                 Ok(length) => match reply_status(&reply) {
-                    // h_errno is meaningful on failure; a successful query
-                    // preserves both preexisting error slots, like glibc.
-                    Ok(()) => length,
-                    Err(error) => {
-                        unsafe { record_host_error(pointer, error.host) };
-                        -1
-                    }
+                    Ok(()) => return complete_reply(length),
+                    Err(error) => error,
                 },
             }
         }
-        Err(error) => {
-            // SAFETY: caller's validated state and thread-local error slot.
-            unsafe { record_host_error(pointer, error.host) };
-            if error.os != 0 { fail(error.os) } else { -1 }
-        }
-    }
+        Err(error) => error,
+    };
+    // A negative DNS answer such as NXDOMAIN sets h_errno and clears errno.
+    // SAFETY: caller's validated state and thread-local error slot.
+    unsafe { record_host_error(pointer, failure.host) };
+    fail(failure.os)
 }
 
 unsafe fn lookup_inputs(
@@ -1425,24 +1442,18 @@ pub unsafe fn search(
             break;
         }
     }
-    let failure = if last_failure.os == libc::ECONNREFUSED {
-        last_failure
+    // Search selects h_errno across candidates. errno and the answer buffer
+    // describe the last exchange, even when the bare name was tried first.
+    let host = if last_failure.os == libc::ECONNREFUSED {
+        last_failure.host
     } else if let Some(first) = first_failure {
-        first
+        first.host
     } else if saved_nodata {
-        LookupFailure {
-            host: NO_DATA,
-            os: 0,
-            servfail: false,
-        }
+        NO_DATA
     } else if saved_servfail {
-        LookupFailure {
-            host: TRY_AGAIN,
-            os: 0,
-            servfail: true,
-        }
+        TRY_AGAIN
     } else {
-        last_failure
+        last_failure.host
     };
     if let Some(reply) = last_reply {
         // SAFETY: the checked output receives the last valid negative packet.
@@ -1451,5 +1462,6 @@ pub unsafe fn search(
         }
     }
     // SAFETY: caller state was validated before constructing any query.
-    unsafe { finish_lookup(pointer, Err(failure), answer, capacity) }
+    unsafe { record_host_error(pointer, host) };
+    fail(last_failure.os)
 }

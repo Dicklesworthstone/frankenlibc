@@ -10,6 +10,7 @@ import struct
 import subprocess
 import threading
 from collections import Counter
+from contextlib import contextmanager
 
 
 def wire_name(name: str) -> bytes:
@@ -118,6 +119,8 @@ def respond(query: bytes, transport: str, seen: Counter,
         flags |= 3
     elif name == "temporary.test":
         flags |= 2
+    elif name == "not-implemented.test":
+        flags |= 4
     elif name == "refused.test":
         flags |= 5
     elif name == "cycle.test":
@@ -162,21 +165,16 @@ def read_exact(stream: socket.socket, length: int) -> bytes:
     return bytes(chunks)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("client")
-    parser.add_argument("library")
-    parser.add_argument("--tcp-only", action="store_true")
-    parser.add_argument("--preload", action="store_true")
-    parser.add_argument("--networks-only", action="store_true")
-    args = parser.parse_args()
+@contextmanager
+def nameserver(port: int, *, tcp_only: bool = False):
+    """Run both transports outside the client process and retain the actual questions."""
     stop = threading.Event()
     seen: Counter = Counter()
     events: list[tuple[str, int, str]] = []
     failures: list[BaseException] = []
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    udp.bind(("127.0.0.1", 0 if args.networks_only else 53))
+    udp.bind(("127.0.0.1", port))
     tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     tcp.bind(udp.getsockname())
     tcp.listen(8)
@@ -190,7 +188,7 @@ def main() -> None:
                     query, peer = udp.recvfrom(65535)
                 except socket.timeout:
                     continue
-                if args.tcp_only:
+                if tcp_only:
                     raise AssertionError("use-vc sent a UDP query")
                 udp.sendto(respond(query, "udp", seen, events), peer)
         except BaseException as error:
@@ -217,17 +215,7 @@ def main() -> None:
     for worker in workers:
         worker.start()
     try:
-        environment = os.environ.copy()
-        environment.pop("FRANKENLIBC_TEST_TCP_ONLY", None)
-        if args.tcp_only:
-            environment["FRANKENLIBC_TEST_TCP_ONLY"] = "1"
-        command = [args.client, args.library]
-        if args.networks_only:
-            command.extend(["--networks-only", str(udp.getsockname()[1])])
-        if args.preload:
-            environment["LD_PRELOAD"] = args.library
-            command.append("--preloaded")
-        subprocess.run(command, check=True, timeout=30, env=environment)
+        yield udp.getsockname()[1], seen, events
     finally:
         stop.set()
         for worker in workers:
@@ -236,6 +224,29 @@ def main() -> None:
         tcp.close()
     if failures:
         raise failures[0]
+    assert not any(worker.is_alive() for worker in workers), "DNS peer did not stop"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("client")
+    parser.add_argument("library")
+    parser.add_argument("--tcp-only", action="store_true")
+    parser.add_argument("--preload", action="store_true")
+    parser.add_argument("--networks-only", action="store_true")
+    args = parser.parse_args()
+    with nameserver(0 if args.networks_only else 53, tcp_only=args.tcp_only) as (port, seen, events):
+        environment = os.environ.copy()
+        environment.pop("FRANKENLIBC_TEST_TCP_ONLY", None)
+        if args.tcp_only:
+            environment["FRANKENLIBC_TEST_TCP_ONLY"] = "1"
+        command = [args.client, args.library]
+        if args.networks_only:
+            command.extend(["--networks-only", str(port)])
+        if args.preload:
+            environment["LD_PRELOAD"] = args.library
+            command.append("--preloaded")
+        subprocess.run(command, check=True, timeout=30, env=environment)
     if args.networks_only:
         expected = Counter({"campus.netzone.test": 3, "0.0.0.0.in-addr.arpa": 1,
                             "0.0.0.10.in-addr.arpa": 1, "0.0.16.172.in-addr.arpa": 1,

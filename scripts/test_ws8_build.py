@@ -1209,6 +1209,17 @@ class MeasuredInterpose(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*link_standalone\.py"):
             verify_interpose_build(run, root=source)
 
+    def test_interpose_replay_rejects_local_dns_peer_changes(self):
+        source, run, _ = self.retained_interpose()
+        for name in ("binary_build_manifest.json", "library_build.jsonl"):
+            (run / name).write_text(json.dumps(self.row))
+        self.assertEqual(verify_interpose_build(run, root=source), self.row)
+        peer = source / "tests/integration/native_dns_fixture.py"
+        peer.parent.mkdir(parents=True)
+        peer.write_text("changed DNS responses\n")
+        with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*native_dns_fixture\.py"):
+            verify_interpose_build(run, root=source)
+
     def test_caller_cli_refuses_unmeasured_library_without_running_pytest(self):
         run = self.library.parent
         for script, args in ((RUSTC_WRAPPER, ["--verify-interpose", run]),

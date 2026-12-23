@@ -668,11 +668,12 @@ class Addrinfo(c.Structure):
                 ("length", c.c_uint), ("address", P), ("canonname", P), ("next", P)]
 
 
-def resolver_call(bind, operation):
+def resolver_call(bind, operation, *, name=b"image.test", address="192.0.2.81"):
     import socket
 
-    name = b"absent.test" if operation == "missing" else b"image.test"
-    ip = socket.inet_aton("192.0.2.81")
+    if operation == "missing":
+        name = b"absent.test"
+    ip = socket.inet_aton(address)
     if operation.startswith("context_"):
         return resolver_context_call(bind, operation, name)
     if operation == "direct_query":
@@ -683,18 +684,21 @@ def resolver_call(bind, operation):
         c.set_errno(897)
         rc = query(name, 1, 1, answer, len(answer))  # IN A
         return [rc, c.get_errno(), herr[0]]
-    if operation in ("forward", "missing"):
+    if operation in ("forward", "forward6", "missing"):
         lookup = bind("getaddrinfo", I, S, S, P, P)
         free = bind("freeaddrinfo", None, P)
-        hints = Addrinfo(0, socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        family = socket.AF_INET6 if operation == "forward6" else socket.AF_INET
+        hints = Addrinfo(0, family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         out = c.POINTER(Addrinfo)()
         rc = lookup(name, None, c.byref(hints), c.byref(out))
         if rc:
             return [rc, None]
         try:
             row = out.contents
-            assert row.family == socket.AF_INET and row.length == 16 and row.address and not row.next
-            return [rc, socket.inet_ntoa(c.string_at(row.address + 4, 4))]
+            size, offset, width = (28, 8, 16) if family == socket.AF_INET6 else (16, 4, 4)
+            assert row.family == family and row.length == size and row.address and not row.next
+            assert (row.socktype, row.protocol) == (socket.SOCK_STREAM, socket.IPPROTO_TCP)
+            return [rc, socket.inet_ntop(family, c.string_at(row.address + offset, width))]
         finally:
             free(out)
     if operation == "reverse":
@@ -814,6 +818,16 @@ def test_image_nameserver_scope(tmp_path, monkeypatch):
         assert all(results[mode] == results["glibc"] for mode in MODES), results
 
 
+def image_resolver_state(bind):
+    import socket
+
+    state = resolver_state(bind)
+    assert (state.retrans, state.retry, state.count) == (1, 1, 1)
+    server = state.servers[0]
+    assert server.family == socket.AF_INET and bytes(server.ip) == socket.inet_aton("127.0.0.1")
+    return state
+
+
 def resolver_probe(provider, operation):
     import socket
     import time
@@ -827,10 +841,7 @@ def resolver_probe(provider, operation):
     if operation == "interfaces":
         return [interface_snapshot(bind), 0]
     # Read the image settings first, then change only the port to avoid privileges.
-    state = resolver_state(bind)
-    assert (state.retrans, state.retry, state.count) == (1, 1, 1)
-    server = state.servers[0]
-    assert server.family == socket.AF_INET and bytes(server.ip) == socket.inet_aton("127.0.0.1")
+    server = image_resolver_state(bind).servers[0]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
         silent.bind(("127.0.0.1", 0))
         silent.setblocking(False)
@@ -864,10 +875,14 @@ def image_results(workload, mounts, *arguments):
         provider = host if mode == "glibc" else library
         command = ["--die-with-parent", "--ro-bind", "/", "/", "--unshare-net",
                    "--tmpfs", "/run", *mounts]
-        if mode != "glibc":
+        args = arguments
+        if workload == "dns_image":
+            # Only the caller launched by this peer should be interposed.
+            args = (mode, *arguments)
+        elif mode != "glibc":
             command.extend(["--setenv", "LD_PRELOAD", provider, "--setenv", "FRANKENLIBC_MODE", mode])
         command.extend(["--", sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
-                        workload, provider, *arguments])
+                        workload, provider, *args])
         run = subprocess.run(["bwrap", *command], env=BASE, capture_output=True, timeout=10)
         assert run.returncode == 0, (mode, workload, arguments, mounts, run.returncode, run.stderr[-2048:])
         try:
@@ -875,6 +890,148 @@ def image_results(workload, mounts, *arguments):
         except ValueError as exc:
             raise AssertionError((mode, workload, arguments, mounts, run.stdout, run.stderr)) from exc
     return results
+
+
+def dns_image_probe(provider, mode, *arguments):
+    # Python -I excludes even the script directory from imports.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from native_dns_fixture import nameserver
+
+    assert "LD_PRELOAD" not in os.environ
+    env = BASE if mode == "glibc" else dict(BASE, LD_PRELOAD=provider, FRANKENLIBC_MODE=mode)
+    with nameserver(0) as (port, _, events):
+        output = subprocess.check_output(
+            [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
+             "dns_client", provider, str(port), *arguments], env=env, timeout=6)
+    try:
+        return [json.loads(output), events]
+    except ValueError as exc:
+        raise AssertionError((mode, arguments, events, output[-512:])) from exc
+
+
+def dns_client_probe(provider, port, operation, target):
+    import socket
+    from functools import partial
+
+    bind = partial(abi, provider=provider)
+    state = image_resolver_state(bind)
+    state.servers[0].port = socket.htons(int(port))
+    if operation == "reverse":
+        return resolver_call(bind, operation, address=target)
+    if operation in ("forward", "forward6"):
+        return resolver_call(bind, operation, name=target.encode("ascii"))
+
+    assert operation == "wire"
+    name = target.encode("ascii")
+    label, domain = name.split(b".", 1)
+    question = b"\xaa\xbb\x01\x00\x00\x01" + bytes(6) + dns_question(target)
+    herr = bind("__h_errno_location", c.POINTER(I))()
+    rows = {}
+    for prefix, types, args in (("res_", (), ()), ("res_n", (P,), (c.byref(state),))):
+        for suffix, signature, inputs in (
+            ("send", (P, I), (question, len(question))),
+            ("query", (S, I, I), (name, 1, 1)),
+            ("querydomain", (S, S, I, I), (label, domain, 1, 1)),
+            ("search", (S, I, I), (label if domain == b"first.test" else name, 1, 1)),
+        ):
+            symbol = prefix + suffix
+            query = bind(symbol, I, *types, *signature, P, I)
+            for seed in (0, errno.EDOM):
+                storage = (c.c_ubyte * 514)()
+                c.memset(storage, 0xa5, len(storage))
+                herr[0], state.herr = 898, 897
+                c.set_errno(seed)
+                rc = query(*args, *inputs, c.byref(storage, 1), 512)
+                saved, host_error, state_error = c.get_errno(), herr[0], state.herr
+                assert storage[0] == storage[-1] == 0xa5
+                # Only generated IDs vary. Raw sends must copy our own ID,
+                # even when the last response was a rejected UDP packet.
+                start = 1 if suffix == "send" else 3
+                body = bytes(storage[start:-1]).rstrip(b"\xa5")
+                rows[f"{symbol}/{seed}"] = [rc, saved, host_error, state_error, body.hex()]
+    return rows
+
+
+def dns_question(target):
+    return b"".join(bytes([len(part)]) + part.encode("ascii") for part in target.split(".")) + b"\0\0\1\0\1"
+
+
+def dns_image(tmp_path, policy, operation, target, *, tcp=False):
+    etc = tmp_path / "etc"
+    etc.mkdir(exist_ok=True)
+    (etc / "hosts").write_text("192.0.2.81 dual.test missing.test refused.test temporary.test\n"
+                               "2001:db8::81 dual.test\n192.0.2.10 files.test\n")
+    (etc / "nsswitch.conf").write_text(f"hosts: {policy}\n")
+    options = "timeout:1 attempts:1" + (" use-vc" if tcp else "")
+    search = "search first.test\n" if target.endswith(".first.test") else ""
+    (etc / "resolv.conf").write_text(f"nameserver 127.0.0.1\noptions {options}\n{search}")
+    return image_results("dns_image", ["--ro-bind", str(etc), "/etc"], operation, target)
+
+
+def test_resolver_live_image_precedence(tmp_path):
+    import socket
+
+    for policy, operation, target, expected, kind in (
+        ("files dns", "forward", "dual.test", [0, "192.0.2.81"], None),
+        ("dns files", "forward", "dual.test", [0, "192.0.2.17"], 1),
+        ("files dns", "forward6", "dual.test", [0, "2001:db8::81"], None),
+        ("dns files", "forward6", "dual.test", [0, "2001:db8::17"], 28),
+        ("files dns", "reverse", "192.0.2.10", [0, "files.test"], None),
+        ("dns files", "reverse", "192.0.2.10", [0, "peer.foreign.test"], 12),
+        ("dns files", "forward", "missing.test", [0, "192.0.2.81"], 1),
+        ("dns [NOTFOUND=return] files", "forward", "missing.test", [socket.EAI_NONAME, None], 1),
+    ):
+        results = dns_image(tmp_path, policy, operation, target)
+        name = "10.2.0.192.in-addr.arpa" if kind == 12 else target
+        events = [[name, kind, "udp"]] if kind else []
+        assert results["glibc"] == [expected, events], (policy, operation, results)
+        assert all(results[m] == results["glibc"] for m in MODES), (policy, operation, results)
+
+
+def test_resolver_live_rejection_actions(tmp_path):
+    import socket
+
+    failures = []
+    for target in ("refused.test", "temporary.test"):
+        for status, expected in (("UNAVAIL", [socket.EAI_AGAIN, None]), ("TRYAGAIN", [0, "192.0.2.81"])):
+            policy = f"dns [{status}=return] files"
+            results = dns_image(tmp_path, policy, "forward", target)
+            assert results["glibc"] == [expected, [[target, 1, "udp"]]], (policy, results)
+            if any(results[m] != results["glibc"] for m in MODES):
+                failures.append((target, policy, results))
+    assert not failures, failures
+
+
+def test_resolver_live_wire_replies(tmp_path):
+    failures = []
+    for tcp in (False, True):
+        for target, code in (("dual.test", 0), ("search-only.first.test", 0), ("missing.test", 3),
+                             ("temporary.test", 2), ("not-implemented.test", 4), ("refused.test", 5)):
+            results = dns_image(tmp_path, "files", "wire", target, tcp=tcp)
+            reference, events = results["glibc"]
+            assert events == [[target, 1, "tcp" if tcp else "udp"]] * 16, (target, events)
+            body = bytes([0x81, 0x80 | code, 0, 1, 0, int(code == 0)]) + bytes(4) + dns_question(target)
+            if not code:
+                body += bytes.fromhex("c00c000100010000001e0004c0000211")
+            rejected = not tcp and code in (2, 4, 5)
+            for prefix in ("res_", "res_n"):
+                for suffix in ("send", "query", "querydomain", "search"):
+                    raw = suffix == "send"
+                    length = -1 if rejected or (code and not raw) else len(body) + 2
+                    error = errno.ETIMEDOUT if rejected else 0
+                    host = 2 if rejected else {0: 1, 2: 2, 3: 1, 4: 3, 5: 3}[code]
+                    slots = [898, 897] if raw or (not code and suffix != "search") else [host, host]
+                    packet = b"\xaa\xbb" + body if raw else body
+                    for seed in (0, errno.EDOM):
+                        key = f"{prefix}{suffix}/{seed}"
+                        assert reference[key] == [length, error, *slots, packet.hex()], (target, tcp, key, reference[key])
+            for mode in MODES:
+                actual, questions = results[mode]
+                assert questions == events and actual.keys() == reference.keys(), (target, mode, questions)
+                for key, expected in reference.items():
+                    if actual[key] != expected:
+                        failures.append((target, tcp, mode, key, expected, actual[key]))
+    assert not failures, (len(failures), failures[:5])
 
 
 def compare_resolver(tmp_path, cases):
@@ -1751,6 +1908,7 @@ def test_nis_errors_release(record_testsuite_property):
 if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
+              "dns_image": dns_image_probe, "dns_client": dns_client_probe,
               "hosts_multi": hosts_multi_probe,
               "nameserver_scope": nameserver_scope_probe,
               "locale_names": locale_names_probe, "locale_width": locale_width_probe,

@@ -5,6 +5,8 @@ use std::net::{Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::thread;
 use std::time::Duration;
 
+use frankenlibc_abi::errno_abi::__errno_location;
+use frankenlibc_abi::resolv_abi::__h_errno_location;
 use frankenlibc_abi::resolv_state::{
     Extension, RES_DEFNAMES, RES_DNSRCH, RES_IGNTC, RES_INIT, RES_RECURSE, RES_TRUSTAD, RES_USEVC,
     State,
@@ -17,7 +19,7 @@ mod state {
         __res_nsend as send,
     };
 }
-use frankenlibc_core::resolv::dns::DnsMessage;
+use frankenlibc_core::resolv::dns::{DnsMessage, rcode};
 
 fn pointer(state: &mut State) -> *mut c_void {
     (state as *mut State).cast()
@@ -455,16 +457,21 @@ fn state_forced_tcp_retains_full_length_and_supports_buffer_reuse() {
     let query = wire();
     let mut both = [0xa5u8; 512];
     both[..query.len()].copy_from_slice(&query);
-    let n = unsafe {
-        state::send(
+    // SAFETY: the live buffer covers both the input and the shorter output.
+    // Only the calling thread uses the seeded errno slot.
+    let (n, saved) = unsafe {
+        *__errno_location() = libc::EDOM;
+        let length = state::send(
             pointer(&mut state),
             both.as_ptr().cast(),
             query.len() as _,
             both.as_mut_ptr().cast(),
             12,
-        )
+        );
+        (length, *__errno_location())
     };
     assert_eq!(n, query.len() as i32 + 16);
+    assert_eq!(saved, 0);
     assert_ne!(both[2] & 2, 0);
     assert_eq!(&both[12..query.len()], &query[12..]);
     assert_eq!(both[query.len()], 0xa5);
@@ -506,34 +513,74 @@ fn state_ignore_truncation_does_not_attempt_tcp() {
 
 #[test]
 fn query_distinguishes_positive_nxdomain_and_nodata_in_caller_error_slot() {
-    for (rcode, marker, herror) in [(0, 7, 0), (3, 0, 1), (0, 0, 4)] {
+    for (rcode, marker, herror, error) in [
+        (rcode::NOERROR, 7, 0, 0),
+        (rcode::NXDOMAIN, 0, 1, 0),
+        (rcode::NOERROR, 0, 4, 0),
+        (rcode::SERVFAIL, 0, 2, libc::ETIMEDOUT),
+        (rcode::NOTIMP, 0, 2, libc::ETIMEDOUT),
+        (rcode::REFUSED, 0, 2, libc::ETIMEDOUT),
+    ] {
         let socket = udp();
         let mut state = v4_state(socket.local_addr().unwrap());
         state.res_h_errno = 99;
         let worker = responder(socket, rcode, marker);
-        let mut output = [0xa5; 512];
-        unsafe {
-            *frankenlibc_abi::resolv_abi::__h_errno_location() = 99;
-        }
-        let n = unsafe {
-            state::query(
+        let mut output = [0xa5u8; 512];
+        // SAFETY: the state, name and entire answer buffer are live. Read
+        // both thread-local slots before any assertion or worker join.
+        let (n, saved, host) = unsafe {
+            *__h_errno_location() = 99;
+            *__errno_location() = libc::EDOM;
+            let length = state::query(
                 pointer(&mut state),
                 c"example.test".as_ptr(),
                 1,
                 1,
                 output.as_mut_ptr().cast(),
                 512,
-            )
+            );
+            (length, *__errno_location(), *__h_errno_location())
         };
         assert_eq!(n > 0, herror == 0);
+        assert_eq!(saved, error, "rcode={rcode}");
         let expected = if herror == 0 { 99 } else { herror };
         assert_eq!(state.res_h_errno, expected);
-        assert_eq!(
-            unsafe { *frankenlibc_abi::resolv_abi::__h_errno_location() },
-            expected
-        );
+        assert_eq!(host, expected);
         assert_ne!(output[2] & 0x80, 0, "negative replies must still be copied");
         assert_eq!(output[3] & 15, rcode);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn raw_send_copies_rejected_udp_answer_without_changing_host_errors() {
+    let query = wire();
+    for code in [rcode::SERVFAIL, rcode::NOTIMP, rcode::REFUSED] {
+        let socket = udp();
+        let mut state = v4_state(socket.local_addr().unwrap());
+        state.res_h_errno = 97;
+        let worker = responder(socket, code, 0);
+        let mut output = [0xa5u8; 512];
+        // SAFETY: both slices are live and disjoint, and the state and
+        // error slots belong to this caller for the duration of the call.
+        let result = unsafe {
+            *__h_errno_location() = 98;
+            *__errno_location() = 0;
+            let length = state::send(
+                pointer(&mut state),
+                query.as_ptr().cast(),
+                query.len() as _,
+                output.as_mut_ptr().cast(),
+                output.len() as _,
+            );
+            (length, *__errno_location(), *__h_errno_location())
+        };
+        assert_eq!(result, (-1, libc::ETIMEDOUT, 98));
+        assert_eq!(state.res_h_errno, 97);
+        let mut expected = answer(&query, code, 0);
+        expected[3] &= !0x20; // The caller did not enable RES_TRUSTAD.
+        assert_eq!(&output[..expected.len()], expected.as_slice());
+        assert!(output[expected.len()..].iter().all(|&b| b == 0xa5));
         worker.join().unwrap();
     }
 }
@@ -605,6 +652,46 @@ fn search_uses_caller_suffix_order_and_continues_after_servfail() {
             } > 0
         );
         assert_eq!(state.res_h_errno, if rejection == 2 { 2 } else { 1 });
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn search_keeps_first_host_error_and_last_exchange_errno() {
+    for (first, last, host, error) in [
+        (rcode::NXDOMAIN, rcode::SERVFAIL, 1, libc::ETIMEDOUT),
+        (rcode::REFUSED, rcode::NXDOMAIN, 2, 0),
+    ] {
+        let socket = udp();
+        let mut state = v4_state(socket.local_addr().unwrap());
+        state.dnsrch[0] = c"suffix.test".as_ptr().cast_mut();
+        let worker = thread::spawn(move || {
+            let mut b = [0; 512];
+            for (name, code) in [("host.test", first), ("host.test.suffix.test", last)] {
+                let (n, peer) = socket.recv_from(&mut b).unwrap();
+                let message = DnsMessage::decode(&b[..n]).unwrap();
+                assert_eq!(message.questions[0].qname, name.as_bytes());
+                socket.send_to(&answer(&b[..n], code, 0), peer).unwrap();
+            }
+        });
+        let mut output = [0xa5u8; 512];
+        // SAFETY: the strings have static lifetime and the state and answer
+        // are exclusively borrowed by this thread until search returns.
+        let result = unsafe {
+            *__errno_location() = libc::EDOM;
+            let length = state::search(
+                pointer(&mut state),
+                c"host.test".as_ptr(),
+                1,
+                1,
+                output.as_mut_ptr().cast(),
+                output.len() as _,
+            );
+            (length, *__errno_location(), *__h_errno_location())
+        };
+        assert_eq!(result, (-1, error, host));
+        assert_eq!(state.res_h_errno, host);
+        assert_eq!(output[3] & 15, last);
         worker.join().unwrap();
     }
 }
