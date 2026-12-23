@@ -5,19 +5,32 @@
 use std::ffi::c_void;
 
 use frankenlibc_abi::fenv_abi::{
-    feclearexcept, fegetenv, fegetexceptflag, fegetround, feholdexcept, feraiseexcept, fesetenv,
-    fesetexceptflag, fesetround, fetestexcept, feupdateenv,
+    FexceptT, feclearexcept, fegetenv, fegetexceptflag, fegetround, feholdexcept, feraiseexcept,
+    fesetenv, fesetexceptflag, fesetround, fetestexcept, feupdateenv,
 };
 
-// Linux x86_64 fenv constants from `<fenv.h>` (glibc ABI).
+// Linux glibc <fenv.h>. Keep testing the extra x86 denormal operand bit
+// in the full hardware mask used by these implementation tests.
 const FE_INVALID: i32 = 0x01;
-const FE_DIVBYZERO: i32 = 0x04;
-const FE_ALL_EXCEPT: i32 = 0x3f;
+const FE_DIVBYZERO: i32 = if cfg!(target_arch = "aarch64") { 2 } else { 4 };
+const FE_ALL_EXCEPT: i32 = if cfg!(target_arch = "aarch64") {
+    0x1f
+} else {
+    0x3f
+};
 const FE_TONEAREST: i32 = 0x0000;
-const FE_DOWNWARD: i32 = 0x0400;
-const FE_UPWARD: i32 = 0x0800;
-const FE_TOWARDZERO: i32 = 0x0c00;
-const GLIBC_X86_64_FENV_BYTES: usize = 32;
+const FE_DOWNWARD: i32 = if cfg!(target_arch = "aarch64") {
+    0x800000
+} else {
+    0x400
+};
+const FE_UPWARD: i32 = if cfg!(target_arch = "aarch64") {
+    0x400000
+} else {
+    0x800
+};
+const FE_TOWARDZERO: i32 = FE_DOWNWARD | FE_UPWARD;
+const GLIBC_FENV_BYTES: usize = if cfg!(target_arch = "aarch64") { 8 } else { 32 };
 
 unsafe fn malloc_tracked_zeroed_bytes(len: usize) -> *mut c_void {
     let raw = unsafe { frankenlibc_abi::malloc_abi::malloc(len) }.cast::<u8>();
@@ -89,8 +102,18 @@ fn fesetround_round_trips_supported_modes() {
 #[test]
 fn fesetround_rejects_invalid_mode() {
     let _guard = RoundingGuard::new();
-    // SAFETY: invalid mode should be rejected by host implementation.
-    assert_ne!(unsafe { fesetround(i32::MAX) }, 0);
+    // SAFETY: the integer argument is validated before either control
+    // register is written. The guard restores this thread's rounding mode.
+    unsafe {
+        assert_eq!(fesetround(FE_DOWNWARD), 0);
+        for invalid in [1, -1, FE_DOWNWARD | 1, 0x1000, i32::MAX] {
+            let result = fesetround(invalid);
+            assert_ne!(result, 0, "accepted {invalid:#x}");
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(result, 1, "GNU rejection of {invalid:#x}");
+            assert_eq!(fegetround(), FE_DOWNWARD);
+        }
+    }
 }
 
 #[test]
@@ -116,7 +139,7 @@ fn exceptflag_round_trip_restores_flag_bits() {
         assert_eq!(feclearexcept(FE_ALL_EXCEPT), 0);
         assert_eq!(feraiseexcept(FE_INVALID), 0);
 
-        let mut saved: u16 = 0;
+        let mut saved: FexceptT = 0;
         assert_eq!(fegetexceptflag(&mut saved, FE_INVALID), 0);
 
         assert_eq!(feclearexcept(FE_INVALID), 0);
@@ -134,11 +157,8 @@ fn exceptflag_round_trip_restores_flag_bits() {
 fn null_pointer_contracts_are_enforced_for_pointer_outputs() {
     // SAFETY: null pointers should be rejected by ABI guard code.
     unsafe {
-        assert_eq!(
-            fegetexceptflag(std::ptr::null_mut::<u16>(), FE_ALL_EXCEPT),
-            -1
-        );
-        assert_eq!(fesetexceptflag(std::ptr::null::<u16>(), FE_ALL_EXCEPT), -1);
+        assert_eq!(fegetexceptflag(std::ptr::null_mut(), FE_ALL_EXCEPT), -1);
+        assert_eq!(fesetexceptflag(std::ptr::null(), FE_ALL_EXCEPT), -1);
         assert_eq!(fegetenv(std::ptr::null_mut()), -1);
         assert_eq!(feholdexcept(std::ptr::null_mut()), -1);
     }
@@ -147,7 +167,7 @@ fn null_pointer_contracts_are_enforced_for_pointer_outputs() {
 #[test]
 #[ignore = "requires real hardened mode bounds checking (bd-q3snos)"]
 fn exception_flag_access_rejects_tracked_short_buffers() {
-    let required = std::mem::size_of::<u16>();
+    let required = std::mem::size_of::<FexceptT>();
     let raw = unsafe { malloc_tracked_zeroed_bytes(required - 1) };
     assert_known_short(raw, required);
 
@@ -161,8 +181,8 @@ fn exception_flag_access_rejects_tracked_short_buffers() {
 #[test]
 #[ignore = "requires real hardened mode bounds checking (bd-q3snos)"]
 fn environment_access_rejects_tracked_short_buffers() {
-    let raw = unsafe { malloc_tracked_zeroed_bytes(GLIBC_X86_64_FENV_BYTES - 1) };
-    assert_known_short(raw, GLIBC_X86_64_FENV_BYTES);
+    let raw = unsafe { malloc_tracked_zeroed_bytes(GLIBC_FENV_BYTES - 1) };
+    assert_known_short(raw, GLIBC_FENV_BYTES);
 
     unsafe {
         assert_eq!(fegetenv(raw), -1);
@@ -180,7 +200,7 @@ fn fegetenv_and_fesetenv_restore_rounding_state() {
     // SAFETY: `env` buffer is large enough for glibc `fenv_t`; pointer is valid for read/write.
     unsafe {
         let original = fegetround();
-        let mut env = [0_u8; 256];
+        let mut env = [0_u32; GLIBC_FENV_BYTES / 4];
         assert_eq!(fegetenv(env.as_mut_ptr().cast::<c_void>()), 0);
 
         if fesetround(FE_UPWARD) == 0 {
@@ -199,7 +219,7 @@ fn feholdexcept_and_feupdateenv_round_trip_saved_exceptions() {
         assert_eq!(feraiseexcept(FE_DIVBYZERO), 0);
         assert_ne!(fetestexcept(FE_DIVBYZERO) & FE_DIVBYZERO, 0);
 
-        let mut env = [0_u8; 256];
+        let mut env = [0_u32; GLIBC_FENV_BYTES / 4];
         assert_eq!(feholdexcept(env.as_mut_ptr().cast::<c_void>()), 0);
         assert_eq!(fetestexcept(FE_ALL_EXCEPT), 0);
 
@@ -358,7 +378,7 @@ fn fegetenv_fesetenv_restores_exception_flags() {
         assert_eq!(feraiseexcept(FE_INVALID), 0);
 
         // Save environment with FE_INVALID set
-        let mut env = [0_u8; 256];
+        let mut env = [0_u32; GLIBC_FENV_BYTES / 4];
         assert_eq!(fegetenv(env.as_mut_ptr().cast::<c_void>()), 0);
 
         // Clear exceptions
@@ -385,7 +405,7 @@ fn feholdexcept_clears_all_exceptions() {
         assert_eq!(feraiseexcept(FE_INVALID | FE_DIVBYZERO), 0);
 
         // feholdexcept should save state and clear
-        let mut env = [0_u8; 256];
+        let mut env = [0_u32; GLIBC_FENV_BYTES / 4];
         assert_eq!(feholdexcept(env.as_mut_ptr().cast::<c_void>()), 0);
 
         // All exceptions should be cleared
@@ -417,7 +437,7 @@ fn fegetexceptflag_fesetexceptflag_round_trip_multiple() {
         assert_eq!(feraiseexcept(FE_DIVBYZERO | FE_INVALID), 0);
 
         // Save both flags
-        let mut saved: u16 = 0;
+        let mut saved: FexceptT = 0;
         assert_eq!(fegetexceptflag(&mut saved, FE_DIVBYZERO | FE_INVALID), 0);
 
         // Clear them
@@ -516,8 +536,8 @@ fn fegetenv_repeated_calls_are_deterministic() {
     unsafe {
         assert_eq!(feclearexcept(FE_ALL_EXCEPT), 0);
 
-        let mut env1 = [0_u8; 256];
-        let mut env2 = [0_u8; 256];
+        let mut env1 = [0_u32; GLIBC_FENV_BYTES / 4];
+        let mut env2 = [0_u32; GLIBC_FENV_BYTES / 4];
         assert_eq!(fegetenv(env1.as_mut_ptr().cast::<c_void>()), 0);
         assert_eq!(fegetenv(env2.as_mut_ptr().cast::<c_void>()), 0);
 
@@ -547,8 +567,6 @@ fn fegetenv_repeated_calls_are_deterministic() {
 /// constant.
 #[test]
 fn fesetenv_with_fe_dfl_env_resets_to_default_rounding() {
-    const FE_TONEAREST: std::ffi::c_int = 0x000;
-    const FE_TOWARDZERO: std::ffi::c_int = 0xC00;
     let fe_dfl_env = usize::MAX as *const std::ffi::c_void;
 
     // SAFETY: rounding mode is per-thread architectural state; libtest gives this
@@ -569,7 +587,7 @@ fn fesetenv_with_fe_dfl_env_resets_to_default_rounding() {
         unsafe { fegetround() },
         FE_TONEAREST,
         "FE_DFL_ENV is the DEFAULT environment, so rounding returns to nearest — \
-         if this reads 0xC00 the sentinel was treated as a pointer to a saved env"
+         if this reads FE_TOWARDZERO the reset had no effect"
     );
 
     // SAFETY: restore what this thread started with.

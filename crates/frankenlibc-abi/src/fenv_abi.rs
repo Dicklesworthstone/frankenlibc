@@ -335,9 +335,10 @@ pub unsafe extern "C" fn fesetround(rnd: c_int) -> c_int {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        // Validate: only bits 10-11 may be set
+        // GNU x86-64 libm rejects any bits outside 10–11 with a positive
+        // result, before changing either the x87 or SSE control word.
         if rnd_u & !(X87_ROUND_MASK as u32) != 0 {
-            return -1;
+            return 1;
         }
         unsafe {
             // Update x87 control word bits 10-11
