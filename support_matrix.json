@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "generated_at_utc": "2026-12-22T07:02:10Z",
-  "source_commit": "e083758d4a1e9108fae346b943ea889375e897f2",
+  "generated_at_utc": "2026-12-23T00:12:47Z",
+  "source_commit": "c3e854ad805ddf980f54bcb785a093f451be6c05",
   "library": "source-derived:crates/frankenlibc-abi/src",
   "total_exported": 4744,
   "taxonomy": {
@@ -38877,7 +38877,7 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS ypbind error-code formatter returning process-static C strings",
+      "strict_semantics": "Static C-locale ypbind descriptions for codes 0 through 3 and an unknown-error message, preserving errno",
       "hardened_semantics": "Same process-static formatter contract",
       "default_stub": false
     },
@@ -38886,7 +38886,7 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS error-code formatter returning process-static C strings",
+      "strict_semantics": "Static C-locale NIS client descriptions for codes 0 through 16 and an unknown-error message, preserving errno",
       "hardened_semantics": "Same process-static formatter contract",
       "default_stub": false
     },
@@ -38895,7 +38895,7 @@
       "status": "Implemented",
       "module": "unistd_abi",
       "perf_class": "coldpath",
-      "strict_semantics": "NIS protocol-error mapper returning 0 for success and YPERR_YPBIND for nonzero ypbind status",
+      "strict_semantics": "Translate signed NIS map status to a client error, with YP_TRUE returning 0 and unknown codes returning YPERR_YPERR, preserving errno",
       "hardened_semantics": "Same deterministic protocol-error mapping",
       "default_stub": false
     }
