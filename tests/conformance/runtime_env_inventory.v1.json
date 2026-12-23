@@ -1567,7 +1567,7 @@
           "snippet": "\"FRANKENLIBC_GROUP_PATH\","
         },
         {
-          "line": 18142,
+          "line": 18174,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -8051,14 +8051,14 @@
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 780,
+          "line": 784,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 1483,
+          "line": 1539,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -9021,7 +9021,7 @@
           "snippet": "let _guard = EnvVarGuard::set(\"FRANKENLIBC_PASSWD_PATH\", path_str);"
         },
         {
-          "line": 18148,
+          "line": 18180,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -10886,7 +10886,7 @@
           "snippet": "let path = std::env::var_os(\"FRANKENLIBC_SHADOW_PATH\").unwrap();"
         },
         {
-          "line": 18154,
+          "line": 18186,
           "operation": "reference",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",
@@ -11362,7 +11362,7 @@
           "snippet": "let candidate = match std::env::var_os(\"FRANKENLIBC_TEST_LIBRARY\") {"
         },
         {
-          "line": 15094,
+          "line": 15126,
           "operation": "read",
           "path": "crates/frankenlibc-abi/tests/unistd_abi_test.rs",
           "scope": "abi",

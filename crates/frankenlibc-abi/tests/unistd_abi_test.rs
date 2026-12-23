@@ -13928,11 +13928,10 @@ fn xcrypt_aliases_match_crypt_counterparts() {
 fn yp_fail_safe_stubs_zero_outputs_and_return_stable_errors() {
     use frankenlibc_abi::unistd_abi::{
         yp_all, yp_bind, yp_first, yp_get_default_domain, yp_maplist, yp_master, yp_match, yp_next,
-        yp_order, yp_unbind, yp_update, ypbinderr_string, yperr_string, ypprot_err,
+        yp_order, yp_unbind, yp_update, yperr_string,
     };
 
     const YPERR_DOMAIN: c_int = 3;
-    const YPERR_YPBIND: c_int = 10;
     const YPERR_NODOM: c_int = 12;
 
     let dom = c"local";
@@ -14051,24 +14050,17 @@ fn yp_fail_safe_stubs_zero_outputs_and_return_stable_errors() {
         YPERR_DOMAIN
     );
 
-    assert_eq!(
-        unsafe { CStr::from_ptr(yperr_string(YPERR_NODOM)) }.to_bytes(),
-        b"local domain name not set"
-    );
-    assert_eq!(
-        unsafe { CStr::from_ptr(yperr_string(-1)) }.to_bytes(),
-        b"unknown yp error"
-    );
-    assert_eq!(
-        unsafe { CStr::from_ptr(ypbinderr_string(2)) }.to_bytes(),
-        b"Domain not bound"
-    );
-    assert_eq!(
-        unsafe { CStr::from_ptr(ypbinderr_string(-1)) }.to_bytes(),
-        b"unknown ypbind error"
-    );
-    assert_eq!(unsafe { ypprot_err(0) }, 0);
-    assert_eq!(unsafe { ypprot_err(1) }, YPERR_YPBIND);
+    // SAFETY: Both service errors have static NUL-terminated descriptions.
+    unsafe {
+        assert_eq!(
+            CStr::from_ptr(yperr_string(YPERR_NODOM)),
+            c"Local domain name not set"
+        );
+        assert_eq!(
+            CStr::from_ptr(yperr_string(YPERR_DOMAIN)),
+            c"Can't bind to server which serves this domain"
+        );
+    }
 }
 
 #[test]
@@ -14410,31 +14402,71 @@ fn yp_update_returns_ypdomain() {
 #[test]
 fn yperr_string_returns_static_descriptions() {
     use frankenlibc_abi::unistd_abi::yperr_string;
-    let s = unsafe { CStr::from_ptr(yperr_string(0)) };
-    assert_eq!(s.to_bytes(), b"Success");
-    let s = unsafe { CStr::from_ptr(yperr_string(12)) };
-    assert_eq!(s.to_bytes(), b"local domain name not set");
-    let s = unsafe { CStr::from_ptr(yperr_string(999)) };
-    assert_eq!(s.to_bytes(), b"unknown yp error");
+    // SAFETY: The strings are borrowed for the process lifetime.
+    unsafe {
+        let success = yperr_string(0);
+        let busy = yperr_string(16);
+        for code in [c_int::MIN, -1, 17, 999, c_int::MAX] {
+            assert_eq!(
+                CStr::from_ptr(yperr_string(code)),
+                c"Unknown NIS error code"
+            );
+        }
+        assert_eq!(CStr::from_ptr(success), c"Success");
+        assert_eq!(CStr::from_ptr(busy), c"Database is busy");
+    }
 }
 
 #[test]
 fn ypbinderr_string_returns_static_descriptions() {
     use frankenlibc_abi::unistd_abi::ypbinderr_string;
-    let s = unsafe { CStr::from_ptr(ypbinderr_string(0)) };
-    assert_eq!(s.to_bytes(), b"Success");
-    let s = unsafe { CStr::from_ptr(ypbinderr_string(2)) };
-    assert_eq!(s.to_bytes(), b"Domain not bound");
-    let s = unsafe { CStr::from_ptr(ypbinderr_string(99)) };
-    assert_eq!(s.to_bytes(), b"unknown ypbind error");
+    // SAFETY: All inputs return borrowed NUL-terminated strings.
+    unsafe {
+        let success = ypbinderr_string(0);
+        let unbound = ypbinderr_string(2);
+        for code in [c_int::MIN, -1, 4, 99, c_int::MAX] {
+            assert_eq!(
+                CStr::from_ptr(ypbinderr_string(code)),
+                c"Unknown ypbind error"
+            );
+        }
+        assert_eq!(CStr::from_ptr(success), c"Success");
+        assert_eq!(CStr::from_ptr(unbound), c"Domain not bound");
+    }
 }
 
 #[test]
-fn ypprot_err_collapses_to_ypbind_or_zero() {
+fn ypprot_err_translates_signed_map_status_and_preserves_errno() {
     use frankenlibc_abi::unistd_abi::ypprot_err;
-    assert_eq!(unsafe { ypprot_err(0) }, 0);
-    assert_eq!(unsafe { ypprot_err(1) }, 10);
-    assert_eq!(unsafe { ypprot_err(7) }, 10);
+    for (status, expected) in [
+        (1, 0),
+        (2, 8),
+        (-1, 4),
+        (-2, 3),
+        (-3, 5),
+        (-4, 6),
+        (-5, 13),
+        (-6, 6),
+        (-7, 1),
+        (-8, 14),
+        (0, 6),
+        (-9, 6),
+        (7, 6),
+        (c_int::MIN, 6),
+        (c_int::MAX, 6),
+    ] {
+        for seed in [0, 7777] {
+            // SAFETY: errno belongs to this thread and the translator
+            // takes the wire status by value, including unknown codes.
+            let observed = unsafe {
+                let error = frankenlibc_abi::errno_abi::__errno_location();
+                *error = seed;
+                let result = ypprot_err(status as c_uint);
+                (result, *error)
+            };
+            assert_eq!(observed, (expected, seed), "status {status}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

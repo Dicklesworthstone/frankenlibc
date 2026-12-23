@@ -274,8 +274,8 @@ Decode into zeroed records. The decoder stages each record and frees partial all
 Use `xdr_free` with the matching codec to release fields. The caller owns the outer record. Limits
 are 1,024 bytes per YP name, 16 MiB per record and 4,096 map nodes or callback entries. GNU libnsl
 accepts some larger fields. Set the release interposer path as described under **XDR tests** and run
-`python3 -B -m pytest -q tests/integration/test_preload_release.py -k 'nis_xdr or no_nis'`.
-The release suite compares all 31 codecs in isolated GNU, strict and hardened processes. It checks fields, stream positions, wire bytes, frees and callbacks. The JUnit report records SHA-256 digests for the candidate, GNU libc and GNU libnsl.
+`python3 -B -m pytest -q tests/integration/test_preload_release.py -k 'nis_xdr or nis_errors or no_nis'`.
+The release suite compares all 31 codecs in isolated GNU, strict and hardened processes. It checks fields, stream positions, wire bytes, frees and callbacks. The JUnit report records SHA-256 digests for the candidate, GNU libc and GNU libnsl. The suite also checks `ypprot_err` on signed map statuses and compares the C-locale bytes and lifetime of strings returned by `yperr_string` and `ypbinderr_string`. All three helpers run locally and preserve `errno`.
 The separate service test checks YP outputs, callbacks and cold-start failures. It uses `strace` to detect unexpected file access, domain discovery and network activity.
 
 Zero explicit `Stub` rows remain in the checked taxonomy snapshot: 11 of the former 14 SunRPC stubs (`clnt_perror`, `clnt_sperror`, `clntraw_create`, `clntunix_create`, `registerrpc`, `svcfd_create`, `svcraw_create`, `svctcp_create`, `svcudp_enablecache`, `svcunix_create`, `svcunixfd_create`) and all 4 GNU printf-registration APIs (`register_printf_function`, `register_printf_modifier`, `register_printf_specifier`, `register_printf_type`) now carry `Implemented` classifications, while `_authenticate`, `callrpc`, and `clnt_create` carry `WrapsHostLibc` classifications due to interpose host-NSS `dlsym` reachability.

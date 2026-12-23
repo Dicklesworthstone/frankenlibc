@@ -11185,18 +11185,19 @@ const _: () = {
 // NIS / yp_* fail-safe stubs (libnsl parity)
 // ---------------------------------------------------------------------------
 //
-// NIS / Yellow Pages is dead infrastructure; modern Linux systems do
-// not run ypbind. These wrappers exist so binaries that statically
-// reference yp_* through libc do not fail at link time, and a graceful
-// YPERR_NODOM (= 12, "local NIS domain name not set") is returned at
-// runtime. Programs that link libnsl.so.1 explicitly still get the
-// real impls there.
+// The files-and-DNS profile has no YP service. Its compatibility
+// entrypoints never discover a domain or contact ypbind. Protocol
+// status conversion and C-locale diagnostics work locally.
 
 const YPERR_BADARGS: c_int = 1;
 const YPERR_DOMAIN: c_int = 3;
+const YPERR_MAP: c_int = 4;
 const YPERR_KEY: c_int = 5;
-const YPERR_YPBIND: c_int = 10;
+const YPERR_YPERR: c_int = 6;
+const YPERR_NOMORE: c_int = 8;
 const YPERR_NODOM: c_int = 12;
+const YPERR_BADDB: c_int = 13;
+const YPERR_VERS: c_int = 14;
 
 /// libnsl `yp_get_default_domain(**outdomain) -> int` — returns the
 /// local NIS domain name. Stub writes NULL and returns YPERR_NODOM.
@@ -11388,72 +11389,71 @@ pub unsafe extern "C" fn yp_update(
 // Static error message strings for yperr_string and ypbinderr_string.
 // Storage is process-static so callers may rely on the returned
 // pointers remaining valid for the lifetime of the program.
-static YPERR_MSGS: [&[u8]; 17] = [
-    b"Success\0",
-    b"Bad arguments\0",
-    b"RPC failure\0",
-    b"can't bind to server which serves this domain\0",
-    b"no such map in server's domain\0",
-    b"no such key in map\0",
-    b"internal yp library error\0",
-    b"resource allocation failure\0",
-    b"no more records in map database\0",
-    b"can't communicate with portmapper\0",
-    b"can't communicate with ypbind\0",
-    b"can't communicate with ypserv\0",
-    b"local domain name not set\0",
-    b"yp database is bad\0",
-    b"yp version mismatch\0",
-    b"access violation\0",
-    b"database busy\0",
+static YPERR_MSGS: [&CStr; 17] = [
+    c"Success",
+    c"Request arguments bad",
+    c"RPC failure on NIS operation",
+    c"Can't bind to server which serves this domain",
+    c"No such map in server's domain",
+    c"No such key in map",
+    c"Internal NIS error",
+    c"Local resource allocation failure",
+    c"No more records in map database",
+    c"Can't communicate with portmapper",
+    c"Can't communicate with ypbind",
+    c"Can't communicate with ypserv",
+    c"Local domain name not set",
+    c"NIS map database is bad",
+    c"NIS client/server version mismatch - can't supply service",
+    c"Permission denied",
+    c"Database is busy",
 ];
 
-static YPBINDERR_MSGS: [&[u8]; 4] = [
-    b"Success\0",
-    b"Internal ypbind error\0",
-    b"Domain not bound\0",
-    b"System resource allocation failure\0",
+static YPBINDERR_MSGS: [&CStr; 4] = [
+    c"Success",
+    c"Internal ypbind error",
+    c"Domain not bound",
+    c"System resource allocation failure",
 ];
 
 /// libnsl `yperr_string(err) -> *const c_char` — return a static
 /// human-readable description for the given YPERR_* code.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn yperr_string(err: c_int) -> *const c_char {
-    if (0..YPERR_MSGS.len() as c_int).contains(&err) {
-        YPERR_MSGS[err as usize].as_ptr() as *const c_char
-    } else {
-        c"unknown yp error".as_ptr()
-    }
+    YPERR_MSGS
+        .get(err as usize)
+        .copied()
+        .unwrap_or(c"Unknown NIS error code")
+        .as_ptr()
 }
 
 /// libnsl `ypbinderr_string(err) -> *const c_char` — return a
 /// static description for the given ypbind-protocol error.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ypbinderr_string(err: c_int) -> *const c_char {
-    if (0..YPBINDERR_MSGS.len() as c_int).contains(&err) {
-        YPBINDERR_MSGS[err as usize].as_ptr() as *const c_char
-    } else {
-        c"unknown ypbind error".as_ptr()
-    }
+    YPBINDERR_MSGS
+        .get(err as usize)
+        .copied()
+        .unwrap_or(c"Unknown ypbind error")
+        .as_ptr()
 }
 
-/// libnsl `ypprot_err(code) -> int` — convert a ypbind protocol
-/// error code (`ypbind_resptype.ypbind_status`) into a `YPERR_*`
-/// value. Without a real NIS runtime we collapse all non-zero
-/// codes to `YPERR_YPBIND`.
+/// Convert an NIS map response (`ypstat`) to a client error for `yperr_string`.
+/// The public unsigned argument carries a signed 32-bit wire status.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn ypprot_err(code: c_uint) -> c_int {
-    if code == 0 { 0 } else { YPERR_YPBIND }
+    match code as c_int {
+        1 => 0,              // YP_TRUE
+        2 => YPERR_NOMORE,   // YP_NOMORE
+        -1 => YPERR_MAP,     // YP_NOMAP
+        -2 => YPERR_DOMAIN,  // YP_NODOM
+        -3 => YPERR_KEY,     // YP_NOKEY
+        -5 => YPERR_BADDB,   // YP_BADDB
+        -7 => YPERR_BADARGS, // YP_BADARGS
+        -8 => YPERR_VERS,    // YP_VERS
+        _ => YPERR_YPERR,    // YP_FALSE, YP_BADOP, YP_YPERR and unknown statuses
+    }
 }
-
-#[allow(dead_code)]
-const _: () = {
-    // Keep YPERR_BADARGS / YPERR_KEY referenced even though they don't
-    // appear in any of the always-fail stubs above; they're part of
-    // the public yp ABI catalogue.
-    let _ = YPERR_BADARGS;
-    let _ = YPERR_KEY;
-};
 
 // ---------------------------------------------------------------------------
 // NIS+ (nis_*) fail-safe stubs (libnsl parity)

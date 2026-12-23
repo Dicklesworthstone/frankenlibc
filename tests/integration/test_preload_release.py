@@ -551,6 +551,9 @@ def no_nis():
     order = abi("yp_order", I, S, S, c.POINTER(c.c_uint))
     maps = abi("yp_maplist", I, S, slot)
     update = abi("yp_update", I, S, S, c.c_uint, S, I, S, I)
+    translate = abi("ypprot_err", I, c.c_uint)
+    describe = abi("yperr_string", P, I)
+    binding_error = abi("ypbinderr_string", P, I)
     lookup = abi("nis_lookup", P, S, c.c_uint)
     member = abi("nis_ismember", I, S, S)
     read_cold = abi("readColdStartFile", P)
@@ -606,6 +609,7 @@ def no_nis():
     assert member(b"user.example.invalid.", b"group.example.invalid.") == 0
     assert read_cold() is None
     assert write_cold(c.byref(record)) == 0 and bytes(record) == original
+    assert describe(translate(-3)) and binding_error(2)
     os.write(2, b"nis-end")
     # Positive controls outside the calls. No packets leave the process.
     os.stat("/proc/self/exe")
@@ -1323,8 +1327,8 @@ def nis_xdr_records():
     yield case("cback_data", (Objects,), ((None, obj),), 2, 0, *obj_words)
 
 
-def nis_xdr_probe(provider):
-    """Keep the stream vtable, codec, allocator and free operation in one provider."""
+def nis_bindings(provider):
+    """Resolve GNU's version-only libnsl exports only in the reference child."""
     preloaded = "LD_PRELOAD" in os.environ
     if not preloaded:
         version = {"x86_64": b"GLIBC_2.2.5", "aarch64": b"GLIBC_2.17"}[os.uname().machine]
@@ -1335,14 +1339,47 @@ def nis_xdr_probe(provider):
         resolve = libc.dlvsym
         resolve.argtypes, resolve.restype = (P, S, S), P
 
-    def bind(name, result, *args, codec=False):
+    def bind(name, result, *args, from_nsl=False):
         if preloaded:
             return abi(name, result, *args, provider=provider)
-        handle = nsl if codec else libc
+        handle = nsl if from_nsl else libc
         address = resolve(handle._handle, name.encode(), version)
         assert address, (name, version)
-        check_provider(name, address, nsl_path if codec else provider)
-        return c.CFUNCTYPE(result, *args)(address)
+        check_provider(name, address, nsl_path if from_nsl else provider)
+        return c.CFUNCTYPE(result, *args, use_errno=True)(address)
+
+    libraries = [provider] if preloaded else [provider, nsl_path]
+    return bind, {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in libraries}
+
+
+def nis_errors_probe(provider):
+    bind, digests = nis_bindings(provider)
+    rows, borrowed = [], []
+    for symbol, last in (("ypprot_err", 3), ("yperr_string", 17), ("ypbinderr_string", 4)):
+        numeric = symbol == "ypprot_err"
+        fn = bind(symbol, I if numeric else P, c.c_uint if numeric else I, from_nsl=True)
+        for code in (-(2**31), *range(-9 if numeric else -1, last + 1), 2**31 - 1):
+            for seed in (0, 7777):
+                c.set_errno(seed)
+                result = fn(code)
+                saved = c.get_errno()
+                if not numeric:
+                    assert result, (symbol, code, seed)
+                    text = c.string_at(result)
+                    borrowed.append((result, text))
+                    result = text.decode("ascii")
+                rows.append([symbol, code, seed, result, saved])
+    # A single scratch buffer can pass immediate comparisons while overwriting
+    # the caller's earlier descriptions. These are borrowed, never freed.
+    for address, original in borrowed:
+        assert original and c.string_at(address) == original
+    return {"rows": rows, "libraries": digests}
+
+
+def nis_xdr_probe(provider):
+    """Keep the stream vtable, codec, allocator and free operation in one provider."""
+    preloaded = "LD_PRELOAD" in os.environ
+    bind, digests = nis_bindings(provider)
 
     class Stream(c.Structure):
         _fields_ = [("op", I), ("ops", P), ("public", P), ("cursor", P), ("base", P), ("left", c.c_uint)]
@@ -1350,8 +1387,6 @@ def nis_xdr_probe(provider):
     create = bind("xdrmem_create", None, P, P, c.c_uint, I)
     size = bind("xdr_sizeof", c.c_ulong, P, P)
     release = bind("xdr_free", None, P, P)
-    libraries = [provider] if preloaded else [provider, nsl_path]
-    digests = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in libraries}
 
     def transfer(fn, op, record, data):
         stream = Stream()
@@ -1381,7 +1416,7 @@ def nis_xdr_probe(provider):
 
     rows = []
     for symbol, record_type, expected, wire in nis_xdr_records():
-        fn = bind(symbol, I, P, P, codec=True)
+        fn = bind(symbol, I, P, P, from_nsl=True)
         record = record_type()
         n = len(wire)
         if preloaded:
@@ -1419,7 +1454,7 @@ def nis_xdr_probe(provider):
 
     # xdr_ypall is a callback reader. Values precede keys on the wire and
     # follow them in the callback. A stop leaves subsequent rows unread.
-    fn = bind("xdr_ypall", I, P, P, codec=True)
+    fn = bind("xdr_ypall", I, P, P, from_nsl=True)
     foreach = c.CFUNCTYPE(I, I, P, I, P, I, P)
 
     class Callback(c.Structure):
@@ -1449,30 +1484,51 @@ def nis_xdr_probe(provider):
     return {"rows": rows, "libraries": digests}
 
 
-def test_nis_xdr_release(monkeypatch, record_testsuite_property):
-    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    from link_standalone import RESTRICTED_NIS
-
-    reports = image_results("nis_xdr", [])
-    reference = reports["glibc"]["rows"]
-    assert {row[0] for row in reference} == RESTRICTED_NIS["nis_xdr"]
+def nis_reports(workload, record_testsuite_property):
+    reports = image_results(workload, [])
     library = candidate()
     digest = hashlib.sha256(Path(library).read_bytes()).hexdigest()
     for mode in MODES:
         assert reports[mode]["libraries"] == {library: digest}
-        assert reports[mode]["rows"] == reference
-    record_testsuite_property("nis_xdr_candidate", digest)
+    record_testsuite_property(workload + "_candidate", digest)
+    assert {Path(p).name for p in reports["glibc"]["libraries"]} == {"libc.so.6", "libnsl.so.1"}
     for path, actual in reports["glibc"]["libraries"].items():
         assert not os.path.samefile(path, library)
         assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == actual
-        record_testsuite_property("nis_xdr_" + Path(path).name, actual)
+        record_testsuite_property(workload + "_" + Path(path).name, actual)
+    return {mode: report["rows"] for mode, report in reports.items()}
+
+
+def test_nis_xdr_release(monkeypatch, record_testsuite_property):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from link_standalone import RESTRICTED_NIS
+
+    rows = nis_reports("nis_xdr", record_testsuite_property)
+    assert {row[0] for row in rows["glibc"]} == RESTRICTED_NIS["nis_xdr"]
+    for mode in MODES:
+        assert rows[mode] == rows["glibc"]
+
+
+def test_nis_errors_release(record_testsuite_property):
+    rows = nis_reports("nis_errors", record_testsuite_property)
+    reference = rows["glibc"]
+    assert len(reference) == 88
+    assert all(seed == saved for _, _, seed, _, saved in reference)
+    assert {code: result for name, code, _, result, _ in reference if name == "ypprot_err"} == {
+        -(2**31): 6, -9: 6, -8: 14, -7: 1, -6: 6, -5: 13, -4: 6, -3: 5, -2: 3,
+        -1: 4, 0: 6, 1: 0, 2: 8, 3: 6, 2**31 - 1: 6,
+    }
+    differences = [(mode, expected, actual) for mode in MODES
+                   for expected, actual in zip(reference, rows[mode], strict=True) if expected != actual]
+    assert not differences, differences
 
 
 if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
               "locale_names": locale_names_probe, "locale_width": locale_width_probe,
-              "netdb": netdb_probe, "accounts": account_probe, "nis_xdr": nis_xdr_probe}
+              "netdb": netdb_probe, "accounts": account_probe, "nis_xdr": nis_xdr_probe,
+              "nis_errors": nis_errors_probe}
     if workload in probes:
         probe = probes[workload]
         print(json.dumps(probe(*sys.argv[2:])))
