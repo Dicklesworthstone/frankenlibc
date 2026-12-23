@@ -4910,8 +4910,9 @@ fn execute_err_ops_case(
     )?))
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Default)]
 struct HarnessFenvT {
     cw: u16,
     _pad1: u16,
@@ -4926,36 +4927,38 @@ struct HarnessFenvT {
     mxcsr: u32,
 }
 
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Default)]
+struct HarnessFenvT {
+    fpcr: u32,
+    fpsr: u32,
+}
+
+// AArch64 places exception flags consecutively in FPSR. The x86 layout
+// reserves bit 1 for the denormal operand exception.
 const FENV_FE_INVALID: c_int = 0x01;
-const FENV_FE_DIVBYZERO: c_int = 0x04;
-const FENV_FE_OVERFLOW: c_int = 0x08;
-const FENV_FE_UNDERFLOW: c_int = 0x10;
-const FENV_FE_INEXACT: c_int = 0x20;
+const FENV_FE_DIVBYZERO: c_int = if cfg!(target_arch = "aarch64") { 2 } else { 4 };
+const FENV_FE_OVERFLOW: c_int = FENV_FE_DIVBYZERO << 1;
+const FENV_FE_UNDERFLOW: c_int = FENV_FE_DIVBYZERO << 2;
+const FENV_FE_INEXACT: c_int = FENV_FE_DIVBYZERO << 3;
 const FENV_ALL_EXCEPT: c_int =
     FENV_FE_INVALID | FENV_FE_DIVBYZERO | FENV_FE_OVERFLOW | FENV_FE_UNDERFLOW | FENV_FE_INEXACT;
 const FENV_FE_TONEAREST: c_int = 0x000;
-const FENV_FE_DOWNWARD: c_int = 0x400;
-const FENV_FE_UPWARD: c_int = 0x800;
-const FENV_FE_TOWARDZERO: c_int = 0xC00;
-
-fn zeroed_harness_fenv() -> HarnessFenvT {
-    HarnessFenvT {
-        cw: 0,
-        _pad1: 0,
-        sw: 0,
-        _pad2: 0,
-        tags: 0,
-        _pad3: 0,
-        eip: 0,
-        cs_opcode: 0,
-        data_off: 0,
-        ds_pad: 0,
-        mxcsr: 0,
-    }
-}
+const FENV_FE_DOWNWARD: c_int = if cfg!(target_arch = "aarch64") {
+    0x800000
+} else {
+    0x400
+};
+const FENV_FE_UPWARD: c_int = if cfg!(target_arch = "aarch64") {
+    0x400000
+} else {
+    0x800
+};
+const FENV_FE_TOWARDZERO: c_int = FENV_FE_DOWNWARD | FENV_FE_UPWARD;
 
 fn with_restored_fenv<T>(op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let mut saved = zeroed_harness_fenv();
+    let mut saved = HarnessFenvT::default();
     let saved_ok = unsafe {
         frankenlibc_abi::fenv_abi::fegetenv((&mut saved as *mut HarnessFenvT).cast::<c_void>()) == 0
     };
@@ -5041,7 +5044,11 @@ fn fenv_flag_names(mask: c_int) -> Vec<&'static str> {
 }
 
 fn fenv_saved_flags(env: &HarnessFenvT, mask: c_int) -> c_int {
-    ((u32::from(env.sw) | env.mxcsr) as c_int) & mask
+    #[cfg(target_arch = "aarch64")]
+    let status = env.fpsr;
+    #[cfg(not(target_arch = "aarch64"))]
+    let status = u32::from(env.sw) | env.mxcsr;
+    (status as c_int) & mask
 }
 
 fn fenv_status(rc: c_int, predicate: bool) -> &'static str {
@@ -5111,11 +5118,11 @@ fn execute_fenv_ops_case(
             }
             "fegetexceptflag" => {
                 let get_mask = fenv_flag_mask(inputs, "get_mask")?;
-                let mut flags: u16 = 0;
-                let rc = unsafe {
-                    frankenlibc_abi::fenv_abi::fegetexceptflag(&mut flags as *mut u16, get_mask)
-                };
-                let saved = c_int::from(flags) & get_mask;
+                let mut flags: frankenlibc_abi::fenv_abi::FexceptT = 0;
+                // SAFETY: flags is a writable fexcept_t for the active ABI.
+                let rc =
+                    unsafe { frankenlibc_abi::fenv_abi::fegetexceptflag(&mut flags, get_mask) };
+                let saved = (flags as c_int) & get_mask;
                 serde_json::json!({
                     "status": fenv_status(rc, saved == get_mask),
                     "return_value": rc,
@@ -5125,13 +5132,14 @@ fn execute_fenv_ops_case(
             }
             "fesetexceptflag" => {
                 let set_mask = fenv_flag_mask(inputs, "set_mask")?;
-                let saved = fenv_flag_mask(inputs, "saved_flags")? as u16;
+                let saved =
+                    fenv_flag_mask(inputs, "saved_flags")? as frankenlibc_abi::fenv_abi::FexceptT;
+                // SAFETY: the mask contains only target exception bits.
                 unsafe {
                     let _ = frankenlibc_abi::fenv_abi::feclearexcept(FENV_ALL_EXCEPT);
                 }
-                let rc = unsafe {
-                    frankenlibc_abi::fenv_abi::fesetexceptflag(&saved as *const u16, set_mask)
-                };
+                // SAFETY: saved remains a live, initialized fexcept_t throughout.
+                let rc = unsafe { frankenlibc_abi::fenv_abi::fesetexceptflag(&saved, set_mask) };
                 let after = unsafe { frankenlibc_abi::fenv_abi::fetestexcept(set_mask) };
                 serde_json::json!({
                     "status": fenv_status(rc, after == set_mask),
@@ -5162,7 +5170,7 @@ fn execute_fenv_ops_case(
             }
             "fegetenv" => {
                 let expected = fenv_rounding_mode(inputs, "pre_rounding_mode")?;
-                let mut env = zeroed_harness_fenv();
+                let mut env = HarnessFenvT::default();
                 let rc = unsafe {
                     frankenlibc_abi::fenv_abi::fegetenv((&mut env as *mut HarnessFenvT).cast())
                 };
@@ -5181,7 +5189,7 @@ fn execute_fenv_ops_case(
             "fesetenv" => {
                 let saved_mode = fenv_rounding_mode(inputs, "saved_rounding_mode")?;
                 let mutated_mode = fenv_rounding_mode(inputs, "mutated_rounding_mode")?;
-                let mut env = zeroed_harness_fenv();
+                let mut env = HarnessFenvT::default();
                 unsafe {
                     let _ = frankenlibc_abi::fenv_abi::fesetround(saved_mode);
                     let _ =
@@ -5200,7 +5208,7 @@ fn execute_fenv_ops_case(
             }
             "feholdexcept" => {
                 let pre_raise = fenv_flag_mask(inputs, "pre_raise_flags")?;
-                let mut env = zeroed_harness_fenv();
+                let mut env = HarnessFenvT::default();
                 let rc = unsafe {
                     frankenlibc_abi::fenv_abi::feholdexcept((&mut env as *mut HarnessFenvT).cast())
                 };
@@ -5216,7 +5224,7 @@ fn execute_fenv_ops_case(
             "feupdateenv" => {
                 let saved_flags = fenv_flag_mask(inputs, "saved_flags")?;
                 let pending_flags = fenv_flag_mask(inputs, "pending_flags")?;
-                let mut env = zeroed_harness_fenv();
+                let mut env = HarnessFenvT::default();
                 unsafe {
                     let _ = frankenlibc_abi::fenv_abi::feraiseexcept(saved_flags);
                     let _ =

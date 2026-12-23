@@ -52,9 +52,19 @@ def fixture_inventory(root: Path) -> list[dict]:
     rows = []
     for path in sorted(fixtures_dir.glob("*.json")):
         data = load_json(path)
-        cases = data.get("cases", [])
-        if not isinstance(cases, list):
-            cases = []
+        if "cases" in data:
+            cases = data["cases"]
+        else:
+            # Mirror StructuredFixtureSet::into_fixture_set. Both kinds of
+            # scenario dispatch on the family name, once per selected mode.
+            cases = [
+                {"function": data.get("family")}
+                for key in ("program_scenarios", "unsupported_scenarios")
+                for scenario in data.get(key, [])
+                if isinstance(scenario, dict) and scenario.get("scenario_id")
+            ]
+        if not isinstance(cases, list) or not cases:
+            raise SystemExit(f"ERROR: no fixture cases or structured scenarios in {path}")
         symbols = sorted(
             {
                 case.get("function", "")
@@ -75,27 +85,31 @@ def fixture_inventory(root: Path) -> list[dict]:
     return rows
 
 
+def referenced_basenames(text: str) -> set[str]:
+    # A vsscanf fixture reference cannot also establish scanf coverage.
+    return set(re.findall(r"[\w.-]+\.json(?![\w.-])", text))
+
+
 def harness_references(root: Path, fixture_basenames: set[str]) -> dict[str, list[dict]]:
     tests_dir = root / "crates" / "frankenlibc-harness" / "tests"
     refs: dict[str, list[dict]] = {name: [] for name in fixture_basenames}
     for test_path in sorted(tests_dir.glob("*.rs")):
         text = test_path.read_text(encoding="utf-8")
         executable = "CARGO_BIN_EXE_harness" in text and "conformance-matrix-case" in text
-        for basename in fixture_basenames:
-            if basename in text:
-                refs[basename].append(
-                    {
-                        "test_path": str(test_path.relative_to(root)),
-                        "executes_conformance_matrix_case": executable,
-                    }
-                )
+        for basename in fixture_basenames & referenced_basenames(text):
+            refs[basename].append(
+                {
+                    "test_path": str(test_path.relative_to(root)),
+                    "executes_conformance_matrix_case": executable,
+                }
+            )
     return refs
 
 
 def conformance_unit_references(root: Path, fixture_basenames: set[str]) -> dict[str, bool]:
     lib_path = root / "crates" / "frankenlibc_conformance" / "src" / "lib.rs"
-    text = lib_path.read_text(encoding="utf-8")
-    return {basename: basename in text for basename in fixture_basenames}
+    names = referenced_basenames(lib_path.read_text(encoding="utf-8"))
+    return {basename: basename in names for basename in fixture_basenames}
 
 
 def dispatch_missing_symbols(root: Path, symbols: list[str]) -> list[str]:

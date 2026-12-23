@@ -113,6 +113,54 @@ fn executable_fixture_gaps_are_actionable() {
 }
 
 #[test]
+fn isolated_matrix_families_include_structured_scenarios() {
+    let report = run_checker("isolated-families");
+    let inventory = report["fixture_inventory"].as_array().expect("inventory");
+    let cli = "crates/frankenlibc-harness/tests/conformance_matrix_case_cli_contract_test.rs";
+    let scanf = inventory
+        .iter()
+        .find(|row| row["fixture_basename"] == "scanf_conformance.json")
+        .expect("scanf fixture");
+    assert!(
+        scanf["executable_harness_tests"]
+            .as_array()
+            .expect("scanf tests")
+            .iter()
+            .all(|test| test.as_str() != Some(cli)),
+        "vsscanf fixture must not imply scanf coverage"
+    );
+    for (family, count) in [
+        ("err_ops", 12),
+        ("fenv_ops", 11),
+        ("isoc_wide_scanf_ops", 5),
+        ("setjmp_nested_edges", 5),
+        ("vsscanf_conformance", 12),
+    ] {
+        let row = inventory
+            .iter()
+            .find(|row| row["family"] == family)
+            .unwrap_or_else(|| panic!("missing {family}"));
+        assert_eq!(row["case_count"], count, "{family}");
+        assert_eq!(row["executable_via_harness"], true, "{family}");
+        assert!(
+            row["executable_harness_tests"]
+                .as_array()
+                .expect("executable tests")
+                .iter()
+                .any(|test| test.as_str() == Some(cli)),
+            "missing isolated CLI coverage for {family}"
+        );
+        assert!(
+            row["symbols"].as_array().is_some_and(|s| !s.is_empty()),
+            "no dispatch symbols for {family}"
+        );
+        if family == "setjmp_nested_edges" {
+            assert_eq!(row["symbols"], serde_json::json!([family]));
+        }
+    }
+}
+
+#[test]
 fn rpc_wave03_is_counted_as_executable_coverage() {
     let report = run_checker("rpc-wave03");
     let inventory = report["fixture_inventory"].as_array().unwrap();

@@ -95,7 +95,7 @@ fn run_case(
     mode: &str,
     stdin_body: &[u8],
     env_mode: Option<&str>,
-) -> TestResult<Output> {
+) -> TestResult<(u32, Output)> {
     let mut cmd = Command::new(bin);
     cmd.arg("conformance-matrix-case")
         .arg("--function")
@@ -118,8 +118,10 @@ fn run_case(
         .ok_or_else(|| "missing child stdin".to_string())?
         .write_all(stdin_body)
         .map_err(|err| format!("write stdin: {err}"))?;
+    let pid = child.id();
     child
         .wait_with_output()
+        .map(|output| (pid, output))
         .map_err(|err| format!("wait case: {err}"))
 }
 
@@ -224,7 +226,7 @@ fn cli_emits_ok_envelope_for_supported_fixture() -> TestResult {
     let bin = find_harness_binary()?;
     let stdin =
         serde_json::to_vec(&serde_json::json!({"s": [97, 0]})).map_err(|err| err.to_string())?;
-    let output = run_case(&bin, "strlen", "strict", &stdin, Some("strict"))?;
+    let (_, output) = run_case(&bin, "strlen", "strict", &stdin, Some("strict"))?;
     require(
         output.status.success(),
         format!(
@@ -277,7 +279,7 @@ fn cli_emits_ok_envelope_for_supported_fixture() -> TestResult {
 fn cli_emits_error_envelope_for_unsupported_fixture() -> TestResult {
     let bin = find_harness_binary()?;
     let stdin = serde_json::to_vec(&serde_json::json!({})).map_err(|err| err.to_string())?;
-    let output = run_case(&bin, "__missing_fixture_contract", "hardened", &stdin, None)?;
+    let (_, output) = run_case(&bin, "__missing_fixture_contract", "hardened", &stdin, None)?;
     require(
         output.status.success(),
         "unsupported fixture should still envelope",
@@ -321,7 +323,7 @@ fn cli_emits_error_envelope_for_unsupported_fixture() -> TestResult {
 #[test]
 fn invalid_stdin_fails_closed_before_envelope() -> TestResult {
     let bin = find_harness_binary()?;
-    let output = run_case(&bin, "strlen", "strict", b"{not-json", Some("strict"))?;
+    let (_, output) = run_case(&bin, "strlen", "strict", b"{not-json", Some("strict"))?;
     require(!output.status.success(), "invalid JSON stdin should fail")?;
     require(
         output.stdout.is_empty(),
@@ -332,4 +334,127 @@ fn invalid_stdin_fails_closed_before_envelope() -> TestResult {
         stderr.contains("invalid case inputs json"),
         format!("unexpected stderr: {stderr}"),
     )
+}
+
+fn isolated_fixture(
+    bin: &Path,
+    symbol: &str,
+    inputs: &Value,
+    mode: &str,
+) -> TestResult<frankenlibc_fixture_exec::ObservedExecution> {
+    let stdin = serde_json::to_vec(inputs).map_err(|e| e.to_string())?;
+    let (pid, output) = run_case(bin, symbol, mode, &stdin, Some(mode))?;
+    if !output.status.success() {
+        return Err(format!("{symbol} ({mode}): {output:?}"));
+    }
+    let mut envelope = parse_stdout_json(&output)?;
+    let request = frankenlibc_harness::verify::child_request(pid, 1, true, symbol, inputs, mode);
+    if envelope["kind"] != "ok"
+        || envelope["pid"] != pid
+        || envelope["request"] != serde_json::to_value(&request).map_err(|e| e.to_string())?
+        || envelope["startup_mode_matches"] != true
+        || envelope["startup_published_mode"] != mode
+        || envelope["startup_runtime_mode"] != mode
+        || envelope["startup_frankenlibc_mode"] != mode
+    {
+        return Err(format!("invalid {symbol} ({mode}) reply: {envelope}"));
+    }
+    let observed: frankenlibc_fixture_exec::ObservedExecution =
+        serde_json::from_value(envelope["run"].take()).map_err(|e| e.to_string())?;
+    let process = observed.runtime_mode.as_deref().ok_or("missing process")?;
+    if process.pid != pid || !process.matches(mode) || process.child.as_ref() != Some(&request) {
+        return Err(format!("wrong process or operands for {symbol} ({mode})"));
+    }
+    Ok(observed)
+}
+
+fn check_isolated_family(file: &str, cases: usize) -> TestResult {
+    use frankenlibc_fixture_exec::ErrorChannel;
+    use frankenlibc_harness::FixtureSet;
+    use frankenlibc_harness::conformance_matrix::{
+        CaseExecution, MatrixMode, build_conformance_matrix_with_executor,
+    };
+    use frankenlibc_harness::verify::ErrorVerdict;
+
+    let bin = find_harness_binary()?;
+    let path = workspace_root()?
+        .join("tests/conformance/fixtures")
+        .join(file);
+    let set = FixtureSet::from_file(&path).map_err(|e| e.to_string())?;
+    assert_eq!(set.cases.len(), cases, "{file}");
+    let matrix = build_conformance_matrix_with_executor(
+        std::slice::from_ref(&set),
+        MatrixMode::Both,
+        "isolated",
+        |symbol, inputs, mode| match isolated_fixture(&bin, symbol, inputs, mode) {
+            Ok(run) => CaseExecution::Completed(run),
+            Err(error) => CaseExecution::Error(error),
+        },
+    );
+    assert_eq!(matrix.cases.len(), 2 * cases);
+    for mode in ["strict", "hardened"] {
+        for case in &set.cases {
+            let trace = case.trace_id("isolated", &set.family, mode);
+            let row = matrix
+                .cases
+                .iter()
+                .find(|r| r.trace_id == trace)
+                .ok_or_else(|| format!("missing {trace}"))?;
+            assert!(row.passed, "{row:?}");
+            assert_eq!(row.actual_output, case.expected_output, "{trace}");
+            // Only strict vsscanf runs both arms. The setjmp pack describes
+            // scenarios for a separate C runner, including deferred behavior.
+            if case.function == "vsscanf" && mode == "strict" {
+                assert_eq!(row.host_parity, Some(true), "{trace}");
+                assert_eq!(
+                    row.host_output.as_ref(),
+                    Some(&case.expected_output),
+                    "{trace}"
+                );
+            } else {
+                assert_eq!(row.host_parity, None, "{trace}");
+                assert_eq!(row.host_output.as_deref(), Some("SKIP"), "{trace}");
+            }
+            if matches!(case.function.as_str(), "err" | "verr" | "warn" | "vwarn") {
+                let check = row.errno_check.ok_or("missing diagnostic errno")?;
+                assert_eq!(check.verdict, ErrorVerdict::Matched, "{trace}");
+                let observation = check.observation.ok_or("missing diagnostic child")?;
+                assert_eq!(observation.channel, ErrorChannel::Input, "{trace}");
+                assert_eq!(
+                    observation.errno_before,
+                    Some(case.expected_errno),
+                    "{trace}"
+                );
+            }
+        }
+    }
+    assert!(matrix.all_passed(), "{:?}", matrix.summary);
+    Ok(())
+}
+
+#[test]
+fn isolated_diagnostics_preserve_stderr_exit_and_errno_contracts() -> TestResult {
+    check_isolated_family("err_ops.json", 12)
+}
+
+#[test]
+fn isolated_fenv_exercises_rounding_and_exception_state() -> TestResult {
+    check_isolated_family("fenv_ops.json", 11)
+}
+
+#[test]
+fn isolated_isoc_wide_scanf_checks_assignment_and_rejections() -> TestResult {
+    check_isolated_family("isoc_wide_scanf_ops.json", 5)
+}
+
+#[test]
+fn isolated_setjmp_scenarios_remain_outside_host_parity() -> TestResult {
+    check_isolated_family("setjmp_nested_edges.json", 5)
+}
+
+// The synthetic va_list executor is specific to the x86-64 psABI.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn isolated_vsscanf_checks_return_and_each_assignment() -> TestResult {
+    check_isolated_family("vsscanf_conformance.json", 12)
 }
