@@ -22,6 +22,10 @@ MULTIBYTE_SYMBOLS = {
     "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
 }
 POSIX_FILE_SYMBOLS = {"posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64"}
+SIGNAL_SET_SYMBOLS = {
+    "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember", "sigandset", "sigorset", "sigisemptyset",
+}
+SIGNAL_MASK_SYMBOLS = {"sigprocmask", "pthread_sigmask"}
 CALENDAR_SYMBOLS = {
     "gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r", "mktime", "timelocal", "timegm",
     "difftime", "asctime", "asctime_r", "ctime", "ctime_r",
@@ -74,6 +78,7 @@ PTHREAD_SYNC_SYMBOLS = {
     "pthread_spin_trylock", "pthread_spin_unlock", "pthread_spin_destroy",
 }
 ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | STDIO_SYMBOLS | SCALAR_IO | VECTOR_IO
+                 | SIGNAL_SET_SYMBOLS | SIGNAL_MASK_SYMBOLS
                  | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS | CALENDAR_SYMBOLS
                  | PTHREAD_BARRIER_SYMBOLS | PTHREAD_SYNC_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
@@ -889,6 +894,60 @@ def expected_pthread_attr_cases(symbol, mode):
     return cases
 
 
+def expected_signal_cases(symbol, mode):
+    """Linux LP64. The 15 spare words of sigset_t retain the caller's fill."""
+    high = 1 << 63
+    untouched = dict(guard="a5" * 16, tail="a5" * 120)
+    cases = []
+
+    def add(word, output, result=0, **operands):
+        for seed in (0, 7777):
+            cases.append(dict(symbol=symbol, mode=mode, seed=seed, input=word, **operands,
+                              result=result, errno=errno.EINVAL if result == -1 else seed,
+                              inputs_intact=1, output=output, **untouched))
+
+    if symbol in SIGNAL_MASK_SYMBOLS:
+        # SIGKILL and SIGSTOP are unmaskable. GNU also filters 32 and 33.
+        requested = high | 0x180040300
+        allowed = high | 0x200
+        for seed in (0, 7777):
+            for how, word, before, after in (
+                (0, requested, 0, allowed), (-1, None, allowed, allowed),
+                (1, 0x200, allowed, high), (-1, 1, high, high), (2, 0, high, 0),
+            ):
+                failed = how == -1 and word is not None
+                direct = symbol == "pthread_sigmask"
+                result = (errno.EINVAL if direct else -1) if failed else 0
+                cases.append(dict(symbol=symbol, mode=mode, seed=seed, how=how, input=word,
+                                  before=before, blocked=after, inputs_intact=1, result=result,
+                                  errno=errno.EINVAL if result == -1 else seed,
+                                  **({} if failed else dict(output=before, **untouched))))
+    elif symbol == "sigemptyset":
+        add(high, 0)
+    elif symbol == "sigfillset":
+        add(0, 0xfffffffe7fffffff)
+    elif symbol == "sigisemptyset":
+        add(high, high)
+        add(0, 0, 1)
+    elif symbol in ("sigandset", "sigorset"):
+        union = symbol == "sigorset"
+        add(0x55, 3 if union else 0, left=1, right=2)
+        add(0x55, high + 12 if union else high, left=high + 4, right=high + 8)
+    else:
+        word = {"sigaddset": 0x200, "sigdelset": 0xfffffffffffffdff, "sigismember": high | 0x180000001}[symbol]
+        for n in (-1, 0, 1, 31, 32, 33, 34, 64, 65):
+            if not 1 <= n <= 64 or (n in (32, 33) and symbol != "sigismember"):
+                add(word, word, -1, signum=n)
+            elif symbol == "sigismember":
+                add(word, word, int(n in (1, 32, 33, 64)), signum=n)
+            else:
+                bit = 1 << (n - 1)
+                add(word, word | bit if symbol == "sigaddset" else word & ~bit, signum=n)
+        if symbol == "sigismember":
+            add(0, 0, signum=64)
+    return cases
+
+
 def expected_calendar_cases(symbol, mode):
     """Fixed civil dates on Linux LP64. Replay never consults the machine's time zone."""
     eastern = "EST5EDT,M3.2.0/2,M11.1.0/2"
@@ -970,6 +1029,8 @@ def expected_calendar_cases(symbol, mode):
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in SIGNAL_SET_SYMBOLS or symbol in SIGNAL_MASK_SYMBOLS:
+        return expected_signal_cases(symbol, mode)
     if symbol in CALENDAR_SYMBOLS:
         return expected_calendar_cases(symbol, mode)
     if symbol in PTHREAD_ATTR_SYMBOLS:

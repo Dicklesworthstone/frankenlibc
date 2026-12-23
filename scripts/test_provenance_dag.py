@@ -1470,6 +1470,72 @@ def test_pthread_attribute_evidence_is_per_symbol(bundle):
     }
 
 
+def test_live_signal_membership():
+    import errno
+
+    host = checked_live_cases({"sigaddset", "sigdelset", "sigismember"}, 56)
+    for symbol in ("sigaddset", "sigdelset", "sigismember"):
+        reserved = [r for r in host[symbol]["cases"] if r["signum"] in (32, 33)]
+        assert len(reserved) == 4
+        for row in reserved:
+            assert row["input"] == row["output"]
+            assert (row["result"], row["errno"]) == (
+                (1, row["seed"]) if symbol == "sigismember" else (-1, errno.EINVAL))
+
+
+def test_live_signal_sets():
+    names = {"sigemptyset", "sigfillset", "sigisemptyset", "sigandset", "sigorset"}
+    assert names | {"sigaddset", "sigdelset", "sigismember"} == dag.SIGNAL_SET_SYMBOLS
+    host = checked_live_cases(names, 16)
+    for name in names:
+        assert all(r["tail"] == "a5" * 120 for r in host[name]["cases"])
+    empty = host["sigisemptyset"]["cases"][-1]
+    assert (empty["input"], empty["result"]) == (0, 1)
+
+
+def test_live_signal_masks():
+    import errno
+
+    assert dag.SIGNAL_MASK_SYMBOLS == {"pthread_sigmask", "sigprocmask"}
+    host = checked_live_cases(dag.SIGNAL_MASK_SYMBOLS, 20)
+    for name in dag.SIGNAL_MASK_SYMBOLS:
+        block, query, unblock, invalid, clear = host[name]["cases"][5:]
+        assert (block["output"], query["output"], unblock["output"]) == (0, 2**63 + 512, 2**63 + 512)
+        assert unblock["blocked"] == invalid["blocked"] == clear["output"] == 2**63
+        assert clear["blocked"] == 0
+        assert (invalid["result"], invalid["errno"]) == (
+            (errno.EINVAL, 7777) if name == "pthread_sigmask" else (-1, errno.EINVAL))
+
+
+def test_signal_replay_rejects_only_affected_observations(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    host, strict, hardened = (arms[key]["symbols"] for key in ("glibc", "strict", "hardened"))
+    host["sigemptyset"]["provider_sha256"] = digest
+    host["sigfillset"]["cases"] = strict["sigfillset"]["cases"]
+    del host["sigismember"]
+    strict["sigaddset"]["cases"][0]["signum"] = 0
+    strict["sigandset"]["cases"][2]["tail"] = "00" * 120
+    strict["sigorset"]["cases"][0]["inputs_intact"] = 0
+    strict["sigisemptyset"]["cases"][3]["result"] = 0
+    strict["pthread_sigmask"]["cases"][8]["errno"] = 22
+    strict["sigprocmask"]["cases"][2]["blocked"] = 0
+    # The successful calls have identical operands, output bytes and errno.
+    left, right = (hardened[name]["cases"] for name in ("sigprocmask", "pthread_sigmask"))
+    left[0], right[0] = right[0], left[0]
+    assert dag.errno_failures(arms, digest, {}) == {
+        "sigemptyset": {"glibc": "wrong host provider"},
+        "sigfillset": {"glibc": "case 0 mode mismatch"},
+        "sigismember": {"glibc": "absent or incomplete execution"},
+        "sigaddset": {"strict": "case 0 signum mismatch"},
+        "sigandset": {"strict": "case 2 tail mismatch"},
+        "sigorset": {"strict": "case 0 inputs_intact mismatch"},
+        "sigisemptyset": {"strict": "case 3 result mismatch"},
+        "pthread_sigmask": {"strict": "case 8 errno mismatch", "hardened": "case 0 symbol mismatch"},
+        "sigprocmask": {"strict": "case 2 blocked mismatch", "hardened": "case 0 symbol mismatch"},
+    }
+
+
 def test_live_calendar_conversions():
     names = {"gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r",
              "timegm", "mktime", "timelocal", "difftime"}

@@ -504,6 +504,101 @@ def address_cases(function):
             yield from observe(len(data), data, pointer, input=packed)
 
 
+SIGNAL_SETS = ("sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember",
+               "sigandset", "sigorset", "sigisemptyset")
+SIGNAL_MASKS = ("sigprocmask", "pthread_sigmask")
+
+
+class SignalSet(c.Structure):
+    # Linux LP64 sigset_t reserves 128 bytes. Only the first word is
+    # meaningful, including when a kernel query left the rest untouched.
+    _fields_ = [("before", c.c_ulong), ("word", c.c_ulong), ("tail", c.c_ubyte * 120),
+                ("after", c.c_ulong)]
+
+    def __init__(self, word, fill=0xa5):
+        super().__init__()
+        c.memset(c.byref(self), fill, c.sizeof(self))
+        self.word = word
+
+    def pointer(self):
+        return c.byref(self, SignalSet.word.offset)
+
+    def output(self):
+        return dict(output=self.word, tail=bytes(self.tail).hex(),
+                    guard=(bytes(self)[:8] + bytes(self)[-8:]).hex())
+
+
+def signal_set_cases(fn):
+    name = fn.__name__
+    fn.restype = c.c_int
+
+    def call(word, *args, **inputs):
+        sources = [arg for arg in args if isinstance(arg, SignalSet)]
+        snapshots = [bytes(arg) for arg in sources]
+        for seed in (0, 7777):
+            dst = SignalSet(word)
+            params = [arg.pointer() if isinstance(arg, SignalSet) else arg for arg in args]
+            c.set_errno(seed)
+            result = fn(dst.pointer(), *params)
+            saved = c.get_errno()
+            yield dict(seed=seed, input=word, **inputs, result=result, errno=saved,
+                       inputs_intact=int(snapshots == [bytes(arg) for arg in sources]), **dst.output())
+
+    if name in ("sigandset", "sigorset"):
+        fn.argtypes = (c.c_void_p,) * 3
+        for left, right in ((1, 2), (1 << 63 | 4, 1 << 63 | 8)):
+            yield from call(0x55, SignalSet(left, 0x33), SignalSet(right, 0xcc), left=left, right=right)
+    elif name in ("sigaddset", "sigdelset", "sigismember"):
+        fn.argtypes = (c.c_void_p, c.c_int)
+        # Keep unrelated bits live and query both sides of the reserved pair.
+        word = {"sigaddset": 1 << 9, "sigdelset": (1 << 64) - 1 - (1 << 9),
+                "sigismember": 0x8000000180000001}[name]
+        for signum in (-1, 0, 1, 31, 32, 33, 34, 64, 65):
+            yield from call(word, signum, signum=signum)
+        if name == "sigismember":
+            yield from call(0, 64, signum=64)
+    else:
+        fn.argtypes = (c.c_void_p,)
+        yield from call(0 if name == "sigfillset" else 1 << 63)
+        if name == "sigisemptyset":
+            yield from call(0)
+
+
+def signal_mask_cases(fn):
+    # Read the kernel's view independently of either libc's query result.
+    def blocked():
+        for line in Path("/proc/thread-self/status").read_text().splitlines():
+            if line.startswith("SigBlk:"):
+                return int(line.split()[1], 16)
+        raise ValueError("missing thread signal mask")
+
+    fn.argtypes, fn.restype = (c.c_int, c.c_void_p, c.c_void_p), c.c_int
+    original = blocked()
+    request = sum(1 << (n - 1) for n in (9, 10, 19, 32, 33, 64))
+    try:
+        for seed in (0, 7777):
+            if fn(2, SignalSet(0).pointer(), None) or blocked():
+                raise ValueError("cannot establish empty signal mask")
+            # BLOCK, query (how ignored), UNBLOCK, invalid how, SETMASK.
+            for how, word in ((0, request), (-1, None), (1, 1 << 9), (-1, 1), (2, 0)):
+                source = None if word is None else SignalSet(word, 0x33)
+                previous = SignalSet(0x55)
+                src = None if source is None else source.pointer()
+                # Do not score unspecified output storage on failure.
+                dest = None if how == -1 and src is not None else previous.pointer()
+                before = blocked()
+                c.set_errno(seed)
+                result = fn(how, src, dest)
+                saved = c.get_errno()
+                intact = source is None or bytes(source) == bytes(SignalSet(word, 0x33))
+                yield dict(seed=seed, how=how, input=word, before=before, blocked=blocked(),
+                           result=result, errno=saved, inputs_intact=int(intact),
+                           **(previous.output() if dest is not None else {}))
+    finally:
+        if fn(2, SignalSet(original).pointer(), None) or blocked() != original:
+            raise ValueError("cannot restore signal mask")
+
+
 def signatures():
     for stem in ("strto", "wcsto"):
         for prefix in ("", "__isoc23_"):
@@ -520,7 +615,7 @@ def signatures():
     yield "strfromf", c.c_float
     yield "strfromd", c.c_double
     for name in (*FILE_OPERATIONS, "posix_madvise", *TRANSFERS, "lseek", "lseek64", *MULTIBYTE,
-                 *ADDRESS_SIGNATURES, *STRING_OPERATIONS):
+                 *ADDRESS_SIGNATURES, *STRING_OPERATIONS, *SIGNAL_SETS, *SIGNAL_MASKS):
         yield name, None
 
 
@@ -533,7 +628,11 @@ def main():
         try:
             function = getattr(process, name)
             digest = provider(function, candidate)
-            if name in STRING_OPERATIONS:
+            if name in SIGNAL_SETS:
+                cases = list(signal_set_cases(function))
+            elif name in SIGNAL_MASKS:
+                cases = list(signal_mask_cases(function))
+            elif name in STRING_OPERATIONS:
                 cases = list(string_cases(function))
             elif name in MULTIBYTE:
                 cases = [dict(locale="C.UTF-8", **row) for row in multibyte(process, candidate, digest, function)]
