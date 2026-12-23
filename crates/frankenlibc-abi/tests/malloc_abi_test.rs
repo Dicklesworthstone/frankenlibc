@@ -3511,3 +3511,70 @@ fn hardened_arena_uses_zero_host_backing_superblocks_and_large_mmap() {
         "large/over-aligned allocations must execute native LargeAllocator mmap path"
     );
 }
+
+#[test]
+fn hardened_copy_checks_both_fallback_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    use frankenlibc_abi::string_abi::memcpy;
+
+    const TEST: &str = "hardened_copy_checks_both_fallback_bounds";
+    if std::env::var_os("FLC_COPY_BOUNDS_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env("FLC_COPY_BOUNDS_CHILD", "1")
+            .env("FRANKENLIBC_MODE", "hardened")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    signal_runtime_ready_for_tests();
+    const CHUNK: usize = 1 << 16;
+    let mut storage = vec![0_u8; CHUNK * 3];
+    let padding = storage.as_ptr().align_offset(CHUNK);
+    let (_, aligned) = storage.split_at_mut(padding);
+    // Exercise the right-only hit in the next chunk before publishing any
+    // entry in the destination chunk. Published filter bits persist on free.
+    for offset in [CHUNK, 64] {
+        let (left, right) = aligned.split_at_mut(offset);
+        let output = left.first_chunk_mut::<16>().ok_or("short destination")?;
+        let input = right.first_chunk_mut::<16>().ok_or("short source")?;
+        input.fill(0xaa);
+        for (dst_bound, src_bound, expected) in [
+            (None, None, 16),
+            (None, Some(7), 7),
+            (Some(9), None, 9),
+            (Some(5), Some(11), 5),
+            (Some(13), Some(3), 3),
+        ] {
+            output.fill(0x55);
+            let dst = output.as_mut_ptr().cast::<c_void>();
+            let src = input.as_mut_ptr().cast::<c_void>();
+            for (p, bound) in [(dst, dst_bound), (src, src_bound)] {
+                if let Some(size) = bound {
+                    fallback_insert_sized_for_bench(p, size);
+                }
+                assert_eq!(malloc_known_remaining_for_tests(p), bound);
+            }
+            // SAFETY: both full regions remain valid and disjoint. Only the
+            // registered logical extents are smaller than the copy request.
+            let returned = unsafe { memcpy(dst, src, 16) };
+            assert_eq!(returned, dst);
+            for (p, bound) in [(dst, dst_bound), (src, src_bound)] {
+                if bound.is_some() {
+                    assert_eq!(fallback_remove_sized_for_bench(p), bound);
+                }
+            }
+            let wanted: [u8; 16] = std::array::from_fn(|i| if i < expected { 0xaa } else { 0x55 });
+            assert_eq!(
+                *output, wanted,
+                "offset={offset} dst={dst_bound:?} src={src_bound:?}"
+            );
+        }
+    }
+    Ok(())
+}

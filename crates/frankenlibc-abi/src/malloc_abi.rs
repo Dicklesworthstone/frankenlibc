@@ -10807,7 +10807,8 @@ fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
     rhs: usize,
     write_len: usize,
 ) -> (KnownRemaining, KnownRemaining) {
-    if let Some(arena_base) = segment_arena_base_if_ready() {
+    let arena_base = segment_arena_base_if_ready();
+    if let Some(arena_base) = arena_base {
         let lhs_in_seg = lhs.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE;
         let rhs_in_seg = rhs.wrapping_sub(arena_base) < SEGMENT_ARENA_SIZE;
         if lhs_in_seg && rhs_in_seg {
@@ -10919,7 +10920,17 @@ fn known_remaining_pair_hardened_inner_for_slot<const LHS_IS_WRITE: bool>(
         };
         return (lhs_rem, rhs_rem);
     }
-    if !non_arena_may_contain(lhs) && !non_arena_may_contain(rhs) {
+    // Both addresses already missed the segment arena. Its base is published
+    // once, so only a concurrent first publication can change that verdict.
+    // Bump overflow is process-wide. The monotone fallback filter is keyed by
+    // chunk, so one negative bit covers both addresses in the same chunk.
+    // A positive bit still requires independent bounds for the two pointers.
+    if (arena_base.is_some() || segment_arena_base_if_ready().is_none())
+        && !BUMP_OVERFLOW_ACTIVE.load(Ordering::Acquire)
+        && !fallback_chunk_may_contain(lhs)
+        && (lhs >> FALLBACK_CHUNK_SHIFT == rhs >> FALLBACK_CHUNK_SHIFT
+            || !fallback_chunk_may_contain(rhs))
+    {
         return (KnownRemaining::UNKNOWN, KnownRemaining::UNKNOWN);
     }
     non_arena_remaining_pair(lhs, rhs)

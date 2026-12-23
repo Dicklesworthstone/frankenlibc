@@ -3134,7 +3134,7 @@
       "write_count": 12
     },
     {
-      "access_count": 715,
+      "access_count": 716,
       "accesses": [
         {
           "line": 196,
@@ -3733,6 +3733,13 @@
         },
         {
           "line": 3406,
+          "operation": "write",
+          "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
+          "scope": "abi",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
+        },
+        {
+          "line": 3524,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/malloc_abi_test.rs",
           "scope": "abi",
@@ -8162,7 +8169,7 @@
       },
       "read_count": 63,
       "reference_count": 229,
-      "write_count": 428
+      "write_count": 429
     },
     {
       "access_count": 3,
