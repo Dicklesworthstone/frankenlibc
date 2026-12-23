@@ -22,6 +22,13 @@ MULTIBYTE_SYMBOLS = {
     "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
 }
 POSIX_FILE_SYMBOLS = {"posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64"}
+STDIO_SYMBOLS = {
+    "fdopen", "fclose", "rewind", "ungetc", "fseek", "fseeko", "fseeko64", "ftell", "ftello", "ftello64",
+    "fileno", "fileno_unlocked", "fgetc", "fgetc_unlocked", "getc", "getc_unlocked",
+    "fputc", "fputc_unlocked", "putc", "putc_unlocked", "fflush", "fflush_unlocked",
+    "fread", "fread_unlocked", "fwrite", "fwrite_unlocked", "feof", "feof_unlocked",
+    "ferror", "ferror_unlocked", "clearerr", "clearerr_unlocked",
+}
 SCALAR_IO = {"read", "write", "pread", "pwrite", "pread64", "pwrite64"}
 VECTOR_IO = {"readv", "writev", "preadv", "pwritev", "preadv64", "pwritev64",
              "preadv2", "pwritev2", "preadv64v2", "pwritev64v2"}
@@ -62,7 +69,7 @@ PTHREAD_SYNC_SYMBOLS = {
     "pthread_cond_clockwait", "pthread_cond_destroy", "pthread_spin_init", "pthread_spin_lock",
     "pthread_spin_trylock", "pthread_spin_unlock", "pthread_spin_destroy",
 }
-ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO
+ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | STDIO_SYMBOLS | SCALAR_IO | VECTOR_IO
                  | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS
                  | PTHREAD_BARRIER_SYMBOLS | PTHREAD_SYNC_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
@@ -388,6 +395,105 @@ def expected_seeks(symbol, mode):
             fields.update(position=2 if error else result, size=4, buffer="4100c55a")
         for seed in (0, 7777):
             cases.append(dict(**fields, seed=seed, errno=error if error else seed))
+    return cases
+
+
+def expected_stdio_cases(symbol, mode):
+    """Replay the GNU LP64 stream transitions without using the measured FILE or its descriptor."""
+    op = symbol.removesuffix("_unlocked")
+    suffix = symbol[len(op):]
+    rows = []
+
+    def expect(result, stream="memfd", *, failure=None, **fields):
+        rows.append(dict(result=result, stream=stream, failure=failure, **fields))
+
+    # The file initially contains 41 00 c5 5a. fdopen starts at byte two.
+    # Pointer and descriptor identities are process-local success predicates.
+    if op == "fdopen":
+        expect(0, "invalid", access="r", failure=errno.EBADF)
+        expect(1, access="r+")
+        expect(1, "pipe", access="r")
+        expect(1, "full_flush", access="w")
+        expect(1, "full_close", access="w")
+    elif op == "fileno":
+        expect(1)
+    elif op == "fgetc":
+        expect(197, step="high_byte")
+        expect(-1, step="eof")
+        expect(-1, "pipe", failure=errno.EAGAIN, step="empty")
+    elif op == "getc":
+        expect(90, step="last_byte")
+        expect(255, step="pushback")
+        expect(88, "pipe", step="retry")
+    elif op == "ungetc":
+        expect(255, byte=255, readback=255)
+    elif op == "feof":
+        for step, value in (("eof", 1), ("pushback", 0), ("short", 1), ("cleared", 0)):
+            expect(value, step=step)
+        expect(0, "pipe", step="empty")
+    elif op == "ferror":
+        expect(0, step="eof")
+        expect(1, "pipe", step="empty")
+        expect(0, "pipe", step="cleared")
+        expect(1, "full_flush", step="failed_flush")
+    elif op == "clearerr":
+        expect(None, eof=0)
+        expect(None, "pipe", error=0)
+    elif op == "fread":
+        expect(0, size=2, count=0, buffer="a5" * 8)
+        expect(2, size=2, count=3, buffer="a54100c55aa5a5a5")
+    elif op == "ftell":
+        expect(2, step="opened")
+        expect(0, step="seek")
+        expect(0, step="rewind")
+        expect(0, step="write", count=0)
+        expect(4, step="write", count=2)
+        expect(-1, "pipe", step="pipe", failure=errno.ESPIPE)
+    elif op == "fseek":
+        expect(0, offset=0, whence=0, position=0)
+        expect(-1, "pipe", offset=0, whence=0, failure=errno.ESPIPE)
+    elif op == "fseeko":
+        expect(0, offset=-2, whence=2, position=2)
+    elif op == "fseeko64":
+        expect(0, offset=4294967299, whence=0, position=4294967299)
+    elif op in ("ftello", "ftello64"):
+        expect(2 if op == "ftello" else 4294967299)
+    elif op == "rewind":
+        expect(None, position=0)
+    elif op == "fwrite":
+        expect(0, count=0, size=2, source="a500ff510aa5", position=0, flushed="4100c55a")
+        expect(2, count=2, size=2, source="a500ff510aa5", position=4, flushed="00ff510a")
+    elif op == "fputc":
+        expect(197, byte=197, flushed="00ff510ac5")
+        expect(88, "full_flush", byte=88)
+        expect(88, "full_close", byte=88)
+    elif op == "putc":
+        expect(90, byte=346, flushed="00ff510ac55a")
+        expect(33, byte=33)
+    elif op == "fflush":
+        for after, count, position, data in (
+            ("fwrite", 0, 0, "4100c55a"), ("fwrite", 2, 4, "00ff510a"),
+            ("fputc", 1, 5, "00ff510ac5"), ("putc", 1, 6, "00ff510ac55a"),
+        ):
+            expect(0, after=after + suffix, count=count, position=position, size=len(data) // 2, buffer=data)
+        expect(-1, "full_flush", failure=errno.EAGAIN, after="fputc" + suffix, count=1, error=1)
+    elif op == "fclose":
+        expect(0, closed=1, position=7, size=7, buffer="00ff510ac55a21")
+        expect(0, "pipe", closed=1)
+        expect(0, "full_flush", closed=1)
+        expect(-1, "full_close", failure=errno.EAGAIN, closed=1)
+    else:
+        raise ValueError(f"unreviewed stream symbol {symbol}")
+
+    # Stream lifecycle and positioning calls run in both sequences.
+    variants = (int(bool(suffix)),) if op + "_unlocked" in STDIO_SYMBOLS else (0, 1)
+    cases = []
+    for seed in (0, 7777):
+        for unlocked in variants:
+            for row in rows:
+                case = dict(row, symbol=symbol, mode=mode, seed=seed, unlocked=unlocked)
+                case["errno"] = case.pop("failure") or seed
+                cases.append(case)
     return cases
 
 
@@ -798,6 +904,8 @@ def expected_errno_cases(symbol, mode):
         return expected_address_cases(symbol, mode)
     if symbol in POSIX_FILE_SYMBOLS:
         return expected_file_cases(symbol, mode)
+    if symbol in STDIO_SYMBOLS:
+        return expected_stdio_cases(symbol, mode)
     if symbol in SCALAR_IO or symbol in VECTOR_IO:
         return expected_transfer_cases(symbol, mode)
     if symbol in {"lseek", "lseek64"}:

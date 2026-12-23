@@ -7484,7 +7484,7 @@
           "snippet": "out_kernels=\"$(capture_bench_lines \"${mode}\" \"runtime_math_kernels_bench\" \"RUNTIME_MATH_KERNEL_BENCH\" \"FRANKENLIBC_MODE\")\""
         },
         {
-          "line": 527,
+          "line": 528,
           "operation": "read",
           "path": "scripts/probe_errno_channels.py",
           "scope": "scripts",
@@ -11345,7 +11345,7 @@
       "write_count": 2
     },
     {
-      "access_count": 139,
+      "access_count": 141,
       "accesses": [
         {
           "line": 93,
@@ -12192,7 +12192,21 @@
           "operation": "read",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
-          "snippet": "return os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FLC_ERRNO_TEST_LIBRARY\"))"
+          "snippet": "path = os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FLC_ERRNO_TEST_LIBRARY\"))"
+        },
+        {
+          "line": 1262,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", \"\")"
+        },
+        {
+          "line": 1265,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", host)"
         },
         {
           "line": 343,
@@ -12334,7 +12348,7 @@
         "safety_impact": "low"
       },
       "read_count": 15,
-      "reference_count": 53,
+      "reference_count": 55,
       "write_count": 71
     },
     {

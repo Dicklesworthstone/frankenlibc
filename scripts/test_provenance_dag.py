@@ -364,7 +364,13 @@ def test_cross_fixture_conflicts_survive_replay(tmp_path, bundle):
 def errno_test_library():
     # The release caller gate pins its interposer for the entire invocation.
     # Only use a separate retained probe artifact outside that gate.
-    return os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
+    path = os.environ.get("FRANKENLIBC_TEST_LIBRARY", os.environ.get("FLC_ERRNO_TEST_LIBRARY"))
+    if path is None:
+        return None
+    library = Path(path).resolve(strict=True)
+    if not library.is_file():
+        raise ValueError(f"expected a candidate library file, got {path!r}")
+    return library
 
 
 def test_real_errno_probe():
@@ -385,10 +391,8 @@ def test_real_errno_probe():
     required.update({"memmove", "mempcpy", "memcpy", "memcmp", "memchr", "memccpy", "memmem", "strlen",
                      "wmemmove", "wmempcpy", "wmemcmp", "wcscat", "wcslcpy", "wcschrnul", "stpncpy", "wcpncpy"})
     assert required | {"iconv_open", "iconv", "iconv_close"} <= dag.ERRNO_SYMBOLS
-    path = errno_test_library()
-    if path is not None:
-        candidate = Path(path).resolve(strict=True)
-        assert candidate.is_file()
+    candidate = errno_test_library()
+    if candidate is not None:
         digest = dag.digest(candidate)
         observations = live.run_errno_probe(candidate)
         assert not dag.errno_failures(observations, digest, {})
@@ -497,7 +501,8 @@ def test_cached_digest_still_checks_the_live_address():
                                     "iconv_out_left", "iconv_in_cursor", "iconv_out_cursor", "iconv_flush",
                                     "iconv_guard", "iconv_retry", "iconv_source", "iconv_missing", "iconv_copied",
                                     "iconv_errno", "iconv_close_errno", "iconv_close_result",
-                                    "attr_result", "attr_errno", "attr_readback", "attr_value", "attr_guard"])
+                                    "attr_result", "attr_errno", "attr_readback", "attr_value", "attr_guard",
+                                    "stdio_guard", "stdio_close", "stdio_flush", "stdio_seek", "stdio_copied"])
 def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change):
     env = bundle["build_provenance"]
     digest = env["elf_sha256"]
@@ -537,6 +542,8 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         "attr_result": "pthread_attr_setscope", "attr_errno": "pthread_attr_setscope",
         "attr_readback": "pthread_mutexattr_settype", "attr_value": "pthread_condattr_getclock",
         "attr_guard": "pthread_rwlockattr_destroy",
+        "stdio_guard": "fread", "stdio_close": "fclose", "stdio_flush": "fflush_unlocked",
+        "stdio_seek": "fseeko64", "stdio_copied": "ungetc",
     }.get(change, "iconv" if change.startswith("iconv_") else "strtol")
     bundle["receipts"][symbol] = bundle["receipts"].pop("strlen")
     for key in ("oracle_provider_dladdr", "execution_log_jsonl"):
@@ -780,6 +787,17 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         # just one channel, retaining all other evidence and the pass log.
         index = {"result": 6, "errno": 6, "readback": 3, "value": 6, "guard": 0}[field]
         candidate["cases"][index][field] = "" if field == "guard" else 0
+    elif change == "stdio_guard":
+        row = candidate["cases"][1]
+        row["buffer"] = row["buffer"][:-2] + "00"
+    elif change == "stdio_close":
+        next(row for row in candidate["cases"] if row["stream"] == "full_close")["closed"] = 0
+    elif change == "stdio_flush":
+        next(row for row in candidate["cases"] if row["result"] == -1)["errno"] = 0
+    elif change == "stdio_seek":
+        candidate["cases"][0]["position"] &= 0xffffffff
+    elif change == "stdio_copied":
+        host[symbol]["cases"] = candidate["cases"]
     assert set(dag.errno_failures(arms, digest, {symbol: "b" * 64})) == {symbol}
     with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
         dag.validate(tmp_path, bundle)
@@ -1161,15 +1179,14 @@ def test_live_string_replay():
 
     assert set(probe.STRING_OPERATIONS) == dag.STRING_SYMBOLS
     assert len(dag.STRING_SYMBOLS) == 57
-    path = errno_test_library()
-    if path is None:
+    library = errno_test_library()
+    if library is None:
         # Independently check the model against GNU even without a release.
         host = host_errno_probe()["symbols"]
         for name in dag.STRING_SYMBOLS:
             assert dag.errno_case_error(name, "glibc", host[name]["cases"]) is None, name
         assert sum(len(host[name]["cases"]) for name in dag.STRING_SYMBOLS) == 558
         return
-    library = Path(path).resolve(strict=True)
     digest = dag.digest(library)
     arms = live.run_errno_probe(library)
     failures = dag.errno_failures(arms, digest, {})
@@ -1205,14 +1222,17 @@ def test_live_string_replay():
     }
 
 
-def checked_pthread_cases(names, total):
+def checked_live_cases(names, total):
     import hmac
 
-    path = errno_test_library()
-    if path:
-        library = Path(path).resolve(strict=True)
+    library = errno_test_library()
+    if library is not None:
         digest = dag.digest(library)
         arms = live.run_errno_probe(library)
+        # Also require distinct processes and an independently observed GNU
+        # provider. Comparing every row to its own arm's hash cannot prove this.
+        failures = dag.errno_failures(arms, digest, {})
+        assert not names.intersection(failures), {name: failures[name] for name in names.intersection(failures)}
     else:
         arms = {"glibc": host_errno_probe()}
     reference = arms["glibc"]["symbols"]
@@ -1229,9 +1249,83 @@ def checked_pthread_cases(names, total):
             for index, row in enumerate(cases):
                 for field in ("result", "errno"):
                     changed = cases.copy()
-                    changed[index] = dict(row, **{field: row[field] + 1})
+                    changed[index] = dict(row, **{field: 0 if row[field] is None else row[field] + 1})
                     assert dag.errno_case_error(name, mode, changed) == f"case {index} {field} mismatch"
     return reference
+
+
+def test_stdio_and_pthread_checks_reject_missing_or_identical_candidates(monkeypatch):
+    # An explicit candidate must exercise both modes with a distinct DSO.
+    # The reference alone is useful only when no candidate was configured.
+    host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libc.so.6"))
+    monkeypatch.setenv("FRANKENLIBC_TEST_LIBRARY", "")
+    with pytest.raises(ValueError, match="expected a candidate library file"):
+        checked_live_cases({"fread"}, 4)
+    monkeypatch.setenv("FRANKENLIBC_TEST_LIBRARY", host)
+    with pytest.raises(ValueError, match="invalid host errno provider"):
+        checked_live_cases({"fread"}, 4)
+
+
+def test_live_stdio_streams():
+    import errno
+
+    names = set("fdopen fclose fseek fseeko fseeko64 ftell ftello ftello64 ungetc rewind".split())
+    for stem in "fileno fgetc getc fread fwrite fputc putc fflush feof ferror clearerr".split():
+        names.update((stem, stem + "_unlocked"))
+    assert names <= dag.ERRNO_SYMBOLS
+    assert names == dag.STDIO_SYMBOLS
+    reference = checked_live_cases(names, 220)
+    for suffix in ("", "_unlocked"):
+        def cases(op):
+            return reference[op + suffix]["cases"]
+
+        assert [(row["result"], row["errno"]) for row in cases("fgetc") if row["stream"] == "pipe"] == [
+            (-1, errno.EAGAIN), (-1, errno.EAGAIN)]
+        assert [row["result"] for row in cases("ferror")] == [0, 1, 0, 1] * 2
+        assert [row["result"] for row in cases("feof")] == [1, 0, 1, 0, 0] * 2
+        assert [row["result"] for row in cases("fread")] == [0, 2] * 2
+        assert [row["result"] for row in cases("fwrite")] == [0, 2] * 2
+        assert [row["buffer"] for row in cases("fflush") if row["stream"] == "memfd"] == [
+            "4100c55a", "00ff510a", "00ff510ac5", "00ff510ac55a"] * 2
+        assert [(row["result"], row["errno"], row["error"]) for row in cases("fflush")
+                if row["stream"] == "full_flush"] == [(-1, errno.EAGAIN, 1)] * 2
+    assert all(row["closed"] == 1 for row in reference["fclose"]["cases"])
+    assert [(row["result"], row["errno"]) for row in reference["fclose"]["cases"]
+            if row["stream"] == "full_close"] == [(-1, errno.EAGAIN)] * 4
+    assert all(row["result"] == (1 << 32) + 3 for row in reference["ftello64"]["cases"])
+
+
+def test_stdio_state_and_identity_are_checked_per_symbol(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    host = arms["glibc"]["symbols"]
+    strict = arms["strict"]["symbols"]
+    hardened = arms["hardened"]["symbols"]
+    # These functions can produce exactly the same bytes and item counts.
+    host["fread"], host["fread_unlocked"] = host["fread_unlocked"], host["fread"]
+    host["fileno"]["provider_sha256"] = digest
+    strict["feof"]["cases"][1]["step"] = "cleared"
+    strict["fflush"]["cases"][1]["buffer"] = "4100c55a"
+    strict["fwrite"]["cases"][1]["count"] = 4
+    strict["fdopen"]["cases"][1]["access"] = "w+"
+    hardened["ungetc"]["cases"][0]["readback"] = -1
+    hardened["clearerr_unlocked"]["cases"][1]["error"] = 1
+    hardened["fclose"]["cases"][0]["closed"] = True  # JSON booleans are not integer evidence.
+    hardened.pop("ferror")
+    assert dag.errno_failures(arms, digest, {}) == {
+        "fread": {"glibc": "case 0 symbol mismatch"},
+        "fread_unlocked": {"glibc": "case 0 symbol mismatch"},
+        "fileno": {"glibc": "wrong host provider"},
+        "feof": {"strict": "case 1 step mismatch"},
+        "fflush": {"strict": "case 1 buffer mismatch"},
+        "fwrite": {"strict": "case 1 count mismatch"},
+        "fdopen": {"strict": "case 1 access mismatch"},
+        "ungetc": {"hardened": "case 0 readback mismatch"},
+        "clearerr_unlocked": {"hardened": "case 1 error mismatch"},
+        "fclose": {"hardened": "case 0 closed mismatch"},
+        "ferror": {"hardened": "absent or incomplete execution"},
+    }
 
 
 def test_live_pthread_barriers():
@@ -1239,7 +1333,7 @@ def test_live_pthread_barriers():
 
     names = {"pthread_barrier_init", "pthread_barrier_wait", "pthread_barrier_destroy"}
     assert dag.PTHREAD_BARRIER_SYMBOLS == names
-    reference = checked_pthread_cases(names, 24)
+    reference = checked_live_cases(names, 24)
     init = reference["pthread_barrier_init"]["cases"]
     for seed in (0, 7777):
         assert [(row["count"], row["result"], row["changed"], row["errno"])
@@ -1278,7 +1372,7 @@ def test_barrier_replay_rejects_bad_inputs_and_stores_per_symbol(bundle):
 def test_live_pthread_synchronization():
     import errno
 
-    reference = checked_pthread_cases(dag.PTHREAD_SYNC_SYMBOLS, 154)
+    reference = checked_live_cases(dag.PTHREAD_SYNC_SYMBOLS, 154)
     names = {name for name in reference if name.startswith(
         ("pthread_mutex_", "pthread_rwlock_", "pthread_spin_", "pthread_cond_"))}
     assert len(names) == 29
@@ -1339,7 +1433,7 @@ def test_sync_receipts_reject_cross_family_substitutions_and_operand_changes(bun
 def test_live_pthread_attributes():
     import errno
 
-    reference = checked_pthread_cases(dag.PTHREAD_ATTR_SYMBOLS, 412)
+    reference = checked_live_cases(dag.PTHREAD_ATTR_SYMBOLS, 412)
     names = {name for name in reference if name.startswith("pthread_") and "attr_" in name}
     assert len(names) == 38
     assert names == dag.PTHREAD_ATTR_SYMBOLS

@@ -1187,7 +1187,7 @@
         {
           "line": 862,
           "path": "README.md",
-          "snippet": "Run `FRANKENLIBC_TEST_LIBRARY=\"$PWD/target/release/libfrankenlibc_abi.so\" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` on Linux LP64 with glibc exposing the C23 symbols. Separate processes check glibc and both interposer modes with `errno` set to 0 and 7777. The probe checks direct errors and unchanged `errno` for `posix_fadvise`, `posix_fallocate`, their 64-bit variants and `posix_madvise`. It verifies that `POSIX_MADV_DONTNEED` preserves private memory. For reads, writes and seeks it checks guarded buffers, file contents, size and the kernel cursor, including short vectored reads, positioned I/O and append mode."
+          "snippet": "Run `FRANKENLIBC_TEST_LIBRARY=\"$PWD/target/release/libfrankenlibc_abi.so\" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` on Linux LP64 with glibc exposing the C23 symbols. Separate processes check glibc and both interposer modes with `errno` set to 0 and 7777. The probe checks direct errors and unchanged `errno` for `posix_fadvise`, `posix_fallocate`, their 64-bit variants and `posix_madvise`. It verifies that `POSIX_MADV_DONTNEED` preserves private memory. For reads, writes and seeks it checks guarded buffers, file contents, size and the kernel cursor, including short vectored reads, positioned I/O and append mode. Use `-k stdio` for 32 stream APIs. Each process makes 220 calls with files and nonblocking pipes to check binary transfers, pushback, EOF and error recovery, large offsets, flushed bytes and descriptor ownership after a failed close."
         },
         {
           "line": 3992,

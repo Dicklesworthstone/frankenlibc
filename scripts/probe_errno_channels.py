@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import ctypes as c
+import errno
 import hashlib
 import json
 import locale
@@ -573,12 +574,189 @@ def main():
             for name in names:
                 symbols[prefix + name] = dict(error=str(exc))
     symbols.update(pthread_sync_observations(process, candidate, mode))
+    try:
+        symbols.update(stdio_observations(process, candidate, mode))
+    except (AttributeError, OSError, ValueError) as exc:
+        for name in stdio_signatures():
+            symbols[name] = dict(error=str(exc))
     arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
     if mode == "glibc":
         # All functions in this probe are provided by libc.so.6. Identify
         # that mapping independently of any function being compared.
         arm["errno_provider_sha256"] = provider(process.__errno_location, None)
     print(json.dumps(arm))
+
+
+def stdio_signatures():
+    ptr, integer, size, offset = c.c_void_p, c.c_int, c.c_size_t, c.c_long
+    signatures = {
+        "fdopen": (ptr, integer, c.c_char_p), "fclose": (integer, ptr),
+        "rewind": (None, ptr), "ungetc": (integer, integer, ptr),
+    }
+    for suffix in ("", "o", "o64"):
+        signatures["fseek" + suffix] = (integer, ptr, offset, integer)
+        signatures["ftell" + suffix] = (offset, ptr)
+    for suffix in ("", "_unlocked"):
+        for name in ("fileno", "fgetc", "getc", "fflush", "feof", "ferror"):
+            signatures[name + suffix] = (integer, ptr)
+        for name in ("fputc", "putc"):
+            signatures[name + suffix] = (integer, integer, ptr)
+        for name in ("fread", "fwrite"):
+            signatures[name + suffix] = (size, ptr, size, size, ptr)
+        signatures["clearerr" + suffix] = (None, ptr)
+    return signatures
+
+
+class StreamProbe:
+    """Keep FILE pointers private to one provider. Save errno before any state queries."""
+
+    def __init__(self, process, candidate, mode):
+        self.mode = mode
+        self.functions, self.rows = {}, {}
+        for name, (result, *args) in stdio_signatures().items():
+            fn = getattr(process, name)
+            digest = provider(fn, candidate)
+            fn.argtypes, fn.restype = args, result
+            self.functions[name] = fn
+            self.rows[name] = dict(provider_sha256=digest, cases=[])
+        if len({row["provider_sha256"] for row in self.rows.values()}) != 1:
+            raise ValueError("mixed stream providers")
+
+    def call(self, name, *args, **inputs):
+        if self.unlocked and name + "_unlocked" in self.functions:
+            name += "_unlocked"
+        function = self.functions[name]
+        c.set_errno(self.seed)
+        result = function(*args)
+        saved = c.get_errno()
+        if name == "fdopen":
+            self.fp = result
+            result = int(result is not None)
+        elif name in ("fileno", "fileno_unlocked"):
+            result = int(result == self.fd)
+        row = dict(symbol=name, mode=self.mode, seed=self.seed, stream=self.stream,
+                   unlocked=self.unlocked, result=result, errno=saved, **inputs)
+        self.rows[name]["cases"].append(row)
+        return row
+
+    @contextmanager
+    def opened(self, owner, stream, access):
+        self.stream = stream
+        self.fd = os.dup(owner)
+        self.fp = None
+        try:
+            self.call("fdopen", self.fd, access, access=access.decode("ascii"))
+            if not self.fp:
+                raise ValueError(f"fdopen failed for {stream}")
+            yield self.fp
+        finally:
+            if self.fp:
+                row = self.call("fclose", self.fp)
+                try:
+                    os.fstat(self.fd)
+                except OSError as exc:
+                    row["closed"] = int(exc.errno == errno.EBADF)
+                else:
+                    row["closed"] = 0
+                    os.close(self.fd)
+                if stream == "memfd":
+                    row.update(file_state(owner))
+            else:
+                os.close(self.fd)
+
+    def regular(self, owner, fp):
+        self.call("fileno", fp)
+        self.call("ftell", fp, step="opened")
+        self.call("fgetc", fp, step="high_byte")
+        self.call("getc", fp, step="last_byte")
+        self.call("fgetc", fp, step="eof")
+        self.call("feof", fp, step="eof")
+        self.call("ferror", fp, step="eof")
+        pushed = self.call("ungetc", 255, fp, byte=255)
+        self.call("feof", fp, step="pushback")
+        pushed["readback"] = self.call("getc", fp, step="pushback")["result"]
+
+        seek = self.call("fseek", fp, 0, os.SEEK_SET, offset=0, whence=os.SEEK_SET)
+        seek["position"] = self.call("ftell", fp, step="seek")["result"]
+        for count in (0, 3):
+            dest = c.create_string_buffer(b"\xa5" * 8, 8)
+            row = self.call("fread", c.byref(dest, 1), 2, count, fp, size=2, count=count)
+            row["buffer"] = bytes(dest).hex()
+        self.call("feof", fp, step="short")
+        cleared = self.call("clearerr", fp)
+        cleared["eof"] = self.call("feof", fp, step="cleared")["result"]
+        for suffix, offset, whence in (("o", -2, os.SEEK_END), ("o64", (1 << 32) + 3, os.SEEK_SET)):
+            seek = self.call("fseek" + suffix, fp, offset, whence, offset=offset, whence=whence)
+            seek["position"] = self.call("ftell" + suffix, fp)["result"]
+        rewind = self.call("rewind", fp)
+        rewind["position"] = self.call("ftell", fp, step="rewind")["result"]
+        if rewind["position"] != 0:
+            raise ValueError("stream did not rewind before write")
+
+        # Inspect the retained descriptor after synchronization. No assumptions
+        # about buffer capacity or how soon a provider performs the write.
+        def verify_write(row):
+            flush = self.call("fflush", fp, after=row["symbol"], count=row.get("count", 1))
+            flush.update(file_state(owner))
+            row["flushed"] = flush["buffer"]
+
+        source = c.create_string_buffer(b"\xa5\0\xffQ\n\xa5", 6)
+        for count in (0, 2):
+            write = self.call("fwrite", c.byref(source, 1), 2, count, fp, size=2, count=count)
+            write["source"] = bytes(source).hex()
+            write["position"] = self.call("ftell", fp, step="write", count=count)["result"]
+            verify_write(write)
+        verify_write(self.call("fputc", 197, fp, byte=197))
+        verify_write(self.call("putc", 346, fp, byte=346))
+        self.call("putc", 33, fp, byte=33)  # fclose must publish this byte.
+
+    def pipe(self, fp, writer):
+        self.call("fseek", fp, 0, os.SEEK_SET, offset=0, whence=os.SEEK_SET)
+        self.call("ftell", fp, step="pipe")
+        self.call("fgetc", fp, step="empty")
+        self.call("feof", fp, step="empty")
+        self.call("ferror", fp, step="empty")
+        cleared = self.call("clearerr", fp)
+        cleared["error"] = self.call("ferror", fp, step="cleared")["result"]
+        os.write(writer, b"X")
+        self.call("getc", fp, step="retry")
+
+    def full_pipe(self, writer):
+        import fcntl
+
+        # With the reader still open and no free space the pending byte
+        # must fail with EAGAIN instead of SIGPIPE. Use separate streams
+        # for errors first observed at fflush and first observed at fclose.
+        capacity = fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ)
+        if os.write(writer, b"x" * capacity) != capacity:
+            raise ValueError("could not fill nonblocking pipe")
+        for action in ("flush", "close"):
+            with self.opened(writer, "full_" + action, b"w") as fp:
+                write = self.call("fputc", 88, fp, byte=88)
+                if action == "flush":
+                    row = self.call("fflush", fp, after=write["symbol"], count=1)
+                    row["error"] = self.call("ferror", fp, step="failed_flush")["result"]
+
+
+def stdio_observations(process, candidate, mode):
+    probe = StreamProbe(process, candidate, mode)
+    for seed in (0, 7777):
+        probe.seed = seed
+        for unlocked in (0, 1):
+            probe.unlocked = unlocked
+            probe.stream = "invalid"
+            probe.call("fdopen", -1, b"r", access="r")
+            with file_operand("memfd") as owner, probe.opened(owner, "memfd", b"r+") as fp:
+                probe.regular(owner, fp)
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                with probe.opened(reader, "pipe", b"r") as fp:
+                    probe.pipe(fp, writer)
+                probe.full_pipe(writer)
+            finally:
+                os.close(reader)
+                os.close(writer)
+    return probe.rows
 
 
 def iconv_steps(convert, descriptor, data, steps, seed):
