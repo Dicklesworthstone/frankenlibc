@@ -22,6 +22,10 @@ MULTIBYTE_SYMBOLS = {
     "wcrtomb", "c8rtomb", "c16rtomb", "c32rtomb", "mbsrtowcs", "mbsnrtowcs", "wcsrtombs", "wcsnrtombs",
 }
 POSIX_FILE_SYMBOLS = {"posix_fadvise", "posix_fadvise64", "posix_fallocate", "posix_fallocate64"}
+CALENDAR_SYMBOLS = {
+    "gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r", "mktime", "timelocal", "timegm",
+    "difftime", "asctime", "asctime_r", "ctime", "ctime_r",
+}
 STDIO_SYMBOLS = {
     "fdopen", "fclose", "rewind", "ungetc", "fseek", "fseeko", "fseeko64", "ftell", "ftello", "ftello64",
     "fileno", "fileno_unlocked", "fgetc", "fgetc_unlocked", "getc", "getc_unlocked",
@@ -70,7 +74,7 @@ PTHREAD_SYNC_SYMBOLS = {
     "pthread_spin_trylock", "pthread_spin_unlock", "pthread_spin_destroy",
 }
 ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | STDIO_SYMBOLS | SCALAR_IO | VECTOR_IO
-                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS
+                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS | CALENDAR_SYMBOLS
                  | PTHREAD_BARRIER_SYMBOLS | PTHREAD_SYNC_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
@@ -885,9 +889,89 @@ def expected_pthread_attr_cases(symbol, mode):
     return cases
 
 
+def expected_calendar_cases(symbol, mode):
+    """Fixed civil dates on Linux LP64. Replay never consults the machine's time zone."""
+    eastern = "EST5EDT,M3.2.0/2,M11.1.0/2"
+    guard = "a5" * 16
+    cases = []
+
+    def add(result, *, tz="UTC0", error=None, **fields):
+        if symbol.endswith("_r") or symbol in ("mktime", "timelocal", "timegm"):
+            fields["guard"] = guard
+        if symbol != "difftime":
+            fields["tz"] = tz
+        for seed in (0, 7777):
+            cases.append(dict(symbol=symbol, mode=mode, seed=seed, result=result,
+                              errno=seed if error is None else error, **fields))
+
+    def tm(year, mon, mday, hour, minute, sec, wday, yday, zone=None, dst=0):
+        return dict(year=year, mon=mon, mday=mday, hour=hour, min=minute, sec=sec, wday=wday, yday=yday,
+                    zone=zone, isdst=dst, gmtoff={"EST": -18000, "EDT": -14400}.get(zone, 0))
+
+    def inputs(*args, **kwargs):
+        return {"in_" + k: v for k, v in tm(*args, **kwargs).items()}
+
+    def formatted(text, **fields):
+        data = (text + "\n\0").encode("ascii")
+        if symbol.endswith("_r") and len(data) > 26:
+            add(0, error=errno.EOVERFLOW, **fields)
+        else:
+            add(1, text=data.hex(), **fields)
+
+    if symbol == "difftime":
+        # IEEE-754 encodings of +0, +1, -1, +2^64 and -2^64. The last two
+        # round only after subtracting the full signed time_t endpoints.
+        add(0, end=0, start=0)
+        add(0x3ff0000000000000, end=2**53 + 1, start=2**53)
+        add(0xbff0000000000000, end=-2**53 - 1, start=-2**53)
+        add(0x43f0000000000000, end=2**63 - 1, start=-(2**63))
+        add(0xc3f0000000000000, end=-(2**63), start=2**63 - 1)
+    elif symbol.startswith("asctime"):
+        for year in (1970, 10000, 2147483647):
+            formatted(f"Thu Jan  1 00:00:00 {year}", **inputs(year - 1900, 0, 1, 0, 0, 0, 4, 0))
+        add(0, error=errno.EOVERFLOW, **inputs(2147483648 - 1900, 0, 1, 0, 0, 0, 4, 0))
+    elif symbol.startswith("ctime"):
+        formatted("Thu Jan  1 00:00:00 1970", epoch=0)
+        formatted("Wed Dec 31 23:59:59 1969", epoch=-1)
+        formatted("Tue Feb 29 00:00:00 2000", epoch=951782400)
+        # glibc's asctime sees a null tm on localtime failure. A calendar
+        # year overflowing int after adding 1900 fails at formatting instead.
+        for epoch in (2**63 - 1, -(2**63)):
+            add(0, error=errno.EINVAL, epoch=epoch)
+        formatted("Sat Jan  1 00:00:00 10000", epoch=253402300800)
+        add(0, error=errno.EOVERFLOW, epoch=67767976233532800)
+        formatted("Sun Mar 10 01:59:59 2024", tz=eastern, epoch=1710053999)
+        formatted("Sun Mar 10 03:00:00 2024", tz=eastern, epoch=1710054000)
+    elif symbol in ("mktime", "timelocal", "timegm"):
+        utc = symbol == "timegm"
+        zone = "GMT" if utc else "UTC"
+        add(-1, **inputs(69, 11, 31, 23, 59, 59, -1, -1, dst=-1),
+            **tm(69, 11, 31, 23, 59, 59, 3, 364, zone))
+        add(951868800, **inputs(100, 1, 30, 0, 0, 0, -1, -1, dst=-1),
+            **tm(100, 2, 1, 0, 0, 0, 3, 60, zone))
+        for dst, abbr, epoch in ((1, "EDT", 1730611800), (0, "EST", 1730615400)):
+            add(1730597400 if utc else epoch, tz=eastern, **inputs(124, 10, 3, 1, 30, 0, -1, -1, dst=dst),
+                **tm(124, 10, 3, 1, 30, 0, 0, 307, "GMT" if utc else abbr, 0 if utc else dst))
+    else:
+        utc = "gmtime" in symbol
+        zone = "GMT" if utc else "UTC"
+        add(1, epoch=0, **tm(70, 0, 1, 0, 0, 0, 4, 0, zone))
+        add(1, epoch=-1, **tm(69, 11, 31, 23, 59, 59, 3, 364, zone))
+        add(1, epoch=951782400, **tm(100, 1, 29, 0, 0, 0, 2, 59, zone))
+        for epoch in (2**63 - 1, -(2**63)):
+            add(0, epoch=epoch, error=errno.EOVERFLOW)
+        add(1, epoch=1710053999, tz=eastern, **tm(124, 2, 10, 6 if utc else 1, 59, 59, 0, 69,
+                                                  "GMT" if utc else "EST"))
+        add(1, epoch=1710054000, tz=eastern, **tm(124, 2, 10, 7 if utc else 3, 0, 0, 0, 69,
+                                                  "GMT" if utc else "EDT", 0 if utc else 1))
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in CALENDAR_SYMBOLS:
+        return expected_calendar_cases(symbol, mode)
     if symbol in PTHREAD_ATTR_SYMBOLS:
         return expected_pthread_attr_cases(symbol, mode)
     if symbol in PTHREAD_BARRIER_SYMBOLS:

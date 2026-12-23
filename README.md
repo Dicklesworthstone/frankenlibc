@@ -4138,9 +4138,7 @@ Bench groups cover:
 
 ## Time and y2038
 
-`time_t` was 32-bit on 32-bit Linux, and rolls over in January 2038. Linux 64-bit time (`y2038` work) ships interfaces that take 64-bit time values for filesystem timestamps, sockets, signals, futexes, etc.
-
-FrankenLibC's time handling:
+A signed 32-bit `time_t` rolls over in January 2038. Linux provides 64-bit time interfaces for filesystem timestamps, sockets, signals and futexes.
 
 - **`time_t` is `i64`** — matches the kernel's 64-bit time interfaces on supported platforms.
 - **`struct timespec` and `struct timeval`** use the kernel-canonical layout.
@@ -4148,8 +4146,10 @@ FrankenLibC's time handling:
 - **vDSO acceleration** for `clock_gettime` and `gettimeofday` (the kernel exposes these in the vDSO mapping; we use them when present rather than syscalling).
 - **`strftime` / `strptime`** are native; locale-aware where the locale data supports it.
 - **`mktime`** and **`localtime`/`localtime_r`** honor the `TZ` environment variable and the `/etc/localtime` zone file.
-- **`difftime`** is the trivial `f64` subtraction.
+- **`difftime`** subtracts integer timestamps before rounding the interval to `f64`. Adjacent seconds remain distinguishable beyond ±2⁵³.
 - **Monotonic invariance**: `CLOCK_MONOTONIC` time never moves backward, even across `clock_settime` calls. The implementation is a kernel passthrough; we don't second-guess kernel-provided monotonic time.
+
+Use `-k calendar` with the [live errno probe](#errno) to check 13 calendar functions on Linux LP64. The 156 calls per process cover leap days, normalization, both sides of daylight saving transitions, and the difference between a valid timestamp of −1 and a failed conversion. The probe checks the returned pointer, calendar fields, UTC offset, zone name, formatted bytes including the NUL, and `errno` where applicable. It uses glibc as the reference for extended years and range errors. On failure it checks the bytes around the destination and excludes unspecified contents inside it.
 
 Pre-2038-rollover legacy callers that expect `time_t` = `int32_t` still work via the ABI version tags, but the native implementation always operates on 64-bit values internally to avoid the rollover.
 

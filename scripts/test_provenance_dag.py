@@ -1468,3 +1468,64 @@ def test_pthread_attribute_evidence_is_per_symbol(bundle):
         "pthread_barrierattr_destroy": {"hardened": "case 0 guard mismatch"},
         "pthread_attr_init": {"hardened": "absent or incomplete execution"},
     }
+
+
+def test_live_calendar_conversions():
+    names = {"gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r",
+             "timegm", "mktime", "timelocal", "difftime"}
+    assert names | {"asctime", "asctime_r", "ctime", "ctime_r"} == dag.CALENDAR_SYMBOLS
+    assert dag.CALENDAR_SYMBOLS <= dag.ERRNO_SYMBOLS
+    host = checked_live_cases(names, 104)
+    times = host["localtime_r"]["cases"]
+    assert [(r["hour"], r["min"], r["zone"], r["gmtoff"]) for r in times if r["seed"] and r["tz"] != "UTC0"] == [
+        (1, 59, "EST", -18000), (3, 0, "EDT", -14400)]
+    for symbol in ("mktime", "timelocal"):
+        before, leap, daylight, standard = host[symbol]["cases"][1::2]
+        assert (before["result"], before["errno"]) == (-1, 7777)
+        assert (leap["mon"], leap["mday"], leap["yday"]) == (2, 1, 60)
+        assert standard["result"] - daylight["result"] == 3600
+
+
+def test_live_calendar_formatting():
+    import errno
+
+    host = checked_live_cases({"asctime", "asctime_r", "ctime", "ctime_r"}, 52)
+    for name in ("ctime", "ctime_r"):
+        def at(epoch):
+            return next(row for row in host[name]["cases"] if row["epoch"] == epoch and row["seed"])
+
+        assert at(2**63 - 1)["errno"] == errno.EINVAL
+        assert at(67767976233532800)["errno"] == errno.EOVERFLOW
+        wide = at(253402300800)
+        if name == "ctime":
+            assert bytes.fromhex(wide["text"]) == b"Sat Jan  1 00:00:00 10000\n\0"
+        else:
+            assert (wide["result"], wide["errno"], wide["guard"]) == (0, errno.EOVERFLOW, "a5" * 16)
+
+
+def test_calendar_replay_rejects_only_affected_observations(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    host, strict, hardened = (arms[key]["symbols"] for key in ("glibc", "strict", "hardened"))
+    host["gmtime"]["provider_sha256"] = digest
+    host["ctime_r"]["cases"][7]["errno"] = 7777
+    del host["difftime"]
+    strict["mktime"]["cases"][4]["in_isdst"] = 0
+    strict["localtime_r"]["cases"][-1]["gmtoff"] = -18000
+    strict["asctime_r"]["cases"][2]["guard"] = "00" * 16
+    # Even identical UTC values from the alias cannot stand in for the call.
+    hardened["gmtime_r"], hardened["__gmtime_r"] = hardened["__gmtime_r"], hardened["gmtime_r"]
+    hardened["timegm"]["cases"][1]["result"] = 0
+    hardened["ctime"]["cases"][0]["text"] = hardened["ctime"]["cases"][2]["text"]
+    assert dag.errno_failures(arms, digest, {}) == {
+        "gmtime": {"glibc": "wrong host provider"},
+        "ctime_r": {"glibc": "case 7 errno mismatch"},
+        "difftime": {"glibc": "absent or incomplete execution"},
+        "mktime": {"strict": "case 4 in_isdst mismatch"},
+        "localtime_r": {"strict": "case 13 gmtoff mismatch"},
+        "asctime_r": {"strict": "case 2 guard mismatch"},
+        "gmtime_r": {"hardened": "case 0 symbol mismatch"},
+        "__gmtime_r": {"hardened": "case 0 symbol mismatch"},
+        "timegm": {"hardened": "case 1 result mismatch"},
+        "ctime": {"hardened": "case 0 text mismatch"},
+    }

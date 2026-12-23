@@ -579,6 +579,8 @@ def main():
     except (AttributeError, OSError, ValueError) as exc:
         for name in stdio_signatures():
             symbols[name] = dict(error=str(exc))
+    # Last in this disposable process because these calls change TZ.
+    symbols.update(calendar_observations(process, candidate, mode))
     arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
     if mode == "glibc":
         # All functions in this probe are provided by libc.so.6. Identify
@@ -1273,6 +1275,133 @@ def pthread_attributes(process, candidate, mode, prefix, names, fields):
         finally:
             call("destroy")
     return probe.rows
+
+
+class Tm(c.Structure):
+    _fields_ = [(name, c.c_int) for name in (
+        "sec", "min", "hour", "mday", "mon", "year", "wday", "yday", "isdst"
+    )] + [("gmtoff", c.c_long), ("zone", c.c_char_p)]
+
+    def fields(self):
+        # Ignore ABI padding and compare the abbreviation, never its address.
+        values = {key: getattr(self, key) for key, _ in self._fields_}
+        if values["zone"] is not None:
+            values["zone"] = values["zone"].decode("ascii")
+        return values
+
+
+def calendar_inputs(name, eastern):
+    if name.startswith("asctime"):
+        if not eastern:
+            for year in (70, 8100, 2147481747, 2147481748):
+                yield Tm(0, 0, 0, 1, 0, year, 4)
+    elif name in ("timegm", "mktime", "timelocal"):
+        if eastern:
+            # Both occurrences of 01:30 on the day the clocks go back.
+            for dst in (1, 0):
+                yield Tm(0, 30, 1, 3, 10, 124, -1, -1, dst)
+        else:
+            yield Tm(59, 59, 23, 31, 11, 69, -1, -1, -1)
+            yield Tm(0, 0, 0, 30, 1, 100, -1, -1, -1)
+    elif eastern:
+        yield from (1710053999, 1710054000)
+    else:
+        yield from (0, -1, 951782400, 2**63 - 1, -(2**63))
+        if name.startswith("ctime"):
+            yield from (253402300800, 67767976233532800)
+
+
+def calendar_cases(fn, tzset):
+    name = fn.__name__
+    if name == "difftime":
+        fn.restype, fn.argtypes = c.c_double, (c.c_long, c.c_long)
+        for end, start in ((0, 0), (2**53 + 1, 2**53), (-2**53 - 1, -2**53),
+                           (2**63 - 1, -(2**63)), (-(2**63), 2**63 - 1)):
+            for seed in (0, 7777):
+                c.set_errno(seed)
+                result = fn(end, start)
+                saved = c.get_errno()
+                bits = int.from_bytes(struct.pack(">d", result), "big")
+                yield dict(seed=seed, end=end, start=start, result=bits, errno=saved)
+        return
+
+    normalizes = name in ("timegm", "mktime", "timelocal")
+    text = name.startswith(("asctime", "ctime"))
+    reentrant = name.endswith("_r")
+    fn.restype = c.c_long if normalizes else c.c_void_p
+    fn.argtypes = (c.c_void_p,) * (2 if reentrant else 1)
+    width = 26 if text else c.sizeof(Tm)
+    for tz in ("UTC0", "EST5EDT,M3.2.0/2,M11.1.0/2"):
+        os.environ["TZ"] = tz
+        tzset()
+        for value in calendar_inputs(name, tz != "UTC0"):
+            for seed in (0, 7777):
+                row = dict(seed=seed, tz=tz)
+                # The writable area starts at an aligned offset. Keep the
+                # trailing sentinel immediately after the 26 or 56 bytes.
+                storage = (c.c_uint64 * (2 + (width + 7) // 8))()
+                c.memset(storage, 0xa5, c.sizeof(storage))
+                dst = c.addressof(storage) + 8
+                if isinstance(value, Tm):
+                    if normalizes:
+                        c.memmove(dst, c.byref(value), width)
+                        arg = Tm.from_buffer(storage, 8)
+                    else:
+                        arg = Tm.from_buffer_copy(value)
+                    row.update({"in_" + k: v for k, v in arg.fields().items()})
+                else:
+                    arg = c.c_long(value)
+                    row["epoch"] = value
+                    if reentrant and not text:
+                        # Leave an unwritten zone pointer safely readable.
+                        Tm.from_buffer(storage, 8).zone = None
+                args = (c.byref(arg), dst) if reentrant else (c.byref(arg),)
+                c.set_errno(seed)
+                result = fn(*args)
+                row["errno"] = c.get_errno()
+                if reentrant or normalizes:
+                    data = bytes(storage)
+                    row["guard"] = (data[:8] + data[8 + width:16 + width]).hex()
+                if normalizes:
+                    row["result"] = result
+                    # -1 is a valid epoch for the pre-1970 case.
+                    row.update(arg.fields())
+                elif result is None:
+                    # Contents inside a failed output buffer are unspecified.
+                    row["result"] = 0
+                elif reentrant and result != dst:
+                    row["result"] = -1
+                elif text:
+                    if reentrant:
+                        # A missing NUL must be observable without walking past dst.
+                        body, nul, _ = data[8:8 + width].partition(b"\0")
+                        output = body + nul
+                    else:
+                        output = c.string_at(result) + b"\0"
+                    row.update(result=1, text=output.hex())
+                else:
+                    row.update(result=1, **Tm.from_address(result).fields())
+                yield row
+
+
+def calendar_observations(process, candidate, mode):
+    rows = {}
+    for name in ("gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r",
+                 "mktime", "timelocal", "timegm", "difftime", "asctime", "asctime_r", "ctime", "ctime_r"):
+        try:
+            fn = getattr(process, name)
+            digest = provider(fn, candidate)
+            tzset = None
+            if name != "difftime":
+                tzset = process.tzset
+                if provider(tzset, candidate) != digest:
+                    raise ValueError("mixed calendar providers")
+                tzset.argtypes, tzset.restype = (), None
+            cases = [dict(symbol=name, mode=mode, **row) for row in calendar_cases(fn, tzset)]
+            rows[name] = dict(provider_sha256=digest, cases=cases)
+        except (AttributeError, OSError, ValueError) as exc:
+            rows[name] = dict(error=str(exc))
+    return rows
 
 
 if __name__ == "__main__":
