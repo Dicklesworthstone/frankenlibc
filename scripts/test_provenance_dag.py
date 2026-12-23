@@ -1275,6 +1275,67 @@ def test_barrier_replay_rejects_bad_inputs_and_stores_per_symbol(bundle):
     }
 
 
+def test_live_pthread_synchronization():
+    import errno
+
+    reference = checked_pthread_cases(dag.PTHREAD_SYNC_SYMBOLS, 154)
+    names = {name for name in reference if name.startswith(
+        ("pthread_mutex_", "pthread_rwlock_", "pthread_spin_", "pthread_cond_"))}
+    assert len(names) == 29
+    assert names == dag.PTHREAD_SYNC_SYMBOLS
+
+    def outcomes(name):
+        return [row["result"] for row in reference["pthread_" + name]["cases"] if row["seed"] == 7777]
+
+    assert outcomes("mutex_timedlock") == [errno.ETIMEDOUT, 0, 0, errno.EDEADLK]
+    assert outcomes("mutex_unlock")[-1] == errno.EPERM
+    assert outcomes("rwlock_trywrlock") == [errno.EBUSY, errno.EBUSY, 0]
+    assert outcomes("spin_trylock") == [0, errno.EBUSY, errno.EBUSY]
+    assert outcomes("mutex_trylock") == [errno.EBUSY, errno.EBUSY, 0, 0, errno.EBUSY, errno.EBUSY, errno.EBUSY]
+    assert outcomes("cond_clockwait") == [errno.ETIMEDOUT, errno.EINVAL, errno.EINVAL]
+    assert all(row["post_unlock"] == 0 for row in reference["pthread_cond_clockwait"]["cases"])
+
+
+def test_sync_receipts_reject_cross_family_substitutions_and_operand_changes(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    strict = arms["strict"]["symbols"]
+    hardened = arms["hardened"]["symbols"]
+    host = arms["glibc"]["symbols"]
+    # These opaque destroy operations have the same schema and direct result.
+    left, right = "pthread_spin_destroy", "pthread_rwlock_destroy"
+    host[left], host[right] = host[right], host[left]
+    host["pthread_rwlock_rdlock"]["provider_sha256"] = digest
+    host["pthread_mutex_init"]["cases"][1]["kind"] = 0
+    strict["pthread_spin_init"]["cases"][0]["pshared"] = 1
+    hardened["pthread_spin_trylock"]["cases"][2]["peer"] = 0
+    strict["pthread_mutex_trylock"]["cases"][0]["held"] = 0
+    strict["pthread_rwlock_trywrlock"]["cases"][1]["state"] = "two_readers"
+    strict["pthread_cond_clockwait"]["cases"][0]["post_unlock"] = 1
+    strict["pthread_rwlock_clockwrlock"]["cases"][1]["clock"] = 1
+    hardened["pthread_cond_timedwait"]["cases"][2]["mutex_guard"] = ""
+    hardened["pthread_mutex_clocklock"]["cases"][0]["deadline_changed"] = 1
+    hardened["pthread_rwlock_timedrdlock"]["cases"][1]["nsec"] -= 1
+    hardened["pthread_mutex_unlock"]["cases"][-1]["errno"] = 1
+    hardened.pop("pthread_cond_broadcast")
+    assert dag.errno_failures(arms, digest, {}) == {
+        left: {"glibc": "case 0 symbol mismatch"}, right: {"glibc": "case 0 symbol mismatch"},
+        "pthread_rwlock_rdlock": {"glibc": "wrong host provider"},
+        "pthread_mutex_init": {"glibc": "case 1 kind mismatch"},
+        "pthread_spin_init": {"strict": "case 0 pshared mismatch"},
+        "pthread_spin_trylock": {"hardened": "case 2 peer mismatch"},
+        "pthread_mutex_trylock": {"strict": "case 0 held mismatch"},
+        "pthread_rwlock_trywrlock": {"strict": "case 1 state mismatch"},
+        "pthread_cond_clockwait": {"strict": "case 0 post_unlock mismatch"},
+        "pthread_rwlock_clockwrlock": {"strict": "case 1 clock mismatch"},
+        "pthread_cond_timedwait": {"hardened": "case 2 mutex_guard mismatch"},
+        "pthread_mutex_clocklock": {"hardened": "case 0 deadline_changed mismatch"},
+        "pthread_rwlock_timedrdlock": {"hardened": "case 1 nsec mismatch"},
+        "pthread_mutex_unlock": {"hardened": "case 19 errno mismatch"},
+        "pthread_cond_broadcast": {"hardened": "absent or incomplete execution"},
+    }
+
+
 def test_live_pthread_attributes():
     import errno
 

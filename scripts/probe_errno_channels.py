@@ -572,11 +572,7 @@ def main():
         except (AttributeError, OSError, ValueError) as exc:
             for name in names:
                 symbols[prefix + name] = dict(error=str(exc))
-    try:
-        symbols.update(pthread_barriers(process, candidate, mode))
-    except (AttributeError, OSError, ValueError) as exc:
-        for op in ("init", "wait", "destroy"):
-            symbols["pthread_barrier_" + op] = dict(error=str(exc))
+    symbols.update(pthread_sync_observations(process, candidate, mode))
     arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
     if mode == "glibc":
         # All functions in this probe are provided by libc.so.6. Identify
@@ -808,9 +804,11 @@ PTHREAD_ATTRIBUTES = {
 class PthreadProbe:
     """Bind all users of an opaque object to one DSO before initializing it."""
 
-    def __init__(self, process, candidate, mode, prefix, width, signatures):
+    def __init__(self, process, candidate, mode, prefix, width, signatures, *, peer=None):
         if os.uname().machine not in ("x86_64", "aarch64"):
             raise ValueError(f"unreviewed pthread layout: {os.uname().machine}")
+        self.process, self.candidate = process, candidate
+        self.peer = peer
         self.mode, self.width = mode, width
         self.functions, self.rows = {}, {}
         for op, args in signatures.items():
@@ -820,8 +818,16 @@ class PthreadProbe:
             fn.argtypes, fn.restype = (c.c_void_p, *args), c.c_int
             self.functions[op] = fn
             self.rows[name] = dict(provider_sha256=digest, cases=[])
-        if len({row["provider_sha256"] for row in self.rows.values()}) != 1:
+        digests = {row["provider_sha256"] for row in self.rows.values()}
+        if len(digests) != 1:
             raise ValueError(f"{prefix} mixed pthread providers")
+        self.digest = digests.pop()
+
+    def companion(self, prefix, width, signatures):
+        helper = PthreadProbe(self.process, self.candidate, self.mode, prefix, width, signatures)
+        if helper.digest != self.digest:
+            raise ValueError(f"{prefix} mixed pthread providers")
+        return helper
 
     def reset(self, seed):
         self.seed = seed
@@ -841,29 +847,205 @@ class PthreadProbe:
         self.rows[fn.__name__]["cases"].append(row)
         return row
 
+    def try_from_peer(self, op, **inputs):
+        """The owner keeps its lock until the nonblocking attempt finishes."""
+        from threading import get_native_id
 
-def pthread_barriers(process, candidate, mode):
-    probe = PthreadProbe(process, candidate, mode, "pthread_barrier_", 32, {
-        "init": (c.c_void_p, c.c_uint), "wait": (), "destroy": (),
+        owner = get_native_id()
+
+        def attempt():
+            return self.call(op, peer=int(get_native_id() != owner), **inputs)
+
+        return self.peer.submit(attempt).result()
+
+
+def pthread_sync_observations(process, candidate, mode):
+    from concurrent.futures import ThreadPoolExecutor
+
+    symbols = {}
+    with ThreadPoolExecutor(max_workers=1) as peer:
+        for family, (width, operations, exercise) in PTHREAD_SYNC.items():
+            prefix = f"pthread_{family}_"
+            try:
+                probe = PthreadProbe(process, candidate, mode, prefix, width, operations, peer=peer)
+                for seed in (0, 7777):
+                    exercise(probe, seed)
+                symbols.update(probe.rows)
+            except (AttributeError, OSError, RuntimeError, ValueError) as exc:
+                for op in operations:
+                    symbols[prefix + op] = dict(error=str(exc))
+    return symbols
+
+
+def pthread_barriers(probe, seed):
+    for count in (0, 1, 2, 0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff):
+        probe.reset(seed)
+        before = bytes(probe.storage)
+        row = probe.call("init", None, count, count=count)
+        row["changed"] = int(bytes(probe.storage) != before)
+        if row["result"] != 0:
+            continue
+        if count == 1:
+            for cycle in (1, 2):
+                probe.call("wait", count=count, cycle=cycle)
+        if count in (1, 2, 0x7fff_fffe):
+            probe.call("destroy", count=count)
+        else:
+            # Clean up an unexpected success without attributing the
+            # initializer's extra cases to a correct destroy operation.
+            probe.functions["destroy"](probe.ptr)
+
+
+def deadline_call(probe, op, *args, clock=None, nanos=0, **inputs):
+    # An absolute zero deadline is already in the past on both clocks.
+    # Bracket the LP64 timespec and check it remains a read-only operand.
+    times = (c.c_long * 4)(12345, 0, nanos, 67890)
+    before = bytes(times)
+    if clock is not None:
+        args = (*args, clock)
+    row = probe.call(op, *args, c.byref(times, 8), clock=clock, sec=0, nsec=nanos, **inputs)
+    row["deadline_changed"] = int(bytes(times) != before)
+    return row
+
+
+def init_mutex(mutex, seed, kind):
+    # Explicit NORMAL, RECURSIVE or ERRORCHECK attributes avoid relying on
+    # the implementation's default recursive-lock and ownership behavior.
+    width = 8 if os.uname().machine == "aarch64" else 4
+    attrs = mutex.companion("pthread_mutexattr_", width, {
+        "init": (), "settype": (c.c_int,), "destroy": (),
     })
-    for seed in (0, 7777):
-        for count in (0, 1, 2, 0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff):
-            probe.reset(seed)
-            before = bytes(probe.storage)
-            row = probe.call("init", None, count, count=count)
-            row["changed"] = int(bytes(probe.storage) != before)
-            if row["result"] != 0:
-                continue
-            if count == 1:
-                for cycle in (1, 2):
-                    probe.call("wait", count=count, cycle=cycle)
-            if count in (1, 2, 0x7fff_fffe):
-                probe.call("destroy", count=count)
+    attrs.reset(seed)
+    mutex.reset(seed)
+    if attrs.call("init")["result"]:
+        raise ValueError("mutex attribute initialization failed")
+    try:
+        if attrs.call("settype", kind)["result"]:
+            raise ValueError("mutex type selection failed")
+        return mutex.call("init", attrs.ptr, kind=kind)["result"]
+    finally:
+        attrs.call("destroy")
+
+
+def pthread_mutexes(probe, seed):
+    def attempts(kind, held):
+        requests = [("trylock", None), ("timedlock", None), ("clocklock", 1)]
+        if not held:
+            requests.append(("clocklock", 2))  # Unsupported CPU clock.
+        for op, clock in requests:
+            if op == "trylock":
+                row = probe.call(op, kind=kind, held=held)
             else:
-                # Clean up an unexpected success without attributing the
-                # initializer's extra cases to a correct destroy operation.
-                probe.functions["destroy"](probe.ptr)
-    return probe.rows
+                row = deadline_call(probe, op, clock=clock, kind=kind, held=held)
+            if row["result"] == 0 and probe.call("unlock", kind=kind, after=op)["result"]:
+                return False
+        return True
+
+    for kind in (0, 1, 2):
+        if init_mutex(probe, seed, kind):
+            continue
+        if probe.call("lock", kind=kind)["result"]:
+            continue
+        if not attempts(kind, 1):
+            return
+        if probe.try_from_peer("trylock", kind=kind, held=1)["result"] == 0:
+            return
+        if probe.call("unlock", kind=kind, after="lock")["result"]:
+            return
+        if kind == 2:
+            probe.call("unlock", kind=kind, after="released")
+        if kind == 0 and not attempts(kind, 0):
+            return
+        probe.call("destroy", kind=kind)
+
+
+def pthread_rwlocks(probe, seed):
+    probe.reset(seed)
+    if probe.call("init", None)["result"]:
+        return
+    # Two read acquisitions require two releases. A writer must stay
+    # excluded through the first release and succeed after the second.
+    for op, state in (("rdlock", "free"), ("tryrdlock", "one_reader"),
+                      ("trywrlock", "two_readers"), ("unlock", "two_readers"),
+                      ("trywrlock", "one_reader"), ("unlock", "one_reader"),
+                      ("trywrlock", "free"), ("tryrdlock", "writer"),
+                      ("unlock", "trywrlock"), ("wrlock", "free"), ("unlock", "wrlock")):
+        blocked = (op == "trywrlock" and state != "free") or state == "writer"
+        invoke = probe.try_from_peer if blocked else probe.call
+        row = invoke(op, state=state)
+        if (row["result"] != 0) != blocked:
+            return  # Do not continue with an unknown lock state.
+    for side in ("rd", "wr"):
+        for prefix, clock, nanos in (("timed", None, 0), ("timed", None, 10**9),
+                                     ("clock", 1, 0), ("clock", 2, 0)):
+            op = prefix + side + "lock"
+            row = deadline_call(probe, op, clock=clock, nanos=nanos)
+            if row["result"] == 0 and probe.call("unlock", state=op)["result"]:
+                return
+    probe.call("destroy")
+
+
+def pthread_spins(probe, seed):
+    probe.reset(seed)
+    if probe.call("init", 0, pshared=0)["result"]:
+        return
+    # Never attempt a second spin acquisition from its owner.
+    for op in ("trylock", "lock"):
+        if probe.call(op)["result"]:
+            return
+        if probe.try_from_peer("trylock", after=op)["result"] == 0:
+            return
+        if probe.call("unlock", after=op)["result"]:
+            return
+    probe.call("destroy")
+
+
+def pthread_conditions(probe, seed):
+    mutex = probe.companion("pthread_mutex_", MUTEX_BYTES, {
+        "init": (c.c_void_p,), "lock": (), "unlock": (), "destroy": (),
+    })
+    if init_mutex(mutex, seed, 2):
+        raise ValueError("condition mutex initialization failed")
+    probe.reset(seed)
+    if probe.call("init", None)["result"]:
+        mutex.call("destroy")
+        return
+    probe.call("signal")
+    probe.call("broadcast")
+    for op, clock, nanos in (("timedwait", None, 0), ("timedwait", None, 10**9),
+                             ("clockwait", 1, 0), ("clockwait", 2, 0), ("clockwait", 0, 10**9)):
+        if mutex.call("lock")["result"]:
+            raise ValueError("condition mutex lock failed")
+        row = deadline_call(probe, op, mutex.ptr, clock=clock, nanos=nanos, kind=2)
+        # ERRORCHECK makes the required reacquisition externally observable.
+        released = mutex.call("unlock")
+        row.update(post_unlock=released["result"], mutex_guard=released["guard"])
+        if released["result"]:
+            return
+    probe.call("destroy")
+    mutex.call("destroy")
+
+
+# GNU LP64 pthreadtypes-arch.h. Signatures omit the first (object) pointer.
+MUTEX_BYTES = 48 if os.uname().machine == "aarch64" else 40
+PTHREAD_SYNC = {
+    "barrier": (32, {"init": (c.c_void_p, c.c_uint), "wait": (), "destroy": ()}, pthread_barriers),
+    "mutex": (MUTEX_BYTES, {
+        "init": (c.c_void_p,), "lock": (), "trylock": (), "timedlock": (c.c_void_p,),
+        "clocklock": (c.c_int, c.c_void_p), "unlock": (), "destroy": (),
+    }, pthread_mutexes),
+    "rwlock": (56, {
+        "init": (c.c_void_p,), "rdlock": (), "wrlock": (), "tryrdlock": (), "trywrlock": (),
+        "timedrdlock": (c.c_void_p,), "timedwrlock": (c.c_void_p,),
+        "clockrdlock": (c.c_int, c.c_void_p), "clockwrlock": (c.c_int, c.c_void_p),
+        "unlock": (), "destroy": (),
+    }, pthread_rwlocks),
+    "spin": (4, {"init": (c.c_int,), "trylock": (), "lock": (), "unlock": (), "destroy": ()}, pthread_spins),
+    "cond": (48, {
+        "init": (c.c_void_p,), "signal": (), "broadcast": (), "timedwait": (c.c_void_p, c.c_void_p),
+        "clockwait": (c.c_void_p, c.c_int, c.c_void_p), "destroy": (),
+    }, pthread_conditions),
+}
 
 
 def pthread_attributes(process, candidate, mode, prefix, names, fields):

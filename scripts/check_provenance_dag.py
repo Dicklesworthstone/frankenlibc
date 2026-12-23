@@ -52,8 +52,19 @@ PTHREAD_ATTR_SYMBOLS = {
     "pthread_barrierattr_destroy", "pthread_barrierattr_getpshared", "pthread_barrierattr_setpshared",
 }
 PTHREAD_BARRIER_SYMBOLS = {"pthread_barrier_init", "pthread_barrier_wait", "pthread_barrier_destroy"}
+PTHREAD_SYNC_SYMBOLS = {
+    "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_timedlock",
+    "pthread_mutex_clocklock", "pthread_mutex_unlock", "pthread_mutex_destroy",
+    "pthread_rwlock_init", "pthread_rwlock_rdlock", "pthread_rwlock_tryrdlock", "pthread_rwlock_wrlock",
+    "pthread_rwlock_trywrlock", "pthread_rwlock_timedrdlock", "pthread_rwlock_timedwrlock",
+    "pthread_rwlock_clockrdlock", "pthread_rwlock_clockwrlock", "pthread_rwlock_unlock", "pthread_rwlock_destroy",
+    "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_timedwait",
+    "pthread_cond_clockwait", "pthread_cond_destroy", "pthread_spin_init", "pthread_spin_lock",
+    "pthread_spin_trylock", "pthread_spin_unlock", "pthread_spin_destroy",
+}
 ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | SCALAR_IO | VECTOR_IO
-                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS | PTHREAD_BARRIER_SYMBOLS) | {
+                 | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS
+                 | PTHREAD_BARRIER_SYMBOLS | PTHREAD_SYNC_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
     "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull",
     "__isoc23_strtol_l", "__isoc23_strtoul_l", "__isoc23_strtoll_l", "__isoc23_strtoull_l",
@@ -648,6 +659,92 @@ def expected_barrier_cases(symbol, mode):
     return cases
 
 
+def expected_sync_cases(symbol, mode):
+    """Direct errors, object boundaries and observable state transitions on GNU LP64."""
+    _, family, op = symbol.split("_", 2)
+    rows = []
+
+    def expect(result=0, **inputs):
+        rows.append(dict(result=result, **inputs))
+
+    def timed(result, clock, nanos=0, **inputs):
+        expect(result, clock=clock, sec=0, nsec=nanos, deadline_changed=0, **inputs)
+
+    if family == "mutex":
+        if op in ("init", "lock", "destroy"):
+            for kind in (0, 1, 2):
+                expect(kind=kind)
+        elif op == "unlock":
+            # Only the recursive mutex acquires an extra level while owned.
+            for kind, after in ((0, "lock"), (0, "trylock"), (0, "timedlock"), (0, "clocklock"),
+                                (1, "trylock"), (1, "timedlock"), (1, "clocklock"), (1, "lock"),
+                                (2, "lock")):
+                expect(kind=kind, after=after)
+            expect(errno.EPERM, kind=2, after="released")
+        elif op == "trylock":
+            expect(errno.EBUSY, kind=0, held=1)
+            expect(errno.EBUSY, kind=0, held=1, peer=1)
+            expect(kind=0, held=0)
+            expect(kind=1, held=1)
+            expect(errno.EBUSY, kind=1, held=1, peer=1)
+            expect(errno.EBUSY, kind=2, held=1)
+            expect(errno.EBUSY, kind=2, held=1, peer=1)
+        else:
+            clock = 1 if op == "clocklock" else None
+            timed(errno.ETIMEDOUT, clock, kind=0, held=1)
+            timed(0, clock, kind=0, held=0)
+            if op == "clocklock":
+                timed(errno.EINVAL, 2, kind=0, held=0)
+            timed(0, clock, kind=1, held=1)
+            timed(errno.EDEADLK, clock, kind=2, held=1)
+    elif family == "rwlock":
+        if op in ("rdlock", "wrlock"):
+            expect(state="free")
+        elif op == "tryrdlock":
+            expect(state="one_reader")
+            expect(errno.EBUSY, state="writer", peer=1)
+        elif op == "trywrlock":
+            expect(errno.EBUSY, state="two_readers", peer=1)
+            expect(errno.EBUSY, state="one_reader", peer=1)
+            expect(state="free")
+        elif op == "unlock":
+            for state in ("two_readers", "one_reader", "trywrlock", "wrlock",
+                          "timedrdlock", "clockrdlock", "timedwrlock", "clockwrlock"):
+                expect(state=state)
+        elif op.startswith("timed"):
+            timed(0, None)
+            timed(errno.EINVAL, None, 1_000_000_000)
+        elif op.startswith("clock"):
+            timed(0, 1)
+            timed(errno.EINVAL, 2)
+        else:
+            expect()
+    elif family == "cond" and op in ("timedwait", "clockwait"):
+        # A successful ERRORCHECK unlock proves the wait returned owning
+        # its mutex even on timeout or rejection of an invalid deadline.
+        post = dict(kind=2, post_unlock=0, mutex_guard="a5" * 16)
+        if op == "timedwait":
+            timed(errno.ETIMEDOUT, None, **post)
+            timed(errno.EINVAL, None, 1_000_000_000, **post)
+        else:
+            timed(errno.ETIMEDOUT, 1, **post)
+            timed(errno.EINVAL, 2, **post)
+            timed(errno.EINVAL, 0, 1_000_000_000, **post)
+    elif family == "spin" and op == "init":
+        expect(pshared=0)
+    elif family == "spin" and op == "trylock":
+        expect()
+        expect(errno.EBUSY, after="trylock", peer=1)
+        expect(errno.EBUSY, after="lock", peer=1)
+    elif family == "spin" and op == "unlock":
+        expect(after="trylock")
+        expect(after="lock")
+    else:
+        expect()
+    return [dict(symbol=symbol, mode=mode, seed=seed, errno=seed, guard="a5" * 16, **row)
+            for seed in (0, 7777) for row in rows]
+
+
 def expected_pthread_attr_cases(symbol, mode):
     """Direct POSIX errors leave errno and the last accepted setting intact."""
     op = symbol.split("attr_", 1)[1]
@@ -689,6 +786,8 @@ def expected_errno_cases(symbol, mode):
         return expected_pthread_attr_cases(symbol, mode)
     if symbol in PTHREAD_BARRIER_SYMBOLS:
         return expected_barrier_cases(symbol, mode)
+    if symbol in PTHREAD_SYNC_SYMBOLS:
+        return expected_sync_cases(symbol, mode)
     if symbol in STRING_SYMBOLS:
         return expected_string_cases(symbol, mode)
     if symbol in {"iconv_open", "iconv", "iconv_close"}:
