@@ -17,7 +17,7 @@ import struct
 _digests = {}
 
 
-def provider(function, candidate):
+def provider(function, candidate, *, host_soname="libc.so.6"):
     """Bind the resolved address to the inode actually mapped by this process."""
     address = c.cast(function, c.c_void_p).value
     for line in Path("/proc/self/maps").read_text().splitlines():
@@ -29,7 +29,7 @@ def provider(function, candidate):
             break
         path = Path(paths[0])
         if candidate is None:
-            if path.name != "libc.so.6":
+            if path.name != host_soname:
                 break
         elif not path.samefile(candidate):
             break
@@ -599,6 +599,145 @@ def signal_mask_cases(fn):
             raise ValueError("cannot restore signal mask")
 
 
+# GNU x86-64 <fenv.h>. Pointer arguments refer to guarded fexcept_t,
+# femode_t or fenv_t objects. All entrypoints return int.
+FENV_SIGNATURES = {
+    **dict.fromkeys(("fegetround", "fegetexcept"), ()),
+    **dict.fromkeys(("fesetround", "feclearexcept", "feraiseexcept", "fetestexcept",
+                     "fesetexcept", "feenableexcept", "fedisableexcept"), (c.c_int,)),
+    **dict.fromkeys(("fegetexceptflag", "fesetexceptflag", "fetestexceptflag"), (c.c_void_p, c.c_int)),
+    **dict.fromkeys(("fegetenv", "fesetenv", "feholdexcept", "feupdateenv",
+                     "fegetmode", "fesetmode"), (c.c_void_p,)),
+}
+
+
+def fenv_state(data, prefix):
+    """Decode defined fields only. Never load a candidate-written environment into the FPU."""
+    if len(data) == 2:
+        return {prefix + "flags": int.from_bytes(data, "little")}
+    cw, = struct.unpack_from("<H", data)
+    mxcsr, = struct.unpack_from("<I", data, len(data) - 4)
+    fields = {"round": cw & 0xc00, "traps": ~cw & 0x3d,
+              "sse_round": (mxcsr >> 3) & 0xc00, "sse_traps": ~(mxcsr >> 7) & 0x3d}
+    if len(data) == 32:
+        sw, = struct.unpack_from("<H", data, 4)
+        fields["flags"] = (sw | mxcsr) & 0x3d
+    return {prefix + key: value for key, value in fields.items()}
+
+
+def fenv_inputs(name):
+    # Integer argument, starting direction, sticky flags, enabled traps.
+    # Only enable divide-by-zero when that flag is clear.
+    down, up, invalid, div, overflow = 0x400, 0x800, 1, 4, 8
+    if name == "fesetround":
+        for arg in (0, down, up, down | up, 1, -1, down | 1, 0x1000):
+            yield arg, up if arg == down else down, invalid, 0
+    elif name == "fegetround":
+        for rounding in (0, down, up, down | up):
+            yield None, rounding, invalid, 0
+    elif name in ("feenableexcept", "fedisableexcept", "fegetexcept"):
+        yield None if name == "fegetexcept" else div, down, 0, 0 if name == "feenableexcept" else div
+    elif name in ("fegetenv", "feholdexcept", "fegetmode"):
+        yield None, down, invalid, div
+    elif name in ("fesetenv", "feupdateenv", "fesetmode"):
+        yield None, down, div, 0
+    elif name in ("feraiseexcept", "fesetexcept"):
+        for flag in (invalid, div, overflow, 16, 32):
+            yield flag, down, invalid if flag != invalid else div, 0
+    elif name in ("fesetexceptflag", "fetestexceptflag"):
+        yield invalid | overflow, down, invalid | div, 0
+    else:
+        # Clear, test, or save a subset that includes a currently unset bit.
+        yield div | overflow, down, invalid | div, 0
+
+
+def fenv_cases(fn, ref, mode):
+    name = fn.__name__
+    snapshot = (c.c_uint32 * 8)()
+
+    def checked(function, *args):
+        if function(*args) != 0:
+            raise ValueError(f"libm {function.__name__} setup failed")
+
+    def prepare(rounding, flags, traps):
+        checked(ref.fesetenv, c.c_void_p(-1))  # FE_DFL_ENV
+        checked(ref.fesetround, rounding)
+        checked(ref.feraiseexcept, flags)
+        if traps:
+            checked(ref.feenableexcept, traps)
+
+    for seed in (0, 7777):
+        for arg, rounding, flags, traps in fenv_inputs(name):
+            # Use word-aligned storage with guards directly adjacent to
+            # both ends, including the two-byte fexcept_t.
+            args = () if arg is None else (arg,)
+            width = 0
+            if c.c_void_p in fn.argtypes:
+                width = 2 if name.endswith("flag") else 8 if name.endswith("mode") else 32
+                buf = (c.c_uint64 * 6)()
+                c.memset(buf, 0xa5, c.sizeof(buf))
+                ptr = c.byref(buf, 8)
+                args = (ptr, *args)
+                is_input = name.startswith(("feset", "fetest", "feupdate"))
+                if is_input:
+                    prepare(0x800, 8, 0)
+                    if width == 2:
+                        checked(ref.fegetexceptflag, ptr, 0x3d)
+                    else:
+                        checked(ref.fegetmode if width == 8 else ref.fegetenv, ptr)
+                    original = bytes(buf)
+            prepare(rounding, flags, traps)
+            checked(ref.fegetenv, snapshot)
+            before = bytes(snapshot)
+            c.set_errno(seed)
+            result = fn(*args)
+            error = c.get_errno()
+            checked(ref.fegetenv, snapshot)
+            checked(ref.fesetenv, c.c_void_p(-1))
+            row = dict(symbol=name, mode=mode, seed=seed, arg=arg, result=result, errno=error,
+                       **fenv_state(before, "before_"), **fenv_state(bytes(snapshot), "after_"))
+            if width:
+                data = bytes(buf)
+                row.update(width=width, guards=(data[:8] + data[8 + width:]).hex())
+                if is_input:
+                    row.update(unchanged=int(data == original), **fenv_state(original[8:8 + width], "input_"))
+                else:
+                    row.update(fenv_state(data[8:8 + width], "output_"))
+            yield row
+
+
+def fenv_observations(process, candidate, mode):
+    if os.uname().machine != "x86_64":
+        raise ValueError("unreviewed floating-point environment layout")
+    # Resolve setup and state reads on the explicit libm handle even in
+    # interposed arms. A broken candidate getter must not verify its setter.
+    ref = c.CDLL("libm.so.6")
+    anchor = provider(ref.cos, None, host_soname="libm.so.6")
+    for name in ("fegetenv", "fesetenv", "fesetround", "feraiseexcept", "feenableexcept",
+                 "fegetmode", "fegetexceptflag"):
+        fn = getattr(ref, name)
+        if provider(fn, None, host_soname="libm.so.6") != anchor:
+            raise ValueError("mixed setup providers")
+        fn.argtypes = FENV_SIGNATURES[name]
+    saved = (c.c_uint32 * 8)()
+    if ref.fegetenv(saved):
+        raise ValueError("could not save floating-point environment")
+    rows = {}
+    try:
+        for name, signature in FENV_SIGNATURES.items():
+            try:
+                fn = getattr(process, name)
+                digest = provider(fn, candidate, host_soname="libm.so.6")
+                fn.argtypes = signature
+                rows[name] = dict(provider_sha256=digest, cases=list(fenv_cases(fn, ref, mode)))
+            except (AttributeError, OSError, ValueError) as exc:
+                rows[name] = dict(error=str(exc))
+    finally:
+        if ref.fesetenv(saved):
+            raise ValueError("could not restore floating-point environment")
+    return anchor, rows
+
+
 def signatures():
     for stem in ("strto", "wcsto"):
         for prefix in ("", "__isoc23_"):
@@ -683,12 +822,18 @@ def main():
     except (AttributeError, OSError, ValueError) as exc:
         for name in stdio_signatures():
             symbols[name] = dict(error=str(exc))
+    try:
+        libm_digest, observations = fenv_observations(process, candidate, mode)
+        symbols.update(observations)
+    except (AttributeError, OSError, ValueError) as exc:
+        libm_digest = None
+        for name in FENV_SIGNATURES:
+            symbols[name] = dict(error=str(exc))
     # Last in this disposable process because these calls change TZ.
     symbols.update(calendar_observations(process, candidate, mode))
-    arm = dict(mode=mode, pid=os.getpid(), symbols=symbols)
+    arm = dict(mode=mode, pid=os.getpid(), symbols=symbols, libm_provider_sha256=libm_digest)
     if mode == "glibc":
-        # All functions in this probe are provided by libc.so.6. Identify
-        # that mapping independently of any function being compared.
+        # Identify both mappings independently of the functions under test.
         arm["errno_provider_sha256"] = provider(process.__errno_location, None)
     print(json.dumps(arm))
 

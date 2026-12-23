@@ -398,7 +398,10 @@ def test_real_errno_probe():
         assert not dag.errno_failures(observations, digest, {})
         host = observations["glibc"]["symbols"]
         owners = {sym: row["provider_sha256"] for sym, row in host.items()}
-        assert len(set(owners.values())) == 1
+        assert {owners[s] for s in dag.ERRNO_SYMBOLS - dag.FENV_SYMBOLS} == {
+            observations["glibc"]["errno_provider_sha256"]}
+        assert {owners[s] for s in dag.FENV_SYMBOLS} == {observations["glibc"]["libm_provider_sha256"]}
+        assert len(set(owners.values())) == 2
         # Selection runs before any dladdr receipts exist. Substituting
         # another host DSO must be visible even at that stage.
         host["inet_pton"]["provider_sha256"] = dag.digest(Path(sys.executable))
@@ -460,8 +463,13 @@ def test_real_errno_probe():
         return
     arm = host_errno_probe()
     assert arm["mode"] == "glibc" and set(arm["symbols"]) == dag.ERRNO_SYMBOLS
+    assert arm["libm_provider_sha256"] != arm["errno_provider_sha256"]
     for symbol, row in arm["symbols"].items():
-        assert row["provider_sha256"] == arm["errno_provider_sha256"]
+        if symbol in dag.FENV_SYMBOLS and os.uname().machine != "x86_64":
+            assert row == {"error": "unreviewed floating-point environment layout"}
+            continue
+        anchor = "libm_provider_sha256" if symbol in dag.FENV_SYMBOLS else "errno_provider_sha256"
+        assert row["provider_sha256"] == arm[anchor]
         assert row["cases"] == dag.expected_errno_cases(symbol, "glibc")
 
 
@@ -475,6 +483,10 @@ def test_cached_digest_still_checks_the_live_address():
     assert probe.provider(scope.mbrlen, None) == probe.provider(scope.mbsinit, None)
     with pytest.raises(ValueError, match="unexpected function provider"):
         probe.provider(scope.mbsinit, sys.executable)
+    with pytest.raises(ValueError, match="unexpected function provider"):
+        probe.provider(scope.fesetround, None)
+    with pytest.raises(ValueError, match="unexpected function provider"):
+        probe.provider(scope.mbsinit, None, host_soname="libm.so.6")
 
 
 @pytest.mark.parametrize("change", ["errno", "end", "seed", "alias", "copied", "provider", "absent",
@@ -569,8 +581,8 @@ def test_errno_replay_invalidates_only_affected_symbol(tmp_path, bundle, change)
         # A self-consistent set of observations cannot overrule the
         # independent per-symbol dladdr log retained with the receipt.
         arms["glibc"]["errno_provider_sha256"] = "c" * 64
-        for item in arms["glibc"]["symbols"].values():
-            item["provider_sha256"] = "c" * 64
+        for name in dag.ERRNO_SYMBOLS - dag.FENV_SYMBOLS:
+            arms["glibc"]["symbols"][name]["provider_sha256"] = "c" * 64
         assert not dag.errno_failures(arms, digest, {})
         with pytest.raises(ValueError, match="invalid errno comparisons.*" + symbol):
             dag.validate(tmp_path, bundle)
@@ -1127,8 +1139,11 @@ def host_errno_probe():
 
 def errno_arms(digest):
     """Synthetic evidence for the verifier's mutation tests only."""
-    arms = {mode: dict(mode=mode, pid=pid, symbols={
-        sym: dict(provider_sha256="b" * 64 if mode == "glibc" else digest,
+    def owner(symbol):
+        return "d" * 64 if symbol in dag.FENV_SYMBOLS else "b" * 64
+
+    arms = {mode: dict(mode=mode, pid=pid, libm_provider_sha256="d" * 64, symbols={
+        sym: dict(provider_sha256=owner(sym) if mode == "glibc" else digest,
                   cases=dag.expected_errno_cases(sym, mode)) for sym in dag.ERRNO_SYMBOLS
     }) for pid, mode in enumerate(("glibc", *dag.MODES), start=1)}
     arms["glibc"]["errno_provider_sha256"] = "b" * 64
@@ -1237,9 +1252,10 @@ def checked_live_cases(names, total):
         arms = {"glibc": host_errno_probe()}
     reference = arms["glibc"]["symbols"]
     for mode, arm in arms.items():
-        expected_digest = arm["errno_provider_sha256"] if mode == "glibc" else digest
         assert sum(len(arm["symbols"][name]["cases"]) for name in names) == total
         for name in sorted(names):
+            anchor = "libm_provider_sha256" if name in dag.FENV_SYMBOLS else "errno_provider_sha256"
+            expected_digest = arm[anchor] if mode == "glibc" else digest
             entry = arm["symbols"][name]
             assert hmac.compare_digest(entry["provider_sha256"], expected_digest)
             cases = entry["cases"]
@@ -1252,6 +1268,89 @@ def checked_live_cases(names, total):
                     changed[index] = dict(row, **{field: 0 if row[field] is None else row[field] + 1})
                     assert dag.errno_case_error(name, mode, changed) == f"case {index} {field} mismatch"
     return reference
+
+
+@pytest.mark.skipif(os.uname().machine != "x86_64", reason="GNU x86-64 register layout")
+def test_live_fenv_environment_and_flags():
+    import probe_errno_channels as probe
+
+    assert set(probe.FENV_SIGNATURES) == dag.FENV_SYMBOLS
+    assert len(dag.FENV_SYMBOLS) == 18
+    host = checked_live_cases(dag.FENV_SYMBOLS - {"fesetround"}, 56)
+    for symbol, expected in (("fesetmode", 4), ("fesetenv", 8), ("feupdateenv", 12)):
+        for row in host[symbol]["cases"]:
+            assert row["before_flags"] == 4 and row["after_flags"] == expected
+            assert row["after_round"] == row["after_sse_round"] == 0x800
+    for row in host["feholdexcept"]["cases"]:
+        assert row["output_flags"] == 1 and row["output_traps"] == 4
+        assert row["after_flags"] == row["after_traps"] == row["after_sse_traps"] == 0
+
+
+@pytest.mark.skipif(os.uname().machine != "x86_64", reason="GNU x86-64 rejection result")
+def test_live_fenv_fesetround():
+    host = checked_live_cases({"fesetround"}, 16)
+    for row in host["fesetround"]["cases"]:
+        if row["arg"] in (1, -1, 0x401, 0x1000):
+            assert row["result"] == 1
+            assert row["after_round"] == row["after_sse_round"] == row["before_round"] == 0x400
+        else:
+            assert row["result"] == 0 and row["after_round"] == row["after_sse_round"] == row["arg"]
+        assert row["before_flags"] == row["after_flags"] == 1
+
+
+def test_fenv_replay_isolates_bad_fields_and_providers(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    host = arms["glibc"]["symbols"]
+    for mode, symbol, index, field, value in (
+        ("strict", "fesetround", 4, "result", -1),
+        ("hardened", "fesetround", 12, "errno", 0),
+        ("glibc", "fesetround", 2, "arg", 0),
+        ("strict", "fesetround", 0, "after_sse_round", 0x400),
+        ("hardened", "feholdexcept", 0, "output_flags", 0),
+        ("strict", "fegetmode", 0, "output_sse_traps", 0),
+        ("glibc", "fegetenv", 1, "guards", "00" * 16),
+        ("hardened", "fesetenv", 0, "unchanged", True),
+        ("strict", "feupdateenv", 0, "after_flags", 8),
+        ("glibc", "fegetexceptflag", 0, "width", 4),
+        ("hardened", "fetestexceptflag", 0, "input_flags", 1),
+        ("strict", "fedisableexcept", 0, "before_traps", 0),
+    ):
+        row = arms[mode]["symbols"][symbol]["cases"][index]
+        original, row[field] = row[field], value
+        assert dag.errno_failures(arms, digest, {}) == {symbol: {mode: f"case {index} {field} mismatch"}}
+        row[field] = original
+    assert dag.errno_failures(arms, digest, {"fegetround": "b" * 64}) == {
+        "fegetround": {"glibc": "wrong host provider"}}
+    host["fegetround"]["provider_sha256"] = "b" * 64
+    host["fegetenv"]["cases"] = arms["strict"]["symbols"]["fegetenv"]["cases"]
+    host.pop("fegetexcept")
+    left, right = host["feraiseexcept"]["cases"], host["fesetexcept"]["cases"]
+    left[0], right[0] = right[0], left[0]
+    assert dag.errno_failures(arms, digest, {}) == {
+        "fegetround": {"glibc": "wrong host provider"},
+        "fegetenv": {"glibc": "case 0 mode mismatch"},
+        "fegetexcept": {"glibc": "absent or incomplete execution"},
+        "feraiseexcept": {"glibc": "case 0 symbol mismatch"},
+        "fesetexcept": {"glibc": "case 0 symbol mismatch"},
+    }
+
+
+def test_fenv_requires_independent_state_reader_and_matching_architecture(bundle):
+    arms = bundle["errno_observations"]
+    digest = bundle["candidate_libc_sha256"]
+    for bad in (None, "invalid", "b" * 64, digest):
+        arms["glibc"]["libm_provider_sha256"] = bad
+        failures = dag.errno_failures(arms, digest, {})
+        assert failures.keys() == dag.FENV_SYMBOLS
+        assert all(errors == dict.fromkeys(arms, "wrong libm state provider") for errors in failures.values())
+    arms["glibc"]["libm_provider_sha256"] = "d" * 64
+    arms["hardened"].pop("libm_provider_sha256")
+    assert dag.errno_failures(arms, digest, {}) == {
+        name: {"hardened": "wrong libm state provider"} for name in dag.FENV_SYMBOLS}
+    failures = dag.errno_failures(arms, digest, {}, arch="aarch64")
+    assert failures == {name: dict.fromkeys(arms, "unreviewed floating-point environment layout")
+                        for name in dag.FENV_SYMBOLS}
 
 
 def test_stdio_and_pthread_checks_reject_missing_or_identical_candidates(monkeypatch):

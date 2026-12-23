@@ -6,6 +6,7 @@ import errno
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -27,6 +28,11 @@ SIGNAL_SET_SYMBOLS = {
 }
 SIGNAL_MASK_SYMBOLS = {"sigprocmask", "pthread_sigmask"}
 SIGNAL_ATTR_SYMBOLS = {"pthread_attr_setsigmask_np", "pthread_attr_getsigmask_np"}
+FENV_SYMBOLS = {
+    "fegetround", "fesetround", "feclearexcept", "feraiseexcept", "fetestexcept", "fesetexcept",
+    "fegetexceptflag", "fetestexceptflag", "fesetexceptflag", "feenableexcept", "fedisableexcept",
+    "fegetexcept", "fegetenv", "feholdexcept", "fesetenv", "feupdateenv", "fegetmode", "fesetmode",
+}
 CALENDAR_SYMBOLS = {
     "gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r", "mktime", "timelocal", "timegm",
     "difftime", "asctime", "asctime_r", "ctime", "ctime_r",
@@ -79,7 +85,7 @@ PTHREAD_SYNC_SYMBOLS = {
     "pthread_spin_trylock", "pthread_spin_unlock", "pthread_spin_destroy",
 }
 ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | STDIO_SYMBOLS | SCALAR_IO | VECTOR_IO
-                 | SIGNAL_SET_SYMBOLS | SIGNAL_MASK_SYMBOLS | SIGNAL_ATTR_SYMBOLS
+                 | SIGNAL_SET_SYMBOLS | SIGNAL_MASK_SYMBOLS | SIGNAL_ATTR_SYMBOLS | FENV_SYMBOLS
                  | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS | CALENDAR_SYMBOLS
                  | PTHREAD_BARRIER_SYMBOLS | PTHREAD_SYNC_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
@@ -1047,9 +1053,81 @@ def expected_calendar_cases(symbol, mode):
     return cases
 
 
+def expected_fenv_cases(symbol, mode):
+    """GNU x86-64 results and thread state, independent of the live probe."""
+    nearest, down, up, zero = 0, 0x400, 0x800, 0xc00
+    invalid, div, overflow, underflow, inexact = 1, 4, 8, 16, 32
+
+    def state(prefix, rounding, traps, flags=None):
+        fields = {"round": rounding, "sse_round": rounding, "traps": traps, "sse_traps": traps}
+        if flags is not None:
+            fields["flags"] = flags
+        return {prefix + key: value for key, value in fields.items()}
+
+    cases = []
+    for seed in (0, 7777):
+        def case(arg, result, *, rounding=down, flags=0, traps=0, new_round=None,
+                 new_flags=None, new_traps=None, width=0, **memory):
+            before = state("before_", rounding, traps, flags)
+            after = state("after_", rounding if new_round is None else new_round,
+                          traps if new_traps is None else new_traps,
+                          flags if new_flags is None else new_flags)
+            if width:
+                memory.update(width=width, guards="a5" * (48 - width))
+            cases.append(dict(symbol=symbol, mode=mode, seed=seed, arg=arg, result=result,
+                              errno=seed, **before, **after, **memory))
+
+        if symbol == "fegetround":
+            for direction in (nearest, down, up, zero):
+                case(None, direction, rounding=direction, flags=invalid)
+        elif symbol == "fesetround":
+            for old, new in ((down, nearest), (up, down), (down, up), (down, zero)):
+                case(new, 0, rounding=old, flags=invalid, new_round=new)
+            for bad in (1, -1, 0x401, 0x1000):
+                case(bad, 1, flags=invalid)
+        elif symbol in ("feraiseexcept", "fesetexcept"):
+            for flag in (invalid, div, overflow, underflow, inexact):
+                old = div if flag == invalid else invalid
+                case(flag, 0, flags=old, new_flags=old | flag)
+        elif symbol == "feclearexcept":
+            case(div | overflow, 0, flags=invalid | div, new_flags=invalid)
+        elif symbol == "fetestexcept":
+            case(div | overflow, div, flags=invalid | div)
+        elif symbol == "fegetexceptflag":
+            case(div | overflow, 0, flags=invalid | div, width=2, output_flags=div)
+        elif symbol == "fesetexceptflag":
+            case(invalid | overflow, 0, flags=invalid | div, new_flags=overflow | div,
+                 width=2, input_flags=overflow, unchanged=1)
+        elif symbol == "fetestexceptflag":
+            case(invalid | overflow, overflow, flags=invalid | div, width=2, input_flags=overflow, unchanged=1)
+        elif symbol == "feenableexcept":
+            case(div, 0, new_traps=div)
+        elif symbol == "fedisableexcept":
+            case(div, div, traps=div, new_traps=0)
+        elif symbol == "fegetexcept":
+            case(None, div, traps=div)
+        elif symbol in ("fegetenv", "feholdexcept", "fegetmode"):
+            hold = symbol == "feholdexcept"
+            controls = symbol == "fegetmode"
+            case(None, 0, flags=invalid, traps=div, new_flags=0 if hold else invalid,
+                 new_traps=0 if hold else div, width=8 if controls else 32,
+                 **state("output_", down, div, None if controls else invalid))
+        else:
+            # fesetmode preserves sticky flags. fesetenv replaces them and
+            # feupdateenv re-raises the exceptions from before the restore.
+            restored = {"fesetmode": div, "fesetenv": overflow, "feupdateenv": div | overflow}
+            controls = symbol == "fesetmode"
+            case(None, 0, flags=div, new_round=up, new_flags=restored[symbol],
+                 width=8 if controls else 32, unchanged=1,
+                 **state("input_", up, 0, None if controls else overflow))
+    return cases
+
+
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in FENV_SYMBOLS:
+        return expected_fenv_cases(symbol, mode)
     if symbol in SIGNAL_ATTR_SYMBOLS:
         return expected_signal_attr_cases(symbol, mode)
     if symbol in SIGNAL_SET_SYMBOLS or symbol in SIGNAL_MASK_SYMBOLS:
@@ -1158,9 +1236,19 @@ def errno_case_error(symbol, mode, cases):
     return None
 
 
-def errno_failures(arms, candidate_sha, hosts):
+def errno_failures(arms, candidate_sha, hosts, *, arch=None):
     """Replay the measured outcomes without loading any library from the report."""
     require(isinstance(arms, dict) and set(arms) == {"glibc", *MODES}, "missing errno probe arms")
+    if arch is None:
+        arch = os.uname().machine
+    host = arms["glibc"]
+    require(isinstance(host, dict), "glibc invalid errno probe identity")
+    host_libc = host.get("errno_provider_sha256")
+    require(isinstance(host_libc, str) and re.fullmatch("[0-9a-f]{64}", host_libc)
+            and host_libc != candidate_sha, "invalid host errno provider")
+    host_libm = host.get("libm_provider_sha256")
+    valid_libm = (isinstance(host_libm, str) and re.fullmatch("[0-9a-f]{64}", host_libm)
+                  and host_libm not in (candidate_sha, host_libc))
     failures = {}
     pids = set()
     for mode, arm in arms.items():
@@ -1169,20 +1257,21 @@ def errno_failures(arms, candidate_sha, hosts):
                 and isinstance(arm.get("symbols"), dict) and arm["symbols"].keys() <= ERRNO_SYMBOLS,
                 f"{mode} invalid errno probe identity")
         pids.add(arm["pid"])
-        if mode == "glibc":
-            # Selection precedes the retained dladdr logs. Bind every host
-            # row to the observed libc, then require both sources on replay.
-            host_libc = arm.get("errno_provider_sha256")
-            require(isinstance(host_libc, str) and re.fullmatch("[0-9a-f]{64}", host_libc)
-                    and host_libc != candidate_sha, "invalid host errno provider")
         for symbol in sorted(ERRNO_SYMBOLS):
             row = arm["symbols"].get(symbol)
             reason = None
-            if not isinstance(row, dict) or set(row) != {"provider_sha256", "cases"}:
+            if symbol in FENV_SYMBOLS and arch != "x86_64":
+                reason = "unreviewed floating-point environment layout"
+            elif not isinstance(row, dict) or set(row) != {"provider_sha256", "cases"}:
                 reason = "absent or incomplete execution"
+            elif symbol in FENV_SYMBOLS and (not valid_libm or arm.get("libm_provider_sha256") != host_libm):
+                reason = "wrong libm state provider"
             elif mode == "glibc":
+                # Selection precedes the retained dladdr logs. Check each
+                # mapping independently, then require both sources on replay.
                 digest = row["provider_sha256"]
-                if digest != host_libc or (symbol in hosts and digest != hosts[symbol]):
+                expected = host_libm if symbol in FENV_SYMBOLS else host_libc
+                if digest != expected or (symbol in hosts and digest != hosts[symbol]):
                     reason = "wrong host provider"
             elif row["provider_sha256"] != candidate_sha:
                 reason = "wrong candidate provider"
@@ -1251,7 +1340,8 @@ def validate(root, doc, *, require_live=True):
     check_build(root, doc, env)
     hosts = validate_logs(root, env, receipts)
     if ERRNO_SYMBOLS.intersection(receipts) or "errno_observations" in doc:
-        failures = errno_failures(doc.get("errno_observations"), env["elf_sha256"], hosts)
+        failures = errno_failures(doc.get("errno_observations"), env["elf_sha256"], hosts,
+                                  arch=env["target_triple"].split("-")[0])
         invalid = failures.keys() & receipts.keys()
         require(not invalid, f"invalid errno comparisons {sorted(invalid)}")
         require(doc.get("errno_failures", {}) == failures, "incorrect errno failure report")
