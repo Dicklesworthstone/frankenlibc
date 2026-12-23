@@ -3497,15 +3497,14 @@ unsafe fn native_pthread_create(
                     affinity = Some(bytes);
                 }
                 if data.flags & 0b10 != 0 {
-                    let Some(bytes) = extended.sigmask else {
+                    let Some(mask) = extended.sigmask else {
                         return libc::EINVAL;
                     };
-                    // Linux's rt_sigprocmask ABI consumes the first 64 bits of
-                    // sigset_t on both supported targets. Like the public
-                    // pthread signal API, never block NPTL's reserved signals.
-                    let mut kernel_mask = [0u8; 8];
-                    kernel_mask.copy_from_slice(&bytes[..8]);
-                    signal_mask = Some(u64::from_ne_bytes(kernel_mask) & !((1 << 31) | (1 << 32)));
+                    // SAFETY: pthread_attr_setsigmask_np initializes the
+                    // aligned kernel word even when the tail is uninitialized.
+                    let word = unsafe { mask.as_ptr().cast::<u64>().read() };
+                    signal_mask =
+                        Some(word & !frankenlibc_core::signal::GLIBC_RESERVED_SIGNAL_MASK);
                 }
             }
             handled = true;
@@ -3835,11 +3834,11 @@ unsafe fn dispatch_host_thread_create_with_managed_attr(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ext) = reg.get(&key)
-            && let Some(mask_bytes) = &ext.sigmask
+            && let Some(mask) = &ext.sigmask
         {
-            rc = unsafe {
-                setsigmask_np(&mut host_attr, mask_bytes.as_ptr().cast::<libc::sigset_t>())
-            };
+            // SAFETY: the live registry entry owns aligned sigset_t storage
+            // with an initialized mask word for the duration of this call.
+            rc = unsafe { setsigmask_np(&mut host_attr, mask.as_ptr()) };
         }
     }
 
@@ -7835,7 +7834,9 @@ const PTHREAD_INHERIT_SCHED_VAL: i32 = 0;
 #[derive(Clone)]
 struct ExtendedAttrData {
     affinity: Option<(usize, Vec<u8>)>, // (cpusetsize, raw bytes)
-    sigmask: Option<[u8; 128]>,         // sigset_t is 128 bytes on x86_64
+    // GNU copies all of sigset_t through the attr APIs. Only the first
+    // kernel word is initialized by sigemptyset or a mask query.
+    sigmask: Option<std::mem::MaybeUninit<libc::sigset_t>>,
 }
 
 static EXTENDED_ATTR_REGISTRY: LazyLock<Mutex<ArtifactHashMap<usize, ExtendedAttrData>>> =
@@ -13589,16 +13590,17 @@ pub unsafe extern "C" fn pthread_attr_getsigmask_np(
         Err(_) => return libc::EINVAL,
     };
     if let Some(ext) = reg.get(&key)
-        && let Some(ref mask_bytes) = ext.sigmask
+        && let Some(mask) = &ext.sigmask
     {
-        // SAFETY: sigmask points to caller-owned memory (sigset_t = 128 bytes on x86_64).
-        unsafe {
-            std::ptr::copy_nonoverlapping(mask_bytes.as_ptr(), sigmask.cast::<u8>(), 128);
-        }
+        // SAFETY: the output is a writable sigset_t distinct from the
+        // registry entry. A raw copy preserves the tail's initialization.
+        unsafe { std::ptr::copy_nonoverlapping(mask.as_ptr(), sigmask, 1) };
         return 0;
     }
-    // No sigmask set: PTHREAD_ATTR_NO_SIGMASK_NP behavior — return -1.
-    // glibc returns PTHREAD_ATTR_NO_SIGMASK_NP (-1) to indicate "not set".
+    // GNU returns PTHREAD_ATTR_NO_SIGMASK_NP with an empty output set.
+    // SAFETY: the caller provided a non-null writable sigset_t. The empty
+    // set operation clears only the Linux mask word and preserves errno.
+    unsafe { crate::signal_abi::sigemptyset(sigmask) };
     -1
 }
 
@@ -13627,19 +13629,13 @@ pub unsafe extern "C" fn pthread_attr_setsigmask_np(
         unsafe { (*data).flags &= !2 }; // clear bit 1
         return 0;
     }
-    let mut mask_bytes = [0u8; 128];
-    // SAFETY: sigmask points to caller-owned sigset_t (128 bytes on x86_64).
+    // SAFETY: the input provides a sigset_t with its first word initialized.
+    // Keep the remaining bytes opaque and filter NPTL signals on our copy.
+    let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     unsafe {
-        std::ptr::copy_nonoverlapping(sigmask.cast::<u8>(), mask_bytes.as_mut_ptr(), 128);
+        std::ptr::copy_nonoverlapping(sigmask, mask.as_mut_ptr(), 1);
+        *mask.as_mut_ptr().cast::<u64>() &= !frankenlibc_core::signal::GLIBC_RESERVED_SIGNAL_MASK;
     }
-    // GNU strips its cancellation/setxid signals when storing the attribute,
-    // so getters and copied defaults describe the mask creation will apply.
-    // Preserve the caller's set and every other bit of its stored copy.
-    let mut kernel_mask = [0u8; 8];
-    kernel_mask.copy_from_slice(&mask_bytes[..8]);
-    let kernel_mask =
-        u64::from_ne_bytes(kernel_mask) & !frankenlibc_core::signal::GLIBC_RESERVED_SIGNAL_MASK;
-    mask_bytes[..8].copy_from_slice(&kernel_mask.to_ne_bytes());
     let mut reg = match EXTENDED_ATTR_REGISTRY.lock() {
         Ok(r) => r,
         Err(_) => return libc::EINVAL,
@@ -13648,7 +13644,7 @@ pub unsafe extern "C" fn pthread_attr_setsigmask_np(
         affinity: None,
         sigmask: None,
     });
-    ext.sigmask = Some(mask_bytes);
+    ext.sigmask = Some(mask);
     // SAFETY: data pointer is valid.
     unsafe { (*data).flags |= 2 }; // bit 1: sigmask set
     0

@@ -672,6 +672,11 @@ def main():
         except (AttributeError, OSError, ValueError) as exc:
             for name in names:
                 symbols[prefix + name] = dict(error=str(exc))
+    try:
+        symbols.update(signal_attributes(process, candidate, mode))
+    except (AttributeError, OSError, ValueError) as exc:
+        for name in ("pthread_attr_setsigmask_np", "pthread_attr_getsigmask_np"):
+            symbols[name] = dict(error=str(exc))
     symbols.update(pthread_sync_observations(process, candidate, mode))
     try:
         symbols.update(stdio_observations(process, candidate, mode))
@@ -1325,6 +1330,42 @@ PTHREAD_SYNC = {
         "clockwait": (c.c_void_p, c.c_int, c.c_void_p), "destroy": (),
     }, pthread_conditions),
 }
+
+
+def signal_attributes(process, candidate, mode):
+    """Distinguish an explicitly empty mask from no configured mask."""
+    width = 56 if os.uname().machine == "x86_64" else 64
+    prefix = "pthread_attr_"
+    probe = PthreadProbe(process, candidate, mode, prefix, width, {
+        "init": (), "destroy": (), "getsigmask_np": (c.c_void_p,), "setsigmask_np": (c.c_void_p,),
+    })
+    for seed in (0, 7777):
+        probe.reset(seed)
+        if probe.call("init")["result"]:
+            raise ValueError("cannot initialize signal mask attributes")
+        try:
+            for step, word in (("default", None), ("set", 0x8000000180000200), ("empty", 0), ("clear", None)):
+                write = None
+                if step != "default":
+                    src = SignalSet(word, 0x33) if word is not None else None
+                    write = probe.call("setsigmask_np", src.pointer() if src else None, step=step, input=word)
+                    if src is not None:
+                        write["input_intact"] = int(bytes(src) == bytes(SignalSet(word, 0x33)))
+                        # A setter has to retain its own copy.
+                        c.memset(c.byref(src), 0x77, c.sizeof(src))
+                dst = SignalSet(0x55)
+                read = probe.call("getsigmask_np", dst.pointer(), step=step, input=word)
+                read.update({"mask_" + key: value for key, value in dst.output().items()})
+                if write is not None:
+                    write["readback_result"] = read["result"]
+                    if read["result"] == 0:
+                        write["readback"] = dst.word
+                        write["readback_tail"] = bytes(dst.tail).hex()
+        finally:
+            if probe.call("destroy")["result"]:
+                raise ValueError("cannot destroy signal mask attributes")
+    # The main pthread suite already records the two lifecycle operations.
+    return {prefix + op: probe.rows[prefix + op] for op in ("getsigmask_np", "setsigmask_np")}
 
 
 def pthread_attributes(process, candidate, mode, prefix, names, fields):

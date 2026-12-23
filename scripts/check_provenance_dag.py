@@ -26,6 +26,7 @@ SIGNAL_SET_SYMBOLS = {
     "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigismember", "sigandset", "sigorset", "sigisemptyset",
 }
 SIGNAL_MASK_SYMBOLS = {"sigprocmask", "pthread_sigmask"}
+SIGNAL_ATTR_SYMBOLS = {"pthread_attr_setsigmask_np", "pthread_attr_getsigmask_np"}
 CALENDAR_SYMBOLS = {
     "gmtime", "gmtime_r", "__gmtime_r", "localtime", "localtime_r", "mktime", "timelocal", "timegm",
     "difftime", "asctime", "asctime_r", "ctime", "ctime_r",
@@ -78,7 +79,7 @@ PTHREAD_SYNC_SYMBOLS = {
     "pthread_spin_trylock", "pthread_spin_unlock", "pthread_spin_destroy",
 }
 ERRNO_SYMBOLS = (MULTIBYTE_SYMBOLS | POSIX_FILE_SYMBOLS | STDIO_SYMBOLS | SCALAR_IO | VECTOR_IO
-                 | SIGNAL_SET_SYMBOLS | SIGNAL_MASK_SYMBOLS
+                 | SIGNAL_SET_SYMBOLS | SIGNAL_MASK_SYMBOLS | SIGNAL_ATTR_SYMBOLS
                  | ADDRESS_SYMBOLS | STRING_SYMBOLS | PTHREAD_ATTR_SYMBOLS | CALENDAR_SYMBOLS
                  | PTHREAD_BARRIER_SYMBOLS | PTHREAD_SYNC_SYMBOLS) | {
     "lseek", "lseek64", "iconv_open", "iconv", "iconv_close",
@@ -894,6 +895,26 @@ def expected_pthread_attr_cases(symbol, mode):
     return cases
 
 
+def expected_signal_attr_cases(symbol, mode):
+    cases = []
+    for seed in (0, 7777):
+        base = dict(symbol=symbol, mode=mode, seed=seed, errno=seed, guard="a5" * 16)
+        for step, word, stored in (("default", None, None), ("set", (1 << 63) | 0x180000200, (1 << 63) | 512),
+                                   ("empty", 0, 0), ("clear", None, None)):
+            row = dict(base, step=step, input=word)
+            if symbol == "pthread_attr_getsigmask_np":
+                # GNU empties the output on PTHREAD_ATTR_NO_SIGMASK_NP.
+                # For a configured mask, even an empty one, it copies the tail.
+                cases.append(dict(row, result=-1 if stored is None else 0, mask_output=stored or 0,
+                                  mask_guard="a5" * 16, mask_tail=("a5" if stored is None else "33") * 120))
+            elif step == "clear":
+                cases.append(dict(row, result=0, readback_result=-1))
+            elif step != "default":
+                cases.append(dict(row, result=0, input_intact=1, readback_result=0,
+                                  readback=stored, readback_tail="33" * 120))
+    return cases
+
+
 def expected_signal_cases(symbol, mode):
     """Linux LP64. The 15 spare words of sigset_t retain the caller's fill."""
     high = 1 << 63
@@ -1029,6 +1050,8 @@ def expected_calendar_cases(symbol, mode):
 def expected_errno_cases(symbol, mode):
     """Linux LP64 outcomes, with byte offsets and big-endian IEEE bit strings."""
     require(symbol in ERRNO_SYMBOLS, f"unreviewed errno symbol {symbol}")
+    if symbol in SIGNAL_ATTR_SYMBOLS:
+        return expected_signal_attr_cases(symbol, mode)
     if symbol in SIGNAL_SET_SYMBOLS or symbol in SIGNAL_MASK_SYMBOLS:
         return expected_signal_cases(symbol, mode)
     if symbol in CALENDAR_SYMBOLS:

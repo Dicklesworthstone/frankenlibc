@@ -1435,8 +1435,9 @@ def test_live_pthread_attributes():
 
     reference = checked_live_cases(dag.PTHREAD_ATTR_SYMBOLS, 412)
     names = {name for name in reference if name.startswith("pthread_") and "attr_" in name}
-    assert len(names) == 38
-    assert names == dag.PTHREAD_ATTR_SYMBOLS
+    assert len(dag.PTHREAD_ATTR_SYMBOLS) == 38
+    assert len(names) == 40
+    assert names == dag.PTHREAD_ATTR_SYMBOLS | dag.SIGNAL_ATTR_SYMBOLS
     scope = reference["pthread_attr_setscope"]["cases"]
     assert [(row["input"], row["result"], row["readback"]) for row in scope[:2]] == [
         (1, errno.ENOTSUP, 0), (2, errno.EINVAL, 0)]
@@ -1507,6 +1508,16 @@ def test_live_signal_masks():
             (errno.EINVAL, 7777) if name == "pthread_sigmask" else (-1, errno.EINVAL))
 
 
+def test_live_signal_attributes():
+    assert dag.SIGNAL_ATTR_SYMBOLS == {"pthread_attr_setsigmask_np", "pthread_attr_getsigmask_np"}
+    host = checked_live_cases(dag.SIGNAL_ATTR_SYMBOLS, 14)
+    default, selected, empty, cleared = host["pthread_attr_getsigmask_np"]["cases"][4:]
+    assert (default["result"], selected["result"], empty["result"], cleared["result"]) == (-1, 0, 0, -1)
+    assert selected["mask_output"] == (1 << 63) + 512
+    assert default["mask_output"] == empty["mask_output"] == cleared["mask_output"] == 0
+    assert cleared["mask_tail"] == default["mask_tail"] != empty["mask_tail"]
+
+
 def test_signal_replay_rejects_only_affected_observations(bundle):
     arms = bundle["errno_observations"]
     digest = bundle["candidate_libc_sha256"]
@@ -1520,6 +1531,8 @@ def test_signal_replay_rejects_only_affected_observations(bundle):
     strict["sigisemptyset"]["cases"][3]["result"] = 0
     strict["pthread_sigmask"]["cases"][8]["errno"] = 22
     strict["sigprocmask"]["cases"][2]["blocked"] = 0
+    strict["pthread_attr_setsigmask_np"]["cases"][0]["readback_tail"] = "77" * 120
+    hardened["pthread_attr_getsigmask_np"]["cases"][7]["mask_output"] = 0x55
     # The successful calls have identical operands, output bytes and errno.
     left, right = (hardened[name]["cases"] for name in ("sigprocmask", "pthread_sigmask"))
     left[0], right[0] = right[0], left[0]
@@ -1533,6 +1546,8 @@ def test_signal_replay_rejects_only_affected_observations(bundle):
         "sigisemptyset": {"strict": "case 3 result mismatch"},
         "pthread_sigmask": {"strict": "case 8 errno mismatch", "hardened": "case 0 symbol mismatch"},
         "sigprocmask": {"strict": "case 2 blocked mismatch", "hardened": "case 0 symbol mismatch"},
+        "pthread_attr_setsigmask_np": {"strict": "case 0 readback_tail mismatch"},
+        "pthread_attr_getsigmask_np": {"hardened": "case 7 mask_output mismatch"},
     }
 
 

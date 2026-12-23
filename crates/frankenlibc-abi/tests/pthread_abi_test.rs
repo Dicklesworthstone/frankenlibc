@@ -3337,6 +3337,43 @@ fn attr_setaffinity_np_getaffinity_np() {
 // ===========================================================================
 
 #[test]
+fn attr_sigmask_copies_reserved_storage_without_interpreting_it() {
+    let mut input = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mut output = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let reserved = frankenlibc_core::signal::GLIBC_RESERVED_SIGNAL_MASK;
+    let public = 1u64 << (libc::SIGUSR1 - 1);
+    // SAFETY: each set has space and alignment for all 16 Linux LP64 words.
+    // Only inspect the tail after explicitly initializing it on the input.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        assert_eq!(pthread_attr_init(&mut attr), 0);
+        for with_tail in [false, true] {
+            output.as_mut_ptr().write_bytes(0x55, 1);
+            assert_eq!(pthread_attr_getsigmask_np(&attr, output.as_mut_ptr()), -1);
+            let empty = output.as_ptr().cast::<[u64; 16]>().read();
+            assert_eq!(empty[0], 0);
+            assert_eq!(empty[1..], [0x5555_5555_5555_5555; 15]);
+            if with_tail {
+                input.as_mut_ptr().write_bytes(0xa5, 1);
+                output.as_mut_ptr().write_bytes(0, 1);
+            }
+            input.as_mut_ptr().cast::<u64>().write(public | reserved);
+            assert_eq!(pthread_attr_setsigmask_np(&mut attr, input.as_ptr()), 0);
+            assert_eq!(input.as_ptr().cast::<u64>().read(), public | reserved);
+            input.as_mut_ptr().write_bytes(0, 1);
+            assert_eq!(pthread_attr_getsigmask_np(&attr, output.as_mut_ptr()), 0);
+            assert_eq!(output.as_ptr().cast::<u64>().read(), public);
+            if with_tail {
+                let words = output.as_ptr().cast::<[u64; 16]>().read();
+                assert_eq!(words[1..], [0xa5a5_a5a5_a5a5_a5a5; 15]);
+            }
+            assert_eq!(pthread_attr_setsigmask_np(&mut attr, ptr::null()), 0);
+        }
+        assert_eq!(pthread_attr_destroy(&mut attr), 0);
+    }
+}
+
+#[test]
 fn attr_setsigmask_np_getsigmask_np() {
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();

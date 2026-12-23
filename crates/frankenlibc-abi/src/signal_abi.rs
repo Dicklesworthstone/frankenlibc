@@ -126,7 +126,7 @@ const SIGNAL_ABBREVS: [&[u8]; 32] = [
     b"PWR\0",    // 30
     b"SYS\0",    // 31
 ];
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 const SA_RESTORER_FLAG: c_int = 0x04000000;
 
 fn sigabbrev_bytes(sig: c_int) -> Option<&'static [u8]> {
@@ -224,15 +224,24 @@ fn write_sigset_first_word(set: &mut libc::sigset_t, value: libc::c_ulong) {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn user_to_kernel_sigaction(act: &libc::sigaction) -> KernelSigaction {
-    KernelSigaction {
-        sa_handler: act.sa_sigaction,
-        // Zero-extend flags: `SA_RESETHAND` is `0x8000_0000` (negative as `c_int`)
-        // and would otherwise sign-extend upper 32 bits to `0xffff_ffff_8000_0000`.
-        sa_flags: (act.sa_flags as u32) as usize,
-        sa_restorer: act.sa_restorer.map_or(0usize, |restorer| restorer as usize),
-        sa_mask: sigset_first_word(&act.sa_mask)
-            & !(signal_core::GLIBC_RESERVED_SIGNAL_MASK as libc::c_ulong),
+unsafe fn user_to_kernel_sigaction(act: *const libc::sigaction) -> KernelSigaction {
+    // SAFETY: C callers initialize the handler, flags and first mask word.
+    // Neither the reserved mask bytes nor an inactive restorer need be
+    // initialized, so read fields directly through the caller's pointer.
+    unsafe {
+        // Zero-extend SA_RESETHAND (0x8000_0000) to the kernel flags word.
+        let flags = (*act).sa_flags as u32 as usize;
+        let mask = (&raw const (*act).sa_mask).cast::<libc::c_ulong>().read();
+        KernelSigaction {
+            sa_handler: (*act).sa_sigaction,
+            sa_flags: flags,
+            sa_restorer: if flags & SA_RESTORER_FLAG as usize != 0 {
+                (*act).sa_restorer.map_or(0, |restorer| restorer as usize)
+            } else {
+                0
+            },
+            sa_mask: mask & !signal_core::GLIBC_RESERVED_SIGNAL_MASK,
+        }
     }
 }
 
@@ -2225,10 +2234,10 @@ pub unsafe extern "C" fn sigemptyset(set: *mut libc::sigset_t) -> c_int {
         unsafe { set_abi_errno(errno::EINVAL) };
         return -1;
     }
-    // Zero the entire sigset_t structure.
-    unsafe {
-        std::ptr::write_bytes(set as *mut u8, 0, std::mem::size_of::<libc::sigset_t>());
-    }
+    // SAFETY: Linux LP64 stores signals 1..=64 in the first unsigned long.
+    // The caller supplies writable storage. As with rt_sigprocmask, leave
+    // the remaining 120 reserved bytes alone, even for an uninitialized set.
+    unsafe { set.cast::<libc::c_ulong>().write(0) };
     0
 }
 
@@ -2257,14 +2266,10 @@ pub unsafe extern "C" fn sigfillset(set: *mut libc::sigset_t) -> c_int {
         runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, true);
         return -1;
     }
-    // Set all bits in the sigset_t structure, then clear the two signals glibc
-    // reserves internally (32 = SIGCANCEL -> bit 31, 33 = SIGSETXID -> bit 32 of
-    // word 0), matching glibc's sigfillset (word[0] == 0xfffffffe7fffffff).
-    unsafe {
-        std::ptr::write_bytes(set as *mut u8, 0xFF, std::mem::size_of::<libc::sigset_t>());
-        let words = set as *mut libc::c_ulong;
-        *words &= !((1u64 << 31) | (1u64 << 32)) as libc::c_ulong;
-    }
+    let mask = !signal_core::GLIBC_RESERVED_SIGNAL_MASK;
+    // SAFETY: the non-null output provides one writable kernel mask word.
+    // Exclude SIGCANCEL and SIGSETXID without reading the old contents.
+    unsafe { set.cast::<libc::c_ulong>().write(mask) };
     runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, false);
     0
 }
@@ -2638,18 +2643,14 @@ pub unsafe extern "C" fn sigaction(
         let kernel_act_ptr = if act.is_null() {
             std::ptr::null()
         } else {
-            // SAFETY: act was supplied by the caller for this syscall wrapper.
-            let user_act = unsafe { &*act };
-            let mut kernel_act = user_to_kernel_sigaction(user_act);
+            // SAFETY: the non-null action supplies the fields required by
+            // its flags and an initialized kernel mask word.
+            let mut kernel_act = unsafe { user_to_kernel_sigaction(act) };
             let mask_word = kernel_act.sa_mask & !RESERVED_OR_UNCATCHABLE_MASK;
             let user_handler = kernel_act.sa_handler;
+            user_new_snapshot = Some((user_handler, kernel_act.sa_flags, mask_word));
             if !is_default_or_ignore_handler(user_handler) {
                 installing_caught_handler = true;
-                user_new_snapshot = Some((
-                    user_act.sa_sigaction,
-                    (user_act.sa_flags as u32) as usize,
-                    mask_word,
-                ));
                 // Always install the 3-arg SA_SIGINFO trampoline in the kernel
                 // so transitioning between 1-arg and SA_SIGINFO handlers can
                 // never invoke a 3-arg handler with NULL info/ucontext.
@@ -2667,8 +2668,6 @@ pub unsafe extern "C" fn sigaction(
                     kernel_act.sa_flags |= SA_RESTORER_FLAG as usize;
                     kernel_act.sa_restorer = signal_restorer_trampoline_addr();
                 }
-            } else {
-                user_new_snapshot = Some((kernel_act.sa_handler, kernel_act.sa_flags, mask_word));
             }
             kernel_act_storage.insert(kernel_act) as *const KernelSigaction
         };
@@ -3220,15 +3219,11 @@ pub unsafe extern "C" fn sigandset(
         runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, true);
         return -1;
     }
-    // SAFETY: sigset_t on Linux is an array of unsigned longs.
+    // SAFETY: each input has one initialized kernel word. Read both before
+    // writing the destination so it can also be either input.
     unsafe {
-        let d = dest as *mut u64;
-        let l = left as *const u64;
-        let r = right as *const u64;
-        let n = std::mem::size_of::<libc::sigset_t>() / 8;
-        for i in 0..n {
-            *d.add(i) = *l.add(i) & *r.add(i);
-        }
+        let word = left.cast::<libc::c_ulong>().read() & right.cast::<libc::c_ulong>().read();
+        dest.cast::<libc::c_ulong>().write(word);
     }
     runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, false);
     0
@@ -3260,15 +3255,11 @@ pub unsafe extern "C" fn sigorset(
         runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, true);
         return -1;
     }
-    // SAFETY: sigset_t on Linux is an array of unsigned longs.
+    // SAFETY: both non-null inputs have an initialized first word. The
+    // reserved tail may be uninitialized, including for a kernel query.
     unsafe {
-        let d = dest as *mut u64;
-        let l = left as *const u64;
-        let r = right as *const u64;
-        let n = std::mem::size_of::<libc::sigset_t>() / 8;
-        for i in 0..n {
-            *d.add(i) = *l.add(i) | *r.add(i);
-        }
+        let word = left.cast::<libc::c_ulong>().read() | right.cast::<libc::c_ulong>().read();
+        dest.cast::<libc::c_ulong>().write(word);
     }
     runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, false);
     0
@@ -3296,19 +3287,11 @@ pub unsafe extern "C" fn sigisemptyset(set: *const libc::sigset_t) -> c_int {
         runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, true);
         return -1;
     }
-    // SAFETY: sigset_t on Linux is an array of unsigned longs.
-    unsafe {
-        let s = set as *const u64;
-        let n = std::mem::size_of::<libc::sigset_t>() / 8;
-        for i in 0..n {
-            if *s.add(i) != 0 {
-                runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, false);
-                return 0; // Not empty
-            }
-        }
-    }
+    // SAFETY: the non-null input supplies the kernel word. No other word
+    // describes a Linux signal or needs to be initialized by the caller.
+    let word = unsafe { set.cast::<libc::c_ulong>().read() };
     runtime_policy::observe(ApiFamily::Signal, decision.profile, 5, false);
-    1 // Empty
+    c_int::from(word == 0)
 }
 
 /// `__libc_current_sigrtmin` — return minimum real-time signal number.

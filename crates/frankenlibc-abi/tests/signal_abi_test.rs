@@ -1015,14 +1015,27 @@ fn sigaction_query_preserves_user_handler_and_restorer_metadata() {
     let rc = unsafe { sigaction(libc::SIGUSR1, std::ptr::null(), &mut old) };
     assert_eq!(rc, 0, "must capture original SIGUSR1 disposition");
 
-    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
-    act.sa_sigaction = counting_handler as *const () as usize;
-    let rc = unsafe { sigaction(libc::SIGUSR1, &act, std::ptr::null_mut()) };
+    // Exercise a C caller that initializes only the active fields. Leave
+    // the reserved mask tail and unused restorer uninitialized.
+    let mut storage = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    let act = storage.as_mut_ptr();
+    // SAFETY: storage is aligned and live through the call. The handler
+    // and mask are valid and no flags require an explicit restorer.
+    let rc = unsafe {
+        (&raw mut (*act).sa_sigaction).write(counting_handler as *const () as usize);
+        (&raw mut (*act).sa_flags).write(0);
+        let mask = &raw mut (*act).sa_mask;
+        assert_eq!(sigemptyset(mask), 0);
+        assert_eq!(sigaddset(mask, libc::SIGUSR2), 0);
+        sigaction(libc::SIGUSR1, act, std::ptr::null_mut())
+    };
     assert_eq!(rc, 0, "must install SIGUSR1 handler");
 
     let mut queried: libc::sigaction = unsafe { std::mem::zeroed() };
     let rc = unsafe { sigaction(libc::SIGUSR1, std::ptr::null(), &mut queried) };
     assert_eq!(rc, 0, "must query installed SIGUSR1 disposition");
+    // SAFETY: the successful query initialized the first mask word.
+    assert_eq!(unsafe { sigismember(&queried.sa_mask, libc::SIGUSR2) }, 1);
     assert_eq!(
         queried.sa_sigaction, counting_handler as *const () as usize,
         "query path must rewrite the trampoline back to the user handler"

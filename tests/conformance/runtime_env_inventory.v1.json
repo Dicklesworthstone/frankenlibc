@@ -4047,7 +4047,7 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 4761,
+          "line": 4798,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/pthread_abi_test.rs",
           "scope": "abi",
@@ -4187,7 +4187,7 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 1623,
+          "line": 1636,
           "operation": "write",
           "path": "crates/frankenlibc-abi/tests/signal_abi_test.rs",
           "scope": "abi",
@@ -13177,7 +13177,7 @@
       "access_count": 1,
       "accesses": [
         {
-          "line": 7793,
+          "line": 7792,
           "operation": "read",
           "path": "crates/frankenlibc-abi/src/pthread_abi.rs",
           "scope": "abi",

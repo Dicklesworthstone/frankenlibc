@@ -48,17 +48,12 @@ fn render_divs(divs: &[Divergence]) -> String {
     out
 }
 
-/// Return the kernel-relevant sigset bits as bytes. The userspace
-/// `sigset_t` on glibc is 1024 bits (128 bytes), but only the first
-/// `sizeof(unsigned long)` bytes correspond to the kernel sigset; the
-/// rest is reserved/ignored. Compare only the kernel portion to avoid
-/// false divergence on the documented "high bytes are don't-care"
-/// quality-of-implementation choice (glibc leaves them uninitialized,
-/// FrankenLibC zeros them — both are POSIX-conformant).
-fn sigset_bytes(s: &libc::sigset_t) -> Vec<u8> {
-    let n = std::mem::size_of::<libc::c_ulong>();
-    let p = s as *const libc::sigset_t as *const u8;
-    unsafe { std::slice::from_raw_parts(p, n) }.to_vec()
+/// Compare GNU's writes to the whole preinitialized object. Only the first
+/// word contributes to membership, but a write to the tail is observable.
+fn sigset_bytes(s: &libc::sigset_t) -> &[u8] {
+    // SAFETY: Linux sigset_t is an array of unsigned longs without padding.
+    // Each test initializes all its bytes before either provider sees it.
+    unsafe { std::slice::from_raw_parts(std::ptr::from_ref(s).cast(), std::mem::size_of_val(s)) }
 }
 
 /// Catchable signals we exercise. Avoid SIGKILL (9) and SIGSTOP (19)
@@ -151,9 +146,8 @@ fn diff_sigfillset() {
             glibc: format!("{r_lc}"),
         });
     }
-    // glibc's sigfillset on Linux typically excludes the rt-internal
-    // signals (32, 33). Don't compare bytes exhaustively; instead verify
-    // that sigismember agrees for every signal we care about.
+    assert_eq!(sigset_bytes(&fl_set), sigset_bytes(&lc_set));
+    // Check membership independently of the exact mask bytes.
     for &sig in SIGNALS {
         let m_fl = unsafe { fl::sigismember(&fl_set, sig) };
         let m_lc = unsafe { libc::sigismember(&lc_set, sig) };
