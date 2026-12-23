@@ -1701,6 +1701,13 @@ pub(crate) unsafe extern "C-unwind" fn clock_nanosleep_cp(
 // asctime_r
 // ---------------------------------------------------------------------------
 
+#[cold]
+fn asctime_error(error: c_int) -> *mut std::ffi::c_char {
+    // SAFETY: set_abi_errno writes only the calling thread's errno slot.
+    unsafe { set_abi_errno(error) };
+    std::ptr::null_mut()
+}
+
 /// POSIX `asctime_r` — convert broken-down time to string.
 ///
 /// Writes "Day Mon DD HH:MM:SS YYYY\n\0" into `buf` (must be >= 26 bytes).
@@ -1710,7 +1717,10 @@ pub unsafe extern "C" fn asctime_r(
     tm: *const libc::tm,
     buf: *mut std::ffi::c_char,
 ) -> *mut std::ffi::c_char {
-    if tm.is_null() || buf.is_null() {
+    if tm.is_null() {
+        return asctime_error(errno::EINVAL);
+    }
+    if buf.is_null() {
         return std::ptr::null_mut();
     }
     // Strict-mode (DEFAULT deployed) skips the tracked-region checks (2 known_remaining
@@ -1727,7 +1737,7 @@ pub unsafe extern "C" fn asctime_r(
     let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, ASCTIME_R_BUF_BYTES) };
     let n = time_core::format_asctime(&bd, dst);
     if n == 0 {
-        return std::ptr::null_mut();
+        return asctime_error(errno::EOVERFLOW);
     }
     buf
 }
@@ -1759,12 +1769,13 @@ pub unsafe extern "C" fn ctime_r(
     let epoch = unsafe { *timer };
     // ctime_r is asctime_r(localtime_r(...)): local time, current zone.
     let Some((bd, _, _)) = local_broken_down(epoch, false) else {
-        return std::ptr::null_mut();
+        // glibc passes a failed conversion to asctime_r as a null tm.
+        return asctime_error(errno::EINVAL);
     };
     let dst = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, ASCTIME_R_BUF_BYTES) };
     let n = time_core::format_asctime(&bd, dst);
     if n == 0 {
-        return std::ptr::null_mut();
+        return asctime_error(errno::EOVERFLOW);
     }
     buf
 }
@@ -2721,7 +2732,10 @@ pub unsafe extern "C" fn localtime(timer: *const i64) -> *mut libc::tm {
 /// POSIX `asctime` — convert broken-down time to string (non-reentrant).
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn asctime(tm: *const libc::tm) -> *mut std::ffi::c_char {
-    if tm.is_null() || !tracked_required_object_fits(tm) {
+    if tm.is_null() {
+        return asctime_error(errno::EINVAL);
+    }
+    if !tracked_required_object_fits(tm) {
         return std::ptr::null_mut();
     }
     // Unlike asctime_r (capped at the 26-byte contract buffer), the non-reentrant
@@ -2731,7 +2745,7 @@ pub unsafe extern "C" fn asctime(tm: *const libc::tm) -> *mut std::ffi::c_char {
     with_asctime_buf(|buf| {
         let n = time_core::format_asctime_full(&bd, buf);
         if n == 0 {
-            std::ptr::null_mut()
+            asctime_error(errno::EOVERFLOW)
         } else {
             buf.as_mut_ptr() as *mut std::ffi::c_char
         }
@@ -2749,12 +2763,13 @@ pub unsafe extern "C" fn ctime(timer: *const i64) -> *mut std::ffi::c_char {
     let epoch = unsafe { *timer };
     // ctime is asctime(localtime(...)): re-checks TZ like glibc's localtime.
     let Some((bd, _, _)) = local_broken_down(epoch, true) else {
-        return std::ptr::null_mut();
+        // As in ctime_r, the final asctime sees a null tm.
+        return asctime_error(errno::EINVAL);
     };
     with_ctime_buf(|buf| {
         let n = time_core::format_asctime_full(&bd, buf);
         if n == 0 {
-            std::ptr::null_mut()
+            asctime_error(errno::EOVERFLOW)
         } else {
             buf.as_mut_ptr() as *mut std::ffi::c_char
         }
