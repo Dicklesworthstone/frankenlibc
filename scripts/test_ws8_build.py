@@ -772,11 +772,17 @@ class StartupWorkload(unittest.TestCase):
             source = directory / "timing.tsv"
             line = f"1\t100\t210\t2100000\t0\t23\t0\t1\trun\tstrict\techo\t{lib}\t{digest}\n"
             source.write_text(line)
+            for name in ("baseline.stderr", "stderr", "stdout"):
+                (directory / f"{name}.txt").write_bytes(b"")
+            (directory / "baseline.stdout.txt").write_bytes(b"a b\n")
+            row["selected_sample"] = "1"
             command, pairs = startup_workload.read_samples(directory, row, "run", lib)
             self.assertEqual(command["argv"], ["/bin/echo", "a b"])
             self.assertEqual(pairs[0]["workload_sha256"], digest)
             self.assertEqual(pairs[0]["preload_rc"], 23)
             self.assertFalse(pairs[0]["stdout_match"])
+            self.assertEqual(pairs[0]["baseline_stdout_sha256"], hashlib.sha256(b"a b\n").hexdigest())
+            self.assertEqual(pairs[0]["preload_stdout_sha256"], hashlib.sha256(b"").hexdigest())
             row["status"] = "pass"
             with self.assertRaisesRegex(ValueError, "incomplete startup measurements"):
                 startup_workload.read_samples(directory, row, "run", lib)
@@ -3087,6 +3093,141 @@ class StartupCommandCoverage(unittest.TestCase):
             "coreutils_sort_fixture and stress_link_5 use the same command",
             "stress_python_1 and stress_python_4 repeat a command with different executables",
         ])
+
+
+class StartupReplay(unittest.TestCase):
+    def test_required_replay_covers_the_exact_per_mode_obligation_once(self):
+        contract = ROOT / "tests/conformance/replacement_levels.json"
+        try:
+            levels = json.loads(contract.read_text())
+        except json.JSONDecodeError as exc:
+            self.fail(f"invalid replacement levels in {contract}: {exc}")
+        scope, = (item["required_startup_cases"] for item in levels["levels"][1]["objective_gate"]["obligations"]
+                  if item["id"] == "hardened_smoke_battery")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            commands = startup_workload.replay_commands(root, "builder", ["--required"])
+            self.assertCountEqual([(mode, label) for mode, label, _ in commands],
+                                  [(mode, name) for mode in ("strict", "hardened")
+                                   for name in scope["both"] + scope[mode]])
+            for mode, label, argv in commands:
+                self.assertNotIn("@RUN_DIR@", "".join(argv), (mode, label))
+                self.assertNotIn("@HOSTNAME@", "".join(argv), (mode, label))
+            invalid = root / "broken.json"
+            for content in ("{", '{"levels":[]}', '{"levels":[{},{}]}'):
+                invalid.write_text(content)
+                with self.assertRaisesRegex(ValueError, "broken.json: invalid paired startup obligations"):
+                    startup_workload.required_workloads(invalid, {"strict": {}, "hardened": {}})
+
+    def test_select_only_named_paired_commands_from_current_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "command.shline").write_text("exit 123")
+            names = ["coreutils_echo", "hardened_uaf_heal", "memchr_page_boundary"]
+            rows = startup_workload.replay_commands(root, "builder", names)
+            self.assertEqual([(m, n) for m, n, _ in rows],
+                             [(m, n) for m in ("strict", "hardened") for n in names
+                              if m == "hardened" or n != "hardened_uaf_heal"])
+            self.assertEqual(rows[0][2], ["/bin/echo", "frankenlibc_smoke"])
+            self.assertEqual(rows[-1][2], [str(root.resolve() / "bin/fixture_memchr_page_boundary")])
+            for bad in ([], names * 2, ["unknown"], ["canary_case_intact"]):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    startup_workload.replay_commands(root, "builder", bad)
+            quoted = root / "can't"
+            (quoted / "bin").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "fixture directory"):
+                startup_workload.replay_commands(quoted, "builder", ["tar_xz_roundtrip"])
+
+    def test_replay_never_builds_or_falls_back_to_an_ambient_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(PATH=os.defpath, FRANKENLIBC_SMOKE_OUT_ROOT=tmp)
+            result = subprocess.run(
+                ["bash", ROOT / "scripts/ld_preload_smoke.sh", "--replay-startup", tmp, "coreutils_echo"],
+                env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("requires an explicit library pin", result.stderr)
+            result = subprocess.run(
+                ["bash", ROOT / "scripts/ld_preload_smoke.sh", "--replay-startup", tmp, "--required"],
+                env=dict(env, PERF_RATIO_MAX_PPM="2000001"), capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("PERF_RATIO_MAX_PPM <= 2000000", result.stderr)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_three_pairs_select_the_measured_median_or_the_failed_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = startup_workload.record(root / "startup.json", ["/bin/echo"])
+            lib = "b" * 64
+            row = dict(perf_required="1", status="fail", mode="strict", label="echo")
+            lines = []
+            for number, latency in enumerate((220, 100, 440), 1):
+                prefix = "" if number == 1 else f"confirm-{number}."
+                for name in ("stdout", "stderr", "baseline.stdout", "baseline.stderr"):
+                    (root / f"{prefix}{name}.txt").write_bytes(b"binary\x00output")
+                lines.append(f"{number}\t100\t{latency}\t{latency * 10000}\t0\t0\t1\t1\t"
+                             f"run\tstrict\techo\t{lib}\t{command}\n")
+
+            def read(index):
+                return startup_workload.read_samples(root, dict(row, selected_sample=str(index)), "run", lib)[1]
+
+            timing = root / "timing.tsv"
+            timing.write_text("".join(lines))
+            self.assertEqual(read(1)[0]["latency_ratio_ppm"], 2200000)
+            row["preload_latency_ns"] = "100"
+            with self.assertRaisesRegex(ValueError, "selected sample contradicts preload_latency_ns"):
+                read(1)
+            del row["preload_latency_ns"]
+            with self.assertRaisesRegex(ValueError, "selected sample"):
+                read(2)
+            timing.write_text("".join(lines).replace("2200000", "1200000"))
+            with self.assertRaisesRegex(ValueError, "sample 1 latency ratio mismatch"):
+                read(1)
+            lines[2] = lines[2].replace("\t0\t0\t", "\t0\t23\t")
+            timing.write_text("".join(lines))
+            with self.assertRaisesRegex(ValueError, "selected sample"):
+                read(1)
+            self.assertEqual(read(3)[2]["preload_rc"], 23)
+            lines[2] = "2" + lines[2][1:]
+            timing.write_text("".join(lines))
+            with self.assertRaisesRegex(ValueError, "invalid sample number"):
+                read(3)
+
+    def test_confirmation_streams_and_host_exit_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = startup_workload.record(root / "startup.json", ["/usr/bin/env"])
+            lib = "a" * 64
+            row = dict(perf_required="1", status="fail", mode="hardened", label="coreutils_env",
+                       selected_sample="2")
+            suffix = f"run\thardened\tcoreutils_env\t{lib}\t{command}\n"
+            (root / "timing.tsv").write_text("1\t100\t100\t1000000\t0\t0\t1\t1\t" + suffix
+                                             + "2\t500\t100\t200000\t124\t0\t0\t1\t" + suffix)
+            for prefix in ("", "confirm-2."):
+                for name in ("baseline.stderr", "stderr"):
+                    (root / f"{prefix}{name}.txt").write_bytes(b"diagnostic\x00\xff\n")
+                (root / f"{prefix}baseline.stdout.txt").write_bytes(b"A=1\n")
+                (root / f"{prefix}stdout.txt").write_bytes(
+                    b"A=1\nLD_PRELOAD=lib\n" if not prefix else b"A=2\nLD_PRELOAD=lib\n")
+
+            def read():
+                return startup_workload.read_samples(root, row, "run", lib)[1]
+
+            first, last = read()
+            self.assertEqual(first["baseline_stdout_sha256"], first["preload_stdout_sha256"])
+            self.assertNotEqual(last["baseline_stdout_sha256"], last["preload_stdout_sha256"])
+            self.assertEqual(last["baseline_rc"], 124)
+            row["selected_sample"] = "1"
+            with self.assertRaisesRegex(ValueError, "selected sample"):
+                read()
+            row["selected_sample"] = "2"
+            (root / "confirm-2.stderr.txt").write_bytes(b"diagnostic\x00\xfe\n")
+            with self.assertRaisesRegex(ValueError, "sample 2 stderr"):
+                read()
+            (root / "confirm-2.stdout.txt").write_bytes(b"A=1\nLD_PRELOAD=lib\n")
+            with self.assertRaisesRegex(ValueError, "sample 2 stdout"):
+                read()
 
 
 if __name__ == "__main__":

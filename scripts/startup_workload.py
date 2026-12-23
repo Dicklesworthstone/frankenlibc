@@ -46,6 +46,26 @@ def startup_plan(run_dir, hostname):
     return plan
 
 
+def replay_commands(directory, hostname, names):
+    """Use trusted local fixtures and current argv, never commands from an old report."""
+    root = directory.resolve(strict=True)
+    # Several fixed shell commands interpolate a single-quoted corpus path.
+    if not (root / "bin").is_dir() or "'" in str(root) or "\n" in str(root):
+        raise ValueError(f"invalid startup fixture directory: {root}")
+    if not names or len(names) != len(set(names)):
+        raise ValueError("specify one or more distinct startup workloads")
+    plan = startup_plan(str(root), hostname)
+    if names == ["--required"]:
+        selected = required_workloads(
+            Path(__file__).resolve().parents[1] / "tests/conformance/replacement_levels.json", plan)
+        return [(mode, name, plan[mode][name]["argv"]) for mode in plan for name in selected[mode]]
+    unknown = set(names).difference(*plan.values())
+    if unknown:
+        raise ValueError(f"unknown paired startup workloads: {sorted(unknown)}")
+    return [(mode, name, commands[name]["argv"]) for mode, commands in plan.items()
+            for name in names if name in commands]
+
+
 def startup_plan_conflicts(plan, commands, required):
     """Check all named argv and pin each executable across the whole run."""
     providers = {}
@@ -150,6 +170,20 @@ def verify(path, expected):
         raise ValueError(f"{path}: startup command or executable changed during timing")
 
 
+def stream_digest(path, normalize_env):
+    """Hash the bytes compared by compare_case_stdout or cmp, including binary output."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        if normalize_env:
+            for line in stream:
+                if not line.startswith((b"FRANKENLIBC_MODE=", b"LD_PRELOAD=")):
+                    digest.update(line)
+        else:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    return digest.hexdigest()
+
+
 def read_samples(directory, row, run_id, lib_sha256):
     source = directory / "timing.tsv"
     if not source.is_file() and row["perf_required"] == "0":
@@ -165,13 +199,44 @@ def read_samples(directory, row, run_id, lib_sha256):
                 raise ValueError(f"{source}: timing sample belongs to another run or library")
             if workload != expected:
                 raise ValueError(f"{source}: sample {index} workload SHA-256 mismatch")
+            if index != str(len(pairs) + 1) or len(pairs) >= 3:
+                raise ValueError(f"{source}: invalid sample number {index}")
+            prefix = "" if index == "1" else f"confirm-{index}."
+            hashes = {}
+            for channel, flag in (("stdout", stdout), ("stderr", stderr)):
+                normalize = label == "coreutils_env" and channel == "stdout"
+                host = stream_digest(directory / f"{prefix}baseline.{channel}.txt", normalize)
+                candidate = stream_digest(directory / f"{prefix}{channel}.txt", normalize)
+                if flag != str(int(host == candidate)):
+                    raise ValueError(f"{source}: sample {index} {channel} differs from recorded comparison")
+                hashes[f"baseline_{channel}_sha256"] = host
+                hashes[f"preload_{channel}_sha256"] = candidate
             pairs.append(dict(sample=int(index), run_id=run, mode=mode, case=label, lib_sha256=digest,
                               workload_sha256=workload, baseline_latency_ns=int(base),
                               preload_latency_ns=int(pre), latency_ratio_ppm=int(ppm),
                               baseline_rc=int(base_rc), preload_rc=int(pre_rc),
-                              stdout_match=stdout == "1", stderr_match=stderr == "1"))
-    if row["perf_required"] == "1" and row["status"] == "pass" and len(pairs) != 3:
+                              stdout_match=stdout == "1", stderr_match=stderr == "1", **hashes))
+    if not pairs:
         raise ValueError(f"{source}: incomplete startup measurements")
+    selected = int(row["selected_sample"])
+    complete = len(pairs) == 3 and all(
+        p["baseline_rc"] == p["preload_rc"] == 0 and p["stdout_match"] and p["stderr_match"]
+        and min(p["baseline_latency_ns"], p["preload_latency_ns"]) > 0 for p in pairs)
+    if row["perf_required"] == "1" and row["status"] == "pass" and not complete:
+        raise ValueError(f"{source}: incomplete startup measurements")
+    for pair in pairs:
+        base, pre = pair["baseline_latency_ns"], pair["preload_latency_ns"]
+        if min(base, pre) > 0 and pair["latency_ratio_ppm"] != pre * 1_000_000 // base:
+            raise ValueError(f"{source}: sample {pair['sample']} latency ratio mismatch")
+    if (not 1 <= selected <= len(pairs)
+            or (not complete and selected != len(pairs))
+            or (complete and pairs[selected - 1]["latency_ratio_ppm"]
+                != sorted(p["latency_ratio_ppm"] for p in pairs)[1])):
+        raise ValueError(f"{source}: selected sample is not the median or final attempt")
+    for key in ("baseline_rc", "preload_rc", "stdout_match", "stderr_match",
+                "baseline_latency_ns", "preload_latency_ns", "latency_ratio_ppm"):
+        if key in row and int(row[key]) != pairs[selected - 1][key]:
+            raise ValueError(f"{source}: selected sample contradicts {key}")
     return command, pairs
 
 
@@ -200,6 +265,22 @@ def startup_command_conflicts(commands, measured_names):
             seen[argv] = name
 
 
+def required_workloads(contract, plan):
+    """Resolve the same per-mode obligations as the replacement-level gate."""
+    try:
+        levels = json.loads(contract.read_text(encoding="utf-8"))["levels"]
+        scope, = (item["required_startup_cases"] for item in levels[1]["objective_gate"]["obligations"]
+                  if item["id"] == "hardened_smoke_battery")
+        selected = {mode: scope["both"] + scope[mode] for mode in plan}
+        for mode, labels in selected.items():
+            if (not isinstance(labels, list) or not labels or len(set(labels)) != len(labels)
+                    or not set(labels) <= plan[mode].keys()):
+                raise ValueError(f"incomplete or duplicate {mode} startup plan")
+    except (IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{contract}: invalid paired startup obligations: {exc}") from exc
+    return selected
+
+
 if __name__ == "__main__":
     try:
         action, filename, *args = sys.argv[1:]
@@ -209,7 +290,13 @@ if __name__ == "__main__":
             verify(Path(filename), args[0])
         elif action == "plan" and len(args) == 1:
             print(json.dumps(startup_plan(filename, args[0]), sort_keys=True))
+        elif action == "replay" and len(args) >= 2:
+            for mode, label, argv in replay_commands(Path(filename), args[0], args[1:]):
+                program = argv[list(executable_indices(argv))[-1]]
+                for field in (str(len(argv)), mode, label, program, *argv):
+                    sys.stdout.buffer.write(field.encode() + b"\0")
         else:
-            raise ValueError("expected record FILE COMMAND..., verify FILE SHA256 or plan RUN_DIR HOSTNAME")
+            raise ValueError("expected record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME "
+                             "or replay RUN_DIR HOSTNAME CASE...")
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"startup_workload: {error}")

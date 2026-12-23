@@ -338,10 +338,10 @@ ENFORCE_PARITY_MODES=strict,hardened ENFORCE_PERF_MODES=strict,hardened \
 Both `ld_preload_smoke.sh` and `e2e_suite.sh` request a fresh measured RCH release by default.
 Set `FRANKENLIBC_TEST_LIBRARY` or `FRANKENLIBC_SMOKE_LIB_PATH` to test an existing build.
 The E2E runner also accepts `FRANKENLIBC_E2E_LIB_PATH`. All supplied paths must resolve
-to the same library. Use `--dry-run-manifest` with the E2E runner to inspect scenarios
-without building or loading a library.
+to the same library. Use `--dry-run-manifest` with the E2E runner to inspect scenarios without building or loading a library.
 
-In the resulting `abi_compat_report.json`, count `perf_required` and `perf_pass` together for each mode. A zero failure count alone can also mean no startup limit was applied.
+With a library pin exported, run `bash scripts/ld_preload_smoke.sh --replay-startup "$trusted_run_dir" memchr_page_boundary libm_f32_sample` for named cases, or replace the names with `--required` for the full paired set. Use only a trusted prior run. The runner copies its `bin/` and `corpus/`, executes the current commands and writes `startup_replay.json` in a fresh directory. Failed or missing cases return a nonzero exit. Replay omits independent release checks and cannot qualify a release.
+In the full `abi_compat_report.json`, count `perf_required` and `perf_pass` together for each mode. Both reports identify the median pair or last failed attempt in `selected_sample`. For pair 2 or 3, see `confirm-2.*` or `confirm-3.*`. Each pair includes both exits and SHA-256 hashes of the compared streams. Only `coreutils_env` stdout excludes the two variables injected by the runner.
 
 ### Known broken or not yet freshly evidenced under preload
 

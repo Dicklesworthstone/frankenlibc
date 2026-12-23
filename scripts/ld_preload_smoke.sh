@@ -9,8 +9,15 @@ set -euo pipefail
 # the selected library and mode only into the command on the preload arm.
 unset LD_PRELOAD LD_AUDIT FRANKENLIBC_MODE
 
-if [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" && "${1:-}" != "--allocator-work-only" && "${1:-}" != "--print-startup-plan" ) ]]; then
+if [[ "${1:-}" == --replay-startup && "$#" -ge 3 ]]; then
+  # A replay is diagnostic only. Enforce pairing for each applicable mode.
+  # The release ceiling below also accepts stricter user-specified limits.
+  ENFORCE_PARITY_MODES=strict,hardened
+  ENFORCE_PERF_MODES=strict,hardened
+
+elif [[ "$#" -gt 1 || ( "$#" -eq 1 && "${1:-}" != "--performance-only" && "${1:-}" != "--canary-only" && "${1:-}" != "--allocator-work-only" && "${1:-}" != "--print-startup-plan" ) ]]; then
   echo "usage: $0 [--performance-only|--canary-only|--allocator-work-only|--print-startup-plan]" >&2
+  echo "       $0 --replay-startup TRUSTED_RUN_DIR {--required|CASE [CASE ...]}" >&2
   exit 2
 fi
 
@@ -178,7 +185,14 @@ if [[ -e "${RUN_DIR}" || -L "${RUN_DIR}" ]]; then
   exit 2
 fi
 # Resolve and validate the library once for every workload.
-if [[ "${1:-}" == --allocator-work-only ]]; then
+if [[ "${1:-}" == --replay-startup ]]; then
+  if (( 10#$PERF_RATIO_MAX_PPM > 2000000 )); then
+    echo "ld_preload_smoke: replay requires PERF_RATIO_MAX_PPM <= 2000000" >&2
+    exit 2
+  fi
+  LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --smoke-library --reuse-fixtures)" || exit 2
+  REPORT_FILE="${RUN_DIR}/startup_replay.json"
+elif [[ "${1:-}" == --allocator-work-only ]]; then
   # The allocator controls exercise provider mismatches in each process.
   # Keep the export check mandatory before accepting any timing ratios.
   LIB_PATH="$("${ROOT}/scripts/rch_build_preflight.sh" --allocator-candidate)" || exit 2
@@ -198,10 +212,17 @@ if ! mkdir "${RUN_DIR}"; then
   echo "ld_preload_smoke: a fresh run directory is required: ${RUN_DIR}" >&2
   exit 2
 fi
-mkdir -p "${BIN_DIR}"
+if [[ "${1:-}" == --replay-startup ]]; then
+  # gencat writes temporary files and git may refresh its index. Run only
+  # against a fresh tree, without copying old commands, timings or reports.
+  cp -a --reflink=auto -- "$2/bin" "$2/corpus" "$RUN_DIR/"
+else
+  mkdir -p "${BIN_DIR}"
+fi
 : > "${TRACE_FILE}"
-printf 'mode\tlabel\tstatus\tworkload\tstartup_path\tfailure_signature\tsignature_guard_triggered\tparity_required\tparity_pass\tperf_required\tperf_pass\tlatency_ratio_ppm\tbaseline_rc\tpreload_rc\tstdout_match\tstderr_match\tbaseline_latency_ns\tpreload_latency_ns\tvalgrind_checked\tvalgrind_pass\n' > "${CASE_TSV}"
+printf 'mode\tlabel\tstatus\tworkload\tstartup_path\tfailure_signature\tsignature_guard_triggered\tparity_required\tparity_pass\tperf_required\tperf_pass\tlatency_ratio_ppm\tbaseline_rc\tpreload_rc\tstdout_match\tstderr_match\tbaseline_latency_ns\tpreload_latency_ns\tvalgrind_checked\tvalgrind_pass\tselected_sample\n' > "${CASE_TSV}"
 
+if [[ "${1:-}" != --replay-startup ]]; then
 run_deployed_overhead() {
   # The same provider-pinned deployed runner is used by the bench crate.
   # These hardened budgets are mandatory, independent of ENFORCE_PERF_MODES
@@ -566,6 +587,7 @@ cc -O2 "${ROOT}/tests/integration/fixture_argp.c" -o "${ARGP_BIN}"
 cc -O2 "${ROOT}/tests/integration/fixture_stdio_file_layout.c" -o "${FILE_LAYOUT_BIN}"
 cc -O2 "${ROOT}/tests/integration/fixture_regex_search_context.c" -o "${REGEX_CTX_BIN}"
 cc -O2 -pthread "${ROOT}/tests/integration/fixture_spawn_concurrent_fork.c" -o "${SPAWN_FORK_BIN}"
+fi  # end fixture builds
 
 NONTRIVIAL_BIN=""
 NONTRIVIAL_DESC=""
@@ -785,7 +807,7 @@ append_case_row() {
   local valgrind_checked="${19}"
   local valgrind_pass="${20}"
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${mode}" \
     "${label}" \
     "${status}" \
@@ -806,7 +828,8 @@ append_case_row() {
     "${preload_latency_ns}" \
     "${valgrind_checked}" \
     "${valgrind_pass}" \
-    >> "${CASE_TSV}"
+    "${21:-0}" \
+    >> "${CASE_TSV}" || exit 2
 }
 
 record_failure_bundle() {
@@ -889,9 +912,11 @@ run_case() {
   # sample must not conceal two slow runs. Retain even a failed attempt.
   local sample_bases=() sample_pres=() sample_ratios=()
   local sample prefix start_ns end_ns preload_stderr
+  local selected_sample
   local baseline_rc preload_rc baseline_latency_ns preload_latency_ns latency_ratio_ppm
   local stdout_match=1 stderr_match=1 parity_pass=1 perf_pass=1
   for ((sample=1; sample<=pair_count; sample++)); do
+    selected_sample=$sample
     prefix="${case_dir}/"
     if (( sample > 1 )); then
       prefix+="confirm-${sample}."
@@ -920,7 +945,7 @@ run_case() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${sample}" "${baseline_latency_ns}" "${preload_latency_ns}" "${latency_ratio_ppm}" \
       "${baseline_rc}" "${preload_rc}" "${stdout_match}" "${stderr_match}" \
-      "${RUN_ID}" "${mode}" "${label}" "${LIB_SHA256}" "${workload_sha256}" >> "${case_dir}/timing.tsv" || return 1
+      "${RUN_ID}" "${mode}" "${label}" "${LIB_SHA256}" "${workload_sha256}" >> "${case_dir}/timing.tsv" || exit 2
     if (( baseline_rc != preload_rc || !stdout_match || !stderr_match )); then
       parity_pass=0
       break
@@ -944,6 +969,7 @@ run_case() {
     baseline_latency_ns="${sample_bases[med_idx]}"
     preload_latency_ns="${sample_pres[med_idx]}"
     latency_ratio_ppm="${sample_ratios[med_idx]}"
+    selected_sample=$((med_idx + 1))
   fi
   printf '%s\n' "${baseline_rc}" > "${case_dir}/baseline.exit_code"
   printf '%s\n' "${preload_rc}" > "${case_dir}/preload.exit_code"
@@ -1019,7 +1045,9 @@ run_case() {
   fi
 
   local decision_path="baseline_vs_preload"
-  if [[ "${preload_rc}" -ne 0 ]]; then
+  if (( baseline_rc != 0 && preload_rc == 0 )); then
+    decision_path="baseline_exit_nonzero"
+  elif [[ "${preload_rc}" -ne 0 ]]; then
     decision_path="preload_exit_nonzero"
   elif [[ "${parity_required}" -eq 1 && "${parity_pass}" -ne 1 ]]; then
     decision_path="strict_parity_mismatch"
@@ -1037,14 +1065,12 @@ run_case() {
     errno_value="${preload_rc}"
   fi
 
-  local artifact_refs_json
-  artifact_refs_json=$(printf '["%s/%s/baseline.stdout.txt","%s/%s/baseline.stderr.txt","%s/%s/stdout.txt","%s/%s/stderr.txt","%s/%s/command.shline"%s]' \
-    "${mode}" "${label}" \
-    "${mode}" "${label}" \
-    "${mode}" "${label}" \
-    "${mode}" "${label}" \
-    "${mode}" "${label}" \
-    "$([[ "${valgrind_checked}" -eq 1 ]] && printf ',"%s/%s/valgrind.stdout.txt","%s/%s/valgrind.stderr.txt"' "${mode}" "${label}" "${mode}" "${label}")")
+  local artifact_refs_json dir="${mode}/${label}" stream_prefix=""
+  if (( selected_sample > 1 )); then stream_prefix="confirm-${selected_sample}."; fi
+  stream_prefix="${dir}/${stream_prefix}"
+  artifact_refs_json=$(printf '["%sbaseline.stdout.txt","%sbaseline.stderr.txt","%sstdout.txt","%sstderr.txt","%s/command.shline","%s/timing.tsv","%s/startup.json"%s]' \
+    "$stream_prefix" "$stream_prefix" "$stream_prefix" "$stream_prefix" "$dir" "$dir" "$dir" \
+    "$([[ "${valgrind_checked}" -eq 1 ]] && printf ',"%s/valgrind.stdout.txt","%s/valgrind.stderr.txt"' "$dir" "$dir")")
 
   if [[ "${status}" == "pass" ]]; then
     passes=$((passes + 1))
@@ -1052,7 +1078,7 @@ run_case() {
       "${mode}" "${label}" "${status}" "${workload}" "${startup_path}" "${failure_signature}" "${signature_guard_triggered}" "${parity_required}" "${parity_pass}" \
       "${perf_required}" "${perf_pass}" "${latency_ratio_ppm}" \
       "${baseline_rc}" "${preload_rc}" "${stdout_match}" "${stderr_match}" \
-      "${baseline_latency_ns}" "${preload_latency_ns}" "${valgrind_checked}" "${valgrind_pass}"
+      "${baseline_latency_ns}" "${preload_latency_ns}" "${valgrind_checked}" "${valgrind_pass}" "$selected_sample"
     emit_trace "info" "case_pass" "${mode}" "${label}" "${status}" "${decision_path}" "None" "${errno_value}" "${preload_latency_ns}" "${artifact_refs_json}" "${workload}" "${startup_path}" "${failure_signature}" "${preload_latency_ns}" "${signature_guard_triggered}"
     echo "[PASS] mode=${mode} case=${label}"
     return 0
@@ -1063,14 +1089,18 @@ run_case() {
     "${mode}" "${label}" "${status}" "${workload}" "${startup_path}" "${failure_signature}" "${signature_guard_triggered}" "${parity_required}" "${parity_pass}" \
     "${perf_required}" "${perf_pass}" "${latency_ratio_ppm}" \
     "${baseline_rc}" "${preload_rc}" "${stdout_match}" "${stderr_match}" \
-    "${baseline_latency_ns}" "${preload_latency_ns}" "${valgrind_checked}" "${valgrind_pass}"
+    "${baseline_latency_ns}" "${preload_latency_ns}" "${valgrind_checked}" "${valgrind_pass}" "$selected_sample"
   emit_trace "error" "case_fail" "${mode}" "${label}" "${status}" "${decision_path}" "None" "${errno_value}" "${preload_latency_ns}" "${artifact_refs_json}" "${workload}" "${startup_path}" "${failure_signature}" "${preload_latency_ns}" "${signature_guard_triggered}"
-  if [[ "${signature_guard_triggered}" -eq 1 ]]; then
+  if (( baseline_rc != 0 )); then
+    echo "[FAIL] mode=$mode case=$label sample=$selected_sample (host exit $baseline_rc, preload exit $preload_rc)"
+  elif [[ "${signature_guard_triggered}" -eq 1 ]]; then
     echo "[FAIL] mode=${mode} case=${label} (guarded failure signature: ${failure_signature})"
   elif [[ "${preload_rc}" -eq 124 || "${preload_rc}" -eq 125 ]]; then
     echo "[FAIL] mode=${mode} case=${label} (timeout ${TIMEOUT_SECONDS}s)"
+  elif (( preload_rc != 0 )); then
+    echo "[FAIL] mode=$mode case=$label sample=$selected_sample (preload exit $preload_rc)"
   elif [[ "${parity_required}" -eq 1 && "${parity_pass}" -ne 1 ]]; then
-    echo "[FAIL] mode=${mode} case=${label} (strict parity mismatch)"
+    echo "[FAIL] mode=$mode case=$label sample=$selected_sample (stream mismatch)"
   elif [[ "${perf_required}" -eq 1 && "${perf_pass}" -ne 1 ]]; then
     echo "[FAIL] mode=${mode} case=${label} (perf ratio ${latency_ratio_ppm}ppm > ${PERF_RATIO_MAX_PPM}ppm)"
   elif [[ "${valgrind_checked}" -eq 1 && "${valgrind_pass}" -ne 1 ]]; then
@@ -1678,9 +1708,30 @@ if not passed:
 PY
 }
 
+replay_startup() {
+  local argc mode label program argv
+  prepare_suite_inputs "$RUN_DIR/fixture.input.txt" "$RUN_DIR/ls_fixture"
+  # Use only names and the checked-in suite. Never evaluate command.shline.
+  python3 -B "$ROOT/scripts/startup_workload.py" replay "$RUN_DIR" "$SMOKE_HOSTNAME" "$@" \
+    > "$RUN_DIR/replay.argv" || exit 2
+  while IFS= read -r -d '' argc <&3; do
+    IFS= read -r -d '' mode <&3
+    IFS= read -r -d '' label <&3
+    IFS= read -r -d '' program <&3
+    mapfile -d '' -t -n "$argc" argv <&3
+    (( ${#argv[@]} == argc )) || exit 2
+    run_optional_case "$program" "$mode" "$label" "${argv[@]}" 3<&- || overall_failed=1
+  done 3< "$RUN_DIR/replay.argv"
+  (( passes + fails + skips > 0 )) || exit 2
+  if (( skips )); then overall_failed=1; fi
+}
+
+overall_failed=0
+if [[ "${1:-}" == --replay-startup ]]; then
+  replay_startup "${@:3}"
+else
 emit_trace "info" "suite_start" "all" "all" "running" \
   "orchestration" "None" "0" "0" "[]" "suite" "orchestration" "none" "0" "0"
-overall_failed=0
 check_elf_vm_geometry || overall_failed=1
 run_suite_for_mode strict || overall_failed=1
 run_suite_for_mode hardened || overall_failed=1
@@ -1699,16 +1750,18 @@ run_deployed_overhead || deployed_overhead_exit=$?
 if [[ "${deployed_overhead_exit}" -ne 0 ]]; then
   overall_failed=1
 fi
+fi  # end full suite
 LIB_SHA256_AFTER="$(sha256sum < "${LIB_PATH}")" || LIB_SHA256_AFTER=unreadable
 LIB_SHA256_AFTER="${LIB_SHA256_AFTER%% *}"
 if [[ "${LIB_SHA256_AFTER}" != "${LIB_SHA256}" ]]; then
   echo "ld_preload_smoke: measured library changed during the run" >&2
   overall_failed=1
 fi
+export LD_PRELOAD_SMOKE_BEAD_ID="${BEAD_ID}"
+if [[ "${1:-}" != --replay-startup ]]; then
 emit_trace "info" "suite_end" "all" "all" "$([[ "${overall_failed}" -eq 0 ]] && echo "pass" || echo "fail")" \
   "orchestration" "None" "0" "0" "[]" "suite" "orchestration" "none" "0" "0"
 
-export LD_PRELOAD_SMOKE_BEAD_ID="${BEAD_ID}"
 export LD_PRELOAD_SMOKE_ELF_GEOMETRY_FILE="${ELF_GEOMETRY_FILE}"
 export LD_PRELOAD_SMOKE_MALLOC_SIGNAL_EXIT="${malloc_signal_exit}"
 export LD_PRELOAD_SMOKE_MALLOC_SIGNAL_REPORT="${RUN_DIR}/malloc-signal.json"
@@ -1716,6 +1769,7 @@ export LD_PRELOAD_SMOKE_ALLOCATION_INTEGRITY_EXIT="${allocation_integrity_exit}"
 export LD_PRELOAD_SMOKE_ALLOCATION_INTEGRITY_REPORT="${RUN_DIR}/allocation-integrity/report.json"
 export LD_PRELOAD_SMOKE_DEPLOYED_OVERHEAD_EXIT="${deployed_overhead_exit}"
 export LD_PRELOAD_SMOKE_DEPLOYED_OVERHEAD_REPORT="${RUN_DIR}/deployed-overhead/benchmark.json"
+fi
 export LD_PRELOAD_SMOKE_CASE_TSV="${CASE_TSV}"
 export LD_PRELOAD_SMOKE_ENFORCE_PARITY_MODES="${ENFORCE_PARITY_MODES}"
 export LD_PRELOAD_SMOKE_ENFORCE_PERF_MODES="${ENFORCE_PERF_MODES}"
@@ -1739,7 +1793,7 @@ export LD_PRELOAD_SMOKE_TRACE_FILE="${TRACE_FILE}"
 export LD_PRELOAD_SMOKE_TROUBLESHOOT_FILE="${TROUBLESHOOT_FILE}"
 export LD_PRELOAD_SMOKE_VALGRIND_POLICY="${VALGRIND_POLICY}"
 
-python3 -B - "${ROOT}/scripts" <<'PY'
+python3 -B - "${ROOT}/scripts" "$@" <<'PY'
 import csv
 import json
 import os
@@ -1748,7 +1802,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
-from startup_workload import read_samples
+from startup_workload import read_samples, replay_commands
 
 cases = []
 env = os.environ
@@ -1776,6 +1830,7 @@ with source.open(encoding="utf-8") as fh:
                 "latency_ratio_ppm": int(row["latency_ratio_ppm"]),
                 "startup_command": command,
                 "startup_samples": pairs,
+                "selected_sample": int(row["selected_sample"]) or None,
                 "latency_ratio_range_ppm": [min(ratios), max(ratios)] if len(ratios) > 1 else None,
                 "baseline_rc": int(row["baseline_rc"]),
                 "preload_rc": int(row["preload_rc"]),
@@ -1787,6 +1842,14 @@ with source.open(encoding="utf-8") as fh:
                 "valgrind_pass": bool(int(row["valgrind_pass"])),
             }
         )
+
+replay = sys.argv[2:3] == ["--replay-startup"]
+if replay:
+    expected = replay_commands(source.parent, env["LD_PRELOAD_SMOKE_HOSTNAME"], sys.argv[4:])
+    for (mode, name, argv), case in zip(expected, cases, strict=True):
+        if (case["mode"], case["case"]) != (mode, name) or (
+                case["status"] != "skip" and case["startup_command"]["argv"] != argv):
+            raise SystemExit(f"startup replay differs from requested workload {mode}/{name}")
 
 modes = {}
 # A tracked known failure (status "xfail") counts only in xfails, for every
@@ -1827,7 +1890,24 @@ failure_signature_counts = Counter(
     c["failure_signature"] for c in cases if c["failure_signature"] != "none"
 )
 
+# Diagnostic runs omit the independent release checks. Keep their schema
+# and filename distinct even if every required paired command ran.
 payload = {
+    "schema_version": "startup_replay.v1",
+    "diagnostic_only": True,
+    "run_id": env["LD_PRELOAD_SMOKE_RUN_ID"],
+    "hostname": env["LD_PRELOAD_SMOKE_HOSTNAME"],
+    "fixtures": sys.argv[3],
+    "requested": sys.argv[4:],
+    "lib_path": env["LD_PRELOAD_SMOKE_LIB_PATH"],
+    "lib_sha256": env["LD_PRELOAD_SMOKE_LIB_SHA256"],
+    "lib_sha256_after": env["LD_PRELOAD_SMOKE_LIB_SHA256_AFTER"],
+    "timeout_seconds": int(env["LD_PRELOAD_SMOKE_TIMEOUT_SECONDS"]),
+    "perf_ratio_max_ppm": int(env["LD_PRELOAD_SMOKE_PERF_RATIO_MAX_PPM"]),
+    "overall_failed": bool(int(env["LD_PRELOAD_SMOKE_OVERALL_FAILED"])),
+    "modes": modes,
+    "cases": cases,
+} if replay else {
     "schema_version": "v1",
     "bead_id": env["LD_PRELOAD_SMOKE_BEAD_ID"],
     "run_id": env["LD_PRELOAD_SMOKE_RUN_ID"],
@@ -1909,14 +1989,17 @@ guidance = {
     "startup_glibc_version_mismatch": "Check host glibc symbol version requirements and confirm compatibility with the produced ABI artifact.",
     "startup_elf_class_mismatch": "Validate architecture/bitness alignment between test binary and preload library.",
     "startup_undefined_symbol": "Inspect stderr + symbol tables (nm/readelf) for unresolved symbol ownership.",
-    "startup_strict_parity_mismatch": "Inspect baseline/preload stdout+stderr diffs; strict mode must preserve externally visible behavior.",
+    "startup_strict_parity_mismatch": "Check both exits first. A failed host run cannot establish parity. Compare the indicated pair's streams when both exits are zero.",
     "startup_perf_regression": "Inspect latency_ratio_ppm in report and compare against PERF_RATIO_MAX_PPM budget.",
     "startup_valgrind_error": "Open valgrind.stderr.txt and fix reported invalid memory actions before re-running.",
 }
 
 failing_cases = [c for c in cases if c["status"] == "fail"]
+failed_signatures = Counter(c["failure_signature"] for c in failing_cases)
 lines = []
-lines.append(f"# Startup Troubleshooting ({'FAIL' if failing_cases else 'PASS'})")
+lines.append(f"# Startup Troubleshooting ({'FAIL' if int(env['LD_PRELOAD_SMOKE_OVERALL_FAILED']) else 'PASS'})")
+if replay:
+    lines.append("Diagnostic replay only. Release checks were omitted.")
 lines.append("")
 lines.append(f"- bead_id: {env['LD_PRELOAD_SMOKE_BEAD_ID']}")
 lines.append(f"- run_id: {env['LD_PRELOAD_SMOKE_RUN_ID']}")
@@ -1926,12 +2009,12 @@ lines.append(f"- case_tsv: {Path(env['LD_PRELOAD_SMOKE_CASE_TSV']).name}")
 lines.append("")
 
 if not failing_cases:
-    lines.append("No startup failures detected in this run.")
+    lines.append("No individual startup cases failed.")
 else:
     lines.append("## Failure Signature Summary")
     lines.append("")
     for signature, count in sorted(
-        failure_signature_counts.items(), key=lambda item: (-item[1], item[0])
+        failed_signatures.items(), key=lambda item: (-item[1], item[0])
     ):
         guarded = "yes" if signature in denylist else "no"
         lines.append(f"- {signature}: {count} case(s), guarded={guarded}")
@@ -1939,7 +2022,7 @@ else:
     lines.append("## Guided Triage")
     lines.append("")
     for signature, count in sorted(
-        failure_signature_counts.items(), key=lambda item: (-item[1], item[0])
+        failed_signatures.items(), key=lambda item: (-item[1], item[0])
     ):
         affected = [c for c in failing_cases if c["failure_signature"] == signature]
         lines.append(f"### {signature} ({count} case(s))")
@@ -1950,18 +2033,35 @@ else:
             )
         )
         lines.append("Affected cases:")
-        for case in affected[:8]:
+        for case in affected:
+            sample = case["selected_sample"]
+            detail = f"preload_rc={case['preload_rc']}"
+            if sample:
+                detail = (f"pair={sample} host_rc={case['baseline_rc']} {detail} "
+                          f"stdout_match={case['stdout_match']} stderr_match={case['stderr_match']}")
+                if signature == "startup_perf_regression" and len(case["startup_samples"]) == 3:
+                    detail += (f" median_ppm={case['latency_ratio_ppm']}"
+                               f" range_ppm={case['latency_ratio_range_ppm']}")
             lines.append(
-                f"- {case['mode']}/{case['case']} workload={case['workload']} startup_path={case['startup_path']}"
+                f"- {case['mode']}/{case['case']} workload={case['workload']} startup_path={case['startup_path']} {detail}"
             )
-        if len(affected) > 8:
-            lines.append(f"- ... and {len(affected) - 8} more case(s)")
         lines.append("")
+
+for status, heading in (("skip", "Unrun workloads"), ("xfail", "Tracked failures")):
+    names = [f"- {c['mode']}/{c['case']}" for c in cases if c["status"] == status]
+    if names:
+        lines.extend([f"## {heading}", "", *names, ""])
 
 Path(env["LD_PRELOAD_SMOKE_TROUBLESHOOT_FILE"]).write_text(
     "\n".join(lines).rstrip() + "\n", encoding="utf-8"
 )
 PY
+
+if [[ "${1:-}" == --replay-startup ]]; then
+  echo "Focused startup replay (diagnostic only): passes=$passes fails=$fails skips=$skips"
+  echo "Report: $REPORT_FILE"
+  exit "$overall_failed"
+fi
 
 {
   echo "run_id=${RUN_ID}"
