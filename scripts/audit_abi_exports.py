@@ -55,7 +55,7 @@ from functools import cache
 
 from link_standalone import (
     IMAGE_SONAMES, INTERPRETER_ALIASES, LIBC_SONAMES, MAX_STATIC_TLS_MODULES,
-    NIS_STATUS, RESTRICTED_NIS, inspect_startup,
+    NIS_REQUIREMENT, NIS_STATUS, RESTRICTED_NIS, inspect_startup,
     Export, companion_errors, dynamic_exports, dynamic_import_error, dynamic_imports, dynamic_names,
     StartupScope, identity, interpreter_metadata, nis_imports, provider_abi, startup_scopes, unsupported_loader_requirements,
     version_graph, version_needs,
@@ -73,7 +73,7 @@ EXPORT_ATTR = re.compile(r'[\[(,]\s*(?:no_mangle\b|export_name\s*=)')
 # them in the linker's set of imports that require a live provider.
 NIS_EXPORT_GROUPS = {**RESTRICTED_NIS, "yp_diagnostics": {"yperr_string", "ypbinderr_string", "ypprot_err"}}
 NIS_EXPORT_STATUS = {**NIS_STATUS, "yp_diagnostics": "local_only"}
-NIS_EXPORT_CAPABILITY = {name: group for group, names in NIS_EXPORT_GROUPS.items() for name in names}
+NIS_EXPORT_CAPABILITY = dict.fromkeys(NIS_EXPORT_GROUPS["yp_diagnostics"], "yp_diagnostics") | NIS_REQUIREMENT
 
 # Deliberately internal: bench drivers, test hooks, x87 asm-shim helpers, and
 # native-loader internal entrypoints that are `extern "C"` for call-shape
