@@ -2266,14 +2266,14 @@
           "snippet": "env={**dict(__import__(\"os\").environ), \"FRANKENLIBC_LIB\": str(fake_debug_so)},"
         },
         {
-          "line": 111,
+          "line": 121,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 126,
+          "line": 136,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -2845,7 +2845,7 @@
           "snippet": "export FRANKENLIBC_LOG_DIR=/tmp/runtime"
         },
         {
-          "line": 112,
+          "line": 122,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -8030,42 +8030,42 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 111,
+          "line": 121,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, FRANKENLIBC_LIB=library, FRANKENLIBC_MODE=mode,"
         },
         {
-          "line": 187,
+          "line": 196,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, LD_PRELOAD=library, FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 329,
+          "line": 353,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "assert os.environ[\"FRANKENLIBC_MODE\"] == \"hardened\""
         },
         {
-          "line": 350,
+          "line": 374,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 844,
+          "line": 868,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 1742,
+          "line": 1766,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -9458,7 +9458,7 @@
           "snippet": "frankenlibc::log \"skip: phase not in allowlist (${FRANKENLIBC_PHASE_ALLOWLIST:-src_test pkg_test})\""
         },
         {
-          "line": 125,
+          "line": 135,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -9757,7 +9757,7 @@
           "snippet": "export FRANKENLIBC_PORTAGE_LOG=\"/tmp/hooks/$label.jsonl\""
         },
         {
-          "line": 112,
+          "line": 122,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
@@ -11352,7 +11352,7 @@
       "write_count": 2
     },
     {
-      "access_count": 141,
+      "access_count": 142,
       "accesses": [
         {
           "line": 93,
@@ -12328,18 +12328,25 @@
           "snippet": "\"\"\"Linux release checks. Set FRANKENLIBC_TEST_LIBRARY to the exact interposer."
         },
         {
-          "line": 25,
+          "line": 30,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "path = Path(os.environ[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True)"
         },
         {
-          "line": 39,
+          "line": 49,
           "operation": "write",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "env = dict(BASE, FRANKENLIBC_TEST_LIBRARY=candidate(), SAMPLE_COUNT=\"1\", WARMUP_RUNS=\"0\")"
+        },
+        {
+          "line": 309,
+          "operation": "reference",
+          "path": "tests/integration/test_preload_release.py",
+          "scope": "tests",
+          "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(path))"
         }
       ],
       "env_key": "FRANKENLIBC_TEST_LIBRARY",
@@ -12355,7 +12362,7 @@
         "safety_impact": "low"
       },
       "read_count": 15,
-      "reference_count": 55,
+      "reference_count": 56,
       "write_count": 71
     },
     {

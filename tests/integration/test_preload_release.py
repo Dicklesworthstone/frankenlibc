@@ -21,9 +21,19 @@ MODES = ("strict", "hardened")
 BASE = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
 
+def host_libc():
+    return next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libc.so.6"))
+
+
 def candidate():
     path = Path(os.environ["FRANKENLIBC_TEST_LIBRARY"]).resolve(strict=True)
     assert path.is_file() and not any(ch in str(path) for ch in " :$\t\n"), path
+    # A renamed copy has a different inode and can pass per-call mapping
+    # checks. Compare contents only for files the same size as the reference.
+    host = host_libc()
+    if path.samefile(host) or (path.stat().st_size == host.stat().st_size and path.read_bytes() == host.read_bytes()):
+        raise ValueError(f"release candidate is the host libc or an identical copy: {path}")
     return str(path)
 
 
@@ -160,8 +170,7 @@ def test_preload_phase_lifecycle(tmp_path):
 
 def test_reject_host_libc(tmp_path):
     """Inspect an actual wrong library. A usage error is not a drift verdict."""
-    host = next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
-                if line.endswith("/libc.so.6"))
+    host = host_libc()
     command = [str(ROOT / "scripts/abi_audit.sh"), "--json-only", "--library"]
     missing = subprocess.run([*command, str(tmp_path / host.name)], cwd=tmp_path,
                              env=BASE, capture_output=True, timeout=15)
@@ -285,6 +294,21 @@ def check_provider(name, address, library):
         owner, perms, line = mapping(maps, target)
     expected = os.stat(library)
     assert "x" in perms and owner == (expected.st_dev, expected.st_ino), (name, "wrong provider", line)
+
+
+def test_release_candidate_rejects_host_and_copies(tmp_path, monkeypatch):
+    import pytest
+
+    host = host_libc()
+    alias = tmp_path / "alias.so"
+    alias.symlink_to(host)
+    copy = tmp_path / "libfrankenlibc_abi.so"
+    shutil.copyfile(host, copy)
+    assert not copy.samefile(host)
+    for path in (host, alias, copy):
+        monkeypatch.setenv("FRANKENLIBC_TEST_LIBRARY", str(path))
+        with pytest.raises(ValueError, match="host libc"):
+            candidate()
 
 
 def test_unpreloaded_host_bindings_cannot_qualify_the_candidate():
@@ -833,11 +857,11 @@ def resolver_probe(provider, operation):
 
 def image_results(workload, mounts, *arguments):
     """Run the same caller in three fresh processes with identical image files."""
-    host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
-                if line.endswith("/libc.so.6"))
+    library = candidate()
+    host = str(host_libc())
     results = {}
     for mode in ("glibc", *MODES):
-        provider = host if mode == "glibc" else candidate()
+        provider = host if mode == "glibc" else library
         command = ["--die-with-parent", "--ro-bind", "/", "/", "--unshare-net",
                    "--tmpfs", "/run", *mounts]
         if mode != "glibc":
