@@ -32,6 +32,7 @@ mkdir -p "${OUT_DIR}"
 
 python3 - "${ROOT}" "${CONTRACT}" "${FIXTURES_DIR}" "${REPORT}" "${LOG}" "${TRACE_ID}" "${MODE}" <<'PY'
 import json
+import os
 import pathlib
 import subprocess
 import sys

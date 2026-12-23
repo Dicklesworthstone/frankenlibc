@@ -90,8 +90,9 @@
       "spec_section": "POSIX glob(3)",
       "inputs": { "tree": "private", "pattern": ".empty/*", "flags": 0 },
       "expected_output": { "paths": [], "rc": 3 },
+      "expected_errno": 0,
       "mode": "both",
-      "note": "An existing empty directory produces GLOB_NOMATCH."
+      "note": "An existing empty directory produces GLOB_NOMATCH. The return code carries the error and errno is unspecified."
     },
     {
       "name": "glob_error_both",
@@ -99,8 +100,9 @@
       "spec_section": "POSIX glob(3)",
       "inputs": { "tree": "private", "pattern": ".missing/*", "flags": 1 },
       "expected_output": { "paths": [], "rc": 2 },
+      "expected_errno": 0,
       "mode": "both",
-      "note": "GLOB_ERR turns a missing directory into GLOB_ABORTED."
+      "note": "GLOB_ERR turns a missing directory into GLOB_ABORTED. The return code carries the error and errno is unspecified."
     },
     {
       "name": "wordexp_quoted_semicolon_both",

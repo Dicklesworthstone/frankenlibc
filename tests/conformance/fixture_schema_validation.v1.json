@@ -54,13 +54,13 @@
     "fixture_file_count": 132,
     "standard_fixture_files": 131,
     "structured_fixture_files": 1,
-    "standard_case_count": 2875,
+    "standard_case_count": 2877,
     "structured_program_scenarios": 2,
     "structured_unsupported_scenarios": 3,
-    "expected_errno_required_cases": 2833,
+    "expected_errno_required_cases": 2835,
     "expected_errno_optional_cases": 42,
     "primary_expectation_tags": {
-      "expected_output": 2746,
+      "expected_output": 2748,
       "expected_output_bytes": 1,
       "expected_output_pattern": 8,
       "expected_return": 2,
@@ -69,8 +69,8 @@
     "expected_output_value_kinds": {
       "array": 6,
       "boolean": 1,
-      "number": 25,
-      "object": 47,
+      "number": 23,
+      "object": 51,
       "string": 2667
     },
     "supplemental_expectation_fields": {
