@@ -1352,6 +1352,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
     struct PlannedCommand {
         argv: Vec<String>,
         executables: Vec<Executable>,
+        helpers: std::collections::BTreeMap<String, String>,
     }
 
     fn sha256(bytes: &[u8]) -> String {
@@ -1383,6 +1384,9 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
                 .ok_or("invalid executable index")?;
             executable.sha256 = sha256(program.as_bytes());
         }
+        for (program, digest) in &mut command.helpers {
+            *digest = sha256(program.as_bytes());
+        }
     }
     for scenario in [
         "consistent",
@@ -1408,8 +1412,13 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
         "short_stress",
         "long_stress",
         "mixed_program",
+        "missing_compressor",
+        "mixed_tar",
+        "missing_plugin",
         "failed_confirmation",
         "stream_mismatch",
+        "stream_digest",
+        "wrong_selected_sample",
         "missing_pair",
         "wrong_median",
         "wrong_range",
@@ -1494,13 +1503,26 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
                     ("both_replaced", "coreutils_echo")
                     | ("hardened_replaced", "hardened_uaf_heal")
                     | ("stress_replaced", "stress_link_5") => {
-                        startup_command = PlannedCommand {
-                            argv: vec!["/bin/true".into()],
-                            executables: vec![Executable {
-                                index: 0,
-                                sha256: sha256(b"/bin/true"),
-                            }],
-                        };
+                        startup_command.argv = vec!["/bin/true".into()];
+                        startup_command.executables = vec![Executable {
+                            index: 0,
+                            sha256: sha256(b"/bin/true"),
+                        }];
+                    }
+                    ("missing_compressor", "tar_xz_roundtrip") => {
+                        startup_command.helpers.remove("xz").ok_or("missing xz")?;
+                    }
+                    ("mixed_tar", "tar_xz_roundtrip") => {
+                        startup_command
+                            .helpers
+                            .insert("tar".into(), sha256(b"other tar"));
+                    }
+                    ("missing_plugin", "dlopen_ctor_threads") => {
+                        let plugin = startup_command.argv.get(1).ok_or("missing plugin")?;
+                        startup_command
+                            .helpers
+                            .remove(plugin)
+                            .ok_or("unbound plugin")?;
                     }
                     ("mixed_program", "coreutils_wc_fixture") => {
                         let env = startup_command
@@ -1527,7 +1549,9 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
                         "workload_sha256":workload_sha256,
                         "lib_sha256":smoke["lib_sha256"], "baseline_latency_ns":100,
                         "preload_latency_ns":pre, "latency_ratio_ppm":pre * 10000,
-                        "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true
+                        "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true,
+                        "baseline_stdout_sha256":sha256(b"ok"), "preload_stdout_sha256":sha256(b"ok"),
+                        "baseline_stderr_sha256":sha256(b""), "preload_stderr_sha256":sha256(b"")
                     })
                 });
                 cases.push(serde_json::json!({
@@ -1536,7 +1560,7 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
                     "parity_pass":true, "perf_required":true, "perf_pass":true,
                     "baseline_rc":0, "preload_rc":0, "stdout_match":true, "stderr_match":true,
                     "baseline_latency_ns":100, "preload_latency_ns":150, "latency_ratio_ppm":1500000,
-                    "startup_command":startup_command,
+                    "startup_command":startup_command, "selected_sample":2,
                     "startup_samples":samples, "latency_ratio_range_ppm":[1400000,2100000],
                     "valgrind_pass":true
                 }));
@@ -1594,6 +1618,14 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
             }
             "stream_mismatch" => {
                 raw["cases"][0]["startup_samples"][2]["stdout_match"] = false.into();
+            }
+            "stream_digest" => {
+                *raw.pointer_mut("/cases/0/startup_samples/0/preload_stderr_sha256")
+                    .ok_or("missing first stderr digest")? = sha256(b"unexpected").into();
+            }
+            "wrong_selected_sample" => {
+                *raw.pointer_mut("/cases/0/selected_sample")
+                    .ok_or("missing selected sample")? = 1.into();
             }
             "missing_pair" => raw["cases"][0]["startup_samples"] = serde_json::Value::Null,
             "wrong_median" => {
@@ -1726,10 +1758,15 @@ fn gate_script_propagates_late_validation_errors_and_distinguishes_blockers()
             "mixed_program" => {
                 "strict/coreutils_wc_fixture: startup executable '/usr/bin/env' differs"
             }
+            "missing_compressor" | "missing_plugin" => "missing or invalid startup helper identity",
+            "mixed_tar" => "strict/tar_xz_roundtrip: startup executable 'tar' differs",
             "failed_confirmation" => "sample 3 invalid preload_rc",
             "stream_mismatch" => "sample 3 stream mismatch",
+            "stream_digest" => "sample 1 stderr digest mismatch",
             "missing_pair" => "expected three startup pairs",
-            "wrong_median" => "selected startup pair is not the measured median",
+            "wrong_median" | "wrong_selected_sample" => {
+                "selected startup pair is not the measured median"
+            }
             "wrong_range" => "startup ratio range mismatch",
             "bad_provenance" => "shell_validation",
             "strict_only" => "enforce_perf_modes",

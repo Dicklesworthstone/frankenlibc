@@ -735,7 +735,7 @@ from pathlib import Path
 root = Path(os.environ["ROOT"])
 sys.path.insert(0, str(root / "scripts"))
 from startup_workload import (
-    startup_command_conflicts, startup_plan, startup_plan_conflicts, workload_digest,
+    startup_command_conflicts, startup_pair_error, startup_plan, startup_plan_conflicts,
 )
 
 levels_path = Path(os.environ["LEVELS"])
@@ -923,50 +923,6 @@ def find_obligation(objective_gate: dict, obligation_id: str) -> dict:
         if isinstance(obligation, dict) and obligation.get("id") == obligation_id:
             return obligation
     return {}
-
-
-def startup_pair_error(case, report):
-    """Replay the median from complete matching pairs, including the slowest."""
-    samples = case.get("startup_samples")
-    if not isinstance(samples, list) or len(samples) != 3:
-        return "expected three startup pairs"
-    try:
-        expected = workload_digest(case.get("startup_command"))
-    except ValueError as exc:
-        return str(exc)
-    ratios = []
-    for index, pair in enumerate(samples, 1):
-        if (not isinstance(pair, dict) or type(pair.get("sample")) is not int
-                or pair["sample"] != index):
-            return f"invalid sample number {index}"
-        for field in ("run_id", "lib_sha256", "mode", "case"):
-            source = report if field in ("run_id", "lib_sha256") else case
-            if pair.get(field) != source[field]:
-                return f"sample {index} {field} mismatch"
-        if pair.get("workload_sha256") != expected:
-            return f"sample {index} workload SHA-256 mismatch"
-        for field in ("baseline_rc", "preload_rc"):
-            if type(pair.get(field)) is not int or pair[field] != 0:
-                return f"sample {index} invalid {field}"
-        if pair.get("stdout_match") is not True or pair.get("stderr_match") is not True:
-            return f"sample {index} stream mismatch"
-        base, pre = pair.get("baseline_latency_ns"), pair.get("preload_latency_ns")
-        if type(base) is not int or base <= 0 or type(pre) is not int or pre <= 0:
-            return f"sample {index} invalid duration"
-        ratio = pre * 1_000_000 // base
-        if type(pair.get("latency_ratio_ppm")) is not int or pair["latency_ratio_ppm"] != ratio:
-            return f"sample {index} ratio mismatch"
-        ratios.append(ratio)
-    low, median, high = sorted(ratios)
-    if case.get("latency_ratio_range_ppm") != [low, high]:
-        return "startup ratio range mismatch"
-    if case["latency_ratio_ppm"] != median or not any(
-            pair["latency_ratio_ppm"] == median
-            and pair["baseline_latency_ns"] == case["baseline_latency_ns"]
-            and pair["preload_latency_ns"] == case["preload_latency_ns"]
-            for pair in samples):
-        return "selected startup pair is not the measured median"
-    return None
 
 
 def validate_paired_smoke(smoke: dict, required_cases: dict) -> list[str]:

@@ -732,7 +732,8 @@ class StartupWorkload(unittest.TestCase):
                 (directory / "workload").symlink_to(binary)
                 return subprocess.run(
                     [sys.executable, "-B", script, action, path, *args],
-                    env={**os.environ, "PATH": str(directory)}, text=True, capture_output=True, timeout=10)
+                    env={**os.environ, "PATH": str(directory) + os.pathsep + os.defpath},
+                    text=True, capture_output=True, timeout=10)
 
             first = invoke("/bin/echo", "record", "/usr/bin/env", "LC_ALL=C", "workload")
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -752,7 +753,7 @@ class StartupWorkload(unittest.TestCase):
                 (["env", "TZ=UTC", "FRANKENLIBC_MODE=strict", "echo"], "cannot override"),
                 (["env", "PATH=/bin", "echo"], "search path")]:
             with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, reason):
-                startup_workload.workload_digest(dict(argv=argv, executables=[]))
+                startup_workload.workload_digest(dict(argv=argv, executables=[], helpers={}))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "startup.json"
             path.write_text("{")
@@ -3032,6 +3033,7 @@ class StartupCommandCoverage(unittest.TestCase):
             self.assertEqual(plan[mode]["stress_sort_1"], {
                 "argv": ["/usr/bin/env", "LC_ALL=C", "/bin/sort", run_dir + "/fixture.input.txt"],
                 "executables": [{"index": 0}, {"index": 2}],
+                "helpers": {"timeout": "", "env": ""},
             })
         for name in scope["both"]:
             self.assertEqual(plan["strict"][name], plan["hardened"][name], name)
@@ -3099,10 +3101,12 @@ class StartupCommandCoverage(unittest.TestCase):
         commands["stress_echo_2"] = commands["stress_echo_1"]
         commands["stress_link_5"] = sort
         commands["stress_python_4"] = dict(python, executables=[dict(index=0, sha256="0" * 64)])
+        commands["stress_sort_3"] = dict(sort, helpers=dict(sort["helpers"], timeout="0" * 64))
         self.assertEqual(list(startup_workload.startup_command_conflicts(commands, commands)), [
             "stress_echo_1 and stress_echo_2 use the same command",
             "coreutils_sort_fixture and stress_link_5 use the same command",
             "stress_python_1 and stress_python_4 repeat a command with different executables",
+            "coreutils_sort_fixture and stress_sort_3 repeat a command with different executables",
         ])
 
 
@@ -3186,6 +3190,28 @@ class StartupReplay(unittest.TestCase):
             timing = root / "timing.tsv"
             timing.write_text("".join(lines))
             self.assertEqual(read(1)[0]["latency_ratio_ppm"], 2200000)
+            report = dict(run_id="run", lib_sha256=lib)
+            case = dict(mode="strict", case="echo", startup_samples=read(1), selected_sample=1,
+                        startup_command=startup_workload.load_command(root / "startup.json"),
+                        baseline_latency_ns=100, preload_latency_ns=220, latency_ratio_ppm=2200000,
+                        latency_ratio_range_ppm=[1000000, 4400000])
+            self.assertIsNone(startup_workload.startup_pair_error(case, report))
+            for selection in (True, 2, None):
+                with self.subTest(selection=selection):
+                    self.assertIn("selected startup", startup_workload.startup_pair_error(
+                        dict(case, selected_sample=selection), report))
+            for channel in ("stdout", "stderr"):
+                for arm in ("baseline", "preload"):
+                    field = f"{arm}_{channel}_sha256"
+                    for replacement in (None, "0" * 64):
+                        samples = read(1)
+                        if replacement is None:
+                            del samples[1][field]
+                        else:
+                            samples[1][field] = replacement
+                        with self.subTest(field=field, replacement=replacement):
+                            self.assertEqual(startup_workload.startup_pair_error(
+                                dict(case, startup_samples=samples), report), f"sample 2 {channel} digest mismatch")
             row["preload_latency_ns"] = "100"
             with self.assertRaisesRegex(ValueError, "selected sample contradicts preload_latency_ns"):
                 read(1)
@@ -3220,15 +3246,26 @@ class StartupReplay(unittest.TestCase):
                     (root / f"{prefix}{name}.txt").write_bytes(b"diagnostic\x00\xff\n")
                 (root / f"{prefix}baseline.stdout.txt").write_bytes(b"A=1\n")
                 (root / f"{prefix}stdout.txt").write_bytes(
-                    b"A=1\nLD_PRELOAD=lib\n" if not prefix else b"A=2\nLD_PRELOAD=lib\n")
+                    (b"A=1\n" if not prefix else b"A=2\n") + b"FRANKENLIBC_MODE=hardened\nLD_PRELOAD=lib\n")
 
             def read():
-                return startup_workload.read_samples(root, row, "run", lib)[1]
+                return startup_workload.read_samples(root, row, "run", lib, "lib")[1]
 
             first, last = read()
             self.assertEqual(first["baseline_stdout_sha256"], first["preload_stdout_sha256"])
             self.assertNotEqual(last["baseline_stdout_sha256"], last["preload_stdout_sha256"])
             self.assertEqual(last["baseline_rc"], 124)
+            for injected in (b"", b"FRANKENLIBC_MODE=strict\nLD_PRELOAD=lib\n",
+                             b"FRANKENLIBC_MODE=hardened\nLD_PRELOAD=other\n",
+                             b"FRANKENLIBC_MODE=hardened\nLD_PRELOAD=lib\nLD_PRELOAD=lib\n"):
+                (root / "stdout.txt").write_bytes(b"A=1\n" + injected)
+                with self.subTest(injected=injected), self.assertRaisesRegex(ValueError, "library environment"):
+                    read()
+            (root / "stdout.txt").write_bytes(b"A=1\nFRANKENLIBC_MODE=hardened\nLD_PRELOAD=lib\n")
+            (root / "baseline.stdout.txt").write_bytes(b"A=1\nLD_PRELOAD=lib\n")
+            with self.assertRaisesRegex(ValueError, "library environment"):
+                read()
+            (root / "baseline.stdout.txt").write_bytes(b"A=1\n")
             row["selected_sample"] = "1"
             with self.assertRaisesRegex(ValueError, "selected sample"):
                 read()
@@ -3236,9 +3273,68 @@ class StartupReplay(unittest.TestCase):
             (root / "confirm-2.stderr.txt").write_bytes(b"diagnostic\x00\xfe\n")
             with self.assertRaisesRegex(ValueError, "sample 2 stderr"):
                 read()
-            (root / "confirm-2.stdout.txt").write_bytes(b"A=1\nLD_PRELOAD=lib\n")
+            (root / "confirm-2.stdout.txt").write_bytes(b"A=1\nFRANKENLIBC_MODE=hardened\nLD_PRELOAD=lib\n")
             with self.assertRaisesRegex(ValueError, "sample 2 stdout"):
                 read()
+
+    def test_compressor_replacement_behind_env_bash_and_tar_is_detected(self):
+        label = "tar_xz_roundtrip"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / label
+            directory.mkdir()
+            path = directory / "startup.json"
+            plan = startup_workload.startup_plan(tmp, "host")
+            argv = plan["strict"][label]["argv"]
+            cli = [sys.executable, "-B", ROOT / "scripts/startup_workload.py"]
+            for parent, target in ((root, "/bin/echo"), (directory, sys.executable)):
+                (parent / "xz").symlink_to(target)
+                (parent / "tar").symlink_to("/bin/echo")
+            original = dict(PATH=f"{root}:{os.defpath}")
+            changed = dict(PATH=f"{directory}:{os.defpath}")
+            digest = subprocess.check_output(
+                [*cli, "record", path, *argv], env=original, text=True, timeout=10).strip()
+            verify = [*cli, "verify", path, digest]
+            subprocess.run(verify, env=original, check=True, timeout=10)
+            result = subprocess.run(verify, env=changed, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("executable changed", result.stderr)
+            command = startup_workload.load_command(path)
+            self.assertEqual(set(command["helpers"]), {"timeout", "env", "tar", "xz"})
+            self.assertEqual(startup_workload.workload_digest(command, label), digest)
+            gzip = "tar_gzip_roundtrip"
+            other = dict(command, argv=plan["strict"][gzip]["argv"], helpers={
+                "tar": "0" * 64, "gzip": "1" * 64,
+                "env": command["helpers"]["env"], "timeout": command["helpers"]["timeout"],
+            })
+            commands = {label: command, gzip: other}
+            self.assertEqual(list(startup_workload.startup_plan_conflicts(plan, commands, {"strict": commands})), [
+                f"smoke strict/{label}: startup executable 'tar' differs from {gzip}"])
+            command["helpers"].pop("xz")
+            with self.assertRaisesRegex(ValueError, "helper identity"):
+                startup_workload.workload_digest(command, label)
+            command["helpers"]["unknown"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "helper identity"):
+                startup_workload.workload_digest(command, label)
+            with self.assertRaisesRegex(ValueError, "helper inventory"):
+                startup_workload.command_spec(argv, "unlisted_shell")
+
+    def test_non_executable_plugin_bytes_are_part_of_the_workload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "fixture.so"
+            argv = ["/bin/echo", str(plugin)]
+            with self.assertRaisesRegex(ValueError, "missing startup plugin"):
+                startup_workload.capture(argv, "dlopen_ctor_threads")
+            plugin.write_bytes(b"fixture")
+            for label in ("dlopen_ctor_threads", "dlclose_tls_slot_free"):
+                path = Path(tmp) / label / "startup.json"
+                path.parent.mkdir()
+                digest = startup_workload.record(path, argv)
+                startup_workload.verify(path, digest)
+                with plugin.open("ab") as stream:
+                    stream.write(b"changed")
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, "executable changed"):
+                    startup_workload.verify(path, digest)
 
 
 if __name__ == "__main__":

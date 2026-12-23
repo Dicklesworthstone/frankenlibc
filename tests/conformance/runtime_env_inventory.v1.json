@@ -3134,7 +3134,7 @@
       "write_count": 12
     },
     {
-      "access_count": 710,
+      "access_count": 715,
       "accesses": [
         {
           "line": 196,
@@ -7610,18 +7610,25 @@
           "snippet": "for key in [\"FRANKENLIBC_MODE\", \"LD_PRELOAD\", \"PATH\", \"TMPDIR\"]:"
         },
         {
-          "line": 100,
+          "line": 141,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "if argv[index].startswith((\"LD_PRELOAD=\", \"LD_AUDIT=\", \"FRANKENLIBC_MODE=\")):"
         },
         {
-          "line": 179,
+          "line": 236,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
-          "snippet": "if not line.startswith((b\"FRANKENLIBC_MODE=\", b\"LD_PRELOAD=\")):"
+          "snippet": "if line.startswith((b\"FRANKENLIBC_MODE=\", b\"LD_PRELOAD=\")):"
+        },
+        {
+          "line": 273,
+          "operation": "write",
+          "path": "scripts/startup_workload.py",
+          "scope": "scripts",
+          "snippet": "injected = [f\"FRANKENLIBC_MODE={mode}\\n\".encode(), b\"LD_PRELOAD=\" + os.fsencode(lib_path) + b\"\\n\"]"
         },
         {
           "line": 80,
@@ -7645,11 +7652,39 @@
           "snippet": "assert modes[mode][\"FRANKENLIBC_MODE\"] == mode"
         },
         {
-          "line": 752,
+          "line": 753,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([\"env\", \"TZ=UTC\", \"FRANKENLIBC_MODE=strict\", \"echo\"], \"cannot override\"),"
+        },
+        {
+          "line": 3249,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "(b\"A=1\\n\" if not prefix else b\"A=2\\n\") + b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=lib\\n\")"
+        },
+        {
+          "line": 3258,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "for injected in (b\"\", b\"FRANKENLIBC_MODE=strict\\nLD_PRELOAD=lib\\n\","
+        },
+        {
+          "line": 3259,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=other\\n\","
+        },
+        {
+          "line": 3260,
+          "operation": "write",
+          "path": "scripts/test_ws8_build.py",
+          "scope": "scripts",
+          "snippet": "b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=lib\\nLD_PRELOAD=lib\\n\"):"
         },
         {
           "line": 11,
@@ -8127,7 +8162,7 @@
       },
       "read_count": 63,
       "reference_count": 229,
-      "write_count": 423
+      "write_count": 428
     },
     {
       "access_count": 3,
@@ -11123,7 +11158,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2597,
+          "line": 2598,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -12286,7 +12321,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 2597,
+          "line": 2598,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",

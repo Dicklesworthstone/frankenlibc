@@ -11,6 +11,44 @@ import subprocess
 import sys
 
 
+# Names resolved inside the fixed smoke commands. Keep these out of the
+# measured argv. In particular, tar launches its compressor on our behalf.
+HELPERS = {
+    "aa_features_abi_unknown_option": ("aa-features-abi",),
+    "catopen_nlspath_search": ("/bin/sh", "rm"),
+    "environ_semantics": ("/bin/sh",),
+    "find_sorted": ("find", "sort"),
+    "fork_multithreaded_parent": ("/bin/echo", "/bin/sh", "/bin/true"),
+    "gencat_create_merge": ("mktemp", "gencat", "od"),
+    "getent_initgroups": ("getent",),
+    "getent_usage_error": ("getent",),
+    "gnulib_regressions": ("/bin/sh",),
+    "gzip_roundtrip": ("gzip",),
+    "iconv_prog_omit_invalid": ("iconv",),
+    "pthread_cancel": ("/bin/sh", "sleep"),
+    "python3_subprocess": ("echo",),
+    "rlimit_data_10mb_shell_tools": ("/bin/echo", "/usr/bin/env", "/bin/grep"),
+    "sed_global_word_anchor": ("sed",),
+    "spawn_concurrent_fork": ("/bin/true",),
+    "ssh_canonicalize_localhost": ("ssh", "grep"),
+    "stdio_file_layout_popen": ("/bin/sh",),
+    "stdio_read_window": ("/bin/sh",),
+    "tar_gzip_roundtrip": ("tar", "gzip"),
+    "tar_xz_roundtrip": ("tar", "xz"),
+}
+PLUGIN_CASES = {"dlopen_ctor_threads", "dlclose_tls_slot_free"}
+
+
+def helper_names(label, argv):
+    # Both arms are timed through timeout -> env, even for direct fixtures.
+    yield from ("timeout", "env")
+    yield from HELPERS.get(label, ())
+    if label in PLUGIN_CASES:
+        if len(argv) != 2 or not argv[1]:
+            raise ValueError(f"{label}: missing startup plugin argument")
+        yield argv[1]
+
+
 def startup_plan(run_dir, hostname):
     """Expand the smoke runner's commands without executing any of them."""
     if not isinstance(run_dir, str) or not run_dir or "\0" in run_dir:
@@ -41,7 +79,7 @@ def startup_plan(run_dir, hostname):
         plan[mode][name] = command_spec([
             hostname if arg == "@HOSTNAME@" else arg.replace("@RUN_DIR@", run_dir)
             for arg in argv
-        ])
+        ], name)
         pos = end
     return plan
 
@@ -76,10 +114,13 @@ def startup_plan_conflicts(plan, commands, required):
             if name not in plan[mode] or argv != plan[mode][name]["argv"]:
                 yield f"smoke {mode}/{name}: startup command differs from workload plan"
                 continue
-            for executable in command["executables"]:
-                program = argv[executable["index"]]
-                digest, first = providers.setdefault(program, (executable["sha256"], name))
-                if digest != executable["sha256"]:
+            if command["helpers"].keys() != plan[mode][name]["helpers"].keys():
+                yield f"smoke {mode}/{name}: startup helpers differ from workload plan"
+                continue
+            programs = [(argv[e["index"]], e["sha256"]) for e in command["executables"]]
+            for program, actual in [*programs, *command["helpers"].items()]:
+                digest, first = providers.setdefault(program, (actual, name))
+                if digest != actual:
                     yield (f"smoke {mode}/{name}: startup executable {program!r} "
                            f"differs from {first}")
 
@@ -106,36 +147,47 @@ def executable_indices(argv):
             raise ValueError("unsupported startup env option")
 
 
-def command_spec(argv):
+def command_spec(argv, label=None):
     if not argv:
         raise ValueError("empty startup command")
-    return {"argv": argv, "executables": [{"index": i} for i in executable_indices(argv)]}
+    executables = [{"index": i} for i in executable_indices(argv)]
+    if (os.path.basename(argv[executables[-1]["index"]]) in ("sh", "bash")
+            and "-c" in argv and label not in HELPERS):
+        raise ValueError(f"{label}: missing shell workload helper inventory")
+    return {"argv": argv, "executables": executables, "helpers": dict.fromkeys(helper_names(label, argv), "")}
 
 
-def capture(argv):
-    command = command_spec(argv)
+def file_digest(name, *, plugin=False):
+    program = name if plugin else shutil.which(name)
+    if not program or not Path(program).is_file():
+        raise ValueError(f"missing startup {'plugin' if plugin else 'executable'} {name!r}")
+    with open(program, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def capture(argv, label=None):
+    command = command_spec(argv, label)
     for executable in command["executables"]:
-        index = executable["index"]
-        program = shutil.which(argv[index])
-        if not program or not Path(program).is_file():
-            raise ValueError(f"missing startup executable {argv[index]!r}")
-        digest = hashlib.sha256()
-        with open(program, "rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        executable["sha256"] = digest.hexdigest()
+        executable["sha256"] = file_digest(argv[executable["index"]])
+    for name in command["helpers"]:
+        command["helpers"][name] = file_digest(name, plugin=label in PLUGIN_CASES and name == argv[1])
     return command
 
 
-def workload_digest(command):
+def workload_digest(command, label=None):
     """Validate a recorded command without resolving report paths on the replay host."""
-    if not isinstance(command, dict) or command.keys() != {"argv", "executables"}:
+    if not isinstance(command, dict) or command.keys() != {"argv", "executables", "helpers"}:
         raise ValueError("missing or malformed startup command")
     argv, executables = command["argv"], command["executables"]
     if (not isinstance(argv, list) or not argv
             or any(not isinstance(arg, str) or "\0" in arg for arg in argv)):
         raise ValueError("invalid startup argv")
-    indices = list(executable_indices(argv))
+    plan = command_spec(argv, label)
+    helpers = command["helpers"]
+    if (not isinstance(helpers, dict) or helpers.keys() != plan["helpers"].keys()
+            or any(not isinstance(d, str) or not re.fullmatch("[0-9a-f]{64}", d) for d in helpers.values())):
+        raise ValueError("missing or invalid startup helper identity")
+    indices = [item["index"] for item in plan["executables"]]
     if not isinstance(executables, list) or len(executables) != len(indices):
         raise ValueError("incomplete startup executable list")
     for index, record in zip(indices, executables, strict=True):
@@ -149,8 +201,11 @@ def workload_digest(command):
 
 
 def record(path, argv):
-    command = capture(argv)
-    digest = workload_digest(command)
+    # The runner always stores MODE/CASE/startup.json. Use that trusted
+    # case name for capture and verification, never a list from the report.
+    label = path.parent.name
+    command = capture(argv, label)
+    digest = workload_digest(command, label)
     with path.open("x", encoding="utf-8") as stream:
         json.dump(command, stream, sort_keys=True)
     return digest
@@ -166,30 +221,36 @@ def load_command(path):
 
 def verify(path, expected):
     command = load_command(path)
-    if workload_digest(command) != expected or capture(command["argv"]) != command:
+    label = path.parent.name
+    if workload_digest(command, label) != expected or capture(command["argv"], label) != command:
         raise ValueError(f"{path}: startup command or executable changed during timing")
 
 
-def stream_digest(path, normalize_env):
+def stream_digest(path, normalize_env, expected_env=None):
     """Hash the bytes compared by compare_case_stdout or cmp, including binary output."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         if normalize_env:
+            injected = []
             for line in stream:
-                if not line.startswith((b"FRANKENLIBC_MODE=", b"LD_PRELOAD=")):
+                if line.startswith((b"FRANKENLIBC_MODE=", b"LD_PRELOAD=")):
+                    injected.append(line)
+                else:
                     digest.update(line)
+            if expected_env is not None and sorted(injected) != sorted(expected_env):
+                raise ValueError(f"{path}: unexpected startup mode or library environment")
         else:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
     return digest.hexdigest()
 
 
-def read_samples(directory, row, run_id, lib_sha256):
+def read_samples(directory, row, run_id, lib_sha256, lib_path=None):
     source = directory / "timing.tsv"
     if not source.is_file() and row["perf_required"] == "0":
         return None, []  # Preload-only probes and optional skips have no baseline.
     command = load_command(directory / "startup.json")
-    expected = workload_digest(command)
+    expected = workload_digest(command, row["label"])
     pairs = []
     with source.open(encoding="utf-8") as stream:
         for fields in csv.reader(stream, delimiter="\t"):
@@ -205,8 +266,13 @@ def read_samples(directory, row, run_id, lib_sha256):
             hashes = {}
             for channel, flag in (("stdout", stdout), ("stderr", stderr)):
                 normalize = label == "coreutils_env" and channel == "stdout"
-                host = stream_digest(directory / f"{prefix}baseline.{channel}.txt", normalize)
-                candidate = stream_digest(directory / f"{prefix}{channel}.txt", normalize)
+                injected = None
+                if normalize and pre_rc == "0":
+                    if not lib_path:
+                        raise ValueError(f"{source}: missing startup library path")
+                    injected = [f"FRANKENLIBC_MODE={mode}\n".encode(), b"LD_PRELOAD=" + os.fsencode(lib_path) + b"\n"]
+                host = stream_digest(directory / f"{prefix}baseline.{channel}.txt", normalize, [])
+                candidate = stream_digest(directory / f"{prefix}{channel}.txt", normalize, injected)
                 if flag != str(int(host == candidate)):
                     raise ValueError(f"{source}: sample {index} {channel} differs from recorded comparison")
                 hashes[f"baseline_{channel}_sha256"] = host
@@ -240,6 +306,58 @@ def read_samples(directory, row, run_id, lib_sha256):
     return command, pairs
 
 
+def startup_pair_error(case, report):
+    """Replay successful measurements offline without opening any reported path."""
+    samples = case.get("startup_samples")
+    if not isinstance(samples, list) or len(samples) != 3:
+        return "expected three startup pairs"
+    try:
+        expected = workload_digest(case.get("startup_command"), case["case"])
+    except ValueError as exc:
+        return str(exc)
+    ratios = []
+    for index, pair in enumerate(samples, 1):
+        if (not isinstance(pair, dict) or type(pair.get("sample")) is not int
+                or pair["sample"] != index):
+            return f"invalid sample number {index}"
+        for field in ("run_id", "lib_sha256", "mode", "case"):
+            source = report if field in ("run_id", "lib_sha256") else case
+            if pair.get(field) != source[field]:
+                return f"sample {index} {field} mismatch"
+        if pair.get("workload_sha256") != expected:
+            return f"sample {index} workload SHA-256 mismatch"
+        for field in ("baseline_rc", "preload_rc"):
+            if type(pair.get(field)) is not int or pair[field] != 0:
+                return f"sample {index} invalid {field}"
+        if pair.get("stdout_match") is not True or pair.get("stderr_match") is not True:
+            return f"sample {index} stream mismatch"
+        for channel in ("stdout", "stderr"):
+            digest = pair.get(f"baseline_{channel}_sha256")
+            if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                    or pair.get(f"preload_{channel}_sha256") != digest):
+                return f"sample {index} {channel} digest mismatch"
+        base, pre = pair.get("baseline_latency_ns"), pair.get("preload_latency_ns")
+        if type(base) is not int or base <= 0 or type(pre) is not int or pre <= 0:
+            return f"sample {index} invalid duration"
+        ratio = pre * 1_000_000 // base
+        if type(pair.get("latency_ratio_ppm")) is not int or pair["latency_ratio_ppm"] != ratio:
+            return f"sample {index} ratio mismatch"
+        ratios.append(ratio)
+    low, median, high = sorted(ratios)
+    bounds = case.get("latency_ratio_range_ppm")
+    if bounds != [low, high] or any(type(value) is not int for value in bounds):
+        return "startup ratio range mismatch"
+    selected = case.get("selected_sample")
+    if type(selected) is not int or not 1 <= selected <= len(samples):
+        return "invalid selected startup sample"
+    pair = samples[selected - 1]
+    if pair["latency_ratio_ppm"] != median or any(
+            type(case.get(key)) is not int or pair[key] != case[key]
+            for key in ("latency_ratio_ppm", "baseline_latency_ns", "preload_latency_ns")):
+        return "selected startup pair is not the measured median"
+    return None
+
+
 def startup_command_conflicts(commands, measured_names):
     """Find required labels that count the same command twice within a mode."""
     # run_suite_for_mode repeats the link and sort fixtures and one Python
@@ -259,7 +377,7 @@ def startup_command_conflicts(commands, measured_names):
             other = seen[argv]
             if workload(name) != workload(other):
                 yield f"{other} and {name} use the same command"
-            elif command["executables"] != commands[other]["executables"]:
+            elif command != commands[other]:
                 yield f"{other} and {name} repeat a command with different executables"
         else:
             seen[argv] = name
@@ -293,6 +411,12 @@ if __name__ == "__main__":
         elif action == "replay" and len(args) >= 2:
             for mode, label, argv in replay_commands(Path(filename), args[0], args[1:]):
                 program = argv[list(executable_indices(argv))[-1]]
+                # Report a missing optional inner tool as an unrun case even
+                # when the shell that would have launched it is installed.
+                for helper in HELPERS.get(label, ()):
+                    if not shutil.which(helper):
+                        program = helper
+                        break
                 for field in (str(len(argv)), mode, label, program, *argv):
                     sys.stdout.buffer.write(field.encode() + b"\0")
         else:

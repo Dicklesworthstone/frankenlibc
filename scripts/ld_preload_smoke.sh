@@ -885,8 +885,8 @@ run_case() {
   printf '%q ' "$@" > "${case_dir}/command.shline"
   echo "" >> "${case_dir}/command.shline"
 
-  # Capture argv losslessly and check the executable bytes on both sides of
-  # the entire triplet, outside the two clocks used for each pair.
+  # Capture argv, wrappers, helper programs and fixture DSOs on both sides
+  # of the triplet, outside the two clocks used for each pair.
   local workload_sha256
   workload_sha256="$(python3 -B "${ROOT}/scripts/startup_workload.py" record "${case_dir}/startup.json" "$@")" || exit 2
 
@@ -1812,7 +1812,8 @@ with source.open(encoding="utf-8") as fh:
     reader = csv.DictReader(fh, delimiter="\t")
     for row in reader:
         command, pairs = read_samples(source.parent / row["mode"] / row["label"], row,
-                                      env["LD_PRELOAD_SMOKE_RUN_ID"], env["LD_PRELOAD_SMOKE_LIB_SHA256"])
+                                      env["LD_PRELOAD_SMOKE_RUN_ID"], env["LD_PRELOAD_SMOKE_LIB_SHA256"],
+                                      env["LD_PRELOAD_SMOKE_LIB_PATH"])
         ratios = [pair["latency_ratio_ppm"] for pair in pairs]
         cases.append(
             {
@@ -1844,6 +1845,11 @@ with source.open(encoding="utf-8") as fh:
         )
 
 replay = sys.argv[2:3] == ["--replay-startup"]
+measured = {}
+for case in cases:
+    command = case["startup_command"]
+    if command and measured.setdefault(case["case"], command) != command:
+        raise SystemExit(f"startup command or helpers changed between modes for {case['case']}")
 if replay:
     expected = replay_commands(source.parent, env["LD_PRELOAD_SMOKE_HOSTNAME"], sys.argv[4:])
     for (mode, name, argv), case in zip(expected, cases, strict=True):
