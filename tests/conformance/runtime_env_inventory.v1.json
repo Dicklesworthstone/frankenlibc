@@ -644,14 +644,14 @@
       "access_count": 4,
       "accesses": [
         {
-          "line": 1103,
+          "line": 1137,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
           "snippet": "active = \"FRANKENLIBC_CLOSURE_REEXEC_ACTIVE\""
         },
         {
-          "line": 1193,
+          "line": 1227,
           "operation": "reference",
           "path": "scripts/test_abi_audit.py",
           "scope": "scripts",
@@ -8051,14 +8051,14 @@
           "snippet": "name = os.fsencode(os.environ[\"FRANKENLIBC_MODE\"])"
         },
         {
-          "line": 785,
+          "line": 842,
           "operation": "reference",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",
           "snippet": "command.extend([\"--setenv\", \"LD_PRELOAD\", provider, \"--setenv\", \"FRANKENLIBC_MODE\", mode])"
         },
         {
-          "line": 1617,
+          "line": 1675,
           "operation": "read",
           "path": "tests/integration/test_preload_release.py",
           "scope": "tests",

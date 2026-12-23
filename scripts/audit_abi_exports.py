@@ -1260,22 +1260,50 @@ def image_hosts(read, report, errors):
         errors.extend(image_nameservers(read, report))
 
 
+def image_nameserver(token, interfaces, errors, number):
+    """Mirror resolv::config::parse_nameserver without looking up interfaces on this host."""
+    literal, marker, zone = token.partition(b"%")
+    if not marker:
+        return str(ipaddress.ip_address(literal.decode("ascii")))
+    ip = ipaddress.IPv6Address(literal.decode("ascii"))
+    if zone.isdigit():
+        digits = zone.lstrip(b"0") or b"0"
+        if len(digits) <= 10 and int(digits) <= 0xffffffff:
+            return f"{ip}%{digits.decode('ascii')}" if digits != b"0" else str(ip)
+    # Test the IPv6 prefix directly. Python's is_link_local can also
+    # classify IPv4-mapped 169.254/16 addresses as link-local.
+    elif ip in ipaddress.IPv6Network("fe80::/10") or (ip.packed[0] == 0xff and (ip.packed[1] & 15) in (1, 2)):
+        # A named zone requires if_nametoindex in the target network namespace.
+        if (0 < len(zone) < 16 and zone.isascii() and zone not in (b".", b"..")
+                and not re.search(rb"[\x00-\x20\x7f%/:]", zone)):
+            name = zone.decode("ascii")
+            interfaces.append(name)
+            return f"{ip}%{name}"
+    # A rejected zone leaves an unscoped IPv6 address in this slot. Dropping
+    # the whole entry would incorrectly promote a fourth server into MAXNS.
+    errors.append(f"invalid nameserver scope in etc/resolv.conf:{number}")
+    return str(ip)
+
+
 def image_nameservers(read, report):
     errors = []
     try:
         servers = []
-        for line in read("etc/resolv.conf").split(b"\n"):
+        interfaces = []
+        for number, line in enumerate(read("etc/resolv.conf").split(b"\n"), 1):
             # ResolverConfig::parse_line separates fields only on spaces
             # and tabs. Other separators can leave it with no nameservers.
             words = re.split(rb"[ \t]+", line.strip(CONFIG_WHITESPACE), maxsplit=2)
             if words[:1] == [b"nameserver"]:
                 try:
-                    servers.append(str(ipaddress.ip_address(words[1].decode("ascii"))))
+                    servers.append(image_nameserver(words[1], interfaces, errors, number))
                 except (IndexError, ValueError):
                     errors.append("invalid nameserver in etc/resolv.conf")
                 if len(servers) == 3:  # frankenlibc_core::resolv::config::MAX_NAMESERVERS
                     break
         report["nameservers"] = servers
+        if interfaces:
+            report["nameserver_interfaces"] = list(dict.fromkeys(interfaces))
         if not servers:
             errors.append("no explicit nameserver in etc/resolv.conf")
     except ValueError as error:

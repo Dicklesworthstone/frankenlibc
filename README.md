@@ -239,10 +239,8 @@ including `libcrypt.so.1`, `libstdc++.so.6`, `libgcc_s.so.1` and constructor-onl
 SONAME or the basename for unversioned application DSOs without one. It checks named versions
 and the first matching definition in each program's breadth-first lookup order.
 
-Read `startup_scopes` for each program's `members`, `blockers` and `blocked` verdict. A shared DSO can
-need a callback only one program exports. The loader accepts 128 nonempty `PT_TLS` modules, counting
-aliases once. Incomplete or foreign scopes report `static_tls_modules` as `null`. The `consumers` rows
-describe individual files. The top-level `blocked` covers all supplied files and the image configuration.
+Read `startup_scopes` for each program's `members`, `blockers` and `blocked` verdict. A shared DSO can need a callback only one program exports. The loader accepts 128 nonempty `PT_TLS` modules, counting aliases once.
+Incomplete or foreign scopes report `static_tls_modules` as `null`. The `consumers` rows describe individual files. The top-level `blocked` covers all supplied files and the image configuration.
 
 `unsupported_loader_requirements` lists relocation types from `DT_RELA` and `DT_JMPREL` that the
 target loader cannot apply. The audit ignores link-time records outside these tables. For a COPY
@@ -252,6 +250,8 @@ Include `--consumer ./ld-frankenlibc.so` for strong imports from the interpreter
 The audit checks interpreter version definitions when present. A named request can bind to a matching runtime version or a plain loader export. A default export at another version cannot satisfy it. See `companion_errors` for missing providers, version mismatches, incompatible symbols, AArch64 calling convention errors and required NSS modules.
 
 Add `--image-root ./rootfs --locale en_US.UTF-8` for offline checks. See `image.nss_sources` for inherited policies and active `compat` backends. External NSS modules and NSS use of DNS without an explicit nameserver block the image. Direct lookups bypass the hosts policy. For example, `res_query` needs a nameserver in the image’s `/etc/resolv.conf` even with `hosts: files`, and `_nss_files_gethostbyname_r` needs `/etc/hosts` even with `hosts: dns`.
+
+`image.nameservers` lists up to three server slots. An invalid IPv6 scope blocks qualification and leaves the address in its slot with scope zero. `image.nameserver_interfaces` lists interface names to check in the target network namespace. The offline audit cannot verify their presence. A missing interface resolves to scope zero at runtime.
 
 For files lookups by name, `image.hosts_multi` reports whether a family-specific lookup returns all matching addresses. The last `multi on` or `multi off` in the image’s `/etc/host.conf` wins. The default is off. The audit hashes the optional file, accepts `reorder off` and flags malformed or unsupported directives. It ignores process overrides. Run `test_image_host_conf_multi` to compare IPv4 and IPv6 results in isolated images.
 

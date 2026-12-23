@@ -721,20 +721,77 @@ def interface_snapshot(bind):
         release(links)
 
 
-def resolver_probe(provider, operation):
-    import socket
-    import time
-    from functools import partial
-
-    # The prefix of GNU struct __res_state through nsaddr_list. Read the
-    # image settings first, then change only the port to avoid privileges.
+def resolver_state(bind):
+    # GNU struct __res_state through _u._ext.nsaddrs. IPv6 servers use
+    # pointers in the extension at the same indices as IPv4 inline slots.
     class Server(c.Structure):
         _fields_ = [("family", c.c_ushort), ("port", c.c_ushort), ("ip", c.c_ubyte * 4),
                     ("padding", c.c_ubyte * 8)]
 
+    class Server6(c.Structure):
+        _fields_ = [("family", c.c_ushort), ("port", c.c_ushort), ("flow", c.c_uint),
+                    ("ip", c.c_ubyte * 16), ("scope", c.c_uint)]
+
+    class Extension(c.Structure):
+        _fields_ = [("count", c.c_ushort), ("mapping", c.c_ushort * 3), ("sockets", I * 3),
+                    ("count6", c.c_ushort), ("init", c.c_ushort), ("servers", c.POINTER(Server6) * 3)]
+
     class State(c.Structure):
         _fields_ = [("retrans", I), ("retry", I), ("options", c.c_ulong), ("count", I),
-                    ("servers", Server * 3)]
+                    ("servers", Server * 3), ("id", c.c_ushort), ("search", P * 7), ("domain", c.c_char * 256),
+                    ("pfcode", c.c_ulong), ("bits", c.c_uint), ("sort_list", c.c_uint * 20),
+                    ("qhook", P), ("rhook", P), ("herr", I), ("vcsock", I), ("flags", c.c_uint),
+                    ("extension", Extension)]
+
+    assert bind("__res_init", I)() == 0
+    return bind("__res_state", c.POINTER(State))().contents
+
+
+def nameserver_scope_probe(provider):
+    import socket
+    from functools import partial
+
+    state = resolver_state(partial(abi, provider=provider))
+    assert 0 < state.count <= 3
+    servers = []
+    for index in range(state.count):
+        server = state.extension.servers[index].contents
+        assert server.family == socket.AF_INET6 and socket.ntohs(server.port) == 53
+        servers.append([socket.inet_ntop(server.family, bytes(server.ip)), server.scope])
+    return servers
+
+
+def test_image_nameserver_scope(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from audit_abi_exports import image_configuration
+
+    # Only loopback exists in the fresh namespace. A name missing there
+    # falls back to scope zero, even if it exists on the audit host.
+    ips = ["fe80::53", "fe80::53", "2001:db8::53"]
+    for i, (zones, scopes, reported, blocked) in enumerate((
+        (("lo", "00003", "4294967295"), [1, 3, 4294967295],
+         ["fe80::53%lo", "fe80::53%3", "2001:db8::53%4294967295"], False),
+        (("missing0", "4294967296", "lo"), [0, 0, 0],
+         ["fe80::53%missing0", "fe80::53", "2001:db8::53"], True),
+    )):
+        root = tmp_path / str(i)
+        etc = root / "etc"
+        etc.mkdir(parents=True)
+        (etc / "nsswitch.conf").write_text("hosts: dns\n")
+        lines = [f"nameserver {ip}%{zone}\n" for ip, zone in zip(ips, zones, strict=True)]
+        (etc / "resolv.conf").write_text("".join(lines) + "nameserver 2001:db8::54\n")
+        image = image_configuration(root, None)
+        assert image["blocked"] is blocked and image["nameserver_interfaces"] == [zones[0]], image
+        assert image["nameservers"] == reported, image
+        results = image_results("nameserver_scope", ["--ro-bind", str(etc), "/etc"])
+        assert results["glibc"] == [[ip, n] for ip, n in zip(ips, scopes, strict=True)], results
+        assert all(results[mode] == results["glibc"] for mode in MODES), results
+
+
+def resolver_probe(provider, operation):
+    import socket
+    import time
+    from functools import partial
 
     # Check the kernel's view of this namespace independently of the DSO's
     # if_nameindex and the inherited mount of /sys/class/net.
@@ -743,8 +800,8 @@ def resolver_probe(provider, operation):
     bind = partial(abi, provider=provider)
     if operation == "interfaces":
         return [interface_snapshot(bind), 0]
-    assert bind("__res_init", I)() == 0
-    state = bind("__res_state", c.POINTER(State))().contents
+    # Read the image settings first, then change only the port to avoid privileges.
+    state = resolver_state(bind)
     assert (state.retrans, state.retry, state.count) == (1, 1, 1)
     server = state.servers[0]
     assert server.family == socket.AF_INET and bytes(server.ip) == socket.inet_aton("127.0.0.1")
@@ -1604,6 +1661,7 @@ if __name__ == "__main__":
     workload = sys.argv[1]
     probes = {"resolver": resolver_probe, "locale": locale_probe, "files_host": files_host_probe,
               "hosts_multi": hosts_multi_probe,
+              "nameserver_scope": nameserver_scope_probe,
               "locale_names": locale_names_probe, "locale_width": locale_width_probe,
               "netdb": netdb_probe, "accounts": account_probe, "nis_xdr": nis_xdr_probe,
               "nis_errors": nis_errors_probe}

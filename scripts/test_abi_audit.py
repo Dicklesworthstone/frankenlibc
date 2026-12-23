@@ -1,6 +1,7 @@
 """Regression controls for the release ABI drift gate."""
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -160,6 +161,38 @@ class ImageAudit(unittest.TestCase):
             result = image_configuration(self.image("hosts: dns", resolver=line), None)
             self.assertTrue(result["blocked"], result)
             self.assertEqual(result["nameservers"], [])
+
+    def test_nameserver_scope_ids_and_target_interfaces(self):
+        for token, expected, interfaces in (
+            ("fe80::53%00003", "fe80::53%3", []),
+            ("fe80::53%0", "fe80::53", []),
+            ("2001:db8::53%4294967295", "2001:db8::53%4294967295", []),
+            ("fe80::53%image0", "fe80::53%image0", ["image0"]),
+            ("ff01::53%lo", "ff01::53%lo", ["lo"]),
+            ("ff12::53%image0", "ff12::53%image0", ["image0"]),
+        ):
+            with self.subTest(token=token):
+                result = image_configuration(self.image("hosts: dns", resolver=f"nameserver {token}\n"), None)
+                self.assertFalse(result["blocked"], result)
+                self.assertEqual(result["nameservers"], [expected])
+                self.assertEqual(result.get("nameserver_interfaces", []), interfaces)
+
+    def test_invalid_nameserver_scope_still_consumes_a_server_slot(self):
+        for token in ("fe80::53%4294967296", "fe80::53%", "fe80::53%bad%scope", "fe80::53%123456789abcdefg",
+                      "2001:db8::53%lo", "::ffff:a9fe:1%lo", "ff05::53%lo", "fe80::53%" + "9" * 5000):
+            with self.subTest(token=token[:40]):
+                data = (f"nameserver {token}\nnameserver 192.0.2.1\n"
+                        "nameserver 192.0.2.2\nnameserver 192.0.2.3\n")
+                result = image_configuration(self.image("hosts: dns", resolver=data), None)
+                self.assertTrue(result["blocked"])
+                self.assertIn("invalid nameserver scope", result["errors"][0])
+                server, *rest = result["nameservers"]
+                self.assertEqual(ipaddress.IPv6Address(server), ipaddress.IPv6Address(token.partition("%")[0]))
+                self.assertEqual(rest, ["192.0.2.1", "192.0.2.2"])
+        data = "nameserver 192.0.2.1%lo\nnameserver 192.0.2.2\n"
+        result = image_configuration(self.image("hosts: dns", resolver=data), None)
+        self.assertTrue(result["blocked"])
+        self.assertEqual(result["nameservers"], ["192.0.2.2"])
 
     def test_hosts_whitespace_cannot_hide_default_dns(self):
         # The native scanner does not treat vertical tabs as whitespace.
@@ -470,6 +503,7 @@ class ImageAudit(unittest.TestCase):
         for root, error in ((self.image(), "missing image file"),
                             (self.image(resolver="# empty\n"), "no explicit nameserver"),
                             (self.image(resolver="nameserver invalid\n"), "invalid nameserver"),
+                            (self.image(resolver="nameserver 2001:db8::53%lo\n"), "invalid nameserver scope"),
                             (outside, "resolves outside image"), (self.image(resolver=supplied), None)):
             with self.subTest(error=error):
                 result = self.audit_image(root, 3 if error else 0, "--consumer", probe)
