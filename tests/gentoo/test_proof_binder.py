@@ -12,6 +12,7 @@ Validates:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ validate_binder = pbv_mod.validate_binder
 build_counterexample_witness = pbv_mod.build_counterexample_witness
 file_sha256 = pbv_mod.file_sha256
 parse_source_ref = pbv_mod.parse_source_ref
+source_binder = pbv_mod.source_binder
 
 
 class TestObligationViolation(unittest.TestCase):
@@ -287,6 +289,7 @@ class TestValidateBinder(unittest.TestCase):
     def test_missing_binder(self) -> None:
         report = validate_binder(Path("/nonexistent"), REPO_ROOT)
         self.assertFalse(report.binder_valid)
+        self.assertFalse(report.to_dict()["accepted"])
 
     def test_bad_schema(self) -> None:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -294,6 +297,7 @@ class TestValidateBinder(unittest.TestCase):
             f.flush()
             report = validate_binder(Path(f.name), REPO_ROOT)
         self.assertFalse(report.binder_valid)
+        self.assertFalse(report.to_dict()["binder_valid"])
 
     def test_duplicate_ids(self) -> None:
         binder = {
@@ -345,6 +349,124 @@ class TestValidateBinder(unittest.TestCase):
         ]
         self.assertIn("EVIDENCE_MISSING", codes)
         self.assertIn("GATE_MISSING", codes)
+
+
+class TestSourceCoverage(unittest.TestCase):
+    def setUp(self) -> None:
+        self.binder = json.loads(BINDER_PATH.read_text())
+
+    def test_generator_preserves_every_binder_row_and_deferral(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/generate_proof_obligations_binder.py")],
+            text=True, capture_output=True, timeout=30, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout), self.binder)
+        self.assertEqual({ob["id"] for ob in self.binder["obligations"]},
+                         {f"PO-{n:02}" for n in range(1, 25)})
+
+    def test_independent_statement_review(self) -> None:
+        coverage = source_binder.source_coverage(self.binder, REPO_ROOT)
+        self.assertEqual(set(coverage["binder_only"]),
+                         {"PO-18", "PO-19", "PO-20", "PO-22", "PO-23", "PO-24"})
+        self.assertEqual(coverage["binder_only"]["PO-20"], "deferred")
+        # Original ordinals are a convenient independent audit of this revision
+        # only. Match on the actual text below, so reversing a list is harmless.
+        cases = [
+            ("PLAN_TO_PORT_GLIBC_TO_RUST.md", "## Proof Obligations (Must Exist Before Release)",
+             [*range(1, 15), None, 15, 16, None, None, 17, 21]),
+            ("PROPOSED_ARCHITECTURE.md", "### 3.3 Proof Targets",
+             [1, 2, 3, *range(5, 15), None, 15, 16, None, None, 17, *([None] * 10)]),
+        ]
+        rows = coverage["requirements"]
+        self.assertEqual(len(rows), 50)
+        self.assertEqual(len(coverage["unresolved_ids"]), 50)
+        for doc, heading, expected in cases:
+            section = (REPO_ROOT / doc).read_text().split(heading + "\n", 1)[1].split("\n#", 1)[0]
+            statements = re.findall(r"^(\d+)\. .+\n- (.+)$", section, re.MULTILINE)
+            self.assertEqual(len(statements), len(expected))
+            for ordinal, text in statements:
+                row, = [r for r in rows if r["document"] == doc and r["statement"] == text]
+                candidate = expected[int(ordinal) - 1]
+                self.assertEqual(row["mapped_ids"], [f"PO-{candidate:02}"] if candidate else [])
+                self.assertEqual(row["relation"] == "uncovered", candidate is None)
+                self.assertTrue(row["owner"] and row["issue"] and row["next_probes"])
+                self.assertTrue(row["residual"] and row["quantified_domain"] and row["assumptions"])
+        by_id = {r["source_id"]: r for r in rows}
+        self.assertEqual(by_id["plan.transition-entropy"]["overlap"], ["architecture.transition-entropy"])
+        self.assertEqual(by_id["plan.interaction-coverage"]["relation"], "narrower")
+        self.assertIn("minimum", by_id["plan.interaction-coverage"]["residual"])
+        self.assertEqual(by_id["architecture.interaction-coverage"]["relation"], "exact")
+        self.assertEqual(by_id["architecture.interaction-coverage"]["status"], "deferred")
+        self.assertEqual(by_id["architecture.admissibility"]["relation"], "narrower")
+        self.assertEqual(by_id["plan.rewrites"]["relation"], "narrower")
+
+    def test_reorder_both_documents_then_change_one_qualifier(self) -> None:
+        original = source_binder.source_coverage(self.binder, REPO_ROOT)
+        self.binder["obligations"].reverse()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for doc, heading in source_binder.SECTIONS.values():
+                body = (REPO_ROOT / doc).read_text().split(heading + "\n", 1)[1].split("\n#", 1)[0]
+                entries = re.findall(r"^\d+\. (.+\n- .+)$", body, re.MULTILINE)
+                reordered = [f"{i}. {item}" for i, item in enumerate(reversed(entries), 1)]
+                (root / doc).write_text(heading + "\n\n" + "\n\n".join(reordered))
+            result = source_binder.source_coverage(self.binder, root)
+            for before, after in zip(original["requirements"], result["requirements"], strict=True):
+                for field in ("source_id", "statement_sha256", "mapped_ids", "relation", "overlap"):
+                    self.assertEqual(before[field], after[field])
+            for doc, old, new in [
+                ("PLAN_TO_PORT_GLIBC_TO_RUST.md", "each API family", "one API family"),
+                ("PROPOSED_ARCHITECTURE.md", "all reachable abstract states", "one state"),
+                ("PROPOSED_ARCHITECTURE.md", "Conformal validity:", "Release gate qualification:"),
+            ]:
+                path = root / doc
+                valid = path.read_text()
+                path.write_text(valid.replace(old, new))
+                with self.assertRaisesRegex(ValueError, "unreviewed or duplicate"):
+                    source_binder.source_coverage(self.binder, root)
+                report = validate_binder(BINDER_PATH, root, dry_run=True)
+                self.assertTrue(any("unreviewed or duplicate" in error for error in report.errors))
+                self.assertFalse(report.to_dict()["accepted"])
+                path.write_text(valid)
+
+    def test_dependency_changes_cannot_silently_expand_credit(self) -> None:
+        rows = self.binder["obligations"]
+        controller = next(ob for ob in rows if ob["id"] == "PO-05")
+        deferred = next(ob for ob in rows if ob["id"] == "PO-20")
+        for change in (
+            dict(controller, scope={"modes": ["strict", "hardened"], "families": ["all"]}),
+            dict(controller, gates=controller["gates"][:-1]),
+            dict(controller, owner=""),
+            dict(deferred, status="discharged"),
+            dict(deferred, target_bead=""),
+        ):
+            altered = [change if ob["id"] == change["id"] else ob for ob in rows]
+            with self.assertRaisesRegex(ValueError, "unreviewed binder"):
+                source_binder.source_coverage(dict(self.binder, obligations=altered), REPO_ROOT)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            source_binder.source_coverage(dict(self.binder, obligations=rows[1:] + rows[-1:]), REPO_ROOT)
+
+    def test_full_scope_rejects_partial_or_missing_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "report.json"
+            log = Path(tmp) / "requirements.jsonl"
+            for scope, expected in (("bounded", 0), ("full", 1)):
+                result = subprocess.run(
+                    [sys.executable, str(VALIDATOR_SCRIPT), "--scope", scope, "--format", "json",
+                     "--output", str(output), "--source-log", str(log)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                report = json.loads(output.read_text())
+                self.assertTrue(report["binder_valid"])
+                self.assertEqual(report["accepted"], scope == "bounded")
+                self.assertEqual(report["source_coverage"]["status"], "incomplete")
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(rows, report["source_coverage"]["requirements"])
+                self.assertEqual(len(rows), 50)
+                for row in rows:
+                    self.assertIn(row["source_id"], report["source_coverage"]["unresolved_ids"])
+                    self.assertEqual(len(row["span"]), 2)
 
 
 class TestBinderValidationReport(unittest.TestCase):

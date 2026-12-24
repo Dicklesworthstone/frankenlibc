@@ -9,8 +9,9 @@
 //!   proof-traceability snapshot to catch silent drift.
 
 use crate::structured_log::{LogEmitter, LogEntry, LogLevel, Outcome, StreamKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -56,6 +57,17 @@ pub struct ProofBinderRegressionReport {
     pub extra_obligations: Vec<String>,
 }
 
+/// Reviewed design requirements are separate from the historical binder
+/// snapshot. Its integrity can pass with outstanding theorem obligations.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProofSourceCoverage {
+    pub status: String,
+    pub reason: String,
+    pub unresolved_ids: Vec<String>,
+    pub binder_only: BTreeMap<String, String>,
+    pub requirements: Vec<Value>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProofBinderProofSources {
     pub binder_json: String,
@@ -78,6 +90,7 @@ pub struct ProofBinderProofReport {
     pub python_tests: ProofBinderCommandReport,
     pub current_snapshot: ProofBinderSnapshotSummary,
     pub baseline_snapshot: ProofBinderSnapshotSummary,
+    pub source_coverage: ProofSourceCoverage,
     pub regression: ProofBinderRegressionReport,
 }
 
@@ -107,6 +120,9 @@ pub fn run_and_write(
     })?)?;
 
     let artifact_refs = vec![
+        "PLAN_TO_PORT_GLIBC_TO_RUST.md".to_string(),
+        "PROPOSED_ARCHITECTURE.md".to_string(),
+        "scripts/generate_proof_obligations_binder.py".to_string(),
         rel_path(workspace_root, &binder_path),
         rel_path(workspace_root, &baseline_path),
         rel_path(workspace_root, &validator_script),
@@ -127,13 +143,12 @@ pub fn run_and_write(
             .with_artifacts(artifact_refs.clone())
             .with_details(serde_json::json!({
                 "assumption": "the gate validates the checked-in proof binder, unit-test pack, and traceability snapshot parity",
-                "non_claim": "it does not prove Lean/Coq/Kani artifacts that are not yet represented in the checked-in binder",
+                "non_claim": "bounded binder checks exclude full theorem certification and live proof execution",
             })),
     )?;
 
-    let validator = run_command(
+    let validator = run_python(
         workspace_root,
-        "python3",
         &[
             validator_script.to_string_lossy().as_ref(),
             "--binder",
@@ -173,9 +188,8 @@ pub fn run_and_write(
         .into());
     }
 
-    let python_tests = run_command(
+    let python_tests = run_python(
         workspace_root,
-        "python3",
         &[python_test_path.to_string_lossy().as_ref()],
     )?;
     emitter.emit_entry(
@@ -205,9 +219,14 @@ pub fn run_and_write(
         .into());
     }
 
-    let current_value = load_json(validator_report_path)?;
+    let mut current_value = load_json(validator_report_path)?;
     let baseline_value = load_json(&baseline_path)?;
     let current_snapshot = extract_snapshot_summary(&current_value)?;
+    let source_coverage: ProofSourceCoverage =
+        serde_json::from_value(current_value["source_coverage"].take())?;
+    if source_coverage.requirements.is_empty() {
+        return Err(std::io::Error::other("missing source proof requirements").into());
+    }
     let baseline_snapshot = extract_snapshot_summary(&baseline_value)?;
     let regression = compare_snapshots(&current_snapshot, &baseline_snapshot);
 
@@ -267,6 +286,9 @@ pub fn run_and_write(
                 "failed": failed,
                 "binder_valid": current_snapshot.binder_valid,
                 "baseline_matches": regression.baseline_matches,
+                "source_requirements": source_coverage.requirements.len(),
+                "source_coverage": source_coverage.status,
+                "unresolved_ids": source_coverage.unresolved_ids,
             })),
     )?;
     emitter.flush()?;
@@ -293,6 +315,7 @@ pub fn run_and_write(
         python_tests,
         current_snapshot,
         baseline_snapshot,
+        source_coverage,
         regression,
     };
 
@@ -307,13 +330,12 @@ pub fn run_and_write(
     Ok(report)
 }
 
-fn run_command(
+fn run_python(
     workspace_root: &Path,
-    program: &str,
     args: &[&str],
 ) -> Result<ProofBinderCommandReport, Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let output = Command::new(program)
+    let output = Command::new("python3")
         .current_dir(workspace_root)
         .args(args)
         .output()?;

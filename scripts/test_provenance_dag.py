@@ -842,6 +842,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         assert report["report_artifact_path"] == str(path)
         if scope == "bounded":
             assert report["status"] == "pass" and "gentoo" in report["excluded"]
+            assert "theorem_scope" in report["excluded"]
             assert "full_claim" not in report
             continue
         assert report["status"] == "fail"
@@ -849,6 +850,15 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         assert checks["gentoo"]["status"] == "blocked"
         assert "summary.json" in run.stdout and "PO-20" in run.stdout
         assert "PO-20" in checks["proofs"]["deferred"]
+        coverage = checks["theorem_scope"]
+        assert coverage["status"] == "incomplete"
+        assert "bd-reality-202609-lx578q.115" in checks["theorem_scope_receipts"]["required"]
+        assert "plan.transition-entropy" in coverage["unresolved_ids"]
+        assert "architecture.conformal" in coverage["unresolved_ids"]
+        assert coverage["binder_only"]["PO-20"] == "deferred"
+        for row in coverage["requirements"]:
+            for oid, dependency in row["proof_scope"].items():
+                assert dependency["observation"] == checks["proofs"]["observations"].get(oid)
         assert checks["replacement"]["hosted"]
         assert set(checks["release_builds"]["runs"]) == {
             "interpose-x86_64", "standalone-x86_64", "standalone-aarch64"}
@@ -874,6 +884,15 @@ def test_full_proof_identity_is_independent_of_position_and_status():
     detail = dict(sha256=query["sha256"], solver_result="unsat,sat", solver_name="z3",
                   solver_version="unit", solver_exit_code=0, check_sat_count=2, solver_results=["unsat", "sat"])
     assert claims.solver_result_matches(query, detail, record)
+    for synthetic in (0, 1000000):
+        observation = claims.solver_observation(
+            dict(record, trace_id="solver-only", obligation_id="PO-09", loom_schedules_explored=synthetic),
+            dict(smt2_artifact=dict(detail, path=query["path"]), assertion_count=2, status="proved"),
+            dict(verifier_sha256="b" * 64, verifier_version="unit"),
+        )
+        assert observation["assertion_count"] == 2
+        assert observation["solver_invocation"] == ["z3", query["path"]]
+        assert observation["measured_schedules"] is None
     for wrong in ("unsat", "sat,unsat", "unsat,unknown"):
         assert not claims.solver_result_matches(query, detail, dict(record, solver_result=wrong))
         assert not claims.solver_result_matches(query, dict(detail, solver_results=wrong.split(",")), record)

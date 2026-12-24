@@ -2515,6 +2515,21 @@ Tests in this repo come in four distinct *kinds*. They are not interchangeable.
 
 Each kind has a different cost / signal trade-off. Cheap kinds (unit, property) run on every commit; expensive kinds (fuzz, proof-note / obligation regeneration, full preload smoke) run on schedule or on demand.
 
+### Checking the scope of a proof
+
+Run the solver gate first, then compare the results with the release obligations in the port plan and the proof targets in architecture section 3.3.
+
+```bash
+bash scripts/check_proof_obligations.sh
+python3 scripts/gentoo/proof_binder_validator.py --scope full \
+  --output target/conformance/proof-scope.json \
+  --source-log target/conformance/proof-scope.jsonl
+```
+
+The JSONL records identify each requirement by document and reviewed statement digest. List numbers and line spans help locate the text. An exact match compares the statements only. Check the binder disposition and execution evidence separately. For example, PO-12 covers the architecture's interaction coverage target, while the port plan also requires a proof of minimum campaign size.
+
+The default bounded check validates binder integrity and reports exclusions. Full certification fails while any requirement lacks proof, including when a solver proves only a narrower statement. A solver record alone cannot establish that Loom ran.
+
 ---
 
 ## Cargo Profile and Build Configuration

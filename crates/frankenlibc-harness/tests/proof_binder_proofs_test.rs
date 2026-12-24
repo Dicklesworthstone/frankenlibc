@@ -110,6 +110,36 @@ fn gate_script_emits_logs_and_reports() {
         Some(true)
     );
     assert_eq!(validator_report["binder_valid"].as_bool(), Some(true));
+    let coverage = &report["source_coverage"];
+    assert_eq!(coverage, &validator_report["source_coverage"]);
+    assert_eq!(coverage["status"], "incomplete");
+    let requirements = coverage["requirements"].as_array().unwrap();
+    for (document, expected) in [
+        ("PLAN_TO_PORT_GLIBC_TO_RUST.md", 21),
+        ("PROPOSED_ARCHITECTURE.md", 29),
+    ] {
+        assert_eq!(
+            requirements
+                .iter()
+                .filter(|row| row["document"] == document)
+                .count(),
+            expected
+        );
+    }
+    let gap = "plan.transition-entropy";
+    assert!(
+        coverage["unresolved_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == gap)
+    );
+    assert!(requirements.iter().any(|row| {
+        row["source_id"] == gap
+            && row["relation"] == "uncovered"
+            && row["mapped_ids"] == serde_json::json!([])
+    }));
+    assert_eq!(coverage["binder_only"]["PO-20"], "deferred");
 
     assert_eq!(
         report["current_snapshot"]["total_obligations"].as_u64(),

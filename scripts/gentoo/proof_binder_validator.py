@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -26,6 +27,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BINDER = (
     REPO_ROOT / "tests" / "conformance" / "proof_obligations_binder.v1.json"
 )
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import generate_proof_obligations_binder as source_binder
 
 
 def utc_now() -> str:
@@ -169,17 +173,30 @@ class BinderValidationReport:
     total_violations: int = 0
     categories_covered: List[str] = field(default_factory=list)
     counterexamples: List[CounterexampleWitness] = field(default_factory=list)
+    scope: str = "bounded"
+    errors: List[str] = field(default_factory=list)
+    source_coverage: Dict[str, Any] = field(default_factory=dict)
+    execution: Dict[str, Any] = field(default_factory=dict)
 
     def compute_status(self) -> None:
         self.total_obligations = len(self.obligations)
         self.valid_obligations = sum(1 for o in self.obligations if o.valid)
         self.invalid_obligations = self.total_obligations - self.valid_obligations
-        self.total_violations = sum(len(o.violations) for o in self.obligations)
-        self.binder_valid = self.invalid_obligations == 0
+        self.total_violations = len(self.errors) + sum(len(o.violations) for o in self.obligations)
+        self.binder_valid = self.invalid_obligations == 0 and not self.errors
         cats: Set[str] = set()
         for o in self.obligations:
             cats.add(o.category)
         self.categories_covered = sorted(cats)
+
+    @property
+    def accepted(self) -> bool:
+        return self.binder_valid and (
+            self.scope == "bounded" or (
+                self.source_coverage.get("status") == "passed"
+                and self.execution.get("status") == "passed"
+            )
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         self.compute_status()
@@ -189,6 +206,11 @@ class BinderValidationReport:
             "timestamp": self.timestamp or utc_now(),
             "dry_run": self.dry_run,
             "binder_valid": self.binder_valid,
+            "scope": self.scope,
+            "accepted": self.accepted,
+            "errors": self.errors,
+            "source_coverage": self.source_coverage,
+            "execution": self.execution,
             "total_obligations": self.total_obligations,
             "valid_obligations": self.valid_obligations,
             "invalid_obligations": self.invalid_obligations,
@@ -200,7 +222,7 @@ class BinderValidationReport:
 
     def to_markdown(self) -> str:
         self.compute_status()
-        status = "PASS" if self.binder_valid else "FAIL"
+        status = "PASS" if self.accepted else "FAIL"
         lines = [
             "# Proof Obligations Binder Validation",
             "",
@@ -211,6 +233,16 @@ class BinderValidationReport:
             f"**Counterexamples:** {len(self.counterexamples)} minimized witness(es)",
             "",
         ]
+        lines.extend(f"- {error}" for error in self.errors)
+        if self.source_coverage:
+            lines.extend(["## Source requirements", "", self.source_coverage["reason"]])
+            if self.scope == "bounded":
+                lines.append("Bounded validation excludes full theorem certification.")
+            for record in self.source_coverage["requirements"]:
+                if record["residual"]:
+                    lines.append(f"- {record['source_id']} ({record['relation']}, "
+                                 f"{record['status']}) — {record['residual']}")
+            lines.append("")
 
         by_cat: Dict[str, List[ObligationStatus]] = {}
         for o in self.obligations:
@@ -545,22 +577,39 @@ def validate_binder(
     repo_root: Path,
     dry_run: bool = False,
     check_hashes: bool = True,
+    scope: str = "bounded",
 ) -> BinderValidationReport:
     """Validate the complete proof obligations binder."""
-    report = BinderValidationReport(timestamp=utc_now(), dry_run=dry_run)
-
-    if not binder_path.is_file():
-        report.binder_valid = False
-        return report
-
-    data = json.loads(binder_path.read_text())
-
-    # Schema validation
-    if data.get("schema_version") != "v1":
-        report.binder_valid = False
+    report = BinderValidationReport(timestamp=utc_now(), dry_run=dry_run, scope=scope)
+    try:
+        data = source_binder.load_json(binder_path)
+        if (data.get("schema_version") != "v1"
+                or not isinstance(data.get("obligations"), list)
+                or not all(isinstance(row, dict) for row in data["obligations"])):
+            raise ValueError("invalid binder schema")
+    except (OSError, ValueError) as exc:
+        report.errors.append(str(exc))
+        report.compute_status()
         return report
 
     obligations = data.get("obligations", [])
+    if dry_run or not check_hashes:
+        report.execution = dict(status="skipped", reason="dry run or hashes disabled")
+    elif repo_root == REPO_ROOT and binder_path.resolve() == DEFAULT_BINDER:
+        from claim_reconciliation import proof_check
+        try:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo_root, text=True, timeout=10,
+            ).strip()
+            report.execution = proof_check(revision)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            report.execution = dict(status="blocked", reason=str(exc))
+    else:
+        report.execution = dict(status="skipped", reason="execution belongs to the canonical binder")
+    try:
+        report.source_coverage = source_binder.source_coverage(data, repo_root, report.execution)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        report.errors.append(str(exc))
 
     # Check for duplicate IDs
     seen_ids: Set[str] = set()
@@ -598,6 +647,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--format", choices=["json", "markdown", "terminal"],
                         default="terminal")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--scope", choices=["bounded", "full"], default="bounded")
+    parser.add_argument("--source-log", type=Path,
+                        help="Write one JSONL record per design requirement with observed proof scope")
     parser.add_argument("--no-hashes", action="store_true",
                         help="Skip SHA-256 hash computation")
     args = parser.parse_args(argv)
@@ -606,15 +658,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.binder, REPO_ROOT,
         dry_run=args.dry_run,
         check_hashes=not args.no_hashes,
+        scope=args.scope,
     )
+
+    if args.source_log:
+        rows = report.source_coverage.get("requirements") or [dict(status="invalid", errors=report.errors)]
+        args.source_log.parent.mkdir(parents=True, exist_ok=True)
+        with args.source_log.open("w", encoding="utf-8") as stream:
+            for row in rows:
+                print(json.dumps(row, sort_keys=True), file=stream)
 
     if args.format == "terminal":
         print(report.to_markdown())
 
     if args.format == "json" or args.output:
-        json_path = args.output or (
-            REPO_ROOT / "tests" / "conformance" / "proof_binder_validation.v1.json"
-        )
+        # A scoped decision must never replace the independent proof inventory.
+        json_path = args.output or REPO_ROOT / "target/conformance/proof_binder_validation.current.v1.json"
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
         print(f"JSON report written to {json_path}")
@@ -624,8 +683,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Summary
     print(f"\n=== Proof Binder Validation Summary ===")
-    status = "PASS" if report.binder_valid else "FAIL"
-    print(f"Overall: {status}")
+    status = "PASS" if report.accepted else "FAIL"
+    print(f"Overall: {status} ({report.scope})")
+    for error in report.errors:
+        print(f"Invalid binder: {error}")
+    if report.source_coverage:
+        print(report.source_coverage["reason"])
+    if report.execution:
+        print(f"Proof execution: {report.execution['status']} {report.execution['reason']}")
     print(f"Obligations: {report.valid_obligations}/{report.total_obligations} valid")
     print(f"Violations: {report.total_violations}")
     print(f"Counterexamples: {len(report.counterexamples)}")
@@ -642,7 +707,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"gates={o.gates_found}/{o.gates_found + o.gates_missing}{refs}"
         )
 
-    return 0 if report.binder_valid else 1
+    return 0 if report.accepted else 1
 
 
 if __name__ == "__main__":

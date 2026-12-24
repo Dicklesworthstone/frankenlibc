@@ -1186,7 +1186,7 @@ def proof_differences(required, binder):
                         verdicts.append(expected.group(1) if expected else "unsat")
                 if "unsat" not in verdicts:
                     raise ValueError("no proof query")
-                queries[key] = dict(sha256=query["sha256"], verdicts=verdicts)
+                queries[key] = dict(path=query["path"], sha256=query["sha256"], verdicts=verdicts)
             except (KeyError, TypeError, ValueError, OSError):
                 conflicts.add(key)
         else:
@@ -1212,6 +1212,21 @@ def solver_result_matches(query, detail, record):
             and detail["solver_result"] == record["solver_result"] == summary)
 
 
+def solver_observation(record, detail, execution):
+    """Keep the solver's counters separate from production model checking."""
+    smt = detail["smt2_artifact"]
+    result = dict(
+        smt, trace_id=record["trace_id"], solver_invocation=["z3", smt["path"]],
+        verifier_sha256=execution["verifier_sha256"], verifier_version=execution["verifier_version"],
+        assertion_count=detail["assertion_count"], status=detail["status"],
+    )
+    if record["obligation_id"] == "PO-09":
+        # check_proof_obligations.sh forwards an environment variable. Only
+        # independent production Loom execution can supply measured counts.
+        result["measured_schedules"] = None
+    return result
+
+
 def proof_check(commit):
     import check_provenance_dag as dag
     from ws8_build import matches_digest
@@ -1224,6 +1239,7 @@ def proof_check(commit):
     log = REPO_ROOT / "target/conformance/mechanized_solver_proofs.log.jsonl"
     errors = []
     verified = {}
+    observations = {}
     challenges = defaultdict(list)
     seen = set()
     try:
@@ -1252,11 +1268,14 @@ def proof_check(commit):
                     else:
                         challenges[key].append(mutant)
                 elif (key in verified or key not in result["queries"]
+                      or details[key]["status"] != "proved"
+                      or details[key]["smt2_artifact"]["path"] != result["queries"][key]["path"]
                       or type(details[key]["assertion_count"]) is not int or details[key]["assertion_count"] <= 0
                       or not solver_result_matches(result["queries"][key], details[key]["smt2_artifact"], row)):
                     errors.append(f"{key} duplicate, stale or conflicting solver record")
                 else:
                     verified[key] = row["trace_id"]
+                    observations[key] = solver_observation(row, details[key], execution)
     except (OSError, KeyError, ValueError, TypeError) as exc:
         errors.append(str(exc))
     missing = sorted(result["queries"].keys() - verified.keys())
@@ -1267,8 +1286,11 @@ def proof_check(commit):
     unchallenged = sorted(key for key in verified if not challenges.get(key))
     if unchallenged:
         reasons.append(f"missing negative controls {', '.join(unchallenged)}")
+    if "PO-09" in observations and not observations["PO-09"]["measured_schedules"]:
+        reasons.append("PO-09 missing source-bound production Loom schedule counts")
     reasons.extend(errors)
     return dict(result, status="incomplete" if reasons else "passed", reason=". ".join(reasons),
+                source_commit=commit, observations={} if errors or missing or unchallenged else observations,
                 observed=verified, challenges=challenges, missing_executions=missing, log=repo_relative(log))
 
 
@@ -1416,7 +1438,7 @@ INDEPENDENT_GOALS = {
     "security": (46, 47), "soak_86400s": (100, 101),
     "controller_influence": (4, 106, 107), "fuzz_execution": (104, 105),
     "cli": (62, 63), "terminal": (64, 65), "unsafe_boundaries": (66, 67),
-    "release_provenance": (68, 69), "theorem_scope": (114, 115),
+    "release_provenance": (68, 69), "theorem_scope_receipts": (114, 115),
     "portage_controls": (118, 119), "package_tests": (120, 123, 124),
     "comparison_sensitivity": (135, 136), "runtime_modes": (137, 138),
 }
@@ -1474,6 +1496,7 @@ def independent_goals(commit):
 
 def scoped_report(report, scope, matrix, replacement):
     """Add the requested decision without changing the historical consistency snapshot."""
+    import generate_proof_obligations_binder as binder
     import subsystem_advancement as phase4
     from gentoo import release_gate
 
@@ -1481,7 +1504,7 @@ def scoped_report(report, scope, matrix, replacement):
     if "FLC_CLAIM_RECON_OUTPUT" in os.environ:
         report["report_artifact_path"] = repo_relative(Path(os.environ["FLC_CLAIM_RECON_OUTPUT"]))
     if scope == "bounded":
-        report["excluded"] = ["replacement", "release_builds", "bindings", "proofs", "gentoo",
+        report["excluded"] = ["replacement", "release_builds", "bindings", "proofs", "theorem_scope", "gentoo",
                               *INDEPENDENT_GOALS]
         return
 
@@ -1520,6 +1543,10 @@ def scoped_report(report, scope, matrix, replacement):
           lambda: release_builds(candidate))
     check("proofs", REPO_ROOT / "tests/conformance/proof_obligations_binder.v1.json",
           "bash scripts/check_proof_obligations.sh", lambda: proof_check(commit))
+    check("theorem_scope", binder.COMMITTED_PATH,
+          "python3 scripts/gentoo/proof_binder_validator.py --scope full",
+          lambda: binder.source_coverage(phase4.dag.parse(binder.COMMITTED_PATH.read_bytes()),
+                                         REPO_ROOT, checks["proofs"]))
     check("bindings", REPO_ROOT / phase4.dag.RECEIPTS,
           "python3 scripts/claim_reconciliation.py --advancement", bindings)
     check("gentoo", data / "summary.json",
