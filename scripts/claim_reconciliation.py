@@ -20,6 +20,7 @@ Exit codes: 0 = accepted, 1 = blocked, 2 = missing critical snapshot input.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -1391,6 +1392,21 @@ def binding_check(advancement):
                 profiles=profiles, detail="subsystem_advancement.records")
 
 
+def release_abi(library, arch, profile, artifact_sha, audit_sha):
+    """A worker's self-consistent symbol list need not match the current version scripts."""
+    from audit_abi_exports import library_report, library_report_bytes
+    from ws8_build import matches_digest
+
+    report = library_report(library, profile)
+    if report["arch"] != arch or not matches_digest(artifact_sha, report["library_sha256"]):
+        raise ValueError("release ELF identity changed during ABI replay")
+    if errors := report["errors"]:
+        raise ValueError(f"{len(errors)} release ABI errors, first was {errors[0]}")
+    if not matches_digest(audit_sha, hashlib.sha256(library_report_bytes(report)).hexdigest()):
+        raise ValueError("retained ABI audit differs from current source and ELF")
+    return dict(profile=report["profile"], audit_sha256=audit_sha, **report["summary"])
+
+
 def release_builds(candidate):
     """Replay the measured one-unit runs selected by the release and WS8 callers."""
     import ws8_build
@@ -1419,14 +1435,18 @@ def release_builds(candidate):
                 if library != directory / "cargo-target/release" / ws8_build.INTERPOSE_LIB:
                     raise ValueError("select the interpose library from a measured run")
                 row = ws8_build.verify_interpose_build(directory)
+                profile, audit_sha = "interpose", row["abi_audit_sha256"]
             else:
                 if library != ws8_build.build_outputs(directory)[0]:
                     raise ValueError("select the standalone library from a measured run")
                 if identity is None:
                     identity = ws8_build.source_identity()
-                row = ws8_build.verify_standalone_build(directory, identity, arch, 1)["measurement"]
+                verified = ws8_build.verify_standalone_build(directory, identity, arch, 1)
+                row = verified["measurement"]
+                profile, audit_sha = "standalone-replace", verified["abi_audit_sha256"]
             if row["trace_id"] in seen:
                 raise ValueError("reused build trace")
+            run["abi"] = release_abi(library, arch, profile, row["artifact_sha256"], audit_sha)
             seen.add(row["trace_id"])
             run.update(status="passed", receipt=repo_relative(directory / "library_build.jsonl"),
                        **{field: row[field] for field in ("source_commit", "worker_id", "trace_id",

@@ -17,12 +17,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from contextlib import closing, contextmanager
 from typing import Any, NamedTuple
 
-from audit_abi_exports import parse_elf, release_elf_errors
+from audit_abi_exports import compare, parse_elf, read_library, release_elf_errors
 from link_standalone import (
-    INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter, inspect_startup,
+    Export, INTERPRETER_ALIASES, PACKAGED_SONAMES, dynamic, executable_entry, inspect, inspect_interpreter, inspect_startup,
     installed_runtime, link_providers, pie_command,
 )
 
@@ -930,10 +931,8 @@ def verify_interpose_build(directory, *, root=ROOT, units=1):
     observed = compiler_measurements(log, row["trace_id"])
     observed.update(verify_interpose_output(log, row, library))
     observed["elf_sha256"] = observed["artifact_sha256"]
-    audit = check_abi_inventory(inventory, observed["elf_sha256"], "x86_64", "interpose")
-    if audit["status"] != "pass":
-        raise ValueError(audit["reason"])
-    observed["abi_audit_sha256"] = audit["sha256"]
+    observed["abi_audit_sha256"] = verified_inventory_digest(
+        inventory, library, observed["elf_sha256"], "x86_64", "interpose")
     for key, value in observed.items():
         if type(row.get(key)) is not type(value) or row[key] != value:
             raise ValueError(f"interpose worker evidence mismatch: {key}")
@@ -1607,7 +1606,44 @@ def run_contract_fixture(name, mode, execution):
     print(f"{name} {mode} passed with {library} sha256={sha}")
 
 
-def check_abi_inventory(inventory, library_sha, arch, profile):
+def replay_export_table(report, library, library_sha, arch):
+    """Reconstruct dynamic definitions from the measured ELF, independent of report totals."""
+    sha, table = read_library(library)
+    if not matches_digest(sha, library_sha):
+        raise ValueError("library changed before export replay")
+    addresses = {}
+    machine, actual, nodes = parse_elf(table, addresses=addresses)
+    if machine != arch:
+        raise ValueError("wrong ELF architecture")
+    recorded = {}
+    for row in report["exports"]:
+        key = Export(**{field: row[field] for field in Export._fields})
+        if (type(key.default) is not bool or type(key.variant_pcs) is not bool
+                or not all(isinstance(s, str) for s in (key.name, key.version, key.kind, key.binding, key.visibility))
+                or type(row["size"]) is not int):
+            raise ValueError("malformed dynamic export")
+        if key in recorded:
+            raise ValueError(f"duplicate export {key.label()}")
+        if key not in actual or row["size"] != actual[key]:
+            raise ValueError(f"export differs from ELF: {key.label()}")
+        recorded[key] = row
+    errors = compare(actual, nodes, recorded, addresses=addresses)
+    if errors:
+        raise ValueError(errors[0])
+    summary = report["summary"]
+    if (type(summary["base_names"]) is not int or summary["base_names"] != len({key.name for key in actual})
+            or not isinstance(summary["by_kind"], dict)
+            or any(type(count) is not int for count in summary["by_kind"].values())
+            or summary["by_kind"] != dict(Counter(key.kind for key in actual))):
+        raise ValueError("dynamic symbol totals differ from ELF")
+    versions = report["version_definitions"]
+    if not isinstance(versions, list) or sorted(versions) != sorted(nodes):
+        raise ValueError("version definitions differ from ELF")
+    if report["name_drift"] != {"changed": [], "missing": [], "unexpected": []}:
+        raise ValueError("contradictory symbol drift")
+
+
+def check_abi_inventory(inventory, library, library_sha, arch, profile):
     kind = "standalone" if profile == "standalone-replace" else profile
     try:
         raw = inventory.read_bytes()
@@ -1631,9 +1667,18 @@ def check_abi_inventory(inventory, library_sha, arch, profile):
         errors = release_elf_errors(report["release_elf"], arch, profile)
         if errors:
             return {"status": "fail", "reason": f"{kind}_elf_audit_failed", "errors": errors}
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+        replay_export_table(report, library, library_sha, arch)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         return {"status": "fail", "reason": f"invalid_{kind}_audit", "detail": str(exc)}
     return {"status": "pass", "summary": summary, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def verified_inventory_digest(inventory, library, library_sha, arch, profile):
+    audit = check_abi_inventory(inventory, library, library_sha, arch, profile)
+    if audit["status"] != "pass":
+        detail = audit.get("detail") or next(iter(audit.get("errors", [])), "")
+        raise ValueError(f"{audit['reason']}: {detail}" if detail else audit["reason"])
+    return audit["sha256"]
 
 
 def audit_staged_library(artifact, library_sha, arch, directory, run_cmd, *, profile="standalone-replace"):
@@ -1650,7 +1695,7 @@ def audit_staged_library(artifact, library_sha, arch, directory, run_cmd, *, pro
             return {"status": "fail", "reason": f"{kind}_audit_identity_mismatch"}
     except OSError as exc:
         return {"status": "fail", "reason": f"invalid_{kind}_audit", "detail": str(exc)}
-    result = check_abi_inventory(inventory, library_sha, arch, profile)
+    result = check_abi_inventory(inventory, artifact, library_sha, arch, profile)
     if audit["exit_code"] and result["status"] == "pass":
         return {"status": "fail", "reason": f"{kind}_version_audit_failed", "execution": audit}
     return result
@@ -1947,10 +1992,8 @@ def verify_standalone_build(directory, identity, arch, units):
     metrics = worker_record(sample.read_bytes(), "standalone_measurement")
     check_standalone_metrics(metrics, build, arch, event="standalone_build", status="pass",
                              reason="measured_standalone_build", bead_id="bd-reality-202609-lx578q.88")
-    audit = check_abi_inventory(inventory, build["artifact_sha256"], arch, "standalone-replace")
-    if audit["status"] != "pass":
-        raise ValueError(audit["reason"])
-    return dict(measurement=metrics, build=build, abi_audit_sha256=audit["sha256"])
+    audit_sha = verified_inventory_digest(inventory, library, build["artifact_sha256"], arch, "standalone-replace")
+    return dict(measurement=metrics, build=build, abi_audit_sha256=audit_sha)
 
 
 def verify_standalone_codegen_pair(candidate, baseline, units, identity, arch):

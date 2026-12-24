@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 
@@ -105,6 +106,33 @@ def release_elf():
                 dynamic_imports={"required": [], "weak": []},
                 allocator_symbols=["malloc", "calloc", "free", "realloc", "malloc_abi", "frankenlibc_membrane"],
                 allocator_tls_get_addr=[])
+
+
+def receipt_libm():
+    # A real, versioned ELF for the x86-64 receipt parser. Never execute it as libc.
+    candidates = [Path("/usr/x86_64-linux-gnu/lib/libm.so.6"), Path("/usr/lib/x86_64-linux-gnu/libm.so.6")]
+    candidates.extend(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
+                      if line.endswith("/libm.so.6"))
+    for path in candidates:
+        if path.is_file():
+            with path.open("rb") as stream:
+                if stream.read(20)[16:20] == b"\x03\x00\x3e\x00":
+                    return path
+    raise FileNotFoundError("receipt tests require x86-64 libm.so.6")
+
+
+def receipt_inventory(library, profile):
+    """Use actual definitions in the unit fixtures for worker metadata."""
+    sha, table = ws8_build.read_library(library)
+    arch, symbols, versions = ws8_build.parse_elf(table)
+    return dict(
+        schema_version="abi_audit.v1", profile=f"{profile}-release-linux-{arch}", arch=arch, library_sha256=sha,
+        exports=[dict(key._asdict(), size=size, matched=True) for key, size in symbols.items()],
+        version_definitions=sorted(versions), name_drift=dict(missing=[], unexpected=[], changed=[]),
+        errors=[], missing=[], inventory_errors=[], release_elf=release_elf(),
+        summary=dict(entries=len(symbols), expected_entries=len(symbols), errors=0,
+                     by_kind=dict(Counter(key.kind for key in symbols)), base_names=len({key.name for key in symbols})),
+    )
 
 
 class PrintfRoutes(unittest.TestCase):
@@ -883,6 +911,8 @@ class MeasuredInterpose(unittest.TestCase):
     def retained_interpose(self):
         # A private Git fixture lets us change inputs without touching the
         # checkout. The sample ELF is only read by the verifier, never loaded.
+        self.library = self.library.parent / "versioned.so"
+        shutil.copyfile(receipt_libm(), self.library)
         source = self.library.parent / "source"
         source.mkdir()
 
@@ -928,12 +958,7 @@ class MeasuredInterpose(unittest.TestCase):
                         artifact_sha256=digest(library), elf_sha256=digest(library))
         self.row["command"] = ["rch", *interpose_args(self.row, units)]
         inventory = run / "abi_audit.json"
-        inventory.write_text(json.dumps({
-            "schema_version": "abi_audit.v1", "profile": "interpose-release-linux-x86_64", "arch": "x86_64",
-            "library_sha256": digest(library), "exports": [{"name": "fromfp", "matched": True}],
-            "errors": [], "missing": [], "inventory_errors": [], "release_elf": release_elf(),
-            "summary": {"entries": 1, "expected_entries": 1, "errors": 0},
-        }))
+        inventory.write_text(json.dumps(receipt_inventory(library, "interpose")))
         self.row["abi_audit_sha256"] = digest(inventory)
         return source, run, library
 
@@ -1165,9 +1190,10 @@ class MeasuredInterpose(unittest.TestCase):
         source, run, _ = self.retained_interpose()
         inventory = run / "abi_audit.json"
         original = worker_record(inventory.read_bytes(), "test_inventory")
+        first, *rest = original["exports"]
         for change, error in (
-            ({"exports": [{"name": "other", "matched": True}]}, "abi_audit_sha256"),
-            ({"exports": [{"name": "other", "matched": False}]}, "version_audit_failed"),
+            ({"exports": list(reversed(original["exports"]))}, "abi_audit_sha256"),
+            ({"exports": [dict(first, name="other", matched=False), *rest]}, "version_audit_failed"),
             ({"missing": [{"name": "fromfp"}]}, "version_audit_failed"),
             ({"inventory_errors": ["mismatched version script"]}, "version_audit_failed"),
             ({"summary": dict(original["summary"], expected_entries=True)}, "invalid_interpose_audit"),
@@ -1186,6 +1212,47 @@ class MeasuredInterpose(unittest.TestCase):
                     (run / name).write_text(json.dumps(row))
                 with self.assertRaisesRegex(ValueError, error):
                     verify_interpose_build(run, root=source)
+
+    def test_interpose_binds_rehashed_inventory_to_actual_definitions(self):
+        source, run, _ = self.retained_interpose()
+        inventory = run / "abi_audit.json"
+        original = worker_record(inventory.read_bytes(), "test_inventory")
+        first, *rest = original["exports"]
+        self.assertTrue(original["version_definitions"])
+        summary = original["summary"]
+        reduced = dict(summary, entries=len(rest), expected_entries=len(rest),
+                       base_names=len({item["name"] for item in rest}),
+                       by_kind=dict(Counter(item["kind"] for item in rest)))
+        for change, reason in (
+            (dict(exports=[rest[0], *rest]), "duplicate export"),
+            (dict(exports=rest, summary=reduced), "unexpected " + first["name"]),
+            (dict(exports=[dict(first, name="unlisted_symbol"), *rest]), "export differs from ELF"),
+            (dict(exports=[dict(first, version="GLIBC_0.0"), *rest]), "export differs from ELF"),
+            (dict(exports=[dict(first, default=not first["default"]), *rest]), "export differs from ELF"),
+            (dict(exports=[dict(first, default=int(first["default"])), *rest]), "malformed dynamic export"),
+            (dict(exports=[dict(first, size=first["size"] + 1), *rest]), "export differs from ELF"),
+            (dict(exports=[dict(first, variant_pcs=not first["variant_pcs"]), *rest]), "export differs from ELF"),
+            (dict(version_definitions=original["version_definitions"][:-1]), "version definitions"),
+            (dict(name_drift=dict(missing=[first["name"]], unexpected=[], changed=[])), "contradictory symbol drift"),
+            (dict(summary=dict(summary, base_names=summary["base_names"] + 1)), "dynamic symbol totals"),
+            (dict(summary=dict(summary, by_kind={"FUNC": len(rest) + 1})), "dynamic symbol totals"),
+        ):
+            inventory.write_text(json.dumps(dict(original, **change)))
+            row = dict(self.row, abi_audit_sha256=digest(inventory))
+            for name in ("binary_build_manifest.json", "library_build.jsonl"):
+                (run / name).write_text(json.dumps(row))
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "invalid_interpose_audit: " + reason):
+                verify_interpose_build(run, root=source)
+
+    def test_self_consistent_host_exports_do_not_qualify_as_release_libc(self):
+        from claim_reconciliation import release_abi
+
+        source, run, library = self.retained_interpose()
+        for name in ("binary_build_manifest.json", "library_build.jsonl"):
+            (run / name).write_text(json.dumps(self.row))
+        row = verify_interpose_build(run, root=source)
+        with self.assertRaisesRegex(ValueError, "release ABI errors"):
+            release_abi(library, "x86_64", "interpose", row["artifact_sha256"], row["abi_audit_sha256"])
 
     @unittest.skipUnless(os.uname().machine == "x86_64", "x86-64 interposer audit")
     def test_real_host_library_fails_measured_interpose_audit_and_retains_inventory(self):
@@ -1497,7 +1564,8 @@ assert os.waitpid(pid, 0) == (pid, 0)
     def test_thin_lto_requires_the_worker_driver_sources_and_only_the_shared_library(self):
         source, _, _ = self.retained_interpose()
         self.write_run(source, "thin", 4)
-        self.assertEqual(verify_interpose_output(self.log(4), self.row, self.library)["artifact_bytes"], 64)
+        self.assertEqual(verify_interpose_output(self.log(4), self.row, self.library)["artifact_bytes"],
+                         self.library.stat().st_size)
         for path, field in CODEGEN_INPUTS.items():
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "wrong_build_inputs"):
                 verify_interpose_output(self.log(4), dict(self.row, **{field: "1" * 64}), self.library)
@@ -1587,27 +1655,28 @@ class StandalonePair(unittest.TestCase):
     def test_experiment_cannot_authorize_default_ws8_or_debian_release(self):
         library, loader, receipt, _, _, inventory = build_outputs(self.root)
         library.parent.mkdir()
-        shutil.copy2(self.library, library)
+        shutil.copyfile(receipt_libm(), library)
         shutil.copy2(self.loader, loader)
         loader.chmod(0o755)
         command, _ = standalone_commands("x86_64", 4)
         experiment = dict(self.data, command=command, codegen_units=4,
-                          artifact_state=dict(self.data["artifact_state"], path=str(library)),
+                          artifact_bytes=library.stat().st_size, artifact_sha256=digest(library),
+                          artifact_state=dict(self.data["artifact_state"], path=str(library), sha256=digest(library)),
                           build_provenance=dict(self.data["build_provenance"], build_command=command))
         receipt.write_text(json.dumps(experiment))
         self.assertEqual(verify_pair(library, loader, receipt, self.identity, units=4), (True, "ok"))
         measurement = self.root / "library_build.jsonl"
         row = dict(experiment, event="standalone_build", status="pass", reason="measured_standalone_build",
                    bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/target")
-        audit = dict(schema_version="abi_audit.v1", profile="standalone-replace-release-linux-x86_64",
-                     arch="x86_64", library_sha256=digest(library), exports=[dict(name="malloc", matched=True)],
-                     errors=[], missing=[], inventory_errors=[], release_elf=release_elf(),
-                     summary=dict(entries=1, expected_entries=1, errors=0))
+        audit = receipt_inventory(library, "standalone-replace")
         measurement.write_text(json.dumps(row))
         inventory.write_text(json.dumps(audit))
         verified = verify_standalone_build(self.root, self.identity, "x86_64", 4)
         self.assertEqual(verified["measurement"], row)
         self.assertEqual(verified["abi_audit_sha256"], digest(inventory))
+        inventory.write_text(json.dumps(dict(audit, exports=audit["exports"][1:] + audit["exports"][-1:])))
+        with self.assertRaisesRegex(ValueError, "invalid_standalone_audit: duplicate export"):
+            verify_standalone_build(self.root, self.identity, "x86_64", 4)
         inventory.write_text(json.dumps(dict(audit, release_elf=dict(release_elf(), needed=["libc.so.6"]))))
         with self.assertRaisesRegex(ValueError, "standalone_elf_audit_failed"):
             verify_standalone_build(self.root, self.identity, "x86_64", 4)
@@ -1651,23 +1720,19 @@ class StandalonePair(unittest.TestCase):
             directory = Path(tempfile.mkdtemp(dir=self.root))
             library, loader, receipt, _, _, inventory = build_outputs(directory)
             library.parent.mkdir()
-            library.write_bytes(payload)
+            library.write_bytes(receipt_libm().read_bytes() + payload)
             loader.write_bytes(loader_bytes)
             loader.chmod(0o755)
             command, _ = standalone_commands("x86_64", units)
             build = dict(self.data, command=command, codegen_units=units, trace_id=trace,
-                         artifact_sha256=digest(library), artifact_bytes=len(payload), ld_so_sha256=digest(loader),
+                         artifact_sha256=digest(library), artifact_bytes=library.stat().st_size, ld_so_sha256=digest(loader),
                          artifact_state=dict(status="current", sha256=digest(library), path=str(library)),
                          build_provenance=dict(self.data["build_provenance"], build_command=command))
             receipt.write_text(json.dumps(build))
             row = dict(build, event="standalone_build", status="pass", reason="measured_standalone_build",
                        bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/job")
             (directory / "library_build.jsonl").write_text(json.dumps(row))
-            inventory.write_text(json.dumps(dict(
-                schema_version="abi_audit.v1", profile="standalone-replace-release-linux-x86_64",
-                arch="x86_64", library_sha256=digest(library), exports=[dict(name="malloc", matched=True)],
-                errors=[], missing=[], inventory_errors=[], release_elf=release_elf(),
-                summary=dict(entries=1, expected_entries=1, errors=0))))
+            inventory.write_text(json.dumps(receipt_inventory(library, "standalone-replace")))
             return directory
 
         baseline = retain(1, b"one", trace="one")

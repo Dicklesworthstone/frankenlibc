@@ -1610,8 +1610,8 @@ def audit_consumers(paths, runtime=None, image_root=None, locales=None):
     return 3 if blocked else 0
 
 
-def audit_library(library: pathlib.Path, profile: str, json_only: bool,
-                  baseline: pathlib.Path | None = None) -> int:
+def library_report(library: pathlib.Path, profile: str, baseline: pathlib.Path | None = None) -> dict:
+    """Inspect the ELF against the current source inventories without publishing a receipt."""
     digest, table = read_library(library)
     addresses = {}
     arch, actual, nodes = parse_elf(table, addresses=addresses)
@@ -1636,7 +1636,7 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
     owners = {key.name: data["module"] for key, data in expected.items()}
     rows = [{**key._asdict(), "size": actual[key], "matched": key in expected,
              "module": owners.get(key.name), **expected.get(key, {})} for key in sorted(actual)]
-    report = {
+    return {
         "schema_version": "abi_audit.v1", "arch": arch, **context, "library_sha256": digest,
         "nis_compatibility": nis_coverage(actual, expected),
         "version_definitions": sorted(nodes), "exports": rows,
@@ -1646,26 +1646,39 @@ def audit_library(library: pathlib.Path, profile: str, json_only: bool,
                     "by_kind": dict(Counter(key.kind for key in actual))},
         "name_drift": drift, "non_exported_definitions": local, "errors": errors,
     }
+
+
+def library_report_bytes(report: dict) -> bytes:
+    """Canonical receipt bytes shared by the audit CLI and full-release replay."""
+    return (json.dumps(report, sort_keys=True, indent=2) + "\n").encode()
+
+
+def audit_library(library: pathlib.Path, profile: str, json_only: bool,
+                  baseline: pathlib.Path | None = None) -> int:
+    report = library_report(library, profile, baseline)
+    errors = report["errors"]
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
     output = pathlib.Path(tempfile.mkdtemp(dir=target, prefix="abi-audit-")) / "abi_audit.json"
-    with output.open("x") as handle:
-        json.dump(report, handle, sort_keys=True, indent=2)
-        handle.write("\n")
+    with output.open("xb") as handle:
+        handle.write(library_report_bytes(report))
     if json_only:
         print(output)
     else:
-        print(f"{context['profile']} {library} sha256={digest}")
+        print(f"{report['profile']} {library} sha256={report['library_sha256']}")
         if baseline is not None:
-            print(f"Compared with {baseline} sha256={old_digest}: {len(changes)} linkage changes")
-        print(f"{len(actual)} dynamic definitions, {len(expected)} expected, {len(errors)} errors")
+            comparison = report["comparison"]
+            print(f"Compared with {baseline} sha256={comparison['baseline_sha256']}: "
+                  f"{len(comparison['changes'])} linkage changes")
+        summary = report["summary"]
+        print(f"{summary['entries']} dynamic definitions, {summary['expected_entries']} expected, {len(errors)} errors")
         for group, counts in report["nis_compatibility"].items():
             print(f"  {group}: {counts['exported']}/{counts['expected']} exported, "
                   f"operational status {counts['operational_status']}")
-        for category, names in drift.items():
+        for category, names in report["name_drift"].items():
             if names:
                 print(f"  {len(names)} {category} base names: {', '.join(names[:8])}")
-        if local:
+        if local := report["non_exported_definitions"]:
             print(f"  {len(local)} missing names have definitions in .symtab only")
         for error in errors[:20]:
             print(f"  {error}")
