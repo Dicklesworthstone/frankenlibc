@@ -175,6 +175,51 @@ class ReleasePreflight(unittest.TestCase):
     def reason(self, now=200):
         return release_workers(self.daemon, self.db, now, set(), self.reports)[0]["reason"]
 
+    def test_worker_cpu_reservations_include_other_dispatchers(self):
+        self.sample(200, 32768)
+        cpu = {"capacity_slots": 10, "reserved_slots": 9}
+        self.reports[0]["capabilities"]["build_cpu_reservation_v1"] = cpu
+        # The daemon's used slot is already included in the worker's nine.
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports)
+        self.assertEqual(select_release_worker(rows)["worker_id"], "builder")
+        self.assertEqual(rows[0]["build_cpu_available_slots"], 1)
+        self.worker.update(used_slots=0)
+        for reserved in (10, 11):
+            cpu["reserved_slots"] = reserved
+            self.assertEqual(self.reason(), "worker_cpu_reserved")
+        # A smaller, idle alternative can accept work. A pin cannot migrate.
+        self.daemon["workers"].append(dict(self.worker, id="idle", pressure_disk_free_ratio=0.15))
+        self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, 'idle', 200, 16384)")
+        self.reports.append({"id": "idle", "capabilities": {}})
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports)
+        self.assertEqual(select_release_worker(rows)["worker_id"], "idle")
+        pinned = release_workers(self.daemon, self.db, 200, {"builder"}, self.reports)
+        self.assertIsNone(select_release_worker(pinned))
+
+    def test_invalid_cpu_reservations_do_not_imply_capacity(self):
+        self.sample(200, 32768)
+        for value in (None, [], {}, {"capacity_slots": 1}, {"capacity_slots": 1, "reserved_slots": -1},
+                      {"capacity_slots": 0, "reserved_slots": 0}, {"capacity_slots": True, "reserved_slots": 0},
+                      {"capacity_slots": 4, "reserved_slots": "1"}):
+            with self.subTest(value=value):
+                self.reports[0]["capabilities"]["build_cpu_reservation_v1"] = value
+                self.assertEqual(self.reason(), "invalid_build_cpu_reservation")
+
+    def test_eligible_worker_still_requires_dispatcher_space(self):
+        self.sample(200, 32768)
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports)
+        passed = dict(executed=True, exit_code=0)
+        self.assertEqual(ws8_build.release_admission(rows, passed),
+                         dict(status="pass", reason="eligible", worker_id="builder"))
+        for space in (dict(passed, exit_code=1), dict(passed, timed_out=True),
+                      dict(executed=False, exit_code=None)):
+            with self.subTest(space=space):
+                result = ws8_build.release_admission(rows, space)
+                self.assertEqual(result, dict(status="blocked", reason="dispatcher_disk_check_failed",
+                                              worker_id=None))
+        self.assertEqual(ws8_build.release_admission([], passed),
+                         dict(status="blocked", reason="no_eligible_worker", worker_id=None))
+
     def test_tightest_reserved_filesystem_must_cover_growth_after_its_own_floor(self):
         self.sample(200, 32768)
         gib = 2**30
@@ -691,6 +736,9 @@ class SmokeLibrary(unittest.TestCase):
         self.assertEqual(preflight["status"], "blocked")
         self.assertIsNone(preflight["worker_id"])
         self.assertIn(preflight["reason"], result.stderr)
+        if preflight["reason"] == "no_eligible_worker":
+            # A missing worker must not hide a simultaneous dispatcher failure.
+            self.assertEqual(preflight["dispatcher_disk"]["command"], ["sbh", "check", "--need", "20G"])
         runs = list(target.glob(f"{run_glob}/library_build.jsonl"))
         self.assertEqual(len(runs), 1)
         build = worker_record(runs[0].read_bytes(), "smoke_build")

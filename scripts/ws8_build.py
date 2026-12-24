@@ -122,6 +122,19 @@ def build_disk_headroom(capabilities):
     return min(limits, default=None)
 
 
+def build_cpu_headroom(capabilities):
+    """Worker-wide reservations already include this dispatcher's builds."""
+    if "build_cpu_reservation_v1" not in capabilities:
+        return None  # Older workers expose only the daemon's slot counts.
+    cpu = capabilities["build_cpu_reservation_v1"]
+    if not isinstance(cpu, dict):
+        raise ValueError("invalid_build_cpu_reservation")
+    capacity, reserved = cpu.get("capacity_slots"), cpu.get("reserved_slots")
+    if type(capacity) is not int or capacity <= 0 or type(reserved) is not int or reserved < 0:
+        raise ValueError("invalid_build_cpu_reservation")
+    return max(0, capacity - reserved)
+
+
 def release_workers(daemon, db, now, requested, reports):
     """Use RCH's absolute memory sample. Its pressure percentage includes swap and dirty pages."""
     if daemon["admission"]["admission_closed"] is not False:
@@ -161,11 +174,13 @@ def release_workers(daemon, db, now, requested, reports):
         stamp, ram = sample or (None, None)
         # RCH accounts for reservations separately from the physical sbh ratio.
         # Record both even when a different threshold blocks the worker.
+        headroom = cpu_slots = None
         try:
-            headroom = build_disk_headroom(capabilities.get(name))
+            report = capabilities.get(name)
+            headroom = build_disk_headroom(report)
+            cpu_slots = build_cpu_headroom(report)
             capacity_error = None
         except ValueError as exc:
-            headroom = None
             capacity_error = str(exc)
         if worker["status"] != "healthy" or worker.get("circuit_state") != "closed":
             reason = "unhealthy"
@@ -189,10 +204,12 @@ def release_workers(daemon, db, now, requested, reports):
             reason = capacity_error
         elif headroom is not None and headroom < MIN_DISK_GIB * 2**30:
             reason = "insufficient_unreserved_build_disk"
+        elif cpu_slots == 0:
+            reason = "worker_cpu_reserved"
         else:
             reason = "eligible"
         rows.append({"worker_id": name, "reason": reason, "available_mib": ram,
-                     "build_disk_headroom_bytes": headroom,
+                     "build_disk_headroom_bytes": headroom, "build_cpu_available_slots": cpu_slots,
                      "disk_free_gib": disk, "disk_free_ratio": ratio, "sample_time": stamp})
     return rows
 
@@ -202,6 +219,16 @@ def select_release_worker(rows):
     return max((row for row in rows if row["reason"] == "eligible"), default=None,
                key=lambda row: (row["disk_free_ratio"] or 0, row["disk_free_gib"],
                                 row["available_mib"], row["worker_id"]))
+
+
+def release_admission(rows, space):
+    """Use the same decision for the capacity CLI and the actual build."""
+    best = select_release_worker(rows)
+    if best is None:
+        return dict(status="blocked", reason="no_eligible_worker", worker_id=None)
+    if not space["executed"] or space["exit_code"] != 0 or space.get("timed_out"):
+        return dict(status="blocked", reason="dispatcher_disk_check_failed", worker_id=None)
+    return dict(status="pass", reason="eligible", worker_id=best["worker_id"])
 
 
 def worker_available_kib():
@@ -251,10 +278,11 @@ def release_preflight(arch, trace, commit):
             rows = release_workers(status["data"]["daemon"], db, int(time.time()),
                                    {name.strip() for name in requested.split(",") if name.strip()},
                                    capabilities["data"]["workers"])
-        row.update(candidates=rows, reason="no_eligible_worker")
-        best = select_release_worker(rows)
-        if best:
-            row.update(status="pass", reason="eligible", worker_id=best["worker_id"])
+        # A healthy worker is insufficient if we cannot receive its outputs.
+        # Retain both observations even when neither side has enough space.
+        space = run_program("sbh", ["check", "--need", "20G"])
+        row.update(candidates=rows, dispatcher_disk=space)
+        row.update(release_admission(rows, space))
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         row["reason"] = f"rch_telemetry_unavailable: {exc}"
     log = ROOT / "target/conformance/rch_build_preflight.log.jsonl"
@@ -705,9 +733,6 @@ def build_interpose(directory, units=1):
             if capacity["status"] != "pass":
                 row["reason"] = capacity["reason"]
                 return row
-            space = run_program("sbh", ["check", "--need", "20G"])
-            if space["exit_code"] != 0 or space.get("timed_out"):
-                raise ValueError("dispatcher_disk_check_failed")
             lock = ROOT / "Cargo.lock"
             if not lock.is_file() or lock.is_symlink():
                 raise ValueError("missing_or_indirect_lockfile")
@@ -1816,11 +1841,9 @@ def build_release_pair(directory, identity, arch, trace_id, *, units=1):
         raise ValueError(f"transfer directory in use: {transfer}")
     capacity = release_preflight(arch, trace_id, identity["source_commit"])
     if capacity["status"] != "pass":
+        if capacity["reason"] == "dispatcher_disk_check_failed":
+            capacity["execution"] = capacity.pop("dispatcher_disk")
         return capacity
-    space = run_program("sbh", ["check", "--need", "20G"])
-    if space["exit_code"] != 0 or space.get("timed_out"):
-        return {"status": "blocked", "reason": "dispatcher_disk_check_failed",
-                "worker_id": capacity["worker_id"], "execution": space}
     worker_id = capacity["worker_id"]
     worker = run_program("rch", [
         "exec", "--require-remote", "--worker", worker_id, "--job", "--result-dir", relative, "--",

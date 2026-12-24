@@ -2514,6 +2514,8 @@ The workspace inherits Cargo's release defaults (`opt-level = 3`, `lto = false`,
 
 Run `scripts/rch_build_preflight.sh --self-test` to test worker selection offline. Run `scripts/rch_build_preflight.sh x86_64` or `scripts/rch_build_preflight.sh aarch64` to check live capacity without starting a build. Exit code 2 means the check blocked dispatch. The JSON result gives the reason.
 
+The preflight and release commands use the same disk check on the dispatcher (`sbh check --need 20G`). Inspect `dispatcher_disk` for the result and `candidates` for each worker’s limits. When a worker reports CPU reservations across dispatchers, `build_cpu_available_slots` shows how many slots remain. A full worker cannot qualify even if the local RCH daemon shows idle slots. RCH checks capacity again at dispatch.
+
 To compare ABI compiler memory use, run one build at a time from the repository root. Start with `units=1` and use a fresh output directory for each run. Counts of `4`, `8` or `16` enable ThinLTO for the library build. The standalone loader keeps its own profile.
 
 ```bash
