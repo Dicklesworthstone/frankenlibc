@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -1351,40 +1352,66 @@ def replacement_check(matrix, replacement):
 
 
 def binding_check(advancement):
-    """Keep the per-version, per-mode differences in the Phase 4 records."""
+    """Freeze the per-profile obligations before inspecting Phase 4 results."""
     import subsystem_advancement as phase4
 
-    profiles = {p.name: dict(required=0, failed=0) for p in phase4.census.CFG_PROFILES}
+    required = advancement["required"]
+    remaining = {p.name: {} for p in phase4.census.CFG_PROFILES}
+    for key, work in required.items():
+        # A declaration with no qualified profile is unresolved on every target.
+        membership = work["profiles"]
+        if not isinstance(membership, dict) or membership.keys() - remaining.keys():
+            raise ValueError(f"invalid binding profiles for {key}")
+        for profile in membership or remaining:
+            remaining[profile][key] = work["family"]
+    profiles = {name: dict(required=len(keys), failed=0) for name, keys in remaining.items()}
     first_failures = {}
     reasons = []
     if advancement.get("evidence_error"):
         reasons.append(advancement["evidence_error"])
     seen = set()
+    groups = set()
     for row in advancement["records"]:
-        counts = profiles[row["profile"]]
-        if not row["expected"] or (row["observed"].keys() | row["failures"].keys()) - set(row["expected"]):
-            raise ValueError(f"empty or unexpected binding set for {row['profile']}")
+        profile, family = row["profile"], row["family"]
+        if (profile, family) in groups:
+            raise ValueError(f"duplicate binding family {profile} {family}")
+        groups.add((profile, family))
+        if (profile not in profiles or not isinstance(row["expected"], list) or not row["expected"]
+                or (row["observed"].keys() | row["failures"].keys()) - set(row["expected"])):
+            raise ValueError(f"empty or unexpected binding set for {profile}")
+        if type(row["denominator"]) is not int or row["denominator"] != len(row["expected"]):
+            raise ValueError(f"wrong binding count for {profile} {family}")
         for key in row["expected"]:
-            identity = (row["profile"], key)
+            identity = (profile, key)
             if identity in seen:
                 raise ValueError(f"duplicate binding {identity}")
             seen.add(identity)
+            if key not in remaining[profile] or remaining[profile].pop(key) != family:
+                raise ValueError(f"unexpected binding {identity} in {family}")
             if key in row["failures"]:
                 reasons_for_key = row["failures"][key]
                 if not reasons_for_key:
                     raise ValueError(f"empty failure record for {identity}")
-                first_failures.setdefault(row["profile"], f"{key} — {', '.join(reasons_for_key)}")
+                first_failures.setdefault(profile, f"{key} — {', '.join(reasons_for_key)}")
             else:
+                work = required[key]
+                if work["profiles"].get(profile, {}).get("kind") != "FUNC" or work.get("missing"):
+                    raise ValueError(f"unresolved binding reported as qualified for {identity}")
                 modes = row["observed"].get(key, {})
                 if modes.keys() != set(phase4.dag.MODES) or any(
                     not arm["trace_id"] or not arm["cases"] or not arm["benchmarks"] or arm["failures"]
                     for arm in modes.values()
                 ):
                     raise ValueError(f"missing or failed mode evidence for {identity}")
-        counts["required"] += len(row["expected"])
-        counts["failed"] += len(row["failures"])
+        profiles[profile]["failed"] += len(row["failures"])
         reasons.extend(row["inventory_errors"])
     for profile, counts in profiles.items():
+        missing = remaining[profile]
+        if missing:
+            counts["missing"] = sorted(missing)
+            counts["failed"] += len(missing)
+            key = counts["missing"][0]
+            first_failures.setdefault(profile, f"missing {key} in {missing[key]}")
         if not counts["required"] or counts["failed"]:
             first = first_failures.get(profile, "missing profile inventory")
             reasons.append(f"{profile} {counts['failed']}/{counts['required']} bindings unqualified. {first}")
@@ -1407,6 +1434,14 @@ def release_abi(library, arch, profile, artifact_sha, audit_sha):
     return dict(profile=report["profile"], audit_sha256=audit_sha, **report["summary"])
 
 
+def release_inputs(candidate):
+    return (
+        ("interpose", "x86_64", candidate),
+        ("standalone", "x86_64", os.environ.get("WS8_E2E_X86_ARTIFACT")),
+        ("standalone", "aarch64", os.environ.get("WS8_E2E_AARCH64_ARTIFACT")),
+    )
+
+
 def release_builds(candidate):
     """Replay the measured one-unit runs selected by the release and WS8 callers."""
     import ws8_build
@@ -1416,11 +1451,7 @@ def release_builds(candidate):
     runs = {}
     seen = set()
     errors = []
-    for flavor, arch, path in (
-        ("interpose", "x86_64", candidate),
-        ("standalone", "x86_64", os.environ.get("WS8_E2E_X86_ARTIFACT")),
-        ("standalone", "aarch64", os.environ.get("WS8_E2E_AARCH64_ARTIFACT")),
-    ):
+    for flavor, arch, path in release_inputs(candidate):
         key = f"{flavor}-{arch}"
         run = runs[key] = dict(target=f"{arch}-unknown-linux-gnu", profile="release",
                                artifact=str(path) if path else None, status="blocked")
@@ -1469,6 +1500,8 @@ INDEPENDENT_GOALS = {
     "portage_controls": (118, 119), "package_tests": (120, 123, 124),
     "comparison_sensitivity": (135, 136), "runtime_modes": (137, 138),
 }
+FULL_CHECKS = ("replacement", "release_builds", "bindings", "proofs", "theorem_scope", "gentoo",
+               *INDEPENDENT_GOALS)
 
 
 def independent_goals(commit):
@@ -1531,8 +1564,7 @@ def scoped_report(report, scope, matrix, replacement):
     if "FLC_CLAIM_RECON_OUTPUT" in os.environ:
         report["report_artifact_path"] = repo_relative(Path(os.environ["FLC_CLAIM_RECON_OUTPUT"]))
     if scope == "bounded":
-        report["excluded"] = ["replacement", "release_builds", "bindings", "proofs", "theorem_scope", "gentoo",
-                              *INDEPENDENT_GOALS]
+        report["excluded"] = list(FULL_CHECKS)
         return
 
     candidate = env_path("FLC_GENTOO_RELEASE_LIBRARY", REPO_ROOT / "target/release/libfrankenlibc_abi.so")
@@ -1605,7 +1637,8 @@ def scoped_report(report, scope, matrix, replacement):
     for finding in findings:
         if finding["field"] in checks:
             finding["remediation"] = checks[finding["field"]]["replay_command"]
-    report["full_claim"] = dict(source_commit=commit, candidate=repo_relative(candidate), checks=checks,
+    report["full_claim"] = dict(run_id=os.environ.get("FLC_CLAIM_RECON_RUN_ID") or secrets.token_hex(16),
+                               source_commit=commit, candidate=repo_relative(candidate), checks=checks,
                                consistency_status=report["status"])
     if findings:
         report["status"] = "fail"
@@ -1615,27 +1648,63 @@ def scoped_report(report, scope, matrix, replacement):
     report["owner_summary"] = build_owner_summary(report["findings"])
 
 
+def read_full_claim(output, run_id, candidate, commit, exit_code):
+    """Validate the specific child decision even if another run published to the same path."""
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    report = dag.parse(output.read_bytes())
+    full = report["full_claim"]
+    dag.require(report["scope"] == "full" and report["report_artifact_path"] == repo_relative(output)
+                and full["run_id"] == run_id, "stale or unrelated full claim report")
+    dag.require(full["source_commit"] == commit and full["candidate"] == repo_relative(candidate),
+                "full claim source or candidate mismatch")
+    checks = full["checks"]
+    missing = sorted(set(FULL_CHECKS) - checks.keys())
+    extra = sorted(checks.keys() - set(FULL_CHECKS))
+    dag.require(not missing and not extra, f"full claim missing {missing}, unexpected {extra}")
+    errors = [f"{row['source']} — {row['message']}" for row in report["findings"]
+              if row["severity"] in ("error", "critical")]
+    if exit_code or report["status"] != "pass" or full["consistency_status"] != "pass" or errors:
+        return errors or [f"full claim blocked in {output}"]
+    for name, result in checks.items():
+        dag.require(result["status"] == "passed", f"full claim did not pass {name}")
+    summary = report["summary"]
+    clean = all(type(summary[k]) is int and summary[k] == 0 for k in ("errors", "critical"))
+    dag.require(clean and not report.get("excluded"), "contradictory full claim summary")
+    # Recheck the caller's paths after all gates, including the package campaign, have finished.
+    runs = checks["release_builds"]["runs"]
+    inputs = release_inputs(candidate)
+    dag.require(runs.keys() == {f"{kind}-{arch}" for kind, arch, _ in inputs}, "wrong full claim build set")
+    for kind, arch, path in inputs:
+        key = f"{kind}-{arch}"
+        measured = runs[key]
+        dag.require(path and measured["artifact"] == str(path) and measured["status"] == "passed"
+                    and measured["source_commit"] == commit
+                    and matches_digest(measured["artifact_sha256"], dag.digest(REPO_ROOT / path)),
+                    f"{key} full claim candidate changed since measurement")
+    return []
+
+
 def full_claim_failures(output, library=None):
     """Run the same reader for L3 consumers. Never accept a previous report after a runner error."""
+    from gentoo import release_gate
+
     env = os.environ.copy()
     if library:
         env["FLC_GENTOO_RELEASE_LIBRARY"] = str(Path(library).resolve())
+    candidate = Path(env.get("FLC_GENTOO_RELEASE_LIBRARY", REPO_ROOT / "target/release/libfrankenlibc_abi.so"))
+    run_id = secrets.token_hex(16)
+    env["FLC_CLAIM_RECON_RUN_ID"] = run_id
     try:
-        run = subprocess.run(["bash", "scripts/check_claim_reconciliation.sh", str(output.resolve()),
+        output = output.resolve()
+        run = subprocess.run(["bash", "scripts/check_claim_reconciliation.sh", str(output),
                               "--scope", "full"], cwd=REPO_ROOT, env=env, text=True,
                              capture_output=True, check=False, timeout=300)
         if run.returncode not in (0, 1):
             return [f"full claim runner exited {run.returncode} for {output} — {run.stderr.strip()}"]
-        report = json.loads(output.read_bytes())
-        checks = report["full_claim"]["checks"]
-        if report["scope"] != "full" or not checks:
-            return [f"missing full claim decision in {output}"]
-        errors = [f"{row['source']} — {row['message']}" for row in report["findings"]
-                  if row["severity"] in ("error", "critical")]
-        if run.returncode or report["status"] != "pass" or any(c["status"] != "passed" for c in checks.values()):
-            return errors or [f"full claim blocked in {output}"]
-        return errors
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return read_full_claim(output, run_id, candidate, release_gate.source_commit(), run.returncode)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         return [f"cannot replay full claim in {output} — {exc}"]
 
 
@@ -1649,7 +1718,8 @@ def scoped_markdown(report):
         lines.extend(f"- `{name}`" for name in report["excluded"])
     else:
         full = report["full_claim"]
-        lines += [f"Source revision `{full['source_commit'] or 'unknown'}`",
+        lines += [f"Run `{full['run_id']}`",
+                  f"Source revision `{full['source_commit'] or 'unknown'}`",
                   f"Candidate `{full['candidate']}`",
                   f"Published claim consistency **{full['consistency_status']}**", ""]
         for name, result in full["checks"].items():

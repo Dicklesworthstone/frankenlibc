@@ -850,7 +850,9 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
             assert "full_claim" not in report
             continue
         assert report["status"] == "fail"
+        assert report["full_claim"]["run_id"] in text
         checks = report["full_claim"]["checks"]
+        assert checks.keys() == set(claims.FULL_CHECKS)
         for name, result in checks.items():
             assert f"## {name} — {result['status']}" in text
             assert result["evidence_path"] in text and result["replay_command"] in text
@@ -929,30 +931,122 @@ def test_full_consumer_preserves_independent_omissions_when_matrix_missing(tmp_p
     assert any("summary.json" in row for row in failures)
     assert "PO-20" in report["full_claim"]["checks"]["proofs"]["expected"]
     assert report["full_claim"]["checks"]["terminal"]["required"]["bd-reality-202609-lx578q.65"]
+    assert "runner exited 2" in claims.full_claim_failures(tmp_path)[0]
+
+
+def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):
+    # Exercise report handoff only. The real gate above still blocks a full release.
+    output = tmp_path / "report.json"
+    candidate = tmp_path / "candidate.so"
+    paths = {"interpose-x86_64": candidate, "standalone-x86_64": tmp_path / "x86.so",
+             "standalone-aarch64": tmp_path / "arm.so"}
+    monkeypatch.setenv("WS8_E2E_X86_ARTIFACT", str(paths["standalone-x86_64"]))
+    monkeypatch.setenv("WS8_E2E_AARCH64_ARTIFACT", str(paths["standalone-aarch64"]))
+    commit, run_id = "1" * 40, "2" * 32
+    runs = {}
+    for key, path in paths.items():
+        path.write_bytes(key.encode())
+        runs[key] = dict(status="passed", artifact=str(path), artifact_sha256=dag.digest(path), source_commit=commit)
+    checks = {name: dict(status="passed") for name in claims.FULL_CHECKS}
+    checks["release_builds"]["runs"] = runs
+    full = dict(checks=checks, source_commit=commit, candidate=str(candidate), run_id=run_id, consistency_status="pass")
+    report = dict(scope="full", full_claim=full, report_artifact_path=str(output), status="pass",
+                  summary=dict(errors=0, critical=0), findings=[])
+
+    def read(**changes):
+        output.write_text(json.dumps(dict(report, **changes)))
+        return claims.read_full_claim(output, run_id, candidate, commit, 0)
+
+    assert read() == []
+    assert claims.read_full_claim(output, run_id, candidate, commit, 1)
+    for change, reason in (
+        (dict(run_id="3" * 32), "stale or unrelated"),
+        (dict(source_commit="4" * 40), "source or candidate"),
+        (dict(candidate=str(paths["standalone-x86_64"])), "source or candidate"),
+        (dict(checks={name: row for name, row in checks.items() if name != "terminal"}), "missing .*terminal"),
+        (dict(checks=dict(checks, unrelated=checks["proofs"])), "unexpected .*unrelated"),
+        (dict(checks=dict(checks, proofs=dict(status="incomplete"))), "did not pass proofs"),
+        (dict(checks=dict(checks, release_builds=dict(status="passed", runs={}))), "wrong full claim build set"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            read(full_claim=dict(full, **change))
+    with pytest.raises(ValueError, match="contradictory"):
+        read(summary=dict(errors=False, critical=0))
+    with pytest.raises(ValueError, match="contradictory"):
+        read(excluded=["proofs"])
+    output.write_text('{"scope":"bounded",' + json.dumps(report)[1:])
+    with pytest.raises(ValueError, match="duplicate JSON field scope"):
+        claims.read_full_claim(output, run_id, candidate, commit, 0)
+    for key, path in paths.items():
+        path.write_bytes(b"changed")
+        with pytest.raises(ValueError, match=key):
+            read()
+        path.write_bytes(key.encode())
 
 
 def test_full_bindings_require_every_profile_and_unique_identity():
     key = "strlen@@GLIBC_2.2.5"
     modes = {mode: dict(trace_id="unit", cases=["empty"], benchmarks=["strlen"], failures=[])
              for mode in dag.MODES}
-    rows = [dict(profile=p.name, expected=[key], observed={key: modes}, failures={}, inventory_errors=[])
+    rows = [dict(profile=p.name, family="string", denominator=1, expected=[key],
+                 observed={key: modes}, failures={}, inventory_errors=[])
             for p in phase4.census.CFG_PROFILES]
-    assert claims.binding_check(dict(records=rows))["status"] == "passed"
+    required = {key: dict(family="string", profiles={p.name: {"kind": "FUNC"} for p in phase4.census.CFG_PROFILES})}
+
+    def check(records):
+        return claims.binding_check(dict(records=records, required=required))
+
+    assert check(rows)["status"] == "passed"
     # Missing one obligation must leave independent profiles unchanged.
     failed = dict(rows[0], failures={key: ["missing strict workload"]})
-    decision = claims.binding_check(dict(records=[failed, *rows[1:]]))
+    decision = check([failed, *rows[1:]])
     assert decision["status"] == "incomplete"
     assert f"{key} — missing strict workload" in decision["reason"]
     assert [name for name, counts in decision["profiles"].items() if counts["failed"]] == [rows[0]["profile"]]
     with pytest.raises(ValueError, match="unexpected binding"):
-        claims.binding_check(dict(records=[dict(rows[0], failures={"unknown": ["stale"]})]))
+        check([dict(rows[0], failures={"unknown": ["stale"]})])
     with pytest.raises(ValueError, match="duplicate binding"):
-        claims.binding_check(dict(records=rows + rows[:1]))
-    partial = claims.binding_check(dict(records=rows[1:]))
+        check(rows + rows[:1])
+    partial = check(rows[1:])
     assert partial["status"] == "incomplete" and rows[0]["profile"] in partial["reason"]
     rows[0]["observed"] = {key: {"strict": modes["strict"]}}
     with pytest.raises(ValueError, match="mode evidence"):
-        claims.binding_check(dict(records=rows))
+        check(rows)
+
+
+def test_full_bindings_cannot_shrink_the_inventory_by_losing_one_family():
+    names = [p.name for p in phase4.census.CFG_PROFILES]
+    target = next(name for name in names if name.endswith("aarch64"))
+    common, arm = "strlen", "memchr@@GLIBC_2.17"
+    required = {
+        common: dict(family="string", profiles={name: {"kind": "FUNC"} for name in names}),
+        arm: dict(family="memory", profiles={target: {"kind": "FUNC"}}),
+    }
+
+    def record(name, key):
+        modes = {mode: dict(trace_id="t", cases=["empty"], benchmarks=[key], failures=[]) for mode in dag.MODES}
+        return dict(profile=name, family=required[key]["family"], denominator=1, expected=[key],
+                    observed={key: modes}, failures={}, inventory_errors=[])
+
+    rows = [record(name, common) for name in names]
+    extra = record(target, arm)
+    complete = claims.binding_check(dict(required=required, records=[extra, *reversed(rows)]))
+    assert complete["status"] == "passed"
+    partial = claims.binding_check(dict(required=required, records=rows))
+    assert partial["status"] == "incomplete" and arm in partial["reason"]
+    assert partial["profiles"][target] == dict(required=2, failed=1, missing=[arm])
+    for name in set(names) - {target}:
+        assert partial["profiles"][name] == complete["profiles"][name] == dict(required=1, failed=0)
+    other = next(name for name in names if name != target)
+    for change in (dict(family="other"), dict(profile=other), dict(denominator=True), dict(denominator=2)):
+        with pytest.raises(ValueError, match="unexpected binding|wrong binding count"):
+            claims.binding_check(dict(required=required, records=[*rows, dict(extra, **change)]))
+    # Unqualified declarations remain in every target's required set.
+    required["unresolved"] = dict(family="long tail", profiles={})
+    incomplete = claims.binding_check(dict(required=required, records=[*rows, extra]))
+    assert all(c["missing"] == ["unresolved"] for c in incomplete["profiles"].values())
+    with pytest.raises(ValueError, match="unresolved binding"):
+        claims.binding_check(dict(required=required, records=[*rows, extra, record(target, "unresolved")]))
 
 
 def test_full_campaign_replays_inputs_before_accepting_gate_totals(tmp_path):
