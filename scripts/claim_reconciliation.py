@@ -1218,7 +1218,8 @@ def solver_observation(record, detail, execution):
     """Keep the solver's counters separate from production model checking."""
     smt = detail["smt2_artifact"]
     result = dict(
-        smt, trace_id=record["trace_id"], solver_invocation=["z3", smt["path"]],
+        smt, trace_id=record["trace_id"], solver_invocation=[execution["solver_path"], smt["path"]],
+        solver_sha256=execution["solver_sha256"],
         verifier_sha256=execution["verifier_sha256"], verifier_version=execution["verifier_version"],
         assertion_count=detail["assertion_count"], status=detail["status"],
     )

@@ -243,7 +243,7 @@ def reviewed_binder(data: dict) -> dict:
         dict(row, source_refs=sorted(ref.rsplit(":", 1)[0] for ref in row.get("source_refs", [])))
         for _, row in sorted(by_id.items())
     ]
-    pin = "c270a978c0c7356e13157acf096e399336283519d8a7a2f122661e10663ffa78"
+    pin = "9e525e5fb7236d1f7d005c9195379ed2a5bda33a2650863a190a1226bb64c6af"
     actual = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
     if not hmac.compare_digest(actual, pin):
         raise ValueError("unreviewed binder statement, scope, dependency or deferral change")

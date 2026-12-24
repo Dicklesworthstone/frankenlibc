@@ -29,6 +29,7 @@ import datetime
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -170,6 +171,8 @@ if (
     sys.exit(f"FAIL: anti-tautology negative mutants incomplete: {mutants_doc}")
 mutant_obligation_ids = set()
 mutant_ids = set()
+clean_queries = [o["smt2_artifact"] for o in exec_obligations + exec_sublemmas] + [stdio_smt]
+clean_by_digest = {query["sha256"]: query for query in clean_queries}
 for m in mutants_list:
     mid = m.get("mutant_id")
     if not isinstance(mid, str) or not mid or mid == "none" or mid in mutant_ids:
@@ -186,6 +189,18 @@ for m in mutants_list:
                 or set(verdicts) - {"sat", "unsat"} or m["counterexample"].get("z3_verdicts") != verdicts
                 or m["counterexample"].get("sat_detected") is not True):
             sys.exit(f"FAIL: negative mutant {mid} lacks a Z3 counterexample")
+        query = m.get("query_sha256")
+        baseline = clean_by_digest.get(m.get("clean_query_sha256"))
+        if (not baseline or not isinstance(query, str) or not re.fullmatch("[0-9a-f]{64}", query)
+                or query == baseline["sha256"]
+                or pathlib.Path(baseline["path"]).name != m["counterexample"].get("mutated_file")):
+            sys.exit(f"FAIL: negative mutant {mid} lacks distinct clean and changed query digests")
+        clean = baseline["solver_results"]
+        indices = [i for i, (before, after) in enumerate(zip(clean, verdicts))
+                   if before == "unsat" and after == "sat"]
+        if (len(clean) != len(verdicts) or not indices
+                or indices != m["counterexample"].get("unsat_to_sat_indices")):
+            sys.exit(f"FAIL: negative mutant {mid} lacks a newly satisfiable check")
 if not discharged_ids.issubset(mutant_obligation_ids):
     missing_mut = sorted(discharged_ids - mutant_obligation_ids)
     sys.exit(f"FAIL: discharged obligations missing anti-tautology negative mutant: {missing_mut}")
@@ -305,12 +320,17 @@ for m in mutants_doc["mutants"]:
         "solver_name": m.get("solver_name"),
         "solver_version": solver_version if "solver_name" in m else None,
         "verifier_sha256": verifier_sha,
+        "query_sha256": m.get("query_sha256"),
+        "clean_query_sha256": m.get("clean_query_sha256"),
         "solver_result": "sat_counterexample_rejected" if "solver_name" in m else None,
         "solver_verdicts": m.get("solver_verdicts"),
         "loom_schedules_explored": 0,
         "mutant_id": m["mutant_id"],
         "status": "pass",
     })
+for row in solver_rows:
+    if row["solver_name"] == "z3":
+        row.update(solver_path=exec_report["solver_path"], solver_sha256=exec_report["solver_sha256"])
 execution_sha = hashlib.sha256(cp.stdout.encode()).hexdigest()
 for row in log_rows + solver_rows:
     row.update(source_commit=source_commit, execution_sha256=execution_sha)

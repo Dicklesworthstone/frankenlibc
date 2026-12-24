@@ -51,6 +51,7 @@ import argparse
 import collections
 import dataclasses
 import hashlib
+import hmac
 import itertools
 import json
 import os
@@ -79,41 +80,44 @@ def resolve_z3() -> tuple[str, str]:
     global _Z3_INFO_CACHE
     if _Z3_INFO_CACHE is not None:
         return _Z3_INFO_CACHE
+    # FRANKENLIBC_Z3_BIN may select an installed z3 (including a symlink).
+    # Put custom installs on PATH. Never execute the override itself.
     override = os.environ.get("FRANKENLIBC_Z3_BIN", "").strip()
-    z3_bin = override if override else (shutil.which("z3") or "")
-    if not z3_bin or not pathlib.Path(z3_bin).is_file():
-        raise MissingSolverError("skipped_missing_solver: required z3 binary not found in PATH or FRANKENLIBC_Z3_BIN")
+    requested = pathlib.Path(override).resolve() if override else None
+    for directory in os.get_exec_path():
+        candidate = shutil.which("z3", path=directory)
+        if candidate:
+            installed = pathlib.Path(candidate).resolve(strict=True)
+            if requested is None or requested == installed:
+                z3_bin = str(installed)
+                break
+    else:
+        raise MissingSolverError("skipped_missing_solver: required z3 not on PATH or FRANKENLIBC_Z3_BIN does not select an installed z3")
     proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True, timeout=15, check=False)
-    if proc.returncode != 0 or "Z3" not in proc.stdout:
+    if proc.returncode != 0 or not re.match(r"Z3 version \d+\.\d+", proc.stdout):
         raise MissingSolverError(f"skipped_missing_solver: z3 --version failed (rc={proc.returncode}): {proc.stderr.strip()}")
     version = proc.stdout.strip().splitlines()[0].strip()
     _Z3_INFO_CACHE = (z3_bin, version)
     return _Z3_INFO_CACHE
 
 
-def run_z3_on_text(smt2_text: str, *, label: str) -> tuple[list[str], str, float]:
-    """Execute real Z3 on an SMT-LIB2 script and return (verdicts, raw_stdout, elapsed_ms)."""
+def run_z3_on_text(smt2_text: str, *, label: str) -> tuple[list[str], str]:
+    """Return Z3's ordered results and the digest of the bytes sent to stdin."""
     z3_bin, _ = resolve_z3()
-    t0 = time.monotonic()
+    query = smt2_text.encode("utf-8")
     proc = subprocess.run(
         [z3_bin, "-in"],
-        input=smt2_text,
+        input=query,
         capture_output=True,
-        text=True,
         timeout=30,
         check=False,
     )
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
-    verdicts = [
-        line.strip()
-        for line in proc.stdout.splitlines()
-        if line.strip() in ("unsat", "sat", "unknown")
-    ]
-    if proc.returncode != 0 or "(error" in proc.stdout or "(error" in proc.stderr:
+    if proc.returncode != 0 or b"(error" in proc.stdout or b"(error" in proc.stderr:
         raise AssertionError(
             f"Z3 solver error on {label} (rc={proc.returncode}): stdout={proc.stdout.strip()} stderr={proc.stderr.strip()}"
         )
-    return verdicts, proc.stdout, elapsed_ms
+    verdicts = [line.strip() for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+    return verdicts, hashlib.sha256(query).hexdigest()
 
 STATES = (
     "Unknown",     # 0
@@ -602,7 +606,8 @@ def verify_po24_canary_nonleakage() -> dict[str, Any]:
     m_hdr = re.search(r"fn sip_hash_2_4\([^)]*\)[^{]*\{(.*?)\n\}", src, re.DOTALL)
     assert m_hdr is not None, "could not locate sip_hash_2_4 in fingerprint.rs"
     hdr_body = m_hdr.group(1)
-    assert "secret_keys().header" in hdr_body or "sip_hash_2_4_with_keys" in hdr_body
+    if "secret_keys().header" not in hdr_body and "sip_hash_2_4_with_keys" not in hdr_body:
+        raise AssertionError("missing header key selection in fingerprint.rs")
     assert ".tail" not in hdr_body, "CRITICAL: header fingerprint path references tail key!"
 
     # Verify sip_hash_1_3_tail_with_keys uses exact 0xEE finalization (no length block)
@@ -1300,9 +1305,19 @@ def verify_stdio_tables_smt() -> dict[str, Any]:
 # Negative Mutants (Anti-Tautology Controls required by .28 and .41)
 # ---------------------------------------------------------------------------
 
-def verify_negative_mutants() -> dict[str, Any]:
+def counterexample_indices(clean: list[str], changed: list[str], label: str) -> list[int]:
+    """A query that was already satisfiable cannot witness a failed invariant."""
+    if len(clean) != len(changed) or set(changed) - {"sat", "unsat"}:
+        raise AssertionError(f"{label}: incomplete or invalid solver results {changed}")
+    indices = [i for i, (before, after) in enumerate(zip(clean, changed))
+               if before == "unsat" and after == "sat"]
+    if not indices:
+        raise AssertionError(f"{label}: no unsat-to-sat change from {clean} to {changed}")
+    return indices
+
+
+def verify_negative_mutants(baselines: dict[str, dict[str, Any]]) -> dict[str, Any]:
     mutants: list[dict[str, Any]] = []
-    z3_bin, _ = resolve_z3()
 
     def run_z3_mutant(
         mutant_id: str,
@@ -1312,22 +1327,27 @@ def verify_negative_mutants() -> dict[str, Any]:
         replace: str,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
-        orig = smt2_path.read_text(encoding="utf-8")
+        baseline = baselines[str(smt2_path.relative_to(REPO_ROOT))]
+        raw = smt2_path.read_bytes()
+        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), baseline["sha256"]):
+            raise AssertionError(f"{mutant_id}: solver input changed after the clean run")
+        orig = raw.decode("utf-8")
         if find not in orig:
             raise AssertionError(f"ANTI-TAUTOLOGY SETUP ERROR: {mutant_id} target snippet not found in {smt2_path.name}")
         mutated = orig.replace(find, replace, 1)
-        # Append (get-model) after first sat to capture concrete counterexample
-        verdicts, raw_out, elapsed = run_z3_on_text(mutated, label=mutant_id)
-        if "sat" not in verdicts:
-            raise AssertionError(f"ANTI-TAUTOLOGY FAILURE: Z3 failed to produce `sat` counterexample on {mutant_id}: {verdicts}")
+        verdicts, digest = run_z3_on_text(mutated, label=mutant_id)
+        changed = counterexample_indices(baseline["solver_results"], verdicts, mutant_id)
         return {
             "mutant_id": mutant_id,
             "obligation_id": obligation_id,
             "rejected": True,
             "solver_name": "z3",
             "solver_verdicts": verdicts,
+            "query_sha256": digest,
+            "clean_query_sha256": baseline["sha256"],
             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
-            "counterexample": {"z3_verdicts": verdicts, "mutated_file": smt2_path.name, "sat_detected": True},
+            "counterexample": {"z3_verdicts": verdicts, "mutated_file": smt2_path.name,
+                               "sat_detected": True, "unsat_to_sat_indices": changed},
         }
 
     # Mutant 1 (bd-reality-202609-lx578q.41): Missing z3 solver MUST fail closed (skipped_missing_solver)
@@ -1582,6 +1602,10 @@ def main() -> int:
         print(json.dumps({"status": "solver_ready", "solver_name": "z3", "solver_path": z3_bin, "solver_version": z3_version}))
         return 0
 
+    if not __debug__:
+        sys.exit("proof verification requires enabled assertions (disable Python optimization)")
+
+    solver_sha = sha256_file(pathlib.Path(z3_bin))
     t_start = time.monotonic()
     # Narrow algebraic sub-lemmas (PO-01a/PO-02a/PO-03a) are verified by Z3 and
     # negative-mutant tested, but are reported separately from full whole-library
@@ -1602,7 +1626,8 @@ def main() -> int:
         verify_po24_canary_nonleakage(),
     ]
     stdio_smt = verify_stdio_tables_smt()
-    mutants = verify_negative_mutants()
+    clean_queries = [o["smt2_artifact"] for o in obligations + sublemmas] + [stdio_smt]
+    mutants = verify_negative_mutants({q["path"]: q for q in clean_queries})
 
     total_assertions = (
         sum(o["assertion_count"] for o in obligations)
@@ -1610,12 +1635,16 @@ def main() -> int:
         + stdio_smt["check_sat_count"]
     )
     assert total_assertions > 0
+    if not hmac.compare_digest(solver_sha, sha256_file(pathlib.Path(z3_bin))):
+        sys.exit("Z3 executable changed during proof verification")
     report = {
         "schema_version": "frankenlibc.core_proofs_execution.v2",
         "verifier_version": VERIFIER_VERSION,
         "verifier_sha256": sha256_file(pathlib.Path(__file__).resolve()),
         "solver_name": "z3",
         "solver_version": z3_version,
+        "solver_path": z3_bin,
+        "solver_sha256": solver_sha,
         "status": "pass",
         "discharged_obligations_verified": len(obligations),
         "sublemmas_verified": len(sublemmas),

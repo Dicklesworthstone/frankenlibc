@@ -2,9 +2,12 @@
 
 import copy
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -903,10 +906,12 @@ def test_full_proof_identity_is_independent_of_position_and_status():
         observation = claims.solver_observation(
             dict(record, trace_id="solver-only", obligation_id="PO-09", loom_schedules_explored=synthetic),
             dict(smt2_artifact=dict(detail, path=query["path"]), assertion_count=2, status="proved"),
-            dict(verifier_sha256="b" * 64, verifier_version="unit"),
+            dict(verifier_sha256="b" * 64, verifier_version="unit",
+                 solver_path="/tools/bin/z3", solver_sha256="c" * 64),
         )
         assert observation["assertion_count"] == 2
-        assert observation["solver_invocation"] == ["z3", query["path"]]
+        assert observation["solver_invocation"] == ["/tools/bin/z3", query["path"]]
+        assert observation["solver_sha256"] == "c" * 64
         assert observation["measured_schedules"] is None
     for wrong in ("unsat", "sat,unsat", "unsat,unknown"):
         assert not claims.solver_result_matches(query, detail, dict(record, solver_result=wrong))
@@ -927,6 +932,18 @@ def proof_runs():
     return claims.replay_proofs(), claims.replay_proofs()
 
 
+def test_counterexample_requires_a_new_satisfiable_check():
+    verifier = runpy.run_path(str(dag.ROOT / "docs/proofs/mechanized/verify_core_proofs.py"))
+    indices = verifier["counterexample_indices"]
+    clean = ["unsat", "sat"]
+    assert indices(clean, ["sat", "sat"], "mixed") == [0]
+    with pytest.raises(AssertionError, match="no unsat-to-sat"):
+        indices(clean, clean, "unchanged")
+    for changed in (["sat"], ["sat", "sat", "sat"], ["sat", "unknown"]):
+        with pytest.raises(AssertionError, match="incomplete or invalid"):
+            indices(clean, changed, "malformed")
+
+
 def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs):
     saved, replay = proof_runs
     execution = saved["execution"]
@@ -934,8 +951,15 @@ def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs
     assert len(controls) == 16
     assert {m["mutant_id"] for m in saved["solver"] if m["mutant_id"] != "none"} == controls.keys()
     assert sum("solver_name" in m for m in controls.values()) == 8
+    installed = Path(execution["solver_path"])
+    assert installed.is_absolute() and hmac.compare_digest(execution["solver_sha256"], dag.digest(installed))
     for row in saved["solver"]:
         assert row["loom_schedules_explored"] == 0
+        if row["solver_name"] == "z3":
+            assert row["solver_path"] == str(installed)
+            assert hmac.compare_digest(row["solver_sha256"], execution["solver_sha256"])
+        else:
+            assert "solver_path" not in row and "solver_sha256" not in row
         if row["mutant_id"] == "none":
             continue
         control = controls[row["mutant_id"]]
@@ -944,8 +968,19 @@ def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs
             assert row["solver_name"] == "z3" and row["solver_result"] == "sat_counterexample_rejected"
             assert row["solver_verdicts"] == control["counterexample"]["z3_verdicts"]
             assert "sat" in row["solver_verdicts"]
+            assert row["query_sha256"] == control["query_sha256"]
+            assert row["clean_query_sha256"] == control["clean_query_sha256"]
+            assert len({row["query_sha256"], row["clean_query_sha256"], row["verifier_sha256"]}) == 3
+            assert control["counterexample"]["unsat_to_sat_indices"]
         else:
             assert row["solver_name"] is row["solver_result"] is row["solver_verdicts"] is None
+            assert row["query_sha256"] is row["clean_query_sha256"] is None
+    stdio = controls["mutant_5_stdio_tables_missing_specifier_z3_sat"]
+    original = (dag.ROOT / "docs/proofs/mechanized/stdio_tables.smt2").read_bytes()
+    altered = original.replace(b"(ite (= c 100) 1\n", b"(ite (= c 100) 0\n", 1)
+    assert stdio["clean_query_sha256"] == hashlib.sha256(original).hexdigest()
+    assert stdio["query_sha256"] == hashlib.sha256(altered).hexdigest()
+    assert stdio["counterexample"]["unsat_to_sat_indices"] == [0, 1]
     # Record order is immaterial, but verdict order inside each proof is not.
     first = saved["solver"][0]
     claims.verify_proof_replay(execution, first["execution_sha256"], saved["events"][::-1],
@@ -961,6 +996,9 @@ def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs
     ("stale", "stale source"), ("timestamp", "mixed or missing proof timestamps"),
     ("verdict", "solver_results"), ("schedules", "loom_schedules_explored"),
     ("all_logs", "mutant_id|missing"), ("boolean", "exit_status"),
+    ("digest", "query_sha256"), ("clean_digest", "clean_query_sha256"),
+    ("indices", "unsat_to_sat_indices"),
+    ("solver_binary", "solver_sha256"),
 ])
 def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reason):
     original, replay = proof_runs
@@ -1009,6 +1047,21 @@ def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reas
         controls[-1]["mutant_id"] = solver[-1]["mutant_id"] = events[-2]["mutant_id"] = "unknown"
     elif change == "boolean":
         events[0]["exit_status"] = False
+    elif change == "solver_binary":
+        execution["solver_sha256"] = "0" * 64
+        for row in solver:
+            if row["solver_name"] == "z3":
+                row["solver_sha256"] = execution["solver_sha256"]
+    elif change in ("digest", "clean_digest", "indices"):
+        row = next(r for r in solver if r["solver_result"] == "sat_counterexample_rejected")
+        control = next(m for m in controls if m["mutant_id"] == row["mutant_id"])
+        if change == "indices":
+            event = next(e for e in events if e.get("mutant_id") == row["mutant_id"])
+            for record in (control, event):
+                record["counterexample"]["unsat_to_sat_indices"] = []
+        else:
+            field = "query_sha256" if change == "digest" else "clean_query_sha256"
+            row[field] = control[field] = row["verifier_sha256"]
     digest = hashlib.sha256((json.dumps(execution, indent=2, sort_keys=True) + "\n").encode()).hexdigest()
     for row in events + solver:
         row["execution_sha256"] = digest
@@ -1022,6 +1075,26 @@ def test_missing_solver_does_not_reuse_retained_proofs(tmp_path, monkeypatch):
     monkeypatch.setenv("FRANKENLIBC_Z3_BIN", str(tmp_path / "absent"))
     with pytest.raises(FileNotFoundError, match="skipped_missing_solver"):
         claims.replay_proofs()
+    (tmp_path / "absent").write_bytes(b"not an executable")
+    with pytest.raises(FileNotFoundError, match="skipped_missing_solver"):
+        claims.replay_proofs()
+
+
+def test_proof_replay_refuses_disabled_assertions(monkeypatch):
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    with pytest.raises(ValueError, match="requires enabled assertions"):
+        claims.replay_proofs()
+
+
+def test_solver_override_selects_only_installed_z3(monkeypatch):
+    verifier = dag.ROOT / "docs/proofs/mechanized/verify_core_proofs.py"
+    z3 = Path(shutil.which("z3"))
+    for path in (z3, z3.resolve()):
+        monkeypatch.setenv("FRANKENLIBC_Z3_BIN", str(path))
+        assert runpy.run_path(str(verifier))["resolve_z3"]()[0] == str(z3.resolve())
+    monkeypatch.setenv("FRANKENLIBC_Z3_BIN", sys.executable)
+    with pytest.raises(RuntimeError, match="does not select an installed z3"):
+        runpy.run_path(str(verifier))["resolve_z3"]()
 
 
 def test_full_consumer_preserves_independent_omissions_when_matrix_missing(tmp_path, monkeypatch):
@@ -1605,8 +1678,6 @@ def test_live_string_replay():
 
 
 def checked_live_cases(names, total):
-    import hmac
-
     library = errno_test_library()
     if library is not None:
         digest = dag.digest(library)
