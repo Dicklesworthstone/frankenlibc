@@ -1,5 +1,7 @@
 """Content and cross-file controls for semantic promotion admission."""
 
+import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -917,6 +919,109 @@ def test_full_proof_identity_is_independent_of_position_and_status():
         result = claims.proof_differences(required, without + extra)
         assert "PO-20" in result["conflicts"] + result["missing"]
         assert result["expected"] == original["expected"]
+
+
+@pytest.fixture(scope="module")
+def proof_runs():
+    # Two independent verifier invocations. Neither replaces any checkout receipts.
+    return claims.replay_proofs(), claims.replay_proofs()
+
+
+def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs):
+    saved, replay = proof_runs
+    execution = saved["execution"]
+    controls = {m["mutant_id"]: m for m in execution["negative_mutants"]["mutants"]}
+    assert len(controls) == 16
+    assert {m["mutant_id"] for m in saved["solver"] if m["mutant_id"] != "none"} == controls.keys()
+    assert sum("solver_name" in m for m in controls.values()) == 8
+    for row in saved["solver"]:
+        assert row["loom_schedules_explored"] == 0
+        if row["mutant_id"] == "none":
+            continue
+        control = controls[row["mutant_id"]]
+        assert row["obligation_id"] == control["obligation_id"]
+        if "solver_name" in control:
+            assert row["solver_name"] == "z3" and row["solver_result"] == "sat_counterexample_rejected"
+            assert row["solver_verdicts"] == control["counterexample"]["z3_verdicts"]
+            assert "sat" in row["solver_verdicts"]
+        else:
+            assert row["solver_name"] is row["solver_result"] is row["solver_verdicts"] is None
+    # Record order is immaterial, but verdict order inside each proof is not.
+    first = saved["solver"][0]
+    claims.verify_proof_replay(execution, first["execution_sha256"], saved["events"][::-1],
+                               saved["solver"][::-1], replay, first["source_commit"])
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("omit", "solver missing"), ("duplicate", "duplicate proof trace_id"),
+    ("rename", "mutant_id"), ("swap", "obligation_id"), ("unknown", "solver_name"),
+    ("rejected", "rejected"), ("count", "assertion_count"), ("witness", "counterexample"),
+    ("stdio", "rc41-z3-stdio-tables"), ("summary", "total_assertions"),
+    ("event", "rc28-summary"), ("unrelated", "different proof execution"),
+    ("stale", "stale source"), ("timestamp", "mixed or missing proof timestamps"),
+    ("verdict", "solver_results"), ("schedules", "loom_schedules_explored"),
+    ("all_logs", "mutant_id|missing"), ("boolean", "exit_status"),
+])
+def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reason):
+    original, replay = proof_runs
+    saved = copy.deepcopy(original)
+    execution, events, solver = saved["execution"], saved["events"], saved["solver"]
+    controls = execution["negative_mutants"]["mutants"]
+    commit = solver[0]["source_commit"]
+    if change == "omit":
+        solver.pop()
+    elif change == "duplicate":
+        solver.append(solver[-1])
+    elif change == "rename":
+        solver[-1]["mutant_id"] = "made_up"
+    elif change == "swap":
+        a, b = solver[-2:]
+        assert a["obligation_id"] != b["obligation_id"]
+        a["obligation_id"], b["obligation_id"] = b["obligation_id"], a["obligation_id"]
+    elif change == "unknown":
+        solver[-1]["solver_name"] = "unknown"
+    elif change == "rejected":
+        controls[-1]["rejected"] = False
+    elif change == "count":
+        execution["obligations"][0]["assertion_count"] += 23
+        events[0]["assertion_count"] += 23
+        execution["total_assertions"] += 23
+        events[-1]["assertion_count"] += 23
+    elif change == "witness":
+        controls[-1]["counterexample"] = {}
+        events[-2]["counterexample"] = {}
+    elif change == "stdio":
+        solver = [row for row in solver if row["obligation_id"] != "STDIO-TABLES"]
+    elif change == "summary":
+        execution["total_assertions"] = 0
+    elif change == "event":
+        events.pop()
+    elif change == "stale":
+        events[-1]["source_commit"] = "stale"
+    elif change == "timestamp":
+        solver[-1]["timestamp"] = "2001-01-01T00:00:00Z"
+    elif change == "verdict":
+        detail = next(row for row in execution["obligations"] if row["obligation_id"] == "PO-09")
+        detail["smt2_artifact"]["solver_results"].reverse()
+    elif change == "schedules":
+        next(row for row in solver if row["obligation_id"] == "PO-09")["loom_schedules_explored"] = 99999
+    elif change == "all_logs":
+        controls[-1]["mutant_id"] = solver[-1]["mutant_id"] = events[-2]["mutant_id"] = "unknown"
+    elif change == "boolean":
+        events[0]["exit_status"] = False
+    digest = hashlib.sha256((json.dumps(execution, indent=2, sort_keys=True) + "\n").encode()).hexdigest()
+    for row in events + solver:
+        row["execution_sha256"] = digest
+    if change == "unrelated":
+        solver[-1]["execution_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match=reason):
+        claims.verify_proof_replay(execution, digest, events, solver, replay, commit)
+
+
+def test_missing_solver_does_not_reuse_retained_proofs(tmp_path, monkeypatch):
+    monkeypatch.setenv("FRANKENLIBC_Z3_BIN", str(tmp_path / "absent"))
+    with pytest.raises(FileNotFoundError, match="skipped_missing_solver"):
+        claims.replay_proofs()
 
 
 def test_full_consumer_preserves_independent_omissions_when_matrix_missing(tmp_path, monkeypatch):

@@ -1223,10 +1223,74 @@ def solver_observation(record, detail, execution):
         assertion_count=detail["assertion_count"], status=detail["status"],
     )
     if record["obligation_id"] == "PO-09":
-        # check_proof_obligations.sh forwards an environment variable. Only
-        # independent production Loom execution can supply measured counts.
+        # Only independent production Loom execution can supply measured counts.
         result["measured_schedules"] = None
     return result
+
+
+def replay_proofs():
+    """Execute the pinned verifier without writing to the three retained evidence files."""
+    import check_provenance_dag as dag
+
+    env = os.environ.copy()
+    env.pop("FRANKENLIBC_PROOF_BINDER", None)
+    run = subprocess.run(["bash", "scripts/check_proof_obligations.sh", "--replay-json"],
+                         cwd=REPO_ROOT, env=env, capture_output=True, timeout=120)
+    if run.returncode:
+        detail = run.stderr.decode(errors="replace").strip()
+        if run.returncode == 2:
+            issue = dag.parse(run.stderr)
+            if issue["status"] == "skipped_missing_solver":
+                raise FileNotFoundError(issue["error"])
+        raise ValueError(f"proof replay exited {run.returncode} — {detail[-600:]}")
+    return dag.parse(run.stdout)
+
+
+def verify_proof_replay(execution, execution_sha, events, solver, replay, commit):
+    """Match all obligations, controls and witnesses. Durations vary, query order matters."""
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    def keyed(rows, field):
+        indexed = {row[field]: row for row in rows}
+        dag.require(len(indexed) == len(rows), f"duplicate proof {field}")
+        return indexed
+
+    def compare(saved, current, path):
+        if isinstance(current, dict) and isinstance(saved, dict):
+            omitted = sorted(current.keys() - saved.keys())
+            extra = sorted(saved.keys() - current.keys())
+            dag.require(not omitted and not extra, f"{path} missing {omitted}, unexpected {extra}")
+            for key, value in current.items():
+                if key != "elapsed_ms":
+                    compare(saved[key], value, f"{path}.{key}")
+        else:
+            # Boolean and floating-point substitutions for counts must fail.
+            dag.require(json.dumps(saved, sort_keys=True, allow_nan=False)
+                        == json.dumps(current, sort_keys=True, allow_nan=False), f"proof replay mismatch in {path}")
+
+    def indexed_report(report):
+        controls = report["negative_mutants"]
+        return dict(report, obligations=keyed(report["obligations"], "obligation_id"),
+                    sublemmas=keyed(report["sublemmas"], "obligation_id"),
+                    negative_mutants=dict(controls, mutants=keyed(controls["mutants"], "mutant_id")))
+
+    def by_trace(records):
+        return {trace: {k: v for k, v in row.items() if k not in ("timestamp", "execution_sha256")}
+                for trace, row in keyed(records, "trace_id").items()}
+
+    dag.require(commit and commit != "unknown", "missing proof source revision")
+    compare(indexed_report(execution), indexed_report(replay["execution"]), "verifier")
+    timestamps = set()
+    for label, rows in (("events", events), ("solver", solver)):
+        for row in rows:
+            trace = row["trace_id"]
+            dag.require(row["source_commit"] == commit and matches_digest(row["execution_sha256"], execution_sha),
+                        f"{trace} stale source or different proof execution")
+            timestamps.add(row["timestamp"])
+
+        compare(by_trace(rows), by_trace(replay[label]), label)
+    dag.require(len(timestamps) == 1 and all(timestamps), "mixed or missing proof timestamps")
 
 
 def proof_check(commit):
@@ -1240,45 +1304,55 @@ def proof_check(commit):
     result = proof_differences(required, binder["obligations"])
     log = REPO_ROOT / "target/conformance/mechanized_solver_proofs.log.jsonl"
     errors = []
+    blocked = False
     verified = {}
     observations = {}
     challenges = defaultdict(list)
     seen = set()
     try:
         verifier = dag.digest(REPO_ROOT / "docs/proofs/mechanized/verify_core_proofs.py")
-        execution = dag.parse((log.parent / "proof_obligations_execution.report.json").read_bytes())
+        raw = (log.parent / "proof_obligations_execution.report.json").read_bytes()
+        execution = dag.parse(raw)
         dag.require(matches_digest(execution["verifier_sha256"], verifier) and execution["status"] == "pass",
                     "missing or changed proof verifier")
         details = {row["obligation_id"]: row for row in execution["obligations"]}
         dag.require(len(details) == len(execution["obligations"]) and details.keys() == result["queries"].keys(),
                     "duplicate or mismatched proof executions")
+        with (log.parent / "proof_obligations_execution.log.jsonl").open("rb") as stream:
+            events = list(map(dag.parse, stream))
         with log.open("rb") as stream:
-            for row in map(dag.parse, stream):
-                key = row["obligation_id"]
-                if key == "STDIO-TABLES":
-                    continue
-                mutant = row["mutant_id"]
-                if (not row["trace_id"] or row["trace_id"] in seen or key not in required
-                        or row["source_commit"] != commit or row["status"] != "pass"):
-                    errors.append(f"{key} duplicate, stale or conflicting solver record")
-                    continue
-                seen.add(row["trace_id"])
-                if mutant != "none":
-                    if (not mutant or mutant in challenges[key] or not matches_digest(row["query_sha256"], verifier)
-                            or row["solver_result"] != "sat_counterexample_rejected"):
-                        errors.append(f"{key} invalid negative control")
-                    else:
-                        challenges[key].append(mutant)
-                elif (key in verified or key not in result["queries"]
-                      or details[key]["status"] != "proved"
-                      or details[key]["smt2_artifact"]["path"] != result["queries"][key]["path"]
-                      or type(details[key]["assertion_count"]) is not int or details[key]["assertion_count"] <= 0
-                      or not solver_result_matches(result["queries"][key], details[key]["smt2_artifact"], row)):
-                    errors.append(f"{key} duplicate, stale or conflicting solver record")
+            solver = list(map(dag.parse, stream))
+        execution_sha = hashlib.sha256(raw).hexdigest()
+        verify_proof_replay(execution, execution_sha, events, solver, replay_proofs(), commit)
+        for row in solver:
+            key = row["obligation_id"]
+            if key == "STDIO-TABLES":
+                continue
+            mutant = row["mutant_id"]
+            if (not row["trace_id"] or row["trace_id"] in seen or key not in required
+                    or row["source_commit"] != commit or row["status"] != "pass"):
+                errors.append(f"{key} duplicate, stale or conflicting solver record")
+                continue
+            seen.add(row["trace_id"])
+            if mutant != "none":
+                if not mutant or mutant in challenges[key] or not matches_digest(row["verifier_sha256"], verifier):
+                    errors.append(f"{key} invalid negative control")
                 else:
-                    verified[key] = row["trace_id"]
-                    observations[key] = solver_observation(row, details[key], execution)
-    except (OSError, KeyError, ValueError, TypeError) as exc:
+                    challenges[key].append(mutant)
+            elif (key in verified or key not in result["queries"]
+                  or details[key]["status"] != "proved"
+                  or details[key]["smt2_artifact"]["path"] != result["queries"][key]["path"]
+                  or type(details[key]["assertion_count"]) is not int or details[key]["assertion_count"] <= 0
+                  or not solver_result_matches(result["queries"][key], details[key]["smt2_artifact"], row)):
+                errors.append(f"{key} duplicate, stale or conflicting solver record")
+            else:
+                verified[key] = row["trace_id"]
+                observations[key] = dict(solver_observation(row, details[key], execution),
+                                         execution_sha256=execution_sha)
+    except (OSError, subprocess.SubprocessError) as exc:
+        blocked = True
+        errors.append(str(exc))
+    except (KeyError, ValueError, TypeError) as exc:
         errors.append(str(exc))
     missing = sorted(result["queries"].keys() - verified.keys())
     reasons = [f"{name} {', '.join(result[name])}" for name in ("missing", "unexpected", "conflicts", "deferred")
@@ -1290,8 +1364,10 @@ def proof_check(commit):
         reasons.append(f"missing negative controls {', '.join(unchallenged)}")
     if "PO-09" in observations and not observations["PO-09"]["measured_schedules"]:
         reasons.append("PO-09 missing source-bound production Loom schedule counts")
-    reasons.extend(errors)
-    return dict(result, status="incomplete" if reasons else "passed", reason=". ".join(reasons),
+    status = "incomplete" if reasons else "passed"
+    if errors:
+        status = "blocked" if blocked else "failed"
+    return dict(result, status=status, reason=". ".join(errors + reasons),
                 source_commit=commit, observations={} if errors or missing or unchallenged else observations,
                 observed=verified, challenges=challenges, missing_executions=missing, log=repo_relative(log))
 
