@@ -13,14 +13,18 @@ Canonical sources:
   - FEATURE_PARITY.md              (human-readable parity dashboard)
   - README.md                      (public-facing claims)
 
-Emits deterministic JSON remediation report to stdout.
-Exit codes: 0 = no contradictions, 1 = contradictions found, 2 = artifact missing.
+The default emits the deterministic consistency snapshot. Explicit bounded
+scope lists exclusions. Full scope also replays release evidence and reports
+independent goals whose execution cannot yet be verified.
+Exit codes: 0 = accepted, 1 = blocked, 2 = missing critical snapshot input.
 """
 
 import argparse
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -66,6 +70,7 @@ SOURCE_OWNER_MAP = {
 }
 
 CATEGORY_OWNER_MAP = {
+    "full_claim": "bd-reality-202609-lx578q.121",
     "subsystem_advancement": "bd-reality-202609-lx578q.116",
     "hard_parts_symbol_missing": "bd-1j4.5",
     "hard_parts_symbol_status": "bd-1j4.5",
@@ -123,7 +128,7 @@ SMOKE_SUMMARY_CLAIM_RE = re.compile(
     re.MULTILINE,
 )
 
-COUNT_TOKEN = r"(\d[\d,]*)"
+COUNT_PATTERN = r"(\d[\d,]*)"
 SUPPORT_STATUSES = ("Implemented", "RawSyscall", "WrapsHostLibc", "GlibcCallThrough", "Stub")
 
 
@@ -257,21 +262,21 @@ def extract_md_counts(text, label):
     for status in SUPPORT_STATUSES:
         # Table row: | `Status` | NNN |
         m = re.search(
-            rf"[`\"]?{status}[`\"]?\s*[|:]\s*\*{{0,2}}{COUNT_TOKEN}\*{{0,2}}",
+            rf"[`\"]?{status}[`\"]?\s*[|:]\s*\*{{0,2}}{COUNT_PATTERN}\*{{0,2}}",
             text,
         )
         if m:
             counts[status] = parse_count_token(m.group(1))
     # Also extract total
-    m = re.search(rf"total[_ ]exported\s*[=:]\s*{COUNT_TOKEN}", text, re.IGNORECASE)
+    m = re.search(rf"total[_ ]exported\s*[=:]\s*{COUNT_PATTERN}", text, re.IGNORECASE)
     if m:
         counts["total"] = parse_count_token(m.group(1))
     else:
-        m = re.search(rf"\*\*\s*{COUNT_TOKEN}\s+(?:exported\s+)?symbols?\s*\*\*", text)
+        m = re.search(rf"\*\*\s*{COUNT_PATTERN}\s+(?:exported\s+)?symbols?\s*\*\*", text)
         if m:
             counts["total"] = parse_count_token(m.group(1))
         else:
-            m = re.search(rf"{COUNT_TOKEN}\s+(?:exported\s+)?symbols", text)
+            m = re.search(rf"{COUNT_PATTERN}\s+(?:exported\s+)?symbols", text)
             if m:
                 counts["total"] = parse_count_token(m.group(1))
     return counts
@@ -1138,10 +1143,444 @@ def check_feature_parity_done_claims(findings, fp_text, matrix, *, detailed=Fals
     return report
 
 
+def proof_requirements(inventory):
+    """Use the independent inventory for identity only. Its validity flags are not proofs."""
+    required = {row["obligation_id"]: (row["statement"], row["category"]) for row in inventory}
+    if len(required) != len(inventory) or not {f"PO-{n:02}" for n in range(1, 25)} <= required.keys():
+        raise ValueError("missing or duplicate proof inventory IDs")
+    return required
+
+
+def proof_differences(required, binder):
+    """Join on stable ID and statement. A campaign never changes theorem status."""
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    counts = Counter(row["id"] for row in binder)
+    conflicts = {key for key, n in counts.items() if n != 1}
+    deferred, queries = {}, {}
+    for row in binder:
+        key = row["id"]
+        if key not in required or key in conflicts:
+            continue
+        if (row["statement"], row["category"]) != required[key] or not row.get("scope"):
+            conflicts.add(key)
+        elif row["status"] == "deferred":
+            deferred[key] = row["deferred_reason"]
+        elif row["status"] == "discharged":
+            proof = row.get("mechanized_proof", {})
+            try:
+                artifacts = proof["artifacts"]
+                query, = [a for a in artifacts if a["path"].endswith(".smt2")]
+                for artifact in artifacts:
+                    path = (REPO_ROOT / artifact["path"]).resolve(strict=True)
+                    if not path.is_relative_to(REPO_ROOT) or not matches_digest(artifact["sha256"], dag.digest(path)):
+                        raise ValueError("unbound proof artifact")
+                # The worker compresses all-unsat sequences in JSONL. Mixed
+                # sequences preserve the order of the counterexample queries.
+                lines = (REPO_ROOT / query["path"]).read_text(encoding="utf-8").splitlines()
+                verdicts = []
+                for line in lines:
+                    if re.search(r"\(\s*check-sat\s*\)", line):
+                        expected = re.search(r";\s*expected:\s*(unsat|sat)\b", line)
+                        verdicts.append(expected.group(1) if expected else "unsat")
+                if "unsat" not in verdicts:
+                    raise ValueError("no proof query")
+                queries[key] = dict(sha256=query["sha256"], verdicts=verdicts)
+            except (KeyError, TypeError, ValueError, OSError):
+                conflicts.add(key)
+        else:
+            conflicts.add(key)
+    return dict(expected=sorted(required), missing=sorted(required.keys() - counts.keys()),
+                unexpected=sorted(counts.keys() - required.keys()), conflicts=sorted(conflicts),
+                deferred=deferred, queries=queries)
+
+
+def solver_result_matches(query, detail, record):
+    """Require the full sequence from the verifier and its exact summary from the same run."""
+    from ws8_build import matches_digest
+
+    verdicts = query["verdicts"]
+    summary = "unsat" if set(verdicts) == {"unsat"} else ",".join(verdicts)
+    return (matches_digest(detail["sha256"], query["sha256"])
+            and matches_digest(record["query_sha256"], query["sha256"])
+            and detail["solver_name"] == record["solver_name"] == "z3"
+            and detail["solver_version"] == record["solver_version"]
+            and type(detail["solver_exit_code"]) is int and detail["solver_exit_code"] == 0
+            and type(detail["check_sat_count"]) is int and detail["check_sat_count"] == len(verdicts)
+            and detail["solver_results"] == verdicts
+            and detail["solver_result"] == record["solver_result"] == summary)
+
+
+def proof_check(commit):
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    folder = REPO_ROOT / "tests/conformance"
+    inventory = dag.parse((folder / "proof_binder_validation.v1.json").read_bytes())
+    required = proof_requirements(inventory["obligations"])
+    binder = dag.parse((folder / "proof_obligations_binder.v1.json").read_bytes())
+    result = proof_differences(required, binder["obligations"])
+    log = REPO_ROOT / "target/conformance/mechanized_solver_proofs.log.jsonl"
+    errors = []
+    verified = {}
+    challenges = defaultdict(list)
+    seen = set()
+    try:
+        verifier = dag.digest(REPO_ROOT / "docs/proofs/mechanized/verify_core_proofs.py")
+        execution = dag.parse((log.parent / "proof_obligations_execution.report.json").read_bytes())
+        dag.require(matches_digest(execution["verifier_sha256"], verifier) and execution["status"] == "pass",
+                    "missing or changed proof verifier")
+        details = {row["obligation_id"]: row for row in execution["obligations"]}
+        dag.require(len(details) == len(execution["obligations"]) and details.keys() == result["queries"].keys(),
+                    "duplicate or mismatched proof executions")
+        with log.open("rb") as stream:
+            for row in map(dag.parse, stream):
+                key = row["obligation_id"]
+                if key == "STDIO-TABLES":
+                    continue
+                mutant = row["mutant_id"]
+                if (not row["trace_id"] or row["trace_id"] in seen or key not in required
+                        or row["source_commit"] != commit or row["status"] != "pass"):
+                    errors.append(f"{key} duplicate, stale or conflicting solver record")
+                    continue
+                seen.add(row["trace_id"])
+                if mutant != "none":
+                    if (not mutant or mutant in challenges[key] or not matches_digest(row["query_sha256"], verifier)
+                            or row["solver_result"] != "sat_counterexample_rejected"):
+                        errors.append(f"{key} invalid negative control")
+                    else:
+                        challenges[key].append(mutant)
+                elif (key in verified or key not in result["queries"]
+                      or type(details[key]["assertion_count"]) is not int or details[key]["assertion_count"] <= 0
+                      or not solver_result_matches(result["queries"][key], details[key]["smt2_artifact"], row)):
+                    errors.append(f"{key} duplicate, stale or conflicting solver record")
+                else:
+                    verified[key] = row["trace_id"]
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        errors.append(str(exc))
+    missing = sorted(result["queries"].keys() - verified.keys())
+    reasons = [f"{name} {', '.join(result[name])}" for name in ("missing", "unexpected", "conflicts", "deferred")
+               if result[name]]
+    if missing:
+        reasons.append(f"missing executions {', '.join(missing)}")
+    unchallenged = sorted(key for key in verified if not challenges.get(key))
+    if unchallenged:
+        reasons.append(f"missing negative controls {', '.join(unchallenged)}")
+    reasons.extend(errors)
+    return dict(result, status="incomplete" if reasons else "passed", reason=". ".join(reasons),
+                observed=verified, challenges=challenges, missing_executions=missing, log=repo_relative(log))
+
+
+def campaign_check(data_dir, candidate):
+    """Re-read raw baseline and instrumented trials, including failed and excluded packages."""
+    from gentoo import release_gate
+
+    levels = list(release_gate.LEVELS)
+    cohorts = {level: release_gate.cohort(level) for level in levels}
+    expected = {level: sorted(pair[0]) for level, pair in cohorts.items()}
+    excluded = {level: pair[1] for level, pair in cohorts.items()}
+    replay = release_gate.run_gate_check(levels, data_dir, library=candidate).to_dict()
+    errors, missing = [], {}
+    for gate in replay["gates"]:
+        level = gate["gate_level"]
+        results = gate.get("results", {})
+        observed = {row["package"] for row in results.get("packages", [])
+                    if row.get("run_id") and row["status"] != "incomplete"}
+        missing[level] = sorted(cohorts[level][0] - observed)
+        errors.extend(issue["message"] for issue in gate["issues"])
+    if set(missing) != set(levels) or len(replay["gates"]) != len(levels):
+        raise ValueError("missing or duplicated Gentoo gate")
+    if any(missing.values()):
+        errors.append("missing complete package trials")
+    status = "blocked" if any(missing.values()) else "failed" if replay["release_blocked"] else "passed"
+    return dict(status=status, reason=". ".join(dict.fromkeys(errors)), expected=expected,
+                excluded=excluded, missing=missing, gates=replay["gates"])
+
+
+def replacement_check(matrix, replacement):
+    """A rounded zero percent can still conceal individual host-bound symbols."""
+    import check_provenance_dag as dag
+
+    full, = [level for level in replacement["levels"] if level["level"] == "L3"]
+    hosted = sorted(row["symbol"] for row in matrix["symbols"]
+                    if row["status"] not in ("Implemented", "RawSyscall"))
+    reasons = []
+    if (replacement["current_level"] != "L3" or replacement["release_tag_policy"]["current_release_level"] != "L3"
+            or full["status"] != "achieved" or full.get("blockers")):
+        reasons.append(f"L3 {full['status']}, current level {replacement['current_level']}")
+    if hosted:
+        reasons.append(f"{len(hosted)} non-native symbols including {hosted[0]}")
+    path = REPO_ROOT / "tests/conformance/standalone_readiness_proof_matrix.v1.json"
+    inventory = dag.parse(path.read_bytes())
+    expected = set(inventory["required_proof_surfaces"])
+    rows = inventory["proof_rows"]
+    observed = {row["proof_row_id"]: row for row in rows}
+    if not expected or len(observed) != len(rows) or observed.keys() != expected:
+        reasons.append("missing, duplicate or unexpected standalone proof surface")
+    blocked = {key: row["missing_evidence"] for key, row in observed.items()
+               if row["actual_decision"] != "claim_allowed" or row["missing_evidence"]}
+    if blocked:
+        reasons.append(f"missing standalone evidence for {', '.join(sorted(blocked))}")
+    return dict(status="blocked" if reasons else "passed", reason=". ".join(reasons),
+                hosted=hosted, blockers=full.get("blockers", []), expected=sorted(expected),
+                missing=sorted(expected - observed.keys()), blocked=blocked, evidence=repo_relative(path))
+
+
+def binding_check(advancement):
+    """Keep the per-version, per-mode differences in the Phase 4 records."""
+    import subsystem_advancement as phase4
+
+    profiles = {p.name: dict(required=0, failed=0) for p in phase4.census.CFG_PROFILES}
+    reasons = []
+    if advancement.get("evidence_error"):
+        reasons.append(advancement["evidence_error"])
+    seen = set()
+    for row in advancement["records"]:
+        counts = profiles[row["profile"]]
+        if not row["expected"] or row["observed"].keys() - set(row["expected"]):
+            raise ValueError(f"empty or unexpected binding set for {row['profile']}")
+        for key in row["expected"]:
+            identity = (row["profile"], key)
+            if identity in seen:
+                raise ValueError(f"duplicate binding {identity}")
+            seen.add(identity)
+            if key not in row["failures"]:
+                modes = row["observed"].get(key, {})
+                if modes.keys() != set(phase4.dag.MODES) or any(
+                    not arm["trace_id"] or not arm["cases"] or not arm["benchmarks"] or arm["failures"]
+                    for arm in modes.values()
+                ):
+                    raise ValueError(f"missing or failed mode evidence for {identity}")
+        counts["required"] += len(row["expected"])
+        counts["failed"] += len(row["failures"])
+        reasons.extend(row["inventory_errors"])
+    for profile, counts in profiles.items():
+        if not counts["required"] or counts["failed"]:
+            reasons.append(f"{profile} {counts['failed']}/{counts['required']} bindings unqualified")
+    return dict(status="incomplete" if reasons else "passed", reason=". ".join(dict.fromkeys(reasons)),
+                profiles=profiles, detail="subsystem_advancement.records")
+
+
+def release_builds(candidate):
+    """Replay the measured one-unit runs selected by the release and WS8 callers."""
+    import ws8_build
+    from subsystem_advancement import INPUT_ERRORS
+
+    identity = None
+    runs = {}
+    seen = set()
+    errors = []
+    for flavor, arch, path in (
+        ("interpose", "x86_64", candidate),
+        ("standalone", "x86_64", os.environ.get("WS8_E2E_X86_ARTIFACT")),
+        ("standalone", "aarch64", os.environ.get("WS8_E2E_AARCH64_ARTIFACT")),
+    ):
+        key = f"{flavor}-{arch}"
+        run = runs[key] = dict(target=f"{arch}-unknown-linux-gnu", profile="release",
+                               artifact=str(path) if path else None, status="blocked")
+        try:
+            if not path:
+                variable = "X86" if arch == "x86_64" else "AARCH64"
+                raise ValueError(f"missing WS8_E2E_{variable}_ARTIFACT")
+            library = Path(path).resolve(strict=True)
+            directory = library.parent.parent
+            if flavor == "interpose":
+                directory = directory.parent
+                if library != directory / "cargo-target/release" / ws8_build.INTERPOSE_LIB:
+                    raise ValueError("select the interpose library from a measured run")
+                row = ws8_build.verify_interpose_build(directory)
+            else:
+                if library != ws8_build.build_outputs(directory)[0]:
+                    raise ValueError("select the standalone library from a measured run")
+                if identity is None:
+                    identity = ws8_build.source_identity()
+                row = ws8_build.verify_standalone_build(directory, identity, arch, 1)["measurement"]
+            if row["trace_id"] in seen:
+                raise ValueError("reused build trace")
+            seen.add(row["trace_id"])
+            run.update(status="passed", receipt=repo_relative(directory / "library_build.jsonl"),
+                       **{field: row[field] for field in ("source_commit", "worker_id", "trace_id",
+                                                        "peak_rss_kib", "wall_ms", "artifact_sha256")})
+        except INPUT_ERRORS as exc:
+            run["reason"] = str(exc)
+            errors.append(f"{key} {exc}")
+    return dict(status="blocked" if errors else "passed", reason=". ".join(errors), runs=runs)
+
+
+# These guarantees have separate owners and execution paths. They cannot be
+# inferred from the package campaign, a closed issue or a Phase 4 family.
+INDEPENDENT_GOALS = {
+    "interposition_and_startup": (31, 48, 49),
+    "owned_services": (5, 6), "installed_workloads": (1, 9),
+    "security": (46, 47), "soak_86400s": (100, 101),
+    "controller_influence": (4, 106, 107), "fuzz_execution": (104, 105),
+    "cli": (62, 63), "terminal": (64, 65), "unsafe_boundaries": (66, 67),
+    "release_provenance": (68, 69), "theorem_scope": (114, 115),
+    "portage_controls": (118, 119), "package_tests": (120, 123, 124),
+    "comparison_sensitivity": (135, 136), "runtime_modes": (137, 138),
+}
+
+
+def independent_goals(commit):
+    """Report what each retained receipt actually covers, independent of tracker status."""
+    import check_provenance_dag as dag
+
+    goals = {name: [f"bd-reality-202609-lx578q.{n}" for n in ids]
+             for name, ids in INDEPENDENT_GOALS.items()}
+    wanted = {key for ids in goals.values() for key in ids}
+    tracker = {}
+    with (REPO_ROOT / ".beads/issues.jsonl").open("rb") as stream:
+        for line in stream:
+            if b"bd-reality-202609-lx578q." not in line:
+                continue
+            row = dag.parse(line)
+            key = row["id"]
+            if key in wanted:
+                dag.require(key not in tracker, f"duplicate tracker ID {key}")
+                tracker[key] = dict(title=row["title"], status=row["status"])
+    matrix = dag.parse((REPO_ROOT / "tests/conformance/verification_matrix.json").read_bytes())
+    contracts = {}
+    for entry in matrix["entries"]:
+        key = entry["bead_id"]
+        if key in wanted:
+            dag.require(key not in contracts, f"duplicate verification entry {key}")
+            contracts[key] = entry["row"]
+    results = {}
+    for name, ids in goals.items():
+        rows = {}
+        for key in ids:
+            entry = contracts.get(key, {})
+            contract = entry.get("closure_evidence", {})
+            refs = entry.get("result_receipts", [])
+            source = contract.get("source", {}).get("commit")
+            kind = contract.get("evidence_class")
+            # Closure receipts can establish unit execution. No supported closure
+            # class by itself proves an installed or deployed release behavior.
+            if key not in tracker:
+                reason = "missing tracker requirement"
+            elif not refs:
+                reason = "missing execution receipt"
+            elif source != commit:
+                reason = f"receipt for {source} does not match {commit}"
+            else:
+                reason = f"{kind} receipt lacks independent release replay"
+            rows[key] = dict(tracker=tracker.get(key), source_commit=source, evidence_class=kind,
+                             receipts=refs, reason=reason,
+                             replay_command=f"bash scripts/check_closure_gate.sh --admit {key}")
+        results[name] = rows
+    return results
+
+
+def scoped_report(report, scope, matrix, replacement):
+    """Add the requested decision without changing the historical consistency snapshot."""
+    import subsystem_advancement as phase4
+    from gentoo import release_gate
+
+    report["scope"] = scope
+    if "FLC_CLAIM_RECON_OUTPUT" in os.environ:
+        report["report_artifact_path"] = repo_relative(Path(os.environ["FLC_CLAIM_RECON_OUTPUT"]))
+    if scope == "bounded":
+        report["excluded"] = ["replacement", "release_builds", "bindings", "proofs", "gentoo",
+                              *INDEPENDENT_GOALS]
+        return
+
+    candidate = env_path("FLC_GENTOO_RELEASE_LIBRARY", REPO_ROOT / "target/release/libfrankenlibc_abi.so")
+    data = env_path("FLC_GENTOO_RELEASE_DATA", REPO_ROOT / "artifacts/gentoo-tests")
+    checks = {}
+    findings = []
+
+    def check(name, path, command, read):
+        try:
+            result = read()
+        except phase4.INPUT_ERRORS as exc:
+            result = dict(status="blocked", reason=f"{type(exc).__name__} {exc}")
+        source = repo_relative(path)
+        checks[name] = dict(result, evidence_path=source, replay_command=command)
+        if result["status"] != "passed":
+            findings.append(dict(category="full_claim", field=name, source=source, severity="error",
+                                 message=f"{name} {result['status']} — {result['reason']}"))
+
+    def bindings():
+        if not matrix:
+            raise ValueError(f"missing support inventory {SUPPORT_MATRIX}")
+        if "subsystem_advancement" not in report:
+            report["subsystem_advancement"] = phase4.decisions(REPO_ROOT, matrix, candidate)
+        return binding_check(report["subsystem_advancement"])
+
+    try:
+        commit = release_gate.source_commit()
+    except (OSError, subprocess.SubprocessError) as exc:
+        commit = None
+        findings.append(dict(category="full_claim", field="source", source=".git", severity="error",
+                             message=f"Cannot identify source revision — {exc}"))
+    check("replacement", REPLACEMENT_LEVELS, "bash scripts/check_replacement_levels.sh --scope full",
+          lambda: replacement_check(matrix, replacement))
+    check("release_builds", candidate, "python3 scripts/claim_reconciliation.py --scope full",
+          lambda: release_builds(candidate))
+    check("proofs", REPO_ROOT / "tests/conformance/proof_obligations_binder.v1.json",
+          "bash scripts/check_proof_obligations.sh", lambda: proof_check(commit))
+    check("bindings", REPO_ROOT / phase4.dag.RECEIPTS,
+          "python3 scripts/claim_reconciliation.py --advancement", bindings)
+    check("gentoo", data / "summary.json",
+          shlex.join(["python3", "scripts/gentoo/release_gate.py", "--level", "all",
+                      "--data-dir", str(data), "--library", str(candidate)]),
+          lambda: campaign_check(data, candidate))
+    try:
+        independent = independent_goals(commit)
+    except phase4.INPUT_ERRORS as exc:
+        independent = {name: {f"bd-reality-202609-lx578q.{n}": dict(reason=str(exc)) for n in ids}
+                       for name, ids in INDEPENDENT_GOALS.items()}
+    for name, rows in independent.items():
+        first = next(iter(rows))
+        check(name, REPO_ROOT / "tests/conformance/verification_matrix.json",
+              f"bash scripts/check_closure_gate.sh --admit {first}",
+              lambda: dict(status="incomplete", required=rows,
+                           reason=". ".join(f"{key} {row['reason']}" for key, row in rows.items())))
+    enrich_findings(findings)
+    for finding in findings:
+        if finding["field"] in checks:
+            finding["remediation"] = checks[finding["field"]]["replay_command"]
+    report["full_claim"] = dict(source_commit=commit, candidate=repo_relative(candidate), checks=checks,
+                               consistency_status=report["status"])
+    if findings:
+        report["status"] = "fail"
+    report["findings"].extend(findings)
+    report["summary"]["errors"] += len(findings)
+    report["summary"]["total_findings"] = len(report["findings"])
+    report["owner_summary"] = build_owner_summary(report["findings"])
+
+
+def full_claim_failures(output, library=None):
+    """Run the same reader for L3 consumers. Never accept a previous report after a runner error."""
+    env = os.environ.copy()
+    if library:
+        env["FLC_GENTOO_RELEASE_LIBRARY"] = str(Path(library).resolve())
+    try:
+        run = subprocess.run(["bash", "scripts/check_claim_reconciliation.sh", str(output.resolve()),
+                              "--scope", "full"], cwd=REPO_ROOT, env=env, text=True,
+                             capture_output=True, check=False, timeout=300)
+        if run.returncode not in (0, 1):
+            return [f"full claim runner exited {run.returncode} for {output} — {run.stderr.strip()}"]
+        report = json.loads(output.read_bytes())
+        checks = report["full_claim"]["checks"]
+        if report["scope"] != "full" or not checks:
+            return [f"missing full claim decision in {output}"]
+        errors = [f"{row['source']} — {row['message']}" for row in report["findings"]
+                  if row["severity"] in ("error", "critical")]
+        if run.returncode or report["status"] != "pass" or any(c["status"] != "passed" for c in checks.values()):
+            return errors or [f"full claim blocked in {output}"]
+        return errors
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return [f"cannot replay full claim in {output} — {exc}"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--advancement", action="store_true",
                         help="report all Phase 4 obligations, including partial families")
+    parser.add_argument("--scope", choices=("bounded", "full"),
+                        help="report consistency with exclusions or require independent full replacement evidence")
     args = parser.parse_args()
     findings = []
     missing = []
@@ -1193,9 +1632,11 @@ def main():
             "findings": findings,
             "summary": {"errors": len(findings), "warnings": 0},
         }
+        if args.scope:
+            scoped_report(report, args.scope, matrix, replacement)
         json.dump(report, sys.stdout, indent=2)
         print()
-        sys.exit(2)
+        sys.exit(1 if args.scope == "full" else 2)
 
     # Build ground-truth counts from support_matrix
     matrix_counts = Counter()
@@ -1252,9 +1693,11 @@ def main():
 
     if advancement is not None:
         report["subsystem_advancement"] = advancement
+    if args.scope:
+        scoped_report(report, args.scope, matrix, replacement)
     json.dump(report, sys.stdout, indent=2)
     print()
-    sys.exit(1 if (errors > 0 or critical > 0) else 0)
+    sys.exit(0 if report["status"] == "pass" else 1)
 
 
 if __name__ == "__main__":

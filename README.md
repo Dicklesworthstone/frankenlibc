@@ -1667,6 +1667,15 @@ FrankenLibC is deliberately staged.
 | **L2 — System-Ready** | All replacement-blocking gates green; ready to ship a non-preload artifact |
 | **L3 — Standalone** | Fully standalone `libfrankenlibc_replace.so`; no host-glibc deployment dependency |
 
+To check whether the published counts and claims agree, use the bounded scope. To inspect what still blocks full replacement, run the full check.
+
+```bash
+bash scripts/check_claim_reconciliation.sh target/conformance/bounded.json --scope bounded
+bash scripts/check_claim_reconciliation.sh target/conformance/full.json --scope full
+```
+
+The full check reads existing evidence without launching builds or package trials. Select the measured interposer with `FLC_GENTOO_RELEASE_LIBRARY`, its package campaign with `FLC_GENTOO_RELEASE_DATA`, and the two measured standalone libraries with `WS8_E2E_X86_ARTIFACT` and `WS8_E2E_AARCH64_ARTIFACT`. Inspect `full_claim.checks` for missing evidence and replay commands. The reader still lacks independent execution checks for several goals, including the installed soak and terminal tooling. Those goals remain incomplete even when their tracking issues are closed.
+
 The symbol taxonomy is what makes this staged model legible:
 
 - `Implemented` + `RawSyscall` symbols apply to both artifacts.

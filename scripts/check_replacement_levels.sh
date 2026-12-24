@@ -10,6 +10,7 @@
 #   6. README claim and release-tag policy do not drift above current_level.
 #   7. README smoke-readiness prose does not overclaim beyond replacement-level blockers.
 #   8. With --release-library PATH, L1 passes for the selected release bytes.
+#   9. With --scope full or an L3 claim, reconcile the entire project.
 #
 # Exit codes:
 #   0 — all checks pass
@@ -17,13 +18,18 @@
 set -euo pipefail
 
 release_library=""
-if (( $# )); then
-    if [[ $# != 2 || "$1" != --release-library || -z "${2:-}" ]]; then
-        echo "usage: $0 [--release-library PATH]" >&2
+claim_scope=""
+while (( $# )); do
+    if [[ "$1" == --release-library && -n "${2:-}" && -z "$release_library" ]]; then
+        release_library="$2"
+    elif [[ "$1" == --scope && "${2:-}" =~ ^(bounded|full)$ && -z "$claim_scope" ]]; then
+        claim_scope="$2"
+    else
+        echo "usage: $0 [--release-library PATH] [--scope bounded|full]" >&2
         exit 2
     fi
-    release_library="$2"
-fi
+    shift 2
+done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LEVELS="${ROOT}/tests/conformance/replacement_levels.json"
@@ -714,6 +720,7 @@ if artifact_output=$(
 ROOT="${ROOT}" \
 SHELL_FAILURES="${failures}" \
 RELEASE_LIBRARY="${release_library}" \
+CLAIM_SCOPE="${claim_scope}" \
 LEVELS="${LEVELS}" \
 MATRIX="${MATRIX}" \
 README="${README}" \
@@ -1602,6 +1609,15 @@ except Exception as exc:
     levels = levels if isinstance(levels, dict) else {}
     objective_gate = {}
     l1_crt_matrix = {}
+
+if (os.environ["CLAIM_SCOPE"] == "full" or levels.get("current_level") == "L3"
+        or levels.get("release_tag_policy", {}).get("current_release_level") == "L3"):
+    from claim_reconciliation import full_claim_failures
+
+    required_checks += ("full_claim",)
+    full_report = report_path.with_suffix(".full.json")
+    add_check("full_claim", "Full replacement evidence", rel(full_report),
+              full_claim_failures(full_report, release_library))
 
 observed = [check["id"] for check in script_checks]
 if observed != list(required_checks):

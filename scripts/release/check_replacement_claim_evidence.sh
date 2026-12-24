@@ -572,6 +572,8 @@ claims = load_claims(levels)
 rows = []
 failures = []
 commit = source_commit()
+full_errors = None
+full_report = report_path.with_suffix(".full.json")
 
 for claim in claims:
     claim_id = claim.get("id") or claim.get("tag") or "release-claim"
@@ -608,6 +610,12 @@ for claim in claims:
                     claim, "L3", current_level, current_release_level
                 )
             )
+            if full_errors is None:
+                sys.path.insert(0, str(root / "scripts"))
+                from claim_reconciliation import full_claim_failures
+                full_errors = full_claim_failures(full_report)
+            if full_errors:
+                failure_signatures.append("release_claim_full_evidence_incomplete")
 
     required_evidence = [rel(levels_path)]
     if claimed_level in ("L1", "L2", "L3") or claim_implies_standalone_readiness(claim):
@@ -622,6 +630,8 @@ for claim in claims:
         required_evidence.append(rel(l1_dashboard_path))
     if claimed_level in ("L2", "L3"):
         required_evidence.append(rel(standalone_matrix_path))
+    if claimed_level == "L3":
+        required_evidence.append(rel(full_report))
 
     decision = "claim_blocked" if failure_signatures else "claim_allowed"
     row = {
@@ -637,6 +647,8 @@ for claim in claims:
         "source_commit": commit,
         "failure_signature": ",".join(failure_signatures),
     }
+    if claimed_level == "L3":
+        row["full_claim_errors"] = full_errors
     rows.append(row)
     if failure_signatures:
         failures.append(row)
@@ -672,6 +684,8 @@ if failures:
             f"FAIL: {failure['release_claim_id']} {failure['replacement_level']} "
             f"{failure['failure_signature']}"
         )
+        for error in failure.get("full_claim_errors", []):
+            print(f"  {error}")
     sys.exit(1)
 
 print(f"PASS: {len(rows)} release claim(s) have required replacement-level evidence")

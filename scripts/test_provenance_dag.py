@@ -32,7 +32,7 @@ def jsonl(rows):
 def bundle(tmp_path):
     # An independent, empty Git fixture keeps dirty-source tests off the shared checkout.
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True, timeout=30).strip()
 
     git("init", "--quiet", "-b", "main")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -826,6 +826,125 @@ def test_duplicate_roadmap_owner():
     claims.check_feature_parity_done_claims(
         findings, TABLE.replace("DONE", "PLANNED") + "| Memory | a | b | PLANNED |\n", {})
     assert len(findings) == 1 and "Duplicate" in findings[0]["message"]
+
+
+def test_scope_does_not_promote_consistent_documents(tmp_path):
+    gate = dag.ROOT / "scripts/check_claim_reconciliation.sh"
+    env = dict(os.environ, FLC_GENTOO_RELEASE_DATA=str(tmp_path / "no campaign"),
+               FLC_GENTOO_RELEASE_LIBRARY=str(tmp_path / "no candidate"))
+    for scope in ("bounded", "full"):
+        path = tmp_path / f"{scope} report.json"
+        run = subprocess.run(["bash", gate, path, "--scope", scope], env=env, cwd=dag.ROOT,
+                             text=True, capture_output=True, timeout=180, check=False)
+        assert run.returncode == int(scope == "full"), run.stderr
+        report = dag.parse(path.read_bytes())
+        assert report["scope"] == scope
+        assert report["report_artifact_path"] == str(path)
+        if scope == "bounded":
+            assert report["status"] == "pass" and "gentoo" in report["excluded"]
+            assert "full_claim" not in report
+            continue
+        assert report["status"] == "fail"
+        checks = report["full_claim"]["checks"]
+        assert checks["gentoo"]["status"] == "blocked"
+        assert "summary.json" in run.stdout and "PO-20" in run.stdout
+        assert "PO-20" in checks["proofs"]["deferred"]
+        assert checks["replacement"]["hosted"]
+        assert set(checks["release_builds"]["runs"]) == {
+            "interpose-x86_64", "standalone-x86_64", "standalone-aarch64"}
+        assert checks["release_builds"]["runs"]["interpose-x86_64"]["status"] == "blocked"
+        assert set(checks["bindings"]["profiles"]) == {p.name for p in phase4.census.CFG_PROFILES}
+        assert all(row["expected"] for row in report["subsystem_advancement"]["records"])
+
+
+def test_full_proof_identity_is_independent_of_position_and_status():
+    folder = dag.ROOT / "tests/conformance"
+    inventory = dag.parse((folder / "proof_binder_validation.v1.json").read_bytes())["obligations"]
+    binder = dag.parse((folder / "proof_obligations_binder.v1.json").read_bytes())["obligations"]
+    required = claims.proof_requirements(inventory)
+    with pytest.raises(ValueError, match="missing or duplicate"):
+        claims.proof_requirements(inventory[:-1] + inventory[:1])
+    original = claims.proof_differences(required, binder)
+    assert claims.proof_differences(required, binder[::-1]) == original
+    assert "PO-20" in original["deferred"] and not original["conflicts"]
+    query = original["queries"]["PO-09"]
+    assert query["verdicts"] == ["unsat", "sat"]
+    record = dict(query_sha256=query["sha256"], solver_result="unsat,sat", solver_name="z3",
+                  solver_version="unit")
+    detail = dict(sha256=query["sha256"], solver_result="unsat,sat", solver_name="z3",
+                  solver_version="unit", solver_exit_code=0, check_sat_count=2, solver_results=["unsat", "sat"])
+    assert claims.solver_result_matches(query, detail, record)
+    for wrong in ("unsat", "sat,unsat", "unsat,unknown"):
+        assert not claims.solver_result_matches(query, detail, dict(record, solver_result=wrong))
+        assert not claims.solver_result_matches(query, dict(detail, solver_results=wrong.split(",")), record)
+    package = next(row for row in binder if row["id"] == "PO-20")
+    without = [row for row in binder if row is not package]
+    assert claims.proof_differences(required, without)["missing"] == ["PO-20"]
+    for extra in ([package, package], [dict(package, statement=binder[19]["statement"])],
+                  [dict(package, status="discharged")], [dict(package, id="20")]):
+        result = claims.proof_differences(required, without + extra)
+        assert "PO-20" in result["conflicts"] + result["missing"]
+        assert result["expected"] == original["expected"]
+
+
+def test_full_consumer_preserves_independent_omissions_when_matrix_missing(tmp_path, monkeypatch):
+    # Read a real failed child report. No successful legacy snapshot can substitute for this run.
+    monkeypatch.setenv("FLC_CLAIM_RECON_SUPPORT_MATRIX", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("FLC_GENTOO_RELEASE_DATA", str(tmp_path / "no-trials"))
+    path = tmp_path / "full claim's report.json"
+    failures = claims.full_claim_failures(path)
+    report = dag.parse(path.read_bytes())
+    assert report["full_claim"]["consistency_status"] == "error"
+    assert any("support_matrix.json" in row for row in failures)
+    assert any("summary.json" in row for row in failures)
+    assert "PO-20" in report["full_claim"]["checks"]["proofs"]["expected"]
+    assert report["full_claim"]["checks"]["terminal"]["required"]["bd-reality-202609-lx578q.65"]
+
+
+def test_full_bindings_require_every_profile_and_unique_identity():
+    key = "strlen@@GLIBC_2.2.5"
+    modes = {mode: dict(trace_id="unit", cases=["empty"], benchmarks=["strlen"], failures=[])
+             for mode in dag.MODES}
+    rows = [dict(profile=p.name, expected=[key], observed={key: modes}, failures={}, inventory_errors=[])
+            for p in phase4.census.CFG_PROFILES]
+    assert claims.binding_check(dict(records=rows))["status"] == "passed"
+    with pytest.raises(ValueError, match="duplicate binding"):
+        claims.binding_check(dict(records=rows + rows[:1]))
+    partial = claims.binding_check(dict(records=rows[1:]))
+    assert partial["status"] == "incomplete" and rows[0]["profile"] in partial["reason"]
+    rows[0]["observed"] = {key: {"strict": modes["strict"]}}
+    with pytest.raises(ValueError, match="mode evidence"):
+        claims.binding_check(dict(records=rows))
+
+
+def test_full_campaign_replays_inputs_before_accepting_gate_totals(tmp_path):
+    from gentoo import release_gate
+
+    summary = tmp_path / "summary.json"
+    candidate = tmp_path / "absent.so"
+    expected, excluded = release_gate.cohort("top100")
+    for value, cause in (
+        (release_gate.read_object(release_gate.CONFIGS_DIR / "release-gates.json"), "simulated"),
+        (dict(dry_run=True, package_count=5, qualification="PASS"), "simulated"),
+        (dict(dry_run=False, campaign=dict(id="a" * 32, source="0" * 40)), "stale"),
+    ):
+        summary.write_text(json.dumps(value))
+        check = claims.campaign_check(tmp_path, candidate)
+        assert check["status"] == "blocked" and cause in check["reason"]
+        assert check["expected"]["top100"] == sorted(expected)
+        assert check["excluded"]["top100"] == excluded
+        assert check["missing"]["top100"] == sorted(expected)
+        assert all(not gate["passed"] for gate in check["gates"])
+
+
+def test_claim_report_write_failure_is_a_runner_error(tmp_path):
+    blocked = tmp_path / "regular-file"
+    blocked.write_text("unchanged")
+    run = subprocess.run(["bash", dag.ROOT / "scripts/check_claim_reconciliation.sh",
+                          blocked / "report.json", "--scope", "full"], capture_output=True,
+                         text=True, timeout=10, check=False)
+    assert run.returncode == 2 and "report" in run.stderr
+    assert blocked.read_text() == "unchanged"
 
 
 @pytest.mark.parametrize("change", ["current", "old_total", "wrong_split", "duplicate"])
