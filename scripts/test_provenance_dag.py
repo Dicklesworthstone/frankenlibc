@@ -834,19 +834,28 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
                FLC_GENTOO_RELEASE_LIBRARY=str(tmp_path / "no candidate"))
     for scope in ("bounded", "full"):
         path = tmp_path / f"{scope} report.json"
-        run = subprocess.run(["bash", gate, path, "--scope", scope], env=env, cwd=dag.ROOT,
+        human = tmp_path / "reports" / f"{scope} report.md"
+        run = subprocess.run(["bash", gate, path, "--scope", scope, "--markdown", human], env=env, cwd=dag.ROOT,
                              text=True, capture_output=True, timeout=180, check=False)
         assert run.returncode == int(scope == "full"), run.stderr
         report = dag.parse(path.read_bytes())
+        text = human.read_text()
+        assert f"Decision **{report['status']}**" in text
         assert report["scope"] == scope
         assert report["report_artifact_path"] == str(path)
         if scope == "bounded":
             assert report["status"] == "pass" and "gentoo" in report["excluded"]
             assert "theorem_scope" in report["excluded"]
+            assert all(name in text for name in report["excluded"])
             assert "full_claim" not in report
             continue
         assert report["status"] == "fail"
         checks = report["full_claim"]["checks"]
+        for name, result in checks.items():
+            assert f"## {name} — {result['status']}" in text
+            assert result["evidence_path"] in text and result["replay_command"] in text
+            if result["status"] != "passed":
+                assert result["reason"] in text and result["reason"] in run.stdout
         assert checks["gentoo"]["status"] == "blocked"
         assert "summary.json" in run.stdout and "PO-20" in run.stdout
         assert "PO-20" in checks["proofs"]["deferred"]
@@ -855,6 +864,8 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         assert "bd-reality-202609-lx578q.115" in checks["theorem_scope_receipts"]["required"]
         assert "plan.transition-entropy" in coverage["unresolved_ids"]
         assert "architecture.conformal" in coverage["unresolved_ids"]
+        assert all(key in text for key in coverage["unresolved_ids"])
+        assert "architecture.admissibility" in run.stdout
         assert coverage["binder_only"]["PO-20"] == "deferred"
         for row in coverage["requirements"]:
             for oid, dependency in row["proof_scope"].items():
@@ -927,6 +938,14 @@ def test_full_bindings_require_every_profile_and_unique_identity():
     rows = [dict(profile=p.name, expected=[key], observed={key: modes}, failures={}, inventory_errors=[])
             for p in phase4.census.CFG_PROFILES]
     assert claims.binding_check(dict(records=rows))["status"] == "passed"
+    # Missing one obligation must leave independent profiles unchanged.
+    failed = dict(rows[0], failures={key: ["missing strict workload"]})
+    decision = claims.binding_check(dict(records=[failed, *rows[1:]]))
+    assert decision["status"] == "incomplete"
+    assert f"{key} — missing strict workload" in decision["reason"]
+    assert [name for name, counts in decision["profiles"].items() if counts["failed"]] == [rows[0]["profile"]]
+    with pytest.raises(ValueError, match="unexpected binding"):
+        claims.binding_check(dict(records=[dict(rows[0], failures={"unknown": ["stale"]})]))
     with pytest.raises(ValueError, match="duplicate binding"):
         claims.binding_check(dict(records=rows + rows[:1]))
     partial = claims.binding_check(dict(records=rows[1:]))
@@ -964,6 +983,17 @@ def test_claim_report_write_failure_is_a_runner_error(tmp_path):
                          text=True, timeout=10, check=False)
     assert run.returncode == 2 and "report" in run.stderr
     assert blocked.read_text() == "unchanged"
+
+
+def test_scoped_report_output_collision_or_unwritable_parent(tmp_path):
+    gate = dag.ROOT / "scripts/check_claim_reconciliation.sh"
+    path = tmp_path / "report.json"
+    path.write_text("previous report")
+    for markdown in (path, path / "report.md"):
+        run = subprocess.run(["bash", gate, path, "--scope", "bounded", "--markdown", markdown],
+                             capture_output=True, text=True, timeout=60, check=False)
+        assert run.returncode == 2 and "Cannot write Markdown report" in run.stderr
+        assert path.read_text() == "previous report"
 
 
 @pytest.mark.parametrize("change", ["current", "old_total", "wrong_split", "duplicate"])

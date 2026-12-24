@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check_claim_reconciliation.sh — CI gate for bd-w2c3.10.1
 # Cross-checks FEATURE_PARITY/support/reality/replacement/docs for contradictions.
-# Usage: check_claim_reconciliation.sh [REPORT] [--scope bounded|full] [--advancement]
+# Usage: check_claim_reconciliation.sh [REPORT] [--scope bounded|full [--markdown PATH]] [--advancement]
 # Exit 0 = clean, 1 = claim blocked, 2 = missing snapshot inputs or runner error.
 set -euo pipefail
 

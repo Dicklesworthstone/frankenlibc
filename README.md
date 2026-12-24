@@ -1671,8 +1671,11 @@ To check whether the published counts and claims agree, use the bounded scope. T
 
 ```bash
 bash scripts/check_claim_reconciliation.sh target/conformance/bounded.json --scope bounded
-bash scripts/check_claim_reconciliation.sh target/conformance/full.json --scope full
+bash scripts/check_claim_reconciliation.sh target/conformance/full.json --scope full \
+  --markdown target/conformance/full.md
 ```
+
+The optional Markdown report uses the same observations as the JSON. Both scopes support it. Exit code 1 means the claim failed. Exit code 2 indicates a runner or input error.
 
 The full check reads existing evidence without launching builds or package trials. Select the measured interposer with `FLC_GENTOO_RELEASE_LIBRARY`, its package campaign with `FLC_GENTOO_RELEASE_DATA`, and the two measured standalone libraries with `WS8_E2E_X86_ARTIFACT` and `WS8_E2E_AARCH64_ARTIFACT`. Inspect `full_claim.checks` for missing evidence and replay commands. The reader still lacks independent execution checks for several goals, including the installed soak and terminal tooling. Those goals remain incomplete even when their tracking issues are closed.
 

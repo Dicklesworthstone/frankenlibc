@@ -1354,20 +1354,26 @@ def binding_check(advancement):
     import subsystem_advancement as phase4
 
     profiles = {p.name: dict(required=0, failed=0) for p in phase4.census.CFG_PROFILES}
+    first_failures = {}
     reasons = []
     if advancement.get("evidence_error"):
         reasons.append(advancement["evidence_error"])
     seen = set()
     for row in advancement["records"]:
         counts = profiles[row["profile"]]
-        if not row["expected"] or row["observed"].keys() - set(row["expected"]):
+        if not row["expected"] or (row["observed"].keys() | row["failures"].keys()) - set(row["expected"]):
             raise ValueError(f"empty or unexpected binding set for {row['profile']}")
         for key in row["expected"]:
             identity = (row["profile"], key)
             if identity in seen:
                 raise ValueError(f"duplicate binding {identity}")
             seen.add(identity)
-            if key not in row["failures"]:
+            if key in row["failures"]:
+                reasons_for_key = row["failures"][key]
+                if not reasons_for_key:
+                    raise ValueError(f"empty failure record for {identity}")
+                first_failures.setdefault(row["profile"], f"{key} — {', '.join(reasons_for_key)}")
+            else:
                 modes = row["observed"].get(key, {})
                 if modes.keys() != set(phase4.dag.MODES) or any(
                     not arm["trace_id"] or not arm["cases"] or not arm["benchmarks"] or arm["failures"]
@@ -1379,7 +1385,8 @@ def binding_check(advancement):
         reasons.extend(row["inventory_errors"])
     for profile, counts in profiles.items():
         if not counts["required"] or counts["failed"]:
-            reasons.append(f"{profile} {counts['failed']}/{counts['required']} bindings unqualified")
+            first = first_failures.get(profile, "missing profile inventory")
+            reasons.append(f"{profile} {counts['failed']}/{counts['required']} bindings unqualified. {first}")
     return dict(status="incomplete" if reasons else "passed", reason=". ".join(dict.fromkeys(reasons)),
                 profiles=profiles, detail="subsystem_advancement.records")
 
@@ -1531,6 +1538,18 @@ def scoped_report(report, scope, matrix, replacement):
             report["subsystem_advancement"] = phase4.decisions(REPO_ROOT, matrix, candidate)
         return binding_check(report["subsystem_advancement"])
 
+    def theorem_scope():
+        coverage = binder.source_coverage(phase4.dag.parse(binder.COMMITTED_PATH.read_bytes()),
+                                          REPO_ROOT, checks["proofs"])
+        for row in coverage["requirements"]:
+            if row["residual"]:
+                coverage["reason"] += (
+                    f". {row['source_id']} in {row['document']} at line {row['span'][0]}"
+                    f" needs {row['residual']} ({row['issue']})"
+                )
+                break
+        return coverage
+
     try:
         commit = release_gate.source_commit()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1544,9 +1563,7 @@ def scoped_report(report, scope, matrix, replacement):
     check("proofs", REPO_ROOT / "tests/conformance/proof_obligations_binder.v1.json",
           "bash scripts/check_proof_obligations.sh", lambda: proof_check(commit))
     check("theorem_scope", binder.COMMITTED_PATH,
-          "python3 scripts/gentoo/proof_binder_validator.py --scope full",
-          lambda: binder.source_coverage(phase4.dag.parse(binder.COMMITTED_PATH.read_bytes()),
-                                         REPO_ROOT, checks["proofs"]))
+          "python3 scripts/gentoo/proof_binder_validator.py --scope full", theorem_scope)
     check("bindings", REPO_ROOT / phase4.dag.RECEIPTS,
           "python3 scripts/claim_reconciliation.py --advancement", bindings)
     check("gentoo", data / "summary.json",
@@ -1602,13 +1619,65 @@ def full_claim_failures(output, library=None):
         return [f"cannot replay full claim in {output} — {exc}"]
 
 
+def scoped_markdown(report):
+    """Render the already evaluated decision, including independent blockers."""
+    scope = report["scope"]
+    lines = [f"# FrankenLibC {scope} claim", "", f"Decision **{report['status']}**", ""]
+    if scope == "bounded":
+        lines += ["This check covers consistency of the published claims.", "",
+                  "## Excluded checks", ""]
+        lines.extend(f"- `{name}`" for name in report["excluded"])
+    else:
+        full = report["full_claim"]
+        lines += [f"Source revision `{full['source_commit'] or 'unknown'}`",
+                  f"Candidate `{full['candidate']}`",
+                  f"Published claim consistency **{full['consistency_status']}**", ""]
+        for name, result in full["checks"].items():
+            lines += [f"## {name} — {result['status']}", ""]
+            if result.get("reason"):
+                lines += [result["reason"], ""]
+            lines += [f"Evidence in `{result['evidence_path']}`", "",
+                      "```bash", result["replay_command"], "```", ""]
+            if result.get("unresolved_ids"):
+                lines += ["### Unresolved requirements", ""]
+                for row in result["requirements"]:
+                    if row["residual"]:
+                        lines.append(f"- `{row['source_id']}` ({row['relation']}, {row['status']}) "
+                                     f"— {row['residual']} ({row['owner']}, {row['issue']})")
+    other = [f for f in report["findings"] if f.get("category") != "full_claim"]
+    if other:
+        lines += ["", "## Consistency findings", ""]
+        for finding in other:
+            lines.append(f"- **{finding['severity']}** in `{finding['source']}` — {finding['message']}")
+    return "\n".join(lines) + "\n"
+
+
+def emit_report(report, args):
+    if args.markdown:
+        path = args.markdown
+        try:
+            output = Path(report["report_artifact_path"])
+            if path.resolve() == output.resolve() or (path.exists() and output.exists() and path.samefile(output)):
+                raise ValueError("JSON and Markdown must have different output paths")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(scoped_markdown(report), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"Cannot write Markdown report to {path} — {exc}", file=sys.stderr)
+            sys.exit(2)
+    json.dump(report, sys.stdout, indent=2)
+    print()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--advancement", action="store_true",
                         help="report all Phase 4 obligations, including partial families")
     parser.add_argument("--scope", choices=("bounded", "full"),
                         help="report consistency with exclusions or require independent full replacement evidence")
+    parser.add_argument("--markdown", type=Path, help="also write the scoped decision as Markdown")
     args = parser.parse_args()
+    if args.markdown and not args.scope:
+        parser.error("--markdown requires --scope bounded or --scope full")
     findings = []
     missing = []
     input_artifacts = [
@@ -1661,8 +1730,7 @@ def main():
         }
         if args.scope:
             scoped_report(report, args.scope, matrix, replacement)
-        json.dump(report, sys.stdout, indent=2)
-        print()
+        emit_report(report, args)
         sys.exit(1 if args.scope == "full" else 2)
 
     # Build ground-truth counts from support_matrix
@@ -1722,8 +1790,7 @@ def main():
         report["subsystem_advancement"] = advancement
     if args.scope:
         scoped_report(report, args.scope, matrix, replacement)
-    json.dump(report, sys.stdout, indent=2)
-    print()
+    emit_report(report, args)
     sys.exit(0 if report["status"] == "pass" else 1)
 
 
