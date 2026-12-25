@@ -1399,33 +1399,203 @@ def campaign_check(data_dir, candidate):
                 excluded=excluded, missing=missing, gates=replay["gates"])
 
 
-def replacement_check(matrix, replacement):
-    """A rounded zero percent can still conceal individual host-bound symbols."""
+# The completion contract names the required IDs. Pin their meaning separately:
+# neither changing a scenario nor exchanging two negative tests changes the set of IDs.
+STANDALONE_SCENARIOS = {
+    "loader_startup": ("L2", "standalone-loader-startup-direct-link"),
+    "crt_objects": ("L2", "standalone-crt-object-set"),
+    "tls": ("L2", "standalone-process-thread-tls"),
+    "init_fini": ("L2", "standalone-init-fini-arrays"),
+    "destructors": ("L2", "standalone-destructor-order"),
+    "secure_execution_mode": ("L2", "standalone-secure-exec-auxv"),
+    "symbol_version_nodes": ("L2", "standalone-versioned-symbol-exports"),
+    "relocation_dlfcn_behavior": ("L3", "standalone-relocation-dlfcn"),
+    "syscall_coverage": ("L3", "standalone-syscall-subset"),
+    "arch_specific_obligations": ("L3", "standalone-cross-architecture"),
+    "host_glibc_free_execution": ("L3", "standalone-zero-host-glibc"),
+    "diagnostics": ("L2", "standalone-failure-diagnostics"),
+    "real_program_standalone_smoke": ("L2", "standalone-real-program-smoke"),
+    "cross_environment_evidence": ("L3", "standalone-cross-environment-matrix"),
+}
+STANDALONE_CONTROLS = {
+    "l2-subset-manifest": "neg-l2-without-subset-manifest",
+    "l2-versioned-symbol-subset": "neg-l2-symbol-count-only",
+    "l2-host-dependency-allowlist": "neg-l2-unapproved-host-dependency",
+    "l2-direct-link-smoke": "neg-l2-interpose-smoke-only",
+    "l2-mode-perf-budget": "neg-l2-without-budget",
+    "l2-diagnostics-claim-gate": "neg-l2-missing-diagnostics",
+    "l3-crt-startup-tls-secure": "neg-l3-without-crt",
+    "l3-rtld-symbol-relocation": "neg-l3-without-rtld",
+    "l3-zero-host-glibc": "neg-l3-host-glibc-present",
+    "l3-syscall-arch-matrix": "neg-l3-without-arch-matrix",
+    "l3-native-hard-parts": "neg-l3-hard-parts-incomplete",
+    "l3-workload-release-gate": "neg-l3-release-overclaim",
+}
+
+
+def replay_readiness(path):
+    """Run the same readiness gate as the standalone completion contract, without replacing its logs."""
     import check_provenance_dag as dag
 
-    full, = [level for level in replacement["levels"] if level["level"] == "L3"]
-    hosted = sorted(row["symbol"] for row in matrix["symbols"]
+    env = dict(os.environ, FLC_STANDALONE_READINESS_MATRIX=str(path),
+               FLC_STANDALONE_READINESS_LEVELS=str(REPLACEMENT_LEVELS))
+    run = subprocess.run(["bash", "scripts/check_standalone_readiness_matrix.sh", "--replay-json"],
+                         cwd=REPO_ROOT, env=env, capture_output=True, timeout=30)
+    if run.returncode not in (0, 1) or not run.stdout:
+        detail = run.stderr.decode(errors="replace").strip()
+        raise ValueError(f"standalone readiness replay exited {run.returncode} — {detail[-300:]}")
+    replay = dag.parse(run.stdout)
+    dag.require(replay["status"] == ("fail" if run.returncode else "pass"),
+                "standalone readiness exit disagrees with report")
+    return replay
+
+
+def standalone_readiness(commit, replacement):
+    """Reconcile the v1 blocker inventory. Its declarations cannot certify a live run."""
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    folder = REPO_ROOT / "tests/conformance"
+    contract = folder / "standalone_readiness_matrix_completion_contract.v1.json"
+    path = env_path("FLC_STANDALONE_READINESS_MATRIX", folder / "standalone_readiness_proof_matrix.v1.json")
+    conflicts = []
+    digests = {}
+
+    def load(source, name):
+        try:
+            raw = source.read_bytes()
+            digests[name] = hashlib.sha256(raw).hexdigest()
+            return dag.parse(raw)
+        except (OSError, ValueError) as exc:
+            conflicts.append(f"{source.name} unreadable ({exc})")
+            return {}
+
+    def compare(label, ids, expected):
+        if not isinstance(ids, list) or not all(isinstance(key, str) for key in ids):
+            conflicts.append(f"invalid {label} IDs")
+            return
+        counts = Counter(ids)
+        for key in sorted(expected - counts.keys()):
+            conflicts.append(f"missing {label} {key}")
+        for key, count in sorted(counts.items()):
+            if count > 1:
+                conflicts.append(f"duplicate {label} {key}")
+            if key not in expected:
+                conflicts.append(f"unexpected {label} {key}")
+
+    def records(data, field, key, label, wanted):
+        rows = data.get(field, [])
+        if not isinstance(rows, list):
+            conflicts.append(f"invalid {field}")
+            rows = []
+        valid = [row for row in rows if isinstance(row, dict) and isinstance(row.get(key), str)]
+        if len(valid) != len(rows):
+            conflicts.append(f"invalid {field} {key}")
+        compare(label, [row[key] for row in valid], wanted)
+        return valid
+
+    required = load(contract, "contract").get("completion_debt_evidence", {}).get("required_matrix_contract", {})
+    expected = set(STANDALONE_SCENARIOS)
+    obligations = set(STANDALONE_CONTROLS)
+    compare("contract proof", required.get("required_proof_row_ids", []), expected)
+    compare("contract obligation", required.get("required_obligation_ids", []), obligations)
+    inventory = load(path, "matrix")
+    if load(REPLACEMENT_LEVELS, "levels") != replacement:
+        conflicts.append("replacement levels changed before standalone replay")
+    source = inventory.get("source_commit")
+    if not commit or source not in ("current", commit):
+        conflicts.append(f"stale standalone matrix source {source}, expected {commit}")
+    if not required or any(inventory.get(k) != required.get(k) for k in ("schema_version", "bead")):
+        conflicts.append("wrong standalone matrix schema or bead")
+    policy = required.get("claim_policy_must_block")
+    if not policy or inventory.get("claim_policy") != policy:
+        conflicts.append("standalone claim_policy disagrees with completion contract")
+    records(inventory, "readiness_levels", "level", "readiness level", {"L2", "L3"})
+    compare("declared proof", inventory.get("required_proof_surfaces", []), expected)
+    rows = records(inventory, "proof_rows", "proof_row_id", "proof", expected)
+    blocked = {}
+    for row in rows:
+        key = row["proof_row_id"]
+        if key not in expected:
+            continue
+        level, scenario = STANDALONE_SCENARIOS[key]
+        for field, value in (("surface", key), ("scenario_id", scenario), ("replacement_level", level),
+                             ("runtime_mode", "strict+hardened")):
+            if row.get(field) != value:
+                conflicts.append(f"{key} {field} must be {value}")
+        missing = row.get("missing_evidence")
+        if not isinstance(missing, list) or not all(isinstance(s, str) and s.strip() for s in missing):
+            conflicts.append(f"{key} lacks explicit missing_evidence")
+        elif missing:
+            blocked[key] = missing
+
+    entries = records(inventory, "obligations", "id", "obligation", obligations)
+    pending = {}
+    for row in entries:
+        key = row["id"]
+        if key not in obligations:
+            continue
+        if row.get("level") != key[:2].upper():
+            conflicts.append(f"{key} wrong replacement level")
+        records(row, "negative_claim_tests", "id", f"{key} negative control", {STANDALONE_CONTROLS[key]})
+        if row.get("current_state") == "blocked":
+            pending[key] = row.get("blocker_reason")
+            if not isinstance(pending[key], str) or not pending[key].strip():
+                conflicts.append(f"{key} lacks a blocker_reason")
+
+    # A pass here confirms the inventory is consistent, even when all claims are blocked.
+    replay = {}
+    try:
+        replay = replay_readiness(path)
+        if replay["source_commit"] != commit:
+            conflicts.append("standalone readiness replay source changed")
+        for name in ("matrix", "levels"):
+            if name not in digests or not matches_digest(replay["input_sha256"].get(name), digests[name]):
+                conflicts.append(f"standalone readiness replay {name} changed or missing")
+        for name in required.get("required_gate_checks", []):
+            if replay["checks"].get(name) != "pass":
+                conflicts.append(f"standalone readiness check {name} did not pass")
+        conflicts.extend(replay["errors"])
+        if replay["status"] != "pass" and not conflicts:
+            conflicts.append("standalone readiness replay failed")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        conflicts.append(f"cannot replay standalone readiness — {exc}")
+
+    return dict(expected=sorted(expected), missing=sorted(expected - {r["proof_row_id"] for r in rows}),
+                blocked=blocked, expected_obligations=sorted(obligations), blocked_obligations=pending,
+                missing_obligations=sorted(obligations - {r["id"] for r in entries}),
+                required_controls=STANDALONE_CONTROLS, conflicts=conflicts, matrix_source=source,
+                contract=repo_relative(contract), evidence=repo_relative(path), input_sha256=digests,
+                readiness=replay)
+
+
+def replacement_check(matrix, replacement, commit):
+    """A rounded zero percent can still conceal individual host-bound symbols."""
+    inventory = standalone_readiness(commit, replacement)
+    reasons = list(inventory["conflicts"])
+    levels = [level for level in (replacement or {}).get("levels", []) if level["level"] == "L3"]
+    full = levels[0] if len(levels) == 1 else {}
+    hosted = sorted(row["symbol"] for row in (matrix or {}).get("symbols", [])
                     if row["status"] not in ("Implemented", "RawSyscall"))
-    reasons = []
-    if (replacement["current_level"] != "L3" or replacement["release_tag_policy"]["current_release_level"] != "L3"
+    if not full:
+        reasons.append("missing or duplicate L3 replacement level")
+    elif (replacement["current_level"] != "L3" or replacement["release_tag_policy"]["current_release_level"] != "L3"
             or full["status"] != "achieved" or full.get("blockers")):
         reasons.append(f"L3 {full['status']}, current level {replacement['current_level']}")
-    if hosted:
+    if not matrix or not matrix.get("symbols"):
+        reasons.append("missing support_matrix.json symbols")
+    elif hosted:
         reasons.append(f"{len(hosted)} non-native symbols including {hosted[0]}")
-    path = REPO_ROOT / "tests/conformance/standalone_readiness_proof_matrix.v1.json"
-    inventory = dag.parse(path.read_bytes())
-    expected = set(inventory["required_proof_surfaces"])
-    rows = inventory["proof_rows"]
-    observed = {row["proof_row_id"]: row for row in rows}
-    if not expected or len(observed) != len(rows) or observed.keys() != expected:
-        reasons.append("missing, duplicate or unexpected standalone proof surface")
-    blocked = {key: row["missing_evidence"] for key, row in observed.items()
-               if row["actual_decision"] != "claim_allowed" or row["missing_evidence"]}
-    if blocked:
-        reasons.append(f"missing standalone evidence for {', '.join(sorted(blocked))}")
-    return dict(status="blocked" if reasons else "passed", reason=". ".join(reasons),
-                hosted=hosted, blockers=full.get("blockers", []), expected=sorted(expected),
-                missing=sorted(expected - observed.keys()), blocked=blocked, evidence=repo_relative(path))
+    if blocked := inventory["blocked"]:
+        first = min(blocked)
+        reasons.append(f"missing standalone evidence for {', '.join(sorted(blocked))}. {first} needs {blocked[first][0]}")
+    if pending := inventory["blocked_obligations"]:
+        reasons.append(f"blocked obligations {', '.join(sorted(pending))}")
+    status = "blocked" if reasons else "passed"
+    if inventory["conflicts"] and len(inventory["input_sha256"]) == 3:
+        status = "failed"
+    return dict(status=status, reason=". ".join(reasons), hosted=hosted, blockers=full.get("blockers", []),
+                **inventory)
 
 
 def binding_check(advancement):
@@ -1685,8 +1855,11 @@ def scoped_report(report, scope, matrix, replacement):
         commit = None
         findings.append(dict(category="full_claim", field="source", source=".git", severity="error",
                              message=f"Cannot identify source revision — {exc}"))
-    check("replacement", REPLACEMENT_LEVELS, "bash scripts/check_replacement_levels.sh --scope full",
-          lambda: replacement_check(matrix, replacement))
+    overrides = [f"{key}={os.environ[key]}" for key in
+                 ("FLC_STANDALONE_READINESS_MATRIX", "FLC_CLAIM_RECON_REPLACEMENT_LEVELS") if key in os.environ]
+    command = ["bash", "scripts/check_replacement_levels.sh", "--scope", "full"]
+    check("replacement", REPLACEMENT_LEVELS, shlex.join(["env", *overrides, *command] if overrides else command),
+          lambda: replacement_check(matrix, replacement, commit))
     check("release_builds", candidate, "python3 scripts/claim_reconciliation.py --scope full",
           lambda: release_builds(candidate))
     check("proofs", REPO_ROOT / "tests/conformance/proof_obligations_binder.v1.json",
@@ -1805,6 +1978,12 @@ def scoped_markdown(report):
                 lines += [result["reason"], ""]
             lines += [f"Evidence in `{result['evidence_path']}`", "",
                       "```bash", result["replay_command"], "```", ""]
+            if name == "replacement" and "blocked_obligations" in result:
+                lines += [f"Standalone matrix in `{result['evidence']}`",
+                          f"Required rows in `{result['contract']}`", ""]
+                for key, reason in sorted(result["blocked_obligations"].items()):
+                    lines.append(f"- `{key}` — {reason}")
+                lines.append("")
             if result.get("unresolved_ids"):
                 lines += ["### Unresolved requirements", ""]
                 for row in result["requirements"]:

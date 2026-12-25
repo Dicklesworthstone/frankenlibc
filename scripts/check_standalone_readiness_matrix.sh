@@ -3,7 +3,8 @@
 #
 # Validates that L2/L3 standalone replacement readiness is represented as
 # proof obligations with explicit blockers, artifacts, tests, e2e/smoke gates,
-# structured logs, and negative claim-block checks.
+# structured logs, and negative claim-block checks. --replay-json returns
+# the checks and digests of the inputs read without publishing artifacts.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,9 +14,15 @@ OUT_DIR="${FLC_STANDALONE_READINESS_OUT_DIR:-${ROOT}/target/conformance}"
 REPORT="${FLC_STANDALONE_READINESS_REPORT:-${OUT_DIR}/standalone_readiness_proof_matrix.report.json}"
 LOG="${FLC_STANDALONE_READINESS_LOG:-${OUT_DIR}/standalone_readiness_proof_matrix.log.jsonl}"
 
-mkdir -p "${OUT_DIR}"
+if (( $# == 0 )); then
+    mkdir -p "${OUT_DIR}"
+elif [[ $# != 1 || "$1" != --replay-json ]]; then
+    echo "usage: check_standalone_readiness_matrix.sh [--replay-json]" >&2
+    exit 2
+fi
 
-python3 - "${ROOT}" "${MATRIX}" "${LEVELS}" "${REPORT}" "${LOG}" <<'PY'
+python3 - "${ROOT}" "${MATRIX}" "${LEVELS}" "${REPORT}" "${LOG}" "$@" <<'PY'
+import hashlib
 import json
 import subprocess
 import sys
@@ -28,6 +35,7 @@ levels_path = Path(sys.argv[3])
 report_path = Path(sys.argv[4])
 log_path = Path(sys.argv[5])
 
+input_digests = {}
 errors = []
 checks = {}
 
@@ -98,9 +106,11 @@ FORBIDDEN_MISSING_AUDIT_TEXT = {
     "host_glibc_free_execution": "current libfrankenlibc_replace.so dynamic dependency audit",
 }
 
-def load_json(path):
+def load_json(name, path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        input_digests[name] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw.decode("utf-8"))
     except Exception as exc:
         errors.append(f"{path}: {exc}")
         return None
@@ -138,8 +148,8 @@ source_commit = current_commit()
 def source_commit_marker_is_current(value):
     return value == "current" or (source_commit != "unknown" and value == source_commit)
 
-matrix = load_json(matrix_path)
-levels = load_json(levels_path)
+matrix = load_json("matrix", matrix_path)
+levels = load_json("levels", levels_path)
 checks["json_parse"] = "pass" if isinstance(matrix, dict) and isinstance(levels, dict) else "fail"
 if not isinstance(matrix, dict):
     matrix = {}
@@ -479,6 +489,10 @@ report = {
     "artifact_refs": artifact_refs,
     "source_commit": source_commit,
 }
+if sys.argv[6:] == ["--replay-json"]:
+    print(json.dumps(dict(report, input_sha256=input_digests), sort_keys=True))
+    sys.exit(0 if status == "pass" else 1)
+
 report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 events = []

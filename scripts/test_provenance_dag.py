@@ -877,12 +877,150 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         for row in coverage["requirements"]:
             for oid, dependency in row["proof_scope"].items():
                 assert dependency["observation"] == checks["proofs"]["observations"].get(oid)
-        assert checks["replacement"]["hosted"]
+        standalone = checks["replacement"]
+        assert standalone["hosted"] and standalone["status"] == "blocked"
+        assert standalone["readiness"]["status"] == "pass" and not standalone["conflicts"]
+        assert len(standalone["expected"]) == len(standalone["blocked"]) == 14
+        assert len(standalone["expected_obligations"]) == len(standalone["blocked_obligations"]) == 12
+        assert "l3-zero-host-glibc" in run.stdout and "l3-zero-host-glibc" in text
         assert set(checks["release_builds"]["runs"]) == {
             "interpose-x86_64", "standalone-x86_64", "standalone-aarch64"}
         assert checks["release_builds"]["runs"]["interpose-x86_64"]["status"] == "blocked"
         assert set(checks["bindings"]["profiles"]) == {p.name for p in phase4.census.CFG_PROFILES}
         assert all(row["expected"] for row in report["subsystem_advancement"]["records"])
+
+
+def test_standalone_replay_preserves_outputs_and_checks_input_bytes(tmp_path, monkeypatch):
+    from gentoo import release_gate
+
+    folder = dag.ROOT / "tests/conformance"
+    original = folder / "standalone_readiness_proof_matrix.v1.json"
+    gate = dag.ROOT / "scripts/check_standalone_readiness_matrix.sh"
+    out = tmp_path / "saved"
+    monkeypatch.setenv("FLC_STANDALONE_READINESS_OUT_DIR", str(out))
+    monkeypatch.setenv("FLC_STANDALONE_READINESS_MATRIX", str(original))
+    monkeypatch.setenv("FLC_STANDALONE_READINESS_LEVELS", str(claims.REPLACEMENT_LEVELS))
+    run = subprocess.run(["bash", gate], cwd=dag.ROOT, capture_output=True, check=True, timeout=30)
+    original_report = dag.parse(run.stdout)
+    saved = {file: file.read_bytes() for file in out.iterdir()}
+    assert len(saved) == 2
+    replay = claims.replay_readiness(original)
+    digests = replay.pop("input_sha256")
+    assert digests.keys() == {"levels", "matrix"}
+    assert hmac.compare_digest(digests["levels"], dag.digest(claims.REPLACEMENT_LEVELS))
+    assert hmac.compare_digest(digests["matrix"], dag.digest(original))
+    assert replay == original_report and replay["source_commit"] == release_gate.source_commit()
+    reordered = dag.parse(original.read_bytes())
+    for key in ("proof_rows", "required_proof_surfaces", "obligations"):
+        reordered[key].reverse()
+    matrix = tmp_path / "reordered.json"
+    matrix.write_text(json.dumps(reordered))
+    monkeypatch.setenv("FLC_STANDALONE_READINESS_MATRIX", str(matrix))
+    levels = dag.parse(claims.REPLACEMENT_LEVELS.read_bytes())
+    result = claims.standalone_readiness(release_gate.source_commit(), levels)
+    assert hmac.compare_digest(result["input_sha256"]["matrix"], dag.digest(matrix))
+    assert not hmac.compare_digest(result["input_sha256"]["matrix"], digests["matrix"])
+    assert not result["conflicts"]
+    # Cross-check the full scope against the separate L2 and L3 completion gates.
+    l2 = dag.parse((folder / "l2_partial_replace_completion_contract.v1.json").read_bytes())["completion_debt_evidence"]
+    l3 = dag.parse((folder / "l3_full_replace_claim_control_completion_contract.v1.json").read_bytes())
+    assert result["expected"] == sorted(l2["required_proof_row_ids"])
+    assert result["expected_obligations"] == sorted(l2["required_l2_obligation_ids"]
+                                                     + l3["completion_debt_evidence"]["required_l3_obligation_ids"])
+    assert sorted(result["required_controls"].values()) == sorted(l2["required_negative_claim_tests"])
+    levels["current_level"] = "L3"
+    changed = claims.standalone_readiness(release_gate.source_commit(), levels)
+    assert "replacement levels changed before standalone replay" in changed["conflicts"]
+    assert {file: file.read_bytes() for file in out.iterdir()} == saved
+
+
+def test_standalone_missing_inputs_preserve_other_deficits(tmp_path, monkeypatch):
+    from gentoo import release_gate
+
+    matrix = tmp_path / "missing.json"
+    monkeypatch.setenv("FLC_STANDALONE_READINESS_MATRIX", str(matrix))
+    levels = dag.parse(claims.REPLACEMENT_LEVELS.read_bytes())
+    for error in ("unreadable", "duplicate JSON field proof_rows"):
+        if error.startswith("duplicate"):
+            matrix.write_text('{"proof_rows": [], "proof_rows": []}')
+        result = claims.replacement_check(None, levels, release_gate.source_commit())
+        assert result["status"] != "passed" and error in result["reason"]
+        assert "missing support_matrix.json" in result["reason"] and "current level L1" in result["reason"]
+        assert len(result["expected"]) == 14 and result["expected"] == result["missing"]
+        assert len(result["expected_obligations"]) == 12
+        assert result["missing_obligations"] == result["expected_obligations"]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("drop-both", "missing proof tls"),
+    ("duplicate-declaration", "duplicate declared proof tls"),
+    ("duplicate-row", "duplicate proof tls"),
+    ("swap-scenarios", "tls scenario_id"),
+    ("level", "tls replacement_level"),
+    ("mode", "tls runtime_mode"),
+    ("surface", "tls surface"),
+    ("allow", "tls: current standalone proof rows must remain claim_blocked"),
+    ("summary", "summary counts do not match"),
+    ("obligation", "missing obligation l3-zero-host-glibc"),
+    ("control", "l3-zero-host-glibc negative control neg-l3-host-glibc-present"),
+    ("swap-controls", "l3-zero-host-glibc negative control neg-l3-host-glibc-present"),
+    ("stale", "stale standalone matrix source"),
+])
+def test_standalone_rejects_an_individual_change(tmp_path, monkeypatch, change, reason):
+    from gentoo import release_gate
+
+    folder = dag.ROOT / "tests/conformance"
+    doc = dag.parse((folder / "standalone_readiness_proof_matrix.v1.json").read_bytes())
+    proofs = {r["proof_row_id"]: r for r in doc["proof_rows"]}
+    tls = proofs["tls"]
+    obligations = {r["id"]: r for r in doc["obligations"]}
+    host = obligations["l3-zero-host-glibc"]
+    if change == "drop-both":
+        doc["required_proof_surfaces"].remove("tls")
+        doc["proof_rows"].remove(tls)
+        for field in ("proof_row_count", "claim_blocked_proof_row_count", "missing_evidence_proof_row_count"):
+            doc["summary"][field] -= 1
+    elif change == "duplicate-declaration":
+        doc["required_proof_surfaces"].append("tls")
+    elif change == "duplicate-row":
+        doc["proof_rows"].append(tls)
+    elif change == "swap-scenarios":
+        crt = proofs["crt_objects"]
+        tls["scenario_id"], crt["scenario_id"] = crt["scenario_id"], tls["scenario_id"]
+    elif change == "level":
+        tls["replacement_level"] = "L3"
+    elif change == "mode":
+        tls["runtime_mode"] = "strict"
+    elif change == "surface":
+        tls["surface"] = "crt_objects"
+    elif change == "allow":
+        tls.update(expected_decision="claim_allowed", actual_decision="claim_allowed", missing_evidence=[])
+    elif change == "summary":
+        doc["summary"]["blocked_obligation_count"] = 0
+    elif change == "obligation":
+        doc["obligations"].remove(host)
+    elif change == "control":
+        host["negative_claim_tests"] = []
+    elif change == "swap-controls":
+        other = obligations["l3-native-hard-parts"]
+        key = "negative_claim_tests"
+        host[key], other[key] = other[key], host[key]
+    elif change == "stale":
+        doc["source_commit"] = "0" * 40
+    matrix = tmp_path / "changed.json"
+    matrix.write_text(json.dumps(doc))
+    monkeypatch.setenv("FLC_STANDALONE_READINESS_MATRIX", str(matrix))
+    levels = dag.parse(claims.REPLACEMENT_LEVELS.read_bytes())
+    result = claims.replacement_check(dict(symbols=[dict(symbol="strlen", status="Implemented")]),
+                                      levels, release_gate.source_commit())
+    assert result["status"] == "failed" and reason in result["reason"]
+    assert "tls" in result["expected"] and "l3-zero-host-glibc" in result["expected_obligations"]
+    assert "loader_startup" in result["blocked"]
+    if change == "drop-both":
+        assert result["missing"] == ["tls"]
+        assert result["readiness"]["status"] == "pass"  # The shortened file remains internally consistent.
+    if change == "obligation":
+        assert result["missing_obligations"] == ["l3-zero-host-glibc"]
 
 
 def test_full_proof_identity_is_independent_of_position_and_status():
