@@ -361,6 +361,7 @@ def build_standalone(arch) -> dict[str, Any]:
     })
     cargo_peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     compiled = target / "release/libfrankenlibc_abi.so"
+    execution = ws8_build.standalone_execution(build, cargo_peak, sys.argv[8], env["CARGO_TARGET_DIR"])
     metrics = {
         "event": "library_build", "trace_id": worker_trace, "worker_id": sys.argv[8],
         "bead_id": "bd-reality-202609-lx578q.88", **identity, "profile": "release",
@@ -368,6 +369,8 @@ def build_standalone(arch) -> dict[str, Any]:
         "target": f"{arch}-unknown-linux-gnu", "features": FEATURES, "target_dir": env["CARGO_TARGET_DIR"],
         **ws8_build.standalone_build_metrics(build, compiled, worker_trace, cargo_peak, units=units),
     }
+    if metrics["status"] == "built":
+        metrics["library_execution_sha256"] = ws8_build.execution_digest(execution)
     with (OUT_DIR / "library_build.jsonl").open("x") as stream:
         stream.write(json.dumps(metrics, sort_keys=True) + "\n")
     if metrics["status"] == "failed":
@@ -400,6 +403,7 @@ def build_standalone(arch) -> dict[str, Any]:
         return audit
     receipt = dict(identity, artifact_sha256=library_sha, architecture=arch, features=FEATURES,
                    trace_id=metrics["trace_id"], worker_id=metrics["worker_id"],
+                   library_execution=execution, library_execution_sha256=metrics["library_execution_sha256"],
                    **{key: metrics[key] for key in ws8_build.STANDALONE_MEASUREMENTS},
                    artifact_bytes=metrics["artifact_bytes"], codegen_units=units,
                    profile="release", command=build["command"], exit_code=build["exit_code"],
@@ -410,6 +414,7 @@ def build_standalone(arch) -> dict[str, Any]:
                                    "status": "current"},
                    build_provenance={"cargo_profile": "release", "build_command": build["command"],
                                      "panic_strategy": "immediate-abort"})
+    ws8_build.replay_standalone_execution(receipt)
     pathlib.Path(str(artifact) + ".ws8-build.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return {"status": "pass", "reason": "worker_pair_built", "execution": build, "loader_build": loader_build}
 

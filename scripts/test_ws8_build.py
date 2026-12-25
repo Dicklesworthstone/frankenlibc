@@ -1624,14 +1624,30 @@ class StandalonePair(unittest.TestCase):
             "codegen_units": 1,
             "exit_code": 0, "loader_exit_code": 0, "artifact_sha256": digest(self.library),
             "worker_id": "builder", "trace_id": "run", "peak_rss_kib": MAX_RELEASE_RSS_KIB,
-            "wall_ms": 1234, "compiler_exit_code": 0, "cargo_peak_rss_kib": MAX_RELEASE_RSS_KIB,
+            "wall_ms": 1240, "compiler_exit_code": 0, "cargo_peak_rss_kib": MAX_RELEASE_RSS_KIB,
             "cargo_wall_ms": 4567, "artifact_bytes": self.library.stat().st_size,
             "ld_so_sha256": digest(self.loader), "command": LIBRARY_COMMAND, "loader_command": LOADER_COMMAND,
             "artifact_state": {"path": str(self.library), "status": "current", "sha256": digest(self.library)},
             "build_provenance": {"cargo_profile": "release", "build_command": LIBRARY_COMMAND,
                                  "panic_strategy": "immediate-abort"},
         }
+        self.add_execution(self.data)
         self.receipt = Path(str(self.library) + ".ws8-build.json")
+
+    def add_execution(self, receipt):
+        trace = receipt["trace_id"]
+        units = receipt["codegen_units"]
+        options = [f"codegen-units={units}", "crate-type=cdylib", "llvm-args=-enable-tlsdesc",
+                   "opt-level=3", "threads=4"]
+        options += ["crate-type=rlib", "crate-type=staticlib"] if units == 1 else ["lto=thin"]
+        log = (f"FLC_CODEGEN:{trace}:{json.dumps(sorted(options))}\n"
+               f"FLC_RELEASE:{trace}:{MAX_RELEASE_RSS_KIB}:1.24:0\n"
+               f"FLC_ELF:{trace}:{receipt['artifact_sha256']}\n")
+        execution = dict(command=receipt["command"], exit_code=0, executed=True, timed_out=False,
+                         elapsed_seconds=4.5671, stderr=log, cargo_peak_rss_kib=MAX_RELEASE_RSS_KIB,
+                         worker_id="builder", target_dir="/worker/target")
+        receipt.update(library_execution=execution,
+                       library_execution_sha256=hashlib.sha256(json.dumps(execution, sort_keys=True).encode()).hexdigest())
 
     def verify(self, path):
         return verify_pair(self.library, self.loader, path, self.identity)
@@ -1663,6 +1679,7 @@ class StandalonePair(unittest.TestCase):
                           artifact_bytes=library.stat().st_size, artifact_sha256=digest(library),
                           artifact_state=dict(self.data["artifact_state"], path=str(library), sha256=digest(library)),
                           build_provenance=dict(self.data["build_provenance"], build_command=command))
+        self.add_execution(experiment)
         receipt.write_text(json.dumps(experiment))
         self.assertEqual(verify_pair(library, loader, receipt, self.identity, units=4), (True, "ok"))
         measurement = self.root / "library_build.jsonl"
@@ -1728,9 +1745,10 @@ class StandalonePair(unittest.TestCase):
                          artifact_sha256=digest(library), artifact_bytes=library.stat().st_size, ld_so_sha256=digest(loader),
                          artifact_state=dict(status="current", sha256=digest(library), path=str(library)),
                          build_provenance=dict(self.data["build_provenance"], build_command=command))
+            self.add_execution(build)
             receipt.write_text(json.dumps(build))
             row = dict(build, event="standalone_build", status="pass", reason="measured_standalone_build",
-                       bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/job")
+                       bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu", target_dir="/worker/target")
             (directory / "library_build.jsonl").write_text(json.dumps(row))
             inventory.write_text(json.dumps(receipt_inventory(library, "standalone-replace")))
             return directory
@@ -1854,6 +1872,74 @@ class StandalonePair(unittest.TestCase):
                 result = standalone_build_metrics(dict(build, stderr=log), self.library, trace, peak)
                 self.assertEqual((result["status"], result["reason"]), ("blocked", error))
 
+    def test_standalone_raw_execution_rejects_rehashed_changes(self):
+        original = self.data["library_execution"]
+        log = original["stderr"]
+        saved = ws8_build.standalone_execution(
+            dict(original, stderr="Compiling dependencies\n" + log + "Finished\n"),
+            original["cargo_peak_rss_kib"], original["worker_id"], original["target_dir"])
+        self.assertEqual(saved, original)
+        self.assertEqual(ws8_build.execution_digest(saved), self.data["library_execution_sha256"])
+        ws8_build.replay_standalone_execution(self.data)
+        for change, reason in (
+            (dict(executed=False), "invalid_standalone_execution"),
+            (dict(timed_out=True), "invalid_standalone_execution"),
+            (dict(exit_code=False), "invalid_standalone_execution"),
+            (dict(command=ARM_LIBRARY_COMMAND), "invalid_standalone_execution"),
+            (dict(worker_id="other"), "invalid_standalone_execution"),
+            (dict(target_dir="../build"), "invalid_standalone_execution"),
+            (dict(elapsed_seconds=True), "invalid_standalone_execution"),
+            (dict(elapsed_seconds=3.0), "mismatch: cargo_wall_ms"),
+            (dict(cargo_peak_rss_kib=True), "mismatch: cargo_peak_rss_kib"),
+            (dict(stderr=log.replace("1.24:0", "1.25:0")), "mismatch: wall_ms"),
+            (dict(stderr=log.replace("1.24:0", "1.24:137")), "mismatch: compiler_exit_code"),
+            (dict(stderr=log.replace("opt-level=3", "opt-level=1")), "worker_codegen_mismatch"),
+            (dict(stderr=log.replace("FLC_ELF:run:", "FLC_ELF:other:")), "worker_elf_mismatch"),
+            (dict(stderr=log + "FLC_RELEASE:truncated\n"), "missing_or_ambiguous_worker_measurement"),
+            (dict(stderr=log + "FLC_RSS_LIMIT:run:1:stop_requested\n"), "invalid_worker_rss_limit"),
+        ):
+            updated = dict(original, **change)
+            receipt = dict(self.data, library_execution=updated,
+                           library_execution_sha256=ws8_build.execution_digest(updated))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                ws8_build.replay_standalone_execution(receipt)
+
+    def test_standalone_identical_summary_edits_do_not_replace_worker_evidence(self):
+        library, loader, receipt, _, _, inventory = build_outputs(self.root)
+        library.parent.mkdir()
+        shutil.copyfile(receipt_libm(), library)
+        shutil.copyfile(self.loader, loader)
+        inventory.write_text(json.dumps(receipt_inventory(library, "standalone-replace")))
+        original = dict(self.data, artifact_bytes=library.stat().st_size, artifact_sha256=digest(library),
+                        artifact_state=dict(status="current", sha256=digest(library), path=str(library)))
+        self.add_execution(original)
+
+        def verify(*, target_dir="/worker/target", **changes):
+            build = dict(original, **changes)
+            receipt.write_text(json.dumps(build))
+            row = dict(build, event="standalone_build", status="pass", reason="measured_standalone_build",
+                       bead_id="bd-reality-202609-lx578q.88", target="x86_64-unknown-linux-gnu",
+                       target_dir=target_dir)
+            row.pop("library_execution")
+            (self.root / "library_build.jsonl").write_text(json.dumps(row))
+            return verify_standalone_build(self.root, self.identity, "x86_64", 1)
+
+        self.assertEqual(verify()["build"], original)
+        for change, reason in (
+            (dict(peak_rss_kib=1), "mismatch: peak_rss_kib"),
+            (dict(wall_ms=1), "mismatch: wall_ms"),
+            (dict(peak_rss_kib=1, wall_ms=1, cargo_peak_rss_kib=1, cargo_wall_ms=1), "mismatch: peak_rss_kib"),
+            (dict(cargo_wall_ms=5000), "mismatch: cargo_wall_ms"),
+            (dict(worker_id="other"), "invalid_standalone_execution"),
+            (dict(trace_id="other"), "worker_codegen_mismatch"),
+            (dict(library_execution=None), "missing_standalone_execution"),
+            (dict(library_execution_sha256="b" * 64), "invalid_standalone_execution"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                verify(**change)
+        with self.assertRaisesRegex(ValueError, "worker_measurement_mismatch"):
+            verify(target_dir="/worker/other")
+
     def test_failed_build_retains_compiler_sample_without_promoting_leftover_elf(self):
         trace = "d" * 32
         log = f"FLC_RELEASE:{trace}:{MAX_RELEASE_RSS_KIB + 1}:9.02:137\n"
@@ -1868,6 +1954,7 @@ class StandalonePair(unittest.TestCase):
 
     def test_pair_requires_release_budget_and_observed_size(self):
         for field, value in (("trace_id", ""), ("worker_id", None), ("wall_ms", 0), ("artifact_bytes", 10),
+                             ("rss_limit_action", "stop_requested"), ("rss_limit_kib", MAX_RELEASE_RSS_KIB),
                              ("compiler_exit_code", 1), ("compiler_exit_code", False), ("cargo_wall_ms", 0),
                              ("cargo_wall_ms", 1233), ("wall_ms", 4568),
                              ("cargo_peak_rss_kib", MAX_RELEASE_RSS_KIB + 1), ("cargo_peak_rss_kib", None),
@@ -1908,6 +1995,7 @@ class StandalonePair(unittest.TestCase):
     def test_arm_requires_target_driver_and_cross_loader(self):
         data = dict(self.data, architecture="aarch64", command=ARM_LIBRARY_COMMAND, loader_command=ARM_LOADER_COMMAND,
                     build_provenance=dict(self.data["build_provenance"], build_command=ARM_LIBRARY_COMMAND))
+        self.add_execution(data)
         for cmd in (ARM_LIBRARY_COMMAND, ARM_LOADER_COMMAND):
             self.assertEqual(cmd[cmd.index("--target") + 1], "aarch64-unknown-linux-gnu")
         self.assertIn('target.aarch64-unknown-linux-gnu.linker="scripts/link_replacement.py"', ARM_LIBRARY_COMMAND)
@@ -2059,7 +2147,8 @@ class StandalonePair(unittest.TestCase):
                 if error == "worker_measurement_mismatch":
                     changes = [dict(peak_rss_kib=MAX_RELEASE_RSS_KIB + 1), dict(wall_ms=1235), dict(target_dir=""),
                                dict(codegen_units=True), dict(codegen_units=4), dict(command=ARM_LIBRARY_COMMAND),
-                               dict(compiler_exit_code=False), dict(cargo_peak_rss_kib=None), dict(cargo_wall_ms=4568)]
+                               dict(compiler_exit_code=False), dict(cargo_peak_rss_kib=None), dict(cargo_wall_ms=4568),
+                               dict(rss_limit_action="over_limit_at_exit"), dict(library_execution_sha256="b" * 64)]
                 for change in changes:
                     with self.subTest(change=change):
                         if change:

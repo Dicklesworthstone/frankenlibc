@@ -515,10 +515,52 @@ STANDALONE_MEASUREMENTS = ("peak_rss_kib", "wall_ms", "compiler_exit_code",
                            "cargo_peak_rss_kib", "cargo_wall_ms")
 
 
+def standalone_execution(build, cargo_peak, worker_id, target_dir):
+    """Keep the original wrapper records and Cargo observations in the pair receipt."""
+    # Keep duplicate and malformed markers too. Never reconstruct stderr from
+    # the counters it is meant to check or include unrelated Cargo diagnostics.
+    markers = "".join(line for line in build["stderr"].splitlines(keepends=True)
+                      if line.startswith("FLC_"))
+    return dict(worker_id=worker_id, target_dir=target_dir, command=build["command"],
+                executed=build["executed"], timed_out=build.get("timed_out", False),
+                exit_code=build["exit_code"], elapsed_seconds=build["elapsed_seconds"],
+                cargo_peak_rss_kib=cargo_peak, stderr=markers)
+
+
+def execution_digest(execution):
+    return hashlib.sha256(json.dumps(execution, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def replay_standalone_execution(receipt):
+    """Cross-check a successful transfer or installed pair against the worker's raw sample."""
+    execution = receipt.get("library_execution")
+    if not isinstance(execution, dict):
+        raise ValueError("missing_standalone_execution")
+    elapsed = execution.get("elapsed_seconds")
+    target = execution.get("target_dir")
+    if (execution.get("executed") is not True or execution.get("timed_out") is not False
+            or type(execution.get("exit_code")) is not int or execution["exit_code"] != 0
+            or execution.get("worker_id") != receipt["worker_id"] or execution.get("command") != receipt["command"]
+            or not isinstance(target, str) or not pathlib.Path(target).is_absolute() or ".." in pathlib.Path(target).parts
+            or not isinstance(elapsed, float) or elapsed <= 0 or not math.isfinite(elapsed * 1000)
+            or not isinstance(execution.get("stderr"), str)
+            or not matches_digest(receipt.get("library_execution_sha256"), execution_digest(execution))):
+        raise ValueError("invalid_standalone_execution")
+    log, trace = execution["stderr"], receipt["trace_id"]
+    check_compiler_codegen(log, trace, receipt["codegen_units"])
+    check_compiler_elf(log, trace, receipt["artifact_sha256"])
+    observed = compiler_measurements(log, trace)
+    observed.update(cargo_peak_rss_kib=execution.get("cargo_peak_rss_kib"), cargo_wall_ms=round(elapsed * 1000))
+    for key in STANDALONE_MEASUREMENTS:
+        if type(observed[key]) is not int or observed[key] != receipt[key]:
+            raise ValueError(f"standalone_execution_mismatch: {key}")
+
+
 def standalone_measurement_ok(row):
     # Keep the original ceiling on the largest child of the entire build
     # (including build-std). Only the wrapper measures the ABI invocation.
-    return (type(row.get("compiler_exit_code")) is int and row["compiler_exit_code"] == 0
+    return ("rss_limit_action" not in row and "rss_limit_kib" not in row
+            and type(row.get("compiler_exit_code")) is int and row["compiler_exit_code"] == 0
             and release_measurement_ok(row.get("peak_rss_kib"), row.get("wall_ms"))
             and release_measurement_ok(row.get("cargo_peak_rss_kib"), row.get("cargo_wall_ms"))
             and row["wall_ms"] <= row["cargo_wall_ms"]
@@ -1750,6 +1792,10 @@ def verify_pair_data(library, loader, receipt, identity, architecture, *, units=
             or any(not isinstance(receipt.get(k), str) or not receipt[k].strip()
                    for k in ("trace_id", "worker_id"))):
         return False, "invalid_release_measurement"
+    try:
+        replay_standalone_execution(receipt)
+    except ValueError as exc:
+        return False, str(exc)
     return True, "ok"
 
 
@@ -1950,7 +1996,8 @@ def measure_standalone(directory, arch, units=1):
             row.update({key: metrics[key] for key in (*STANDALONE_MEASUREMENTS, "rss_limit_kib", "rss_limit_action")
                         if key in metrics})
             if result["status"] == "pass":
-                row.update({key: metrics[key] for key in ("artifact_sha256", "artifact_bytes", "exit_code", "target_dir")})
+                row.update({key: metrics[key] for key in ("artifact_sha256", "artifact_bytes", "exit_code",
+                                                          "target_dir", "library_execution_sha256")})
                 row.update(status="pass", reason="measured_standalone_build")
             else:
                 row.update(status=result["status"], reason=result["reason"])
@@ -1969,10 +2016,12 @@ def measure_standalone(directory, arch, units=1):
 
 def check_standalone_metrics(metrics, build, arch, **expected):
     for key in ("worker_id", "trace_id", "source_commit", "source_hash", "profile", "features",
-                "command", "codegen_units", *STANDALONE_MEASUREMENTS, "artifact_sha256", "artifact_bytes", "exit_code"):
+                "command", "codegen_units", *STANDALONE_MEASUREMENTS, "artifact_sha256", "artifact_bytes", "exit_code",
+                "library_execution_sha256"):
         expected[key] = build[key]
     expected["target"] = f"{arch}-unknown-linux-gnu"
-    if (not isinstance(metrics.get("target_dir"), str) or not metrics["target_dir"]
+    expected["target_dir"] = build["library_execution"]["target_dir"]
+    if (not standalone_measurement_ok(metrics)
             or any(type(metrics.get(k)) is not type(v) or metrics[k] != v for k, v in expected.items())):
         raise ValueError("worker_measurement_mismatch")
 
@@ -2021,19 +2070,17 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
                 or path.stat().st_nlink != 1):
             raise ValueError(f"missing or indirect worker output: {path}")
     raw = stamp.read_bytes()
-    try:
-        build = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
-    except ValueError as exc:
-        raise ValueError("receipt_invalid") from exc
+    build = worker_record(raw, "receipt")
+    if build.get("worker_id") != worker_id or build.get("trace_id") != trace_id:
+        raise ValueError("wrong_worker_or_trace")
     valid, reason = verify_pair_data(src, ld, build, identity, arch, units=units)
     if not valid:
         raise ValueError(reason)
-    if build["worker_id"] != worker_id or build["trace_id"] != trace_id:
-        raise ValueError("wrong_worker_or_trace")
     metrics_path = transfer / "library_build.jsonl"
-    if metrics_path.is_symlink() or not metrics_path.is_file():
+    if metrics_path.is_symlink() or not metrics_path.is_file() or metrics_path.stat().st_nlink != 1:
         raise ValueError("missing_worker_measurement")
-    metrics = worker_record(metrics_path.read_bytes(), "worker_measurement")
+    sample = metrics_path.read_bytes()
+    metrics = worker_record(sample, "worker_measurement")
     check_standalone_metrics(metrics, build, arch, event="library_build", status="built")
     machine = ELF_MACHINES[arch]
     _, sonames = inspect_interpreter(["readelf"], ld, machine=machine)
@@ -2046,7 +2093,7 @@ def receive_build(directory, transfer, identity, arch, run_cmd, *, worker_id, tr
     audit = audit_staged_library(src, build["artifact_sha256"], arch, directory, run_cmd)
     if audit["status"] != "pass":
         raise ValueError(f"received library failed ABI audit: {audit}")
-    if (source_identity() != identity or stamp.read_bytes() != raw
+    if (source_identity() != identity or stamp.read_bytes() != raw or metrics_path.read_bytes() != sample
             or not matches_digest(digest(ld), build["ld_so_sha256"])
             or not matches_digest(digest(src), build["artifact_sha256"])):
         raise ValueError("build inputs changed during transfer")
