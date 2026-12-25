@@ -29,6 +29,7 @@ STARTUP_RELOCATIONS = {
     "Advanced Micro Devices X86-64": {0, 1, 5, 6, 7, 8, 16, 17, 18, 32, 33, 36, 37},
     "AArch64": {0, 257, 1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032},
 }
+RELA_ROW = re.compile(r"^[ \t]*[\da-fA-F]{1,16}[ \t]+([\da-fA-F]{1,16})[ \t]+(\S+)", re.M)
 # Shared by ld_frankenlibc startup and the pthread static TLS layout.
 MAX_STATIC_TLS_MODULES = 128
 
@@ -647,6 +648,47 @@ def inspect(readelf, *args, env=None, timeout=30):
     )
 
 
+def plt_only_rows(headers, sections):
+    """Recover only the file-backed DT_JMPREL range from GNU readelf -SWr."""
+    # GNU readelf 2.46 can refuse to decode a PLT-only DSO without
+    # DT_RELAENT. The loader uses DT_PLTREL and sizeof(Elf64_Rela) here.
+    # Never substitute a similarly named section at a different address.
+    def tag(name):
+        values = re.findall(rf"^[ \t]*0x[\da-fA-F]+[ \t]+\({name}\)[ \t]+(\S+)", headers, re.M)
+        if len(values) != 1:
+            raise ValueError(f"missing or ambiguous DT_{name} for PLT relocations")
+        return values[0]
+
+    size = int(tag("PLTRELSZ"), 10)
+    address = int(tag("JMPREL"), 16)
+    if (identity(headers)[:2] != ("ELF64", "2's complement, little endian")
+            or size <= 0 or size % 24 or tag("PLTREL") != "RELA"
+            or re.search(r"^[ \t]*0x[\da-fA-F]+[ \t]+\((?:RELA|RELASZ|RELAENT)\)", headers, re.M)):
+        raise ValueError("invalid PLT-only relocation format")
+    offsets = []
+    for load in re.findall(r"^[ \t]*LOAD[ \t]+(.+)$", headers, re.M):
+        offset, start, _, filesz, memsz = (int(field, 16) for field in load.split()[:5])
+        if start <= address and address + size <= start + filesz and filesz <= memsz:
+            offsets.append(offset + address - start)
+    if len(offsets) != 1:
+        raise ValueError("PLT relocation range lacks a unique file mapping")
+    # Verify section address, file offset, byte count and ELF64 entry size.
+    # Its symbol indices must address the dynamic symbol table.
+    rows = re.findall(r"^[ \t]*\[\s*\d+\]\s+\.rela\.plt\s+RELA\s+(\w+)\s+(\w+)\s+(\w+)\s+(\w+)"
+                      r"\s+\w*A\w*\s+(\d+)\b", sections, re.M)
+    if len(rows) != 1 or tuple(int(x, 16) for x in rows[0][:4]) != (address, offsets[0], size, 24):
+        raise ValueError("PLT section does not match DT_JMPREL")
+    symtab = re.findall(r"^[ \t]*\[\s*(\d+)\]\s+\.dynsym\s+DYNSYM\s+(\w+)", sections, re.M)
+    if len(symtab) != 1 or symtab[0][0] != rows[0][4] or int(symtab[0][1], 16) != int(tag("SYMTAB"), 16):
+        raise ValueError("PLT section does not reference DT_SYMTAB")
+    blocks = re.findall(r"^Relocation section '\.rela\.plt' at offset (0x\w+) contains (\d+) entr(?:y|ies):\n"
+                        r"(.+?)(?=\n\n|\Z)", sections, re.M | re.S)
+    if (len(blocks) != 1 or int(blocks[0][0], 16) != offsets[0] or int(blocks[0][1]) * 24 != size
+            or sum(1 for _ in RELA_ROW.finditer(blocks[0][2])) * 24 != size):
+        raise ValueError("missing or inconsistent PLT relocation rows")
+    return blocks[0][2].rstrip("\n")
+
+
 def inspect_startup(readelf, path, *, full_symbols=False, env=None, timeout=30):
     """Keep the symbol tables intact and follow only dynamic relocation tags."""
     # --use-dynamic also changes symbol selection, dropping .symtab from
@@ -656,7 +698,14 @@ def inspect_startup(readelf, path, *, full_symbols=False, env=None, timeout=30):
     table = inspect(readelf, "-hldW", *symbols, "--dyn-syms", "--version-info", "--", path,
                     env=env, timeout=timeout)
     if re.search(r"^[ \t]*0x[\da-fA-F]+[ \t]+\((?:RELA?|PLTREL)SZ\)[ \t]+[1-9]", table, re.M):
-        table += "\n\n" + inspect(readelf, "-rDW", "--", path, env=env, timeout=timeout)
+        relocations = inspect(readelf, "-rDW", "--", path, env=env, timeout=timeout)
+        missing = re.search(r"^'PLT' relocation section [^\n]*\n(<missing or corrupt dynamic tag: DT_RELAENT>)$",
+                            relocations, re.M)
+        if missing:
+            sections = inspect(readelf, "-SWr", "--", path, env=env, timeout=timeout)
+            rows = plt_only_rows(table, sections)
+            relocations = relocations[:missing.start(1)] + rows + relocations[missing.end(1):]
+        table += "\n\n" + relocations
     return table
 
 
@@ -703,8 +752,7 @@ def unsupported_relocations(text, tags):
         if interpreter:
             supported = {0, relative} if name == "RELA" else {0}
         count = 0
-        for row in re.finditer(r"^[ \t]*[\da-fA-F]{1,16}[ \t]+([\da-fA-F]{1,16})[ \t]+(\S+)",
-                               tables.get(name, ""), re.M):
+        for row in RELA_ROW.finditer(tables.get(name, "")):
             count += 1
             kind = int(row[1], 16) & 0xffffffff
             if kind not in supported:

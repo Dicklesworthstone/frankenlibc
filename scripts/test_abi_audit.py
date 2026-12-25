@@ -26,7 +26,7 @@ from generate_stub_todo_debt_census import check_nis_xdr_dispatch
 from link_standalone import (
     RESTRICTED_NIS, check_arm_loader, companion_errors, dynamic, dynamic_imports, executable_entry, identity, nis_imports,
     INTERPRETER_ALIASES, MAX_STATIC_TLS_MODULES, STARTUP_RELOCATIONS, LinkPlan, interpreter_metadata,
-    link_providers, provider_abi, startup_errors, startup_scopes, unsupported_loader_requirements, version_needs,
+    link_providers, plt_only_rows, provider_abi, startup_errors, startup_scopes, unsupported_loader_requirements, version_needs,
 )
 from ws8_build import verify_termios_imports
 
@@ -1825,6 +1825,79 @@ class StartupImports(unittest.TestCase):
                 plt += "'PLT' relocation section at offset 0x400 contains 24 bytes:\n"
                 with self.assertRaisesRegex(ValueError, f"relocation type {relative}"):
                     dynamic(plt + f"0000000000001120  00000000{relative:08x} R_TEST  0\n", "loader")
+
+    def test_plt_only_requires_the_file_range_and_dynamic_symbols(self):
+        load = " LOAD 0x300 0x10300 0x10300 0x60 0x100 R 0x1000\n"
+        header = self.table(machine="AArch64") + load + """ 0x02 (PLTRELSZ) 48 (bytes)
+ 0x14 (PLTREL) RELA
+ 0x17 (JMPREL) 0x10330
+ 0x06 (SYMTAB) 0x218
+"""
+        sections = """ [ 3] .dynsym DYNSYM 0000000000000218 000218 000078 18 A 4 1 8
+ [ 7] .rela.plt RELA 0000000000010330 000330 000030 18 AI 3 15 8
+
+Relocation section '.rela.plt' at offset 0x330 contains 2 entries:
+    Offset             Info             Type
+0000000000020000  0000000100000402 R_AARCH64_JUMP_SLOT    0000000000000000 first + 0
+0000000000020008  0000000200000402 R_AARCH64_JUMP_SLOT    0000000000000000 second + 0
+
+Relocation section '.rela.text' at offset 0x500 contains 1 entry:
+0000000000020000  0000000100000102 R_AARCH64_ABS32        0000000000000000 debug + 0
+"""
+        prefix = header + "'PLT' relocation section at offset 0x330 contains 48 bytes:\n"
+        rows = plt_only_rows(header, sections)
+        self.assertEqual(rows.count("R_AARCH64_JUMP_SLOT"), 2)
+        self.assertNotIn("debug", rows)
+        self.assertEqual(unsupported_loader_requirements(prefix + rows), [])
+        with self.assertRaisesRegex(ValueError, "relocation type 258"):
+            dynamic(prefix + rows.replace("0100000402", "0100000102"), "plugin")
+        with self.assertRaisesRegex(ValueError, "incomplete PLT relocation evidence"):
+            dynamic(prefix + rows.rsplit("\n", 1)[0], "plugin")
+        with self.assertRaisesRegex(ValueError, "inconsistent PLT relocation rows"):
+            plt_only_rows(header, sections.replace("0000000000020008", "truncated"))
+        for invalid in (header + load, header + " 0x09 (RELAENT) 16 (bytes)\n",
+                        header.replace("0x100 ", "0x40 "), header + " 0x07 (RELA) 0x100\n",
+                        header + " 0x17 (JMPREL) 0x10330\n", header.replace("48 (bytes)", "40 (bytes)"),
+                        header.replace("0x60 ", "0x5f "), header.replace("(PLTREL) RELA", "(PLTREL) REL"),
+                        header.replace("0x10330", "0x10320"), header.replace("0x218", "0x220")):
+            with self.subTest(header=invalid), self.assertRaises(ValueError):
+                plt_only_rows(invalid, sections)
+        for old, new in (("000330", "000338"), ("000030 18", "000030 10"), ("000030 18", "000018 18"),
+                         ("AI 3", "AI 2"), ("offset 0x330", "offset 0x340"), ("2 entries", "1 entry"),
+                         ("10330", "10338"), (".rela.plt", ".rela.dyn")):
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                plt_only_rows(header, sections.replace(old, new))
+
+    def test_real_plt_only_uses_dynamic_range_and_keeps_relocation_checks(self):
+        # Inspect a private copy only. Remove the non-PLT dynamic tags while
+        # leaving the section table and all the original relocations intact.
+        app = Path("/usr/bin/locale")
+        data = bytearray(app.read_bytes())
+        machine = struct.unpack_from("<H", data, 18)[0]
+        if machine not in (62, 183):
+            self.skipTest("requires x86-64 or AArch64 GNU locale")
+        headers = subprocess.check_output(["readelf", "-dWr", app], env={**os.environ, "LC_ALL": "C"},
+                                          text=True, timeout=30)
+        dynamic_table = re.search(r"Dynamic section at offset (0x\w+) contains (\d+) entries", headers)
+        relocations = re.search(r"Relocation section '\.rela\.plt' at offset (0x\w+) contains (\d+) entr", headers)
+        start = int(dynamic_table[1], 16)
+        for offset in range(start, start + int(dynamic_table[2]) * 16, 16):
+            if struct.unpack_from("<Q", data, offset)[0] in (7, 8, 9):
+                struct.pack_into("<QQ", data, offset, 21, 0)  # DT_DEBUG
+        work = Path(tempfile.mkdtemp(prefix="abi-plt-only-"))
+        path = work / "plt-only"
+        path.write_bytes(data)
+        table = read_library(path)[1]
+        self.assertIn("'PLT' relocation section", table)
+        self.assertNotIn("'RELA' relocation section", table)
+        self.assertNotIn("<missing or corrupt dynamic tag", table)
+        self.assertEqual(unsupported_loader_requirements(table), [])
+        bad = 2 if machine == 62 else 258
+        struct.pack_into("<I", data, int(relocations[1], 16) + 8, bad)
+        broken = work / "unsupported"
+        broken.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, f"relocation type {bad}"):
+            dynamic(read_library(broken)[1], broken)
 
     def test_real_dynamic_relocations_exclude_retained_link_time_records(self):
         app = Path("/usr/bin/locale")
