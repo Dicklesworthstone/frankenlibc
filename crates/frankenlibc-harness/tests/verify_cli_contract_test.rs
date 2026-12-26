@@ -323,6 +323,183 @@ fn harness_source_registers_verify_subcommand() -> TestResult {
     )
 }
 
+#[cfg(all(feature = "asupersync-tooling", target_os = "linux"))]
+#[test]
+fn cli_shadow_refuses_unreviewed_inputs_and_release_options() -> TestResult {
+    let dir = unique_tmp_dir("shadow-rejected")?;
+    let report = dir.join("shadow.json");
+    let changed = dir.join("fortify_checked_wrapper_wave05.json");
+    std::fs::write(&changed, "{}").map_err(|e| e.to_string())?;
+    for (flags, expected) in [
+        (&[][..], "--isolate"),
+        (&["--isolate", "--allow-failures"][..], "--allow-failures"),
+        (&["--isolate", "--report", "unused.md"][..], "--report"),
+        (&["--isolate"][..], "changed shadow input"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args(["verify", "--fixture"])
+            .arg(&dir)
+            .arg("--shadow-isolation-report")
+            .arg(&report)
+            .args(flags)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let error = String::from_utf8_lossy(&out.stderr);
+        require(
+            !out.status.success() && !report.exists() && error.contains(expected),
+            format!("expected rejection for {flags:?}, got {error}"),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "asupersync-tooling", target_os = "linux"))]
+#[test]
+fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> TestResult {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let report = unique_tmp_dir("shadow")?.join("comparison.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["verify", "--fixture"])
+        .arg(workspace_root()?.join("tests/conformance/fixtures"))
+        .args(["--isolate", "--shadow-isolation-report"])
+        .arg(&report)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let doc = load_json(&report)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    require(
+        doc["diagnostic_only"] == true && doc["release_eligible"] == false,
+        "shadow must never qualify a release",
+    )?;
+    let trials = json_array(&doc, "trials")?;
+    require(trials.len() >= 12, format!("incomplete trials: {stderr}"))?;
+    let controls = json_array(&trials[0], "dispatch")?;
+    require(
+        trials[0]["route"] == "isolated"
+            && trials[1]["route"] == "direct"
+            && json_array(&trials[1], "dispatch")?.len() == 99
+            && controls.len() == 99
+            && controls.iter().all(|r| r["passed"] == true)
+            && controls.iter().filter(|r| r["mode"] == "strict").count() == 55
+            && controls.iter().filter(|r| r["mode"] == "hardened").count() == 44,
+        "incomplete isolated reference or grouped comparison",
+    )?;
+    let mut pairs = BTreeSet::new();
+    for trial in trials {
+        let isolated = trial["route"] == "isolated";
+        let rows = json_array(trial, "dispatch")?;
+        let mut streams = BTreeMap::new();
+        let mut pids = BTreeSet::new();
+        let mut denials = 0;
+        require(
+            rows.len() == json_array(trial, "semantics")?.len(),
+            "missing raw results",
+        )?;
+        for row in rows {
+            let mode = json_string(row, "mode")?;
+            let process = &row["runtime_mode"];
+            let pid = json_u64(process, "pid")?;
+            let (worker, sequence) = streams.entry(mode).or_insert((pid, 0u64));
+            *sequence += 1;
+            require(
+                row["symbol"] != "dlclose"
+                    && process["before"] == mode
+                    && process["after"] == mode
+                    && process["environment"] == mode
+                    && process["child"]["isolated"] == isolated
+                    && process["child"]["sequence"] == (if isolated { 1 } else { *sequence })
+                    && (if isolated {
+                        pids.insert(pid)
+                    } else {
+                        *worker == pid
+                    }),
+                format!("invalid dispatch for {}", row["trace_id"]),
+            )?;
+            if row["symbol"] == "iconv" && json_string(row, "case_name")?.ends_with("_denied") {
+                denials += 1;
+                let check = &row["errno_check"];
+                require(
+                    mode == "hardened"
+                        && check["verdict"] == "matched"
+                        && check["observation"]["return_value"] == -1
+                        && check["observation"]["errno_after"] == 22,
+                    "missing hardened denial",
+                )?;
+            }
+        }
+        require(rows.len() != 99 || denials == 2, "lost a hardened denial")?;
+        if !isolated && let [first, second] = rows.as_slice() {
+            pairs.insert((
+                json_string(first, "mode")?,
+                json_string(first, "symbol")?,
+                json_string(second, "mode")?,
+                json_string(second, "symbol")?,
+            ));
+        }
+    }
+    for mode in ["strict", "hardened"] {
+        for (a, b) in [
+            ("__printf_chk", "__wprintf_chk"),
+            ("__vprintf_chk", "__vwprintf_chk"),
+            ("__isoc99_vscanf", "__isoc99_wscanf"),
+            ("ctime", "environ"),
+            ("ctime_r", "environ"),
+        ] {
+            require(
+                pairs.contains(&(mode, a, mode, b)),
+                format!("missing {mode} {a} -> {b}: {stderr}"),
+            )?;
+        }
+    }
+    require(
+        json_string(&doc, "schedule_sha256")?.len() == 64,
+        "missing schedule",
+    )?;
+    let differences = json_array(&doc, "differences")?;
+    if differences.is_empty() {
+        require(out.status.success() && doc["fallback"].is_null(), stderr)
+    } else {
+        // A successful open can return a different descriptor. Do not excuse
+        // any other change, even to another field on the same row.
+        for id in differences {
+            let i = controls
+                .iter()
+                .position(|r| r["trace_id"] == *id)
+                .ok_or("unknown difference")?;
+            require(
+                controls[i]["symbol"] == "iconv_open"
+                    && controls[i]["actual"] == "VALID_DESCRIPTOR",
+                format!("unexpected difference {id}"),
+            )?;
+            let original = &trials[0]["semantics"][i];
+            let mut witnessed = false;
+            for trial in &trials[2..] {
+                for (j, row) in json_array(trial, "dispatch")?.iter().enumerate() {
+                    if row["trace_id"] != *id {
+                        continue;
+                    }
+                    let mut raw = trial["semantics"][j].clone();
+                    let value = &mut raw["observation"]["return_value"];
+                    let reference = &original["observation"]["return_value"];
+                    require(value.is_i64() && reference.is_i64(), "missing handle")?;
+                    witnessed |= *value != *reference;
+                    *value = reference.clone();
+                    require(
+                        row["passed"] == true && raw == *original,
+                        "non-handle drift",
+                    )?;
+                }
+            }
+            require(witnessed, "missing raw difference")?;
+        }
+        require(
+            !out.status.success() && doc["fallback"] == "shadow differs from full isolation",
+            format!("unexpected shadow differences {differences:?}: {stderr}"),
+        )
+    }
+}
+
 #[test]
 fn cli_writes_markdown_json_and_suite_reports_for_passing_fixtures() -> TestResult {
     let bin = find_harness_binary()?;

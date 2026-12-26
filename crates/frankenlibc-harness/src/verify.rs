@@ -347,7 +347,7 @@ pub struct OutputCheck {
     pub printf: Option<Box<PrintfCheck>>,
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -358,7 +358,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 
 // Hash the running harness once. A child executes the same harness path,
 // which is checked separately in PrintfObservation::validate_route.
-fn harness_sha256() -> Option<String> {
+pub(crate) fn harness_sha256() -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

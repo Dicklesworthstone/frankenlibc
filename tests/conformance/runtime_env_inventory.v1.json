@@ -4663,49 +4663,49 @@
           "snippet": "std::env::set_var(\"FRANKENLIBC_MODE\", \"hardened\");"
         },
         {
-          "line": 2912,
+          "line": 2923,
           "operation": "read",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "let environment = std::env::var(\"FRANKENLIBC_MODE\").ok();"
         },
         {
-          "line": 5544,
+          "line": 5555,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "\"runtime_mode_startup_mismatch: expected FRANKENLIBC_MODE={mode}, pid={pid} env={:?} published={:?}\","
         },
         {
-          "line": 5656,
+          "line": 5667,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 6131,
+          "line": 6169,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 6198,
+          "line": 6236,
           "operation": "write",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 6496,
+          "line": 6534,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",
           "snippet": "\"env_key\": \"FRANKENLIBC_MODE\","
         },
         {
-          "line": 6508,
+          "line": 6546,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/src/bin/harness.rs",
           "scope": "harness",

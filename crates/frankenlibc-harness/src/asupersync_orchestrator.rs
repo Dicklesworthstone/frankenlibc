@@ -26,6 +26,9 @@ use crate::verify::{
     report_note_output,
 };
 
+#[path = "isolation.rs"]
+mod isolation;
+
 /// Outputs from a deterministic fixture verification run.
 #[derive(Debug)]
 pub struct OrchestratedRun {
@@ -115,6 +118,319 @@ fn case_execution_modes(mode: &str) -> Vec<String> {
         return vec![String::from("strict"), String::from("hardened")];
     }
     vec![mode.to_ascii_lowercase()]
+}
+
+// Only these reviewed source bytes are eligible for additional shared-process
+// execution. Never use an existing report or the old mixed-mode schedule.
+const SHADOW_PACKS: [(&str, &str); 6] = [
+    (
+        "fortify_checked_wrapper_wave05.json",
+        "f556a979c51ab1aafd2d570d5f352db2e6c5fcebf687e6de96f3bfe03adaa5f8",
+    ),
+    (
+        "fortify_checked_wrapper_wave06.json",
+        "3711b30f4b5f0340c45419f79b4e3012a4c160a694fc3b1842d8ca9ac7f1f606",
+    ),
+    (
+        "iconv_phase1.json",
+        "bbf31bfe15d7d6f5d428ad2c72b5329b10c29fc4f449e6f502ce9759c4cb2b6a",
+    ),
+    (
+        "loader_edges.json",
+        "a3f43b084faee65b4bfa0784068bdaf9a1a254bf04b27b2b4cbd488c87e1ca51",
+    ),
+    (
+        "stdio_libio_wave02.json",
+        "0fdebc49ae35620bb33c5510fa6f3ab69776369edbd9a523e769256a53a8809c",
+    ),
+    (
+        "time_clock_wave01.json",
+        "1f30a195b50fa3ade47427a82945e4c5154855e3553c15a91f01845da1af0890",
+    ),
+];
+
+fn shadow_inputs(dir: &std::path::Path) -> Result<Vec<FixtureSet>, String> {
+    use sha2::{Digest, Sha256};
+
+    let mut sets = Vec::new();
+    for (name, hash) in SHADOW_PACKS {
+        let path = dir.join(name);
+        if !path.is_file() || path.metadata().map_err(|e| e.to_string())?.len() > 65536 {
+            return Err(format!("missing or oversized shadow input {name}"));
+        }
+        let input = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if crate::verify::hex_digest(&Sha256::digest(input.as_bytes())) != hash {
+            return Err(format!("changed shadow input {name}, use --isolate alone"));
+        }
+        let mut set = FixtureSet::from_json(&input).map_err(|e| e.to_string())?;
+        if name == "loader_edges.json" {
+            // No host semantics can be inferred for a second close. Withhold
+            // these before *any* child, including the reference, can run them.
+            set.cases.retain(|c| c.function != "dlclose");
+        }
+        sets.push(set);
+    }
+    let cases = sets.iter().flat_map(|s| &s.cases);
+    if cases.clone().count() != 99
+        || cases.clone().filter(|c| c.mode == "strict").count() != 55
+        || cases.filter(|c| c.mode == "hardened").count() != 44
+    {
+        return Err("unexpected shadow case inventory".into());
+    }
+    Ok(sets)
+}
+
+const SHADOW_CAMPAIGN: &str = "isolation-shadow";
+
+struct Trial {
+    rows: Vec<VerificationResult>,
+    // Raw adapter results, before rendering or numeric tolerance. Keep errno
+    // and handle values. Only the validated transport identity is run-local.
+    semantics: Vec<serde_json::Value>,
+}
+
+fn shadow_trial(
+    sets: &[FixtureSet],
+    isolated: bool,
+    mut execute: impl FnMut(&FixtureCase, &str) -> CaseExecution,
+    trials: &mut Vec<serde_json::Value>,
+) -> Result<Trial, String> {
+    let route = if isolated { "isolated" } else { "direct" };
+    let mut semantics = Vec::new();
+    let start = Instant::now();
+    let run = run_with_executor(SHADOW_CAMPAIGN, sets, route, |case, mode| {
+        let result = execute(case, mode);
+        if let CaseExecution::Completed(obs) = &result {
+            let mut raw = obs.clone();
+            raw.runtime_mode = None;
+            if let Some(error) = &mut raw.observation {
+                error.thread_id = error.thread_id.map(|_| 0);
+            }
+            semantics.push(json!(raw));
+        }
+        result
+    });
+    let duration_us = start.elapsed().as_micros();
+    let rows = run.verification_results;
+    trials.push(json!({
+        "route": route, "dispatch": rows, "semantics": semantics, "duration_us": duration_us,
+    }));
+    validate_suite_evidence(&rows, &run.suite, isolated)?;
+    if rows.len() != semantics.len() || rows.is_empty() {
+        return Err("incomplete shadow execution".into());
+    }
+    let mut streams = std::collections::BTreeMap::new();
+    for row in &rows {
+        let process = row.runtime_mode.as_deref().ok_or("missing process")?;
+        let (pid, sequence) = streams.entry(&row.mode).or_insert((process.pid, 0u64));
+        *sequence += 1;
+        let request = crate::verify::child_request(
+            process.pid,
+            if isolated { 1 } else { *sequence },
+            isolated,
+            &row.symbol,
+            &row.inputs,
+            &row.mode,
+        );
+        if !process.matches(&row.mode)
+            || process.child.as_ref() != Some(&request)
+            || (!isolated && *pid != process.pid)
+        {
+            return Err(format!(
+                "wrong process or dispatch order for {}",
+                row.trace_id
+            ));
+        }
+    }
+    Ok(Trial { rows, semantics })
+}
+
+/// Run offline observations only. The factory supplies a fresh set of
+/// mode-specific processes for every experiment. Isolation remains authoritative.
+pub fn run_isolation_shadow<E>(
+    dir: &std::path::Path,
+    mut worker: impl FnMut(bool) -> Result<E, String>,
+) -> Result<serde_json::Value, String>
+where
+    E: FnMut(&FixtureCase, &str) -> CaseExecution,
+{
+    use crate::verify::{ErrorVerdict, FailureField, harness_sha256, hex_digest};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    if !cfg!(target_os = "linux") {
+        return Err("unsupported shadow target, use --isolate alone".into());
+    }
+    let binary = harness_sha256().ok_or("shadow requires Linux procfs, use --isolate alone")?;
+    let sets = shadow_inputs(dir)?;
+    let mut trials = Vec::new();
+    let identity = json!({
+        "binary_sha256": binary, "sources": SHADOW_PACKS,
+        "arch": std::env::consts::ARCH, "os": std::env::consts::OS,
+        "debug_assertions": cfg!(debug_assertions),
+        "asupersync_tooling": true, "frankentui_ui": cfg!(feature = "frankentui-ui"),
+    });
+    let mut report = json!({
+        "diagnostic_only": true, "release_eligible": false, "reference": "isolated",
+        "identity": identity, "case_count": 99,
+        "model": "one shared process per observed mode plus isolated singletons",
+        "scope": "ten reviewed within-mode pairs only",
+        "withheld": ["dlclose_double_close_strict", "dlclose_double_close_hardened"],
+    });
+    let attempt = (|| -> Result<(), String> {
+        let reference = shadow_trial(&sets, true, worker(true)?, &mut trials)?;
+        let rows = &reference.rows;
+        let ids: Vec<_> = rows.iter().map(|r| r.trace_id.as_str()).collect();
+        if ids.len() != 99
+            || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+            || rows.iter().any(|r| !r.passed)
+        {
+            return Err("missing, duplicate or failing isolated reference".into());
+        }
+        let mut denials = rows.iter().filter(|r| {
+            r.mode == "hardened" && r.symbol == "iconv" && r.case_name.ends_with("_denied")
+        });
+        if denials.clone().count() != 2
+            || !denials.all(|r| {
+                r.errno_check.is_some_and(|c| {
+                    c.verdict == ErrorVerdict::Matched
+                        && c.observed_errno() == Some(22)
+                        && c.observation.and_then(|o| o.return_value) == Some(-1)
+                })
+            })
+        {
+            return Err("missing observed hardened iconv errno".into());
+        }
+
+        // Select by identity and require the actual orchestrator order. The
+        // caller's requested order cannot stand in for observed dispatch.
+        let mut replay = |indices: &[usize], isolated| -> Result<Trial, String> {
+            let expected: Vec<_> = indices.iter().map(|&i| ids[i]).collect();
+            let mut subset = sets.clone();
+            for set in &mut subset {
+                set.cases.retain(|c| {
+                    expected.contains(&c.trace_id(SHADOW_CAMPAIGN, &set.family, &c.mode).as_str())
+                });
+            }
+            subset.retain(|s| !s.cases.is_empty());
+            let trial = shadow_trial(&subset, isolated, worker(isolated)?, &mut trials)?;
+            if trial.rows.iter().map(|r| r.trace_id.as_str()).ne(expected) {
+                return Err("changed shadow dispatch order".into());
+            }
+            Ok(trial)
+        };
+        let modes: Vec<_> = rows.iter().map(|r| r.mode.as_str()).collect();
+        let all: Vec<_> = (0..rows.len()).collect();
+        let grouped = replay(&all, false)?;
+        let grouped_differences: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|&i| !grouped.rows[i].passed || grouped.semantics[i] != reference.semantics[i])
+            .collect();
+        report["grouped_differences"] = json!(grouped_differences);
+        let mut conflicts = Vec::new();
+        for mode in ["strict", "hardened"] {
+            let position = |symbol: &str| {
+                rows.iter()
+                    .position(|r| r.mode == mode && r.symbol == symbol)
+                    .ok_or_else(|| format!("missing {mode} {symbol}"))
+            };
+            for (a, b) in [
+                ("__printf_chk", "__wprintf_chk"),
+                ("__vprintf_chk", "__vwprintf_chk"),
+                ("__isoc99_vscanf", "__isoc99_wscanf"),
+                ("ctime", "environ"),
+                ("ctime_r", "environ"),
+            ] {
+                let pair = [position(a)?, position(b)?];
+                let trial = replay(&pair, false)?;
+                if trial.semantics[0] != reference.semantics[pair[0]] || !trial.rows[0].passed {
+                    return Err(format!("changed predecessor {mode} {a}"));
+                }
+                let target = &trial.rows[1];
+                if target.passed && trial.semantics[1] == reference.semantics[pair[1]] {
+                    continue;
+                }
+                if target.first_failing_field != Some(FailureField::Output)
+                    || target.host_parity == Some(false)
+                    || !target.errno_check.is_some_and(|e| e.passed())
+                {
+                    return Err(format!("unclassified interaction {mode} {a} -> {b}"));
+                }
+                // Deleting either vertex must restore its counterpart in a
+                // fresh stream of the same type, independently of --isolate.
+                for v in pair {
+                    let single = replay(&[v], false)?;
+                    if !single.rows[0].passed || single.semantics[0] != reference.semantics[v] {
+                        return Err(format!("unresolved singleton {}", ids[v]));
+                    }
+                }
+                conflicts.push(pair.to_vec());
+            }
+        }
+        conflicts.sort_unstable();
+        report["conflicts"] = json!(conflicts);
+        let start = Instant::now();
+        let planned = isolation::schedule(&modes, &conflicts);
+        report["planning_us"] = json!(start.elapsed().as_micros());
+        let plan = planned?;
+        let schedule = json!({
+            "dispatch_order": ids, "shared": plan.shared, "singletons": plan.singletons,
+            "disjoint_conflicts": plan.disjoint,
+            "bounds_equal": plan.disjoint.len() == plan.singletons.len(),
+        });
+        let context = json!([identity, modes, conflicts, schedule]);
+        report["schedule_sha256"] =
+            json!(hex_digest(&Sha256::digest(context.to_string().as_bytes())));
+        report["schedule"] = schedule;
+        // Compare batching the selected cases together separately from
+        // the one-shared-stream-plus-singletons model certified above.
+        let mut regrouped_differences = Vec::new();
+        if !plan.singletons.is_empty() {
+            let regrouped = replay(&plan.singletons, false)?;
+            for (offset, &i) in plan.singletons.iter().enumerate() {
+                if !regrouped.rows[offset].passed
+                    || regrouped.semantics[offset] != reference.semantics[i]
+                {
+                    regrouped_differences.push(ids[i]);
+                }
+            }
+        }
+        report["regrouped_differences"] = json!(regrouped_differences);
+        let mut differences = Vec::new();
+        for (batch, isolated) in [
+            (&plan.shared[0], false),
+            (&plan.shared[1], false),
+            (&plan.singletons, true),
+        ] {
+            if batch.is_empty() {
+                continue;
+            }
+            let trial = replay(batch, isolated)?;
+            for (offset, &i) in batch.iter().enumerate() {
+                if !trial.rows[offset].passed || trial.semantics[offset] != reference.semantics[i] {
+                    differences.push(ids[i]);
+                }
+            }
+        }
+        report["differences"] = json!(differences);
+        if !differences.is_empty() {
+            return Err("shadow differs from full isolation".into());
+        }
+        if !regrouped_differences.is_empty() {
+            return Err("regrouped cases differ from full isolation".into());
+        }
+        if grouped_differences
+            .iter()
+            .any(|i| !conflicts.iter().any(|pair| pair[1] == *i))
+        {
+            return Err("unexplained grouped difference".into());
+        }
+        Ok(())
+    })();
+    report["fallback"] = json!(attempt.err());
+    report["trials"] = serde_json::Value::Array(trials);
+    Ok(report)
 }
 
 fn category_for_family(family: &str) -> TestCategory {

@@ -62,6 +62,11 @@ enum Command {
         /// Run each fixture case in a child process so crash/abort cases become report rows.
         #[arg(long)]
         isolate: bool,
+        /// Diagnostic only. Compare the 99 reviewed cases from six packs with
+        /// fresh per-mode workers. Write a new JSON file, never a release report.
+        #[cfg(feature = "asupersync-tooling")]
+        #[arg(long, requires = "isolate", conflicts_with_all = ["report", "allow_failures", "timestamp"])]
+        shadow_isolation_report: Option<PathBuf>,
         /// Per-case timeout for both reusable and isolated child processes.
         #[arg(long, default_value_t = 5000)]
         case_timeout_ms: u64,
@@ -1834,9 +1839,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             report,
             timestamp,
             isolate,
+            #[cfg(feature = "asupersync-tooling")]
+            shadow_isolation_report,
             case_timeout_ms,
             allow_failures,
         } => {
+            #[cfg(feature = "asupersync-tooling")]
+            if let Some(output) = shadow_isolation_report {
+                return shadow_isolation(&fixture, &output, case_timeout_ms);
+            }
             eprintln!("Verifying against fixtures in {}", fixture.display());
             let fixture_sets = load_fixture_sets(&fixture)?;
 
@@ -5756,6 +5767,33 @@ impl Drop for ModeStream {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(feature = "asupersync-tooling")]
+fn shadow_isolation(
+    fixture: &Path,
+    output: &Path,
+    timeout_ms: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use frankenlibc_harness::asupersync_orchestrator::run_isolation_shadow;
+    if output.try_exists()? {
+        return Err(format!("shadow report already exists at {}", output.display()).into());
+    }
+    let report = run_isolation_shadow(fixture, |isolated| {
+        let mut executor =
+            ModeExecutor::new(output, isolated, timeout_ms).map_err(|e| e.to_string())?;
+        Ok(move |case: &frankenlibc_harness::FixtureCase, mode: &str| {
+            executor.execute(&case.function, &case.inputs, mode)
+        })
+    })?;
+    let mut file = std::fs::File::create_new(output)?;
+    serde_json::to_writer_pretty(&mut file, &report)?;
+    writeln!(file)?;
+    eprintln!("Diagnostic isolation comparison in {}", output.display());
+    if let Some(reason) = report["fallback"].as_str() {
+        return Err(format!("retain full isolation: {reason}").into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "asupersync-tooling")]
