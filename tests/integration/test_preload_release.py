@@ -43,13 +43,25 @@ def run_latency_gate(root, gate, **settings):
     scripts.mkdir(parents=True)
     reports = root / "tests/conformance"
     reports.mkdir(parents=True)
-    for name in (f"check_{gate}.sh", "rch_build_preflight.sh", "ws8_build.py",
+    for name in (f"check_{gate}.sh", "rch_build_preflight.sh", "ws8_build.py", "startup_workload.py",
                  "link_standalone.py", "audit_abi_exports.py"):
         shutil.copy2(ROOT / "scripts" / name, scripts / name)
     env = dict(BASE, FRANKENLIBC_TEST_LIBRARY=candidate(), SAMPLE_COUNT="1", WARMUP_RUNS="0")
     result = subprocess.run(["bash", scripts / f"check_{gate}.sh"], cwd=root, env={**env, **settings},
                             capture_output=True, text=True, timeout=60)
     return result, reports / f"{gate}.v1.json"
+
+
+def latency_report(summary):
+    try:
+        report = json.loads(summary.read_bytes())
+        if "results_jsonl" in report:
+            lines = Path(report["results_jsonl"]).read_bytes().splitlines()
+            report["results"] = [json.loads(line) for line in lines]
+    except (OSError, ValueError) as exc:
+        raise AssertionError(f"unreadable latency results for {summary}: {exc}") from exc
+    assert report["lib_sha256"] == hashlib.sha256(Path(candidate()).read_bytes()).hexdigest()
+    return report
 
 
 def test_latency_gates_require_samples(tmp_path):
@@ -59,12 +71,64 @@ def test_latency_gates_require_samples(tmp_path):
         assert not summary.exists()
 
 
+def test_latency_rejects_invalid_settings_before_library_selection(tmp_path):
+    for key, value in (("NODE_BUDGET_PPM", "3000001"), ("PYTHON3_BUDGET_PPM", "1+2"),
+                       ("PERL_BUDGET_PPM", "0"), ("TIMEOUT_SEC", "0.0"), ("WARMUP_RUNS", "-1")):
+        result, summary = run_latency_gate(tmp_path / key, "heavyweight_runtime_perf",
+                                           FRANKENLIBC_TEST_LIBRARY="/missing.so", **{key: value})
+        assert result.returncode == 2 and key in result.stderr and "missing.so" not in result.stderr
+        assert not summary.exists()
+
+
+def test_latency_rejects_wrong_output_and_missing_preload(tmp_path):
+    # The last hook starts the real interpreter on glibc. It preserves the
+    # expected bytes and exit code and bypasses the shell environment check.
+    for name, action, reason in (
+        ("wrong", "echo unexpected", "stdout mismatch"),
+        ("stderr", "echo warning >&2", "unexpected stderr"),
+        ("unloaded", "unset LD_PRELOAD", "exit 125"),
+        ("unexported", "export -n LD_PRELOAD", "exit 125"),
+        ("fallback", 'exec /usr/bin/env -u LD_PRELOAD "${@:3}"', "provider mismatch"),
+    ):
+        startup = tmp_path / f"{name}.bash"
+        startup.write_text('if [[ -n ${LD_PRELOAD:-} ]]; then ' + action + '; fi\n')
+        result, summary = run_latency_gate(tmp_path / name, "heavyweight_runtime_perf", BASH_ENV=str(startup))
+        assert result.returncode == 1 and reason in result.stderr, result
+        rows = latency_report(summary)["results"]
+        assert rows and all(row["status"] == "FAIL" and row["phase"] == "preload"
+                            and row["ratio_p999_ppm"] is None for row in rows)
+
+
+def test_latency_rejects_one_failed_warmup(tmp_path):
+    startup = tmp_path / "warmup.bash"
+    startup.write_text('if [[ -n ${LD_PRELOAD:-} && ! -e $MARKER ]]; then : > "$MARKER"; exit 43; fi\n')
+    for gate in ("heavyweight_runtime_perf", "preload_e2e_battery"):
+        marker = tmp_path / f"{gate}.marker"
+        result, summary = run_latency_gate(tmp_path / gate, gate, BASH_ENV=str(startup),
+                                           MARKER=str(marker), WARMUP_RUNS="1")
+        assert marker.exists() and result.returncode == 1 and "preload failed (exit 43)" in result.stderr
+        report = latency_report(summary)
+        assert report["overall_status"] == "fail"
+        if gate == "heavyweight_runtime_perf":
+            assert report["results"][0]["ratio_p999_ppm"] is None
+        else:
+            rows = report["results"]
+            assert rows[0]["ratio_ppm"] is None
+            nodes = [row for row in rows if row["binary"] == "node"]
+            if shutil.which("node", path=BASE["PATH"]):
+                assert {row["mode"] for row in nodes} == set(MODES)
+                for row in nodes:
+                    assert row["output_sha256"] == hashlib.sha256(b"7,14,21\n").hexdigest()
+                    assert row["bindings"]["preload"]["malloc"] == candidate()
+                    assert row["bindings"]["baseline"]["malloc"] == str(host_libc())
+
+
 def test_preload_timeout_cannot_be_a_zero_latency_pass(tmp_path):
     result, summary = run_latency_gate(tmp_path, "preload_e2e_battery", TIMEOUT_SEC="0.000001")
     assert result.returncode == 1, result
-    report = json.loads(summary.read_bytes())
+    report = latency_report(summary)
     assert report["overall_status"] == "fail" and report["lib_path"] == candidate()
-    rows = [json.loads(line) for line in Path(report["results_jsonl"]).read_bytes().splitlines()]
+    rows = report["results"]
     failed = [row for row in rows if row["status"] == "FAIL"]
     assert report["failures"] == len(failed) > 0
     timeouts = [row for row in failed if row.get("exit_code") == 124]
@@ -82,7 +146,7 @@ def test_heavyweight_rejects_failed_runtime(tmp_path):
     # A real load error in the interpreter, independent of the timing budget.
     result, summary = run_latency_gate(tmp_path, "heavyweight_runtime_perf", PERL5OPT="-MFrankenLibcAbsentModule")
     assert result.returncode == 1, result
-    report = json.loads(summary.read_bytes())
+    report = latency_report(summary)
     assert report["overall_status"] == "fail" and report["lib_path"] == candidate()
     perl, = [row for row in report["results"] if row["runtime"] == "perl"]
     assert perl["status"] == "FAIL" and perl["exit_code"] != 0
@@ -96,12 +160,22 @@ def test_heavyweight_records_successful_runs_over_budget(tmp_path):
     # A limit of one part per million forces a budget miss even on a quiet
     # worker. The first miss must not abort the loop before writing the report.
     result, summary = run_latency_gate(tmp_path, "heavyweight_runtime_perf", WARMUP_RUNS="1",
-                                       PYTHON3_BUDGET_PPM="1", PERL_BUDGET_PPM="1")
+                                       PYTHON3_BUDGET_PPM="1", PERL_BUDGET_PPM="1", NODE_BUDGET_PPM="1")
     assert result.returncode == 1, result
-    report = json.loads(summary.read_bytes())
+    report = latency_report(summary)
     assert report["overall_status"] == "fail"
-    assert {row["runtime"] for row in report["results"]} == {"python3", "perl"}
+    expected = {"python3", "perl"}
+    if shutil.which("node", path=BASE["PATH"]):
+        expected.add("node")
+    else:
+        assert report["unavailable_runtimes"] == ["node"]
+    assert {row["runtime"] for row in report["results"]} == expected
     for row in report["results"]:
+        for symbol in ("malloc", "free"):
+            assert row["bindings"]["baseline"][symbol] == str(host_libc())
+            assert row["bindings"]["preload"][symbol] == candidate()
+        for phase in ("baseline", "preload"):
+            assert row["samples_ns"][phase] == [row[f"{phase}_p999_ns"]]
         assert row["exit_code"] == 0 and row["status"] == "FAIL"
         assert row["baseline_p999_ns"] > 0 and row["preload_p999_ns"] > 0
         assert row["ratio_p999_ppm"] > row["budget_ppm"] == 1

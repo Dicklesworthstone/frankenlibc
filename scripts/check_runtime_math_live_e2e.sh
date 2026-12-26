@@ -76,6 +76,8 @@ def execute(name, script, log):
             child_env.setdefault("FLC_FIXTURE_REUSE_DIR", str(run / "feedback/build"))
         elif name == "runtime_ready_arming":
             command.extend(["--out-dir", run / "arming"])
+        elif name == "heavyweight_perf":
+            command.extend(["--out-dir", run / "heavyweight"])
         return subprocess.run(command, cwd=root, env=child_env, stdout=log, stderr=subprocess.STDOUT).returncode
 
     binary = stage_fixture("fixture_cxx_ctors", run)

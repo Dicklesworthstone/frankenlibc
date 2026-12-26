@@ -1,14 +1,20 @@
 """Bind paired startup measurements to the command actually timed."""
 
+import argparse
 import csv
+from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+from typing import NamedTuple
 
 
 # Names resolved inside the fixed smoke commands. Keep these out of the
@@ -37,6 +43,40 @@ HELPERS = {
     "tar_xz_roundtrip": ("tar", "xz"),
 }
 PLUGIN_CASES = {"dlopen_ctor_threads", "dlclose_tls_slot_free"}
+
+NODE_EVAL = 'console.log([1, 2, 3].map((x) => x * 7).join(","))'
+NODE_OUTPUT = b"7,14,21\n"
+RUNTIMES = {
+    "python3": ("print_one", ["-c", "print(1)"], b"1\n"),
+    "perl": ("print_one", ["-e", "print 1"], b"1"),
+    "node": ("node_eval", ["-e", NODE_EVAL], NODE_OUTPUT),
+}
+
+
+def allocation_bindings(trace, executable, runtime, expected):
+    """Require external allocation calls from the workload itself or its runtime DSO."""
+    libraries = {"python3": r"libpython3\.\d+[a-z]*\.so", "perl": r"libperl\.so", "node": r"libnode\.so"}
+    program = Path(executable)
+    found = {}
+    for line in trace.decode(errors="replace").splitlines():
+        match = re.search(r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `([^']+)'", line)
+        if not match or match[3] not in ("malloc", "free", "memcmp", "strlen", "memcpy"):
+            continue
+        owner = Path(match[1])
+        if owner != program and not (runtime in libraries
+                                     and re.fullmatch(libraries[runtime] + r"(?:\.\d+)*", owner.name)):
+            continue
+        provider = Path(match[2]).resolve(strict=True)
+        # A non-PIE interpreter can bind its own PLT before resolving the
+        # external implementation. A self-binding alone proves nothing.
+        if runtime in libraries and provider.samefile(program):
+            continue
+        if not provider.samefile(expected):
+            raise ValueError(f"{runtime} provider mismatch: {line}")
+        found[match[3]] = str(provider)
+    if not {"malloc", "free"} <= found.keys():
+        raise ValueError(f"allocation bindings not observed: {runtime} via {expected}")
+    return found
 
 
 def helper_names(label, argv):
@@ -399,10 +439,225 @@ def required_workloads(contract, plan):
     return selected
 
 
+def latency_cases(heavy):
+    for mode in (("strict",) if heavy else ("strict", "hardened")):
+        for name, (case, args, expected) in RUNTIMES.items():
+            if program := shutil.which(name):
+                yield mode, name, case, [program, *args], expected
+        if not heavy:
+            yield mode, "ls", "list_root", ["/bin/ls", "-la", "/"], None
+            yield mode, "cat", "cat_hosts", ["/bin/cat", "/etc/hosts"], None
+            yield mode, "echo", "echo_hello", ["/bin/echo", "hello"], b"hello\n"
+            if program := shutil.which("busybox"):
+                yield mode, "busybox", "uname", [program, "uname", "-a"], None
+    if not heavy:
+        large = "x" * 10000
+        yield "strict", "echo", "large_arg", ["/bin/echo", large], large.encode() + b"\n"
+        yield "strict", "cat", "pipe", ["/bin/cat", "/etc/hosts"], None
+
+
+def listing_bytes(output):
+    # /proc's link count changes when unrelated processes start or exit.
+    # Compare permissions, ownership, size, date and every other entry.
+    return re.sub(rb"^(d\S+ +)[0-9]+(?= +\S+ +\S+ +\S+ +\S+ +\S+ +\S+ proc$)",
+                  rb"\g<1>*", output, flags=re.MULTILINE)
+
+
+class LatencySettings(NamedTuple):
+    samples: int
+    warmups: int
+    timeout: float
+    heavy: bool
+
+
+def latency_row(case, library, host, budget, settings):
+    samples, warmups, timeout, heavy = settings
+    mode, name, label, argv, expected = case
+    row = dict(mode=mode, budget_ppm=budget, exit_code=0, status="FAIL", bindings={})
+    if heavy:
+        row.update(runtime=name, ratio_p999_ppm=None)
+    else:
+        row.update(binary=name, case_type=label, latency_ns=None, ratio_ppm=None, message="")
+    times = {"baseline": [], "preload": []}
+    phase = "baseline"
+
+    def failed(reason, code=0):
+        print(f"[{mode}] {name}/{label}: {phase} failed (exit {code}): {reason}", file=sys.stderr)
+        row.update(phase=phase, exit_code=code, message=reason)
+        return row
+
+    try:
+        row.update(executable=argv[0], executable_sha256=file_digest(argv[0]))
+        static = False
+        if name == "busybox":
+            headers = subprocess.check_output(["readelf", "-lW", argv[0]], timeout=5)
+            static = b"INTERP" not in headers
+        row["coverage"] = "static_control" if static else "dynamic"
+        # Preserve the shell startup and pipefail checks in both arms. Verify
+        # the environment after shell initialization, including in timed runs.
+        launch = ('[[ ${LD_PRELOAD-} == "$1" && ${FRANKENLIBC_MODE-} == "$2" ]] || exit 125; '
+                  '[[ -z $1 || ( ${LD_PRELOAD@a} == *x* && ${FRANKENLIBC_MODE@a} == *x* ) ]] || exit 125; '
+                  'shift 2; ' + ('"$@" | head -1' if label == "pipe" else 'exec "$@"'))
+        for index in range(-warmups, samples + 1):
+            probe = index == samples
+            # Compare live output within a pair so changes between rounds
+            # (e.g. /tmp metadata in the root listing) don't spoil the run.
+            outputs = {}
+            order = ("preload", "baseline") if (index + warmups) % 2 else ("baseline", "preload")
+            for phase in order:
+                env = dict(os.environ, LC_ALL="C")
+                if phase == "preload":
+                    env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode)
+                if probe:
+                    env["LD_DEBUG"] = "bindings"
+                cmd = ["/bin/bash", "-o", "pipefail", "-c", launch, "--",
+                       env.get("LD_PRELOAD", ""), env.get("FRANKENLIBC_MODE", ""), *argv]
+                start = time.perf_counter_ns()
+                result = subprocess.run(cmd, env=env, capture_output=True, timeout=timeout)
+                elapsed = time.perf_counter_ns() - start
+                if result.returncode:
+                    return failed("command failed", result.returncode)
+                outputs[phase] = listing_bytes(result.stdout) if label == "list_root" else result.stdout
+                if expected is not None and result.stdout != expected:
+                    return failed("stdout mismatch")
+                if probe:
+                    if not static:
+                        provider = library if phase == "preload" else host
+                        row["bindings"][phase] = allocation_bindings(result.stderr, argv[0], name, provider)
+                elif result.stderr:
+                    return failed(f"unexpected stderr: {result.stderr[:256]!r}")
+                elif elapsed <= 0:
+                    return failed("invalid clock interval")
+                elif index >= 0:
+                    times[phase].append(elapsed)
+            if outputs["preload"] != outputs["baseline"]:
+                phase = "preload"
+                return failed("stdout mismatch")
+        if file_digest(argv[0]) != row["executable_sha256"]:
+            return failed("workload executable changed")
+    except subprocess.TimeoutExpired:
+        return failed("timeout", 124)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        return failed(str(error), 1)
+
+    # Keep the existing nearest-rank p99 and max-as-p99.9 budgets. Neither
+    # loader diagnostics nor warmups contribute to a percentile.
+    row.update(samples_ns=times, output_sha256=hashlib.sha256(outputs["baseline"]).hexdigest())
+    for phase, values in times.items():
+        ordered = sorted(values)
+        if len(ordered) != samples:
+            return failed("incomplete sample set")
+        for pct in ((50, 95, 100) if heavy else (99,)):
+            row[f"{phase}_p{999 if pct == 100 else pct}_ns"] = ordered[(samples * pct + 99) // 100 - 1]
+    tail = "p999_ns" if heavy else "p99_ns"
+    ratio = row["preload_" + tail] * 1_000_000 // row["baseline_" + tail]
+    if heavy:
+        row["ratio_p999_ppm"] = ratio
+    else:
+        row.update(latency_ns=row["preload_p99_ns"], ratio_ppm=ratio)
+    if row["preload_" + tail] * 1_000_000 <= row["baseline_" + tail] * budget:
+        row["status"] = "PASS"
+    print(f"[{mode}] {name}/{label} ({row['coverage']}): {ratio} ppm, budget {budget} {row['status']}")
+    return row
+
+
+def latency_gate(gate, args):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out-dir", type=Path)
+    parser.add_argument("--verbose", action="store_true")
+    options = parser.parse_args(args)
+    heavy = gate == "heavyweight_runtime_perf"
+    if not heavy and gate != "preload_e2e_battery":
+        parser.error("unknown latency gate")
+    for key in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG", "LD_DEBUG_OUTPUT", "FRANKENLIBC_MODE"):
+        os.environ.pop(key, None)
+
+    def count(key, default, minimum):
+        value = os.environ.get(key) or str(default)
+        if not re.fullmatch("0|[1-9][0-9]*", value) or int(value) < minimum:
+            parser.error(f"{key} must be an integer >= {minimum}")
+        return int(value)
+
+    samples = count("SAMPLE_COUNT", 10 if heavy else 5, 1)
+    warmups = count("WARMUP_RUNS", 2 if heavy else 1, 0)
+    seconds = os.environ.get("TIMEOUT_SEC") or "10"
+    if (not re.fullmatch(r"(0|[1-9][0-9]*)([.][0-9]+)?", seconds)
+            or not math.isfinite(float(seconds)) or float(seconds) <= 0):
+        parser.error("TIMEOUT_SEC must be a positive number of seconds")
+    budgets = {name: 2_000_000 for name in ("ls", "cat", "echo")}
+    if heavy:
+        for name in RUNTIMES:
+            key = name.upper() + "_BUDGET_PPM"
+            budgets[name] = count(key, 3_000_000, 1)
+            if budgets[name] > 3_000_000:
+                parser.error(f"{key} cannot exceed 3000000")
+    root = Path(__file__).resolve().parents[1]
+    preflight = root / "scripts/rch_build_preflight.sh"
+    # An unpinned invocation may dispatch the measured RCH build (3900 s).
+    selected = subprocess.run([preflight, "--smoke-library"], stdout=subprocess.PIPE, text=True, timeout=4200)
+    if selected.returncode:
+        return 2
+    library = Path(selected.stdout.strip()).resolve(strict=True)
+    digest = file_digest(library, plugin=True)
+    if digest != (os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") or digest):
+        parser.error("selected library changed after preflight")
+    host = next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libc.so.6"))
+    cases = list(latency_cases(heavy))
+    if heavy and not {"python3", "perl"} <= {case[1] for case in cases}:
+        print("FAIL: need python3 and perl", file=sys.stderr)
+        return 1
+    out = options.out_dir or root / "tests/conformance"
+    out.mkdir(parents=True, exist_ok=True)
+    settings = LatencySettings(samples, warmups, float(seconds), heavy)
+    rows = []
+    for case in cases:
+        row = latency_row(case, library, host, budgets.get(case[1], 3_000_000), settings)
+        row["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows.append(row)
+        if options.verbose:
+            print(json.dumps(row))
+    report = dict(schema_version=gate + ".v1", bead_id="bd-35hjg.4" if heavy else "bd-35hjg.7",
+                  lib_path=str(library), lib_sha256=digest, sample_count=samples, warmup_runs=warmups,
+                  timeout_sec=float(seconds), unavailable_runtimes=sorted(set(RUNTIMES) - {c[1] for c in cases}))
+    if heavy:
+        report["results"] = rows
+    else:
+        start = time.perf_counter_ns()
+        command = ["env", "FRANKENLIBC_MODE=strict", f"LD_PRELOAD={library}", "/nonexistent_binary"]
+        try:
+            code = subprocess.run(command, capture_output=True, timeout=5).returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        elapsed = time.perf_counter_ns() - start
+        ok = code == 127
+        rows.append(dict(mode="strict", binary="nonexistent", case_type="missing_binary",
+                         status="EXPECTED_FAIL" if ok else "FAIL", exit_code=code,
+                         message="correctly_failed" if ok else "expected_exit_127",
+                         latency_ns=elapsed if ok else None, ratio_ppm=0 if ok else None,
+                         timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        parent = options.out_dir or root / "target" / gate
+        parent.mkdir(parents=True, exist_ok=True)
+        results = Path(tempfile.mkdtemp(prefix="run.", dir=parent)) / "results.jsonl"
+        results.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        report["results_jsonl"] = str(results.resolve())
+    if file_digest(library, plugin=True) != digest:
+        parser.error("library changed during latency measurements")
+    failures = sum(row["status"] == "FAIL" for row in rows)
+    report.update(failures=failures, overall_status="fail" if failures else "pass",
+                  generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    path = out / (gate + ".v1.json")
+    path.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"Results written to: {path} ({failures} failures)")
+    return int(bool(failures))
+
+
 if __name__ == "__main__":
     try:
         action, filename, *args = sys.argv[1:]
-        if action == "record" and args:
+        if action == "latency":
+            raise SystemExit(latency_gate(filename, args))
+        elif action == "record" and args:
             print(record(Path(filename), args))
         elif action == "verify" and len(args) == 1:
             verify(Path(filename), args[0])
@@ -420,7 +675,7 @@ if __name__ == "__main__":
                 for field in (str(len(argv)), mode, label, program, *argv):
                     sys.stdout.buffer.write(field.encode() + b"\0")
         else:
-            raise ValueError("expected record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME "
-                             "or replay RUN_DIR HOSTNAME CASE...")
+            raise ValueError("expected record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME, "
+                             "replay RUN_DIR HOSTNAME CASE... or latency GATE [--out-dir DIR]")
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"startup_workload: {error}")

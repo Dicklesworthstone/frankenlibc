@@ -131,6 +131,7 @@ fn preload_latency_rejects_failed_warmups() -> TestResult {
     fs::create_dir_all(run.join("tests/conformance"))?;
     for name in [
         "rch_build_preflight.sh",
+        "startup_workload.py",
         "ws8_build.py",
         "link_standalone.py",
         "audit_abi_exports.py",

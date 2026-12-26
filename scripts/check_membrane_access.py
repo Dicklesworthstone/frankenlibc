@@ -29,6 +29,7 @@ import time
 
 from audit_abi_exports import linkage_changes, read_library
 from link_standalone import inspect_interpreter, installed_runtime
+from startup_workload import NODE_EVAL, NODE_OUTPUT, allocation_bindings
 from ws8_build import (
     INTERPOSE_LIB, build_c_caller, build_outputs, coreutils_program, matches_digest, source_identity,
     stage_app_libraries, stage_runtime, verify_codegen_pair, verify_standalone_codegen_pair,
@@ -195,9 +196,16 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     lengths = (0, 1, 7, 15, 31, 63)
     workloads = [("sort100k-lexical", 100_000, [sort, str(corpus)]),
                  ("sort100k-numeric", 100_000, [sort, "-g", str(corpus)])]
+    scope = "short-call batch means and 100k sort"
     if incumbent and not args.standalone:
         workloads.append(("python3-json-regex", 6000, [sys.executable, "-I", "-c", PYTHON_WORKLOAD]))
+        scope += ", plus Python"
+        if node := shutil.which("node"):
+            workloads.append(("node-eval", 3, [node, "-e", NODE_EVAL]))
+            scope += " and Node.js"
     programs = {command[0]: sha256(Path(command[0])) for _, _, command in workloads}
+    helper = Path(__file__).with_name("startup_workload.py")
+    programs[str(helper)] = sha256(helper)
     samples = {}
     raw_count = 0
     providers = {}
@@ -277,6 +285,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                 reference = subprocess.run(command, env=env, capture_output=True, timeout=30)
                 if reference.returncode or reference.stderr:
                     raise ValueError(f"host {operation} failed: {reference}")
+                if operation == "node-eval" and reference.stdout != NODE_OUTPUT:
+                    raise ValueError(f"unexpected Node.js reference output: {reference.stdout!r}")
                 reference_hash = hashlib.sha256(reference.stdout).hexdigest()
                 if round_index == -2:
                     (output / f"{operation}.expected").write_bytes(reference.stdout)
@@ -302,25 +312,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                         raise ValueError(f"parity failed: {operation}/{arm}, returncode={result.returncode}")
                     if check_bindings:
                         (output / f"{operation}-{arm}.bindings").write_bytes(result.stderr)
-                        found = {}
-                        for line in result.stderr.decode(errors="replace").splitlines():
-                            match = re.search(r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `([^']+)'", line)
-                            if not match or match[3] not in ("malloc", "free", "memcmp", "strlen", "memcpy"):
-                                continue
-                            owner = Path(match[1]).name
-                            python = operation == "python3-json-regex"
-                            if owner != Path(command[0]).name and not (python and owner.startswith("libpython3.")):
-                                continue
-                            provider = Path(match[2]).resolve(strict=True)
-                            # Python can bind its own PLT before resolving
-                            # malloc/free externally. Only count the latter.
-                            if python and provider.samefile(command[0]):
-                                continue
-                            if not provider.samefile(providers[arm]):
-                                raise ValueError(f"{operation} provider mismatch: {line}")
-                            found[match[3]] = str(provider)
-                        if not {"malloc", "free"} <= found.keys():
-                            raise ValueError(f"allocation bindings not observed: {operation}/{arm}")
+                        found = allocation_bindings(result.stderr, command[0], operation.split("-")[0], providers[arm])
                         bindings.append(dict(kind=operation.removeprefix("sort100k-"), arm=arm, symbols=found))
                     elif result.stderr:
                         raise ValueError(f"unexpected {operation} stderr: {result.stderr!r}")
@@ -374,8 +366,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
         raise ValueError("codegen builds changed during measurement")
     report = dict(schema="frankenlibc.deployed_overhead.v1", passed=not failures,
                   profile="standalone-replace" if args.standalone else "interpose",
-                  scope="short-call batch means and 100k sort" + (
-                      ", plus Python" if incumbent and not args.standalone else ""),
+                  scope=scope,
                   library=str(library), library_sha256=artifacts[library],
                   fixture_sha256=caller["source_sha256"], runner_sha256=sha256(Path(__file__)),
                   executable_sha256=caller["executable_sha256"], sort=str(Path(sort).resolve()),
@@ -979,8 +970,10 @@ def main() -> int:
     output.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.pop("LD_PRELOAD", None)
+    env.pop("LD_LIBRARY_PATH", None)
     env.pop("LD_AUDIT", None)
     env.pop("LD_DEBUG", None)
+    env.pop("LD_DEBUG_OUTPUT", None)
     env.pop("FRANKENLIBC_LOG", None)
     env.pop("FRANKENLIBC_INTEGRITY_BOUNDS_CHILD", None)
     if args.multithread_sort_gate:

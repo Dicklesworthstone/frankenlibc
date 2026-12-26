@@ -411,7 +411,8 @@ class SmokeLibrary(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="smoke-selector-"))
         self.scripts = self.root / "scripts"
         self.scripts.mkdir()
-        for name in ("rch_build_preflight.sh", "ws8_build.py", "link_standalone.py", "audit_abi_exports.py"):
+        for name in ("rch_build_preflight.sh", "ws8_build.py", "link_standalone.py", "audit_abi_exports.py",
+                     "startup_workload.py"):
             shutil.copy2(ROOT / "scripts" / name, self.scripts / name)
         self.env = dict(os.environ, RCH_WORKER="missing-" + secrets.token_hex(16),
                         CARGO_TARGET_DIR=str(self.root / "cargo-target"))
@@ -944,6 +945,39 @@ class SmokeLibrary(unittest.TestCase):
 
 
 class StartupWorkload(unittest.TestCase):
+    def test_listing_ignores_only_live_proc_links(self):
+        proc = b"dr-xr-xr-x   901 root root 0 Aug 29 21:34 proc\n"
+        listing = proc + proc.replace(b"proc", b"private")
+        normalized = startup_workload.listing_bytes(listing)
+        self.assertEqual(normalized, startup_workload.listing_bytes(listing.replace(b"901", b"902", 1)))
+        for change in (listing.replace(b"901", b"902"), listing.replace(b"dr-x", b"drw-"),
+                       listing.replace(b"root", b"nobody"), listing.replace(b"proc", b"other")):
+            self.assertNotEqual(normalized, startup_workload.listing_bytes(change))
+
+    def test_runtime_requires_external_bindings_from_the_workload(self):
+        program = sys.executable
+        host = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libc.so.6"))
+
+        def trace(owner, provider, symbol):
+            return f"binding file {owner} [0] to {provider} [0]: normal symbol `{symbol}'\n".encode()
+
+        self_plt = trace(program, program, "free")
+        alloc = trace(program, host, "malloc")
+        free = trace(program, host, "free")
+        check = startup_workload.allocation_bindings
+        for runtime in ("node", "python3", "perl"):
+            self.assertEqual(check(self_plt + alloc + free, program, runtime, host), {"malloc": host, "free": host})
+            for missing in (self_plt + alloc, free, alloc + trace("/bin/bash", host, "free")):
+                with self.assertRaisesRegex(ValueError, "not observed"):
+                    check(missing, program, runtime, host)
+            with self.assertRaisesRegex(ValueError, "provider mismatch"):
+                check(alloc + free + trace(program, "/bin/ls", "malloc"), program, runtime, host)
+        shared = trace("/usr/lib/libnode.so.115", host, "free")
+        self.assertEqual(check(alloc + shared, program, "node", host)["free"], host)
+        with self.assertRaisesRegex(ValueError, "not observed"):
+            check(alloc + trace("/usr/lib/libnode.so.unrelated", host, "free"), program, "node", host)
+
     def test_exact_argv_and_env_target_are_bound(self):
         argv = ["/usr/bin/env", "LC_ALL=C", "/bin/echo", "a b", "", "a\tb\nc"]
         command = startup_workload.capture(argv)
@@ -1330,18 +1364,20 @@ class MeasuredInterpose(unittest.TestCase):
             replay()
 
     def test_latency_budget_is_paired_per_round_mode_and_workload(self):
-        cases = [("memcmp-heap", 63), ("sort100k-numeric", 100000), ("python3-json-regex", 6000)]
+        cases = [("memcmp-heap", 63), ("sort100k-numeric", 100000), ("python3-json-regex", 6000),
+                 ("node-eval", 3)]
         arms = ("strict", "hardened", "incumbent-strict", "incumbent-hardened", "glibc")
         samples = {(name, length, arm): [100, 200, 300] for name, length in cases for arm in arms}
         # A ratio of medians would report 200/200 and miss two slow pairs.
         samples["memcmp-heap", 63, "strict"] = [103, 200, 309]
         samples["sort100k-numeric", 100000, "hardened"] = [102, 204, 306]
         samples["python3-json-regex", 6000, "hardened"] = [90, 206, 310]
+        samples["node-eval", 3, "strict"] = [103, 210, 305]
         samples["memcmp-heap", 63, "glibc"] = [50, 100, 150]
         results = paired_latency(samples, cases, 3)
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 8)
         self.assertEqual([(r["operation"], r["mode"]) for r in results if not r["passed"]],
-                         [("memcmp-heap", "strict"), ("python3-json-regex", "hardened")])
+                         [("memcmp-heap", "strict"), ("python3-json-regex", "hardened"), ("node-eval", "strict")])
         self.assertEqual(results[0]["candidate_over_baseline"], 1.03)
         self.assertEqual(results[0]["candidate_over_glibc"], 2.06)
         self.assertEqual(results[0]["baseline_over_glibc"], 2)
@@ -1498,6 +1534,15 @@ class MeasuredInterpose(unittest.TestCase):
         peer.parent.mkdir(parents=True)
         peer.write_text("changed DNS responses\n")
         with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*native_dns_fixture\.py"):
+            verify_interpose_build(run, root=source)
+
+    def test_interpose_replay_rejects_local_startup_workload_changes(self):
+        source, run, _ = self.retained_interpose()
+        for name in ("binary_build_manifest.json", "library_build.jsonl"):
+            (run / name).write_text(json.dumps(self.row))
+        self.assertEqual(verify_interpose_build(run, root=source), self.row)
+        (source / "scripts/startup_workload.py").write_text("changed workload\n")
+        with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*startup_workload\.py"):
             verify_interpose_build(run, root=source)
 
     def test_caller_cli_refuses_unmeasured_library_without_running_pytest(self):
