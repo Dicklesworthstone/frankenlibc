@@ -104,7 +104,7 @@ impl StringMembraneToken {
     }
 }
 
-struct StringMembraneGuard {
+pub(crate) struct StringMembraneGuard {
     slot: crate::malloc_abi::StringMembraneSlot,
 }
 
@@ -168,7 +168,7 @@ impl Drop for StringMembraneGuard {
 }
 
 #[inline(always)]
-fn enter_string_membrane_guard() -> Option<StringMembraneGuard> {
+pub(crate) fn enter_string_membrane_guard() -> Option<StringMembraneGuard> {
     // `string_raw_passthrough_active()`, with the allocator-reentry test,
     // the signal-handler test, and the string-membrane recursion flag answered
     // by one reentry-slot lookup (zero compiler TLS, zero syscalls).

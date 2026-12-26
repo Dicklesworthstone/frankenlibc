@@ -2071,6 +2071,10 @@ fn record_hardened_segment_corruption(addr: usize) {
     frankenlibc_membrane::metrics::MembraneMetrics::inc(
         &frankenlibc_membrane::metrics::global_metrics().canary_failures,
     );
+    // send/pread can reach this rejection without a string guard. Formatting
+    // the repair calls interposed memcpy and malloc, which would otherwise
+    // replace the caller's decision. A nested rejection keeps its outer guard.
+    let _log_guard = crate::string_abi::enter_string_membrane_guard();
     global_healing_policy().record(
         "pointer_validation",
         "segment_canary",
@@ -9352,13 +9356,19 @@ impl StringMembraneSlot {
 
     #[inline(always)]
     pub(crate) fn record_fast_pcc_decision(self, packed: u16) {
+        self.0.count_fast_pcc_decision();
+        self.0.last_fast_pcc_packed.store(packed, Ordering::Relaxed);
+    }
+}
+
+impl AllocatorReentrySlot {
+    #[inline(always)]
+    fn count_fast_pcc_decision(&self) {
         let next = self
-            .0
             .fast_pcc_decisions
             .load(Ordering::Relaxed)
             .wrapping_add(1);
-        self.0.fast_pcc_decisions.store(next, Ordering::Relaxed);
-        self.0.last_fast_pcc_packed.store(packed, Ordering::Relaxed);
+        self.fast_pcc_decisions.store(next, Ordering::Relaxed);
     }
 }
 
@@ -9431,11 +9441,7 @@ pub(crate) fn record_current_thread_fast_pcc_decision(packed: u16) -> bool {
     let Some(slot) = current_allocator_reentry_slot() else {
         return false;
     };
-    let next = slot
-        .fast_pcc_decisions
-        .load(Ordering::Relaxed)
-        .wrapping_add(1);
-    slot.fast_pcc_decisions.store(next, Ordering::Relaxed);
+    slot.count_fast_pcc_decision();
     if slot.last_fast_pcc_packed.load(Ordering::Relaxed) != packed {
         slot.last_fast_pcc_packed.store(packed, Ordering::Relaxed);
     }
@@ -9466,6 +9472,28 @@ pub(crate) fn take_current_thread_fast_pcc_packed() -> u16 {
 
 struct AllocatorReentryGuard {
     slot: &'static AllocatorReentrySlot,
+}
+
+impl AllocatorReentryGuard {
+    #[inline(always)]
+    fn record_allocator_pcc(&self, index: u8) {
+        // The compact word takes precedence over the full TLS record. Match
+        // record_last_explainability's nesting rule even on a certified exit.
+        // A log allocation still consumed its certificate and must be counted.
+        self.slot.count_fast_pcc_decision();
+        if self.slot.string_membrane_active.load(Ordering::Relaxed) {
+            return;
+        }
+        // The default guard already excludes active pointer validation.
+        #[cfg(feature = "owned-tls-cache")]
+        if frankenlibc_membrane::ptr_validator::in_validation_context() {
+            return;
+        }
+        self.slot.last_fast_pcc_packed.store(
+            runtime_policy::fast_allocator_pcc_packed_hardened(index),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 impl Drop for AllocatorReentryGuard {
@@ -11465,11 +11493,7 @@ unsafe extern "C" fn malloc_slow(size: usize) -> *mut c_void {
         && runtime_policy::fast_allocator_pcc_hardened_ready()
         && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, req, false)
     {
-        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
-            runtime_policy::fast_allocator_pcc_packed_hardened(
-                runtime_policy::FFI_PCC_MALLOC_INDEX,
-            ),
-        );
+        reentry_guard.record_allocator_pcc(runtime_policy::FFI_PCC_MALLOC_INDEX);
         bump_path_counter(&NONSTRICT_PATH_ALLOCS);
         record_alloc_stats_binned(Some(reentry_guard.slot), req, class_index);
         return out;
@@ -11514,11 +11538,7 @@ unsafe fn malloc_strict_pcc_path(slot: &'static AllocatorReentrySlot, req: usize
 unsafe fn malloc_membrane_path(reentry_guard: &AllocatorReentryGuard, req: usize) -> *mut c_void {
     #[cfg(not(test))]
     if runtime_policy::fast_allocator_pcc_hardened_ready() {
-        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
-            runtime_policy::fast_allocator_pcc_packed_hardened(
-                runtime_policy::FFI_PCC_MALLOC_INDEX,
-            ),
-        );
+        reentry_guard.record_allocator_pcc(runtime_policy::FFI_PCC_MALLOC_INDEX);
         if req <= MAX_HARDENED_SEGMENT_SIZE
             && let Some((out, class_index)) =
                 segment_allocate_hardened(reentry_guard.slot, req, false)
@@ -12120,9 +12140,7 @@ unsafe fn free_membrane_path(
         if ptr.is_null() {
             return None;
         }
-        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
-            runtime_policy::fast_allocator_pcc_packed_hardened(runtime_policy::FFI_PCC_FREE_INDEX),
-        );
+        reentry_guard.record_allocator_pcc(runtime_policy::FFI_PCC_FREE_INDEX);
         let Some(pipeline) = crate::membrane_state::try_global_pipeline() else {
             let _ = fallback_remove(ptr);
             unsafe { native_libc_free_host_only(reentry_guard.slot, ptr) };
@@ -12492,11 +12510,7 @@ unsafe extern "C" fn calloc_slow(nmemb: usize, size: usize) -> *mut c_void {
         && total <= MAX_HARDENED_SEGMENT_SIZE
         && let Some((out, class_index)) = segment_allocate_hardened(reentry_guard.slot, total, true)
     {
-        StringMembraneSlot(reentry_guard.slot).record_fast_pcc_decision(
-            runtime_policy::fast_allocator_pcc_packed_hardened(
-                runtime_policy::FFI_PCC_CALLOC_INDEX,
-            ),
-        );
+        reentry_guard.record_allocator_pcc(runtime_policy::FFI_PCC_CALLOC_INDEX);
         bump_path_counter(&NONSTRICT_PATH_ALLOCS);
         record_alloc_stats_binned(Some(reentry_guard.slot), total, class_index);
         return out;
