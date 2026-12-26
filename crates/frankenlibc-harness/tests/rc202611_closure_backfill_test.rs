@@ -350,9 +350,14 @@ fn rc202611_machine_checked_proofs_and_ebr_ordering() {
     let root = workspace_root();
     let (out, log) = proof_run();
     assert!(out.contains("PASS: check_proof_obligations"));
-    let proved = log.matches(r#""event": "proof_obligation_executed""#).count();
+    let proved = log
+        .matches(r#""event": "proof_obligation_executed""#)
+        .count();
     assert!((7..=24).contains(&proved));
-    assert!(out.contains(&format!("discharged={proved}/24, deferred={},", 24 - proved)));
+    assert!(out.contains(&format!(
+        "discharged={proved}/24, deferred={},",
+        24 - proved
+    )));
     assert!(log.contains(r#""source_requirements_reviewed": 50,"#));
     assert!(log.contains(r#""trace_id": "rc28-proof-po-09""#));
     let ebr = read_text(&root, "crates/frankenlibc-membrane/src/ebr.rs");
@@ -363,10 +368,15 @@ fn rc202611_machine_checked_proofs_and_ebr_ordering() {
 #[test]
 fn rc202611_proof_obligations_negative_mutants() {
     let (out, log) = proof_run();
-    let rejected = log.matches(r#""event": "negative_mutant_rejected""#).count();
+    let rejected = log
+        .matches(r#""event": "negative_mutant_rejected""#)
+        .count();
     assert!(rejected >= 16);
     assert!(out.contains(&format!("mutants_rejected={rejected}/{rejected},")));
-    assert_eq!(log.matches("rejected_with_counterexample").count(), rejected);
+    assert_eq!(
+        log.matches("rejected_with_counterexample").count(),
+        rejected
+    );
 }
 
 #[test]
@@ -539,7 +549,11 @@ fn rc202611_unified_allocator_live_rlimit_verify() {
     for label in ["address", "data"] {
         for mode in ["host", "strict", "hardened"] {
             let marker = format!("rlimit {label}/{mode} passed");
-            assert_eq!(out.lines().filter(|line| *line == marker).count(), 1, "{out}");
+            assert_eq!(
+                out.lines().filter(|line| *line == marker).count(),
+                1,
+                "{out}"
+            );
         }
     }
 }
