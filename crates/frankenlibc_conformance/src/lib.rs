@@ -7609,11 +7609,24 @@ fn run_with_stdout_redirected_to_devnull(f: impl FnOnce() -> c_int) -> Result<c_
     unsafe { libc::close(devnull_fd) };
 
     let rc = f();
-    unsafe { libc::fflush(std::ptr::null_mut()) };
+    // The Rust fixture executor can have separate host and native FILE
+    // buffers. Drain both while fd 1 still points at /dev/null, or a later
+    // flush can prefix the next JSON reply with an earlier fixture's bytes.
+    // SAFETY: the fixture owns the native stdout stream under the redirect
+    // lock. A null host stream requests a flush of all host output.
+    let (native, host) = unsafe {
+        (
+            frankenlibc_abi::stdio_abi::fflush(frankenlibc_abi::stdio_abi::stdout),
+            libc::fflush(std::ptr::null_mut()),
+        )
+    };
     let restore_rc = unsafe { libc::dup2(saved_stdout, libc::STDOUT_FILENO) };
     unsafe { libc::close(saved_stdout) };
     if restore_rc < 0 {
         return Err(String::from("failed to restore stdout"));
+    }
+    if native != 0 || host != 0 {
+        return Err(String::from("failed to flush redirected fixture output"));
     }
 
     Ok(rc)
@@ -31244,9 +31257,8 @@ fn fortify_vfwprintf_tmpfile_actual() -> Result<String, String> {
 // fortify checked wrappers wave-05 (bd-reality-202609-lx578q.6.1)
 //
 // Six residual members whose scenarios are deterministic without ambient
-// capture: __printf_chk and __wprintf_chk write to the HARNESS SUBPROCESS's
-// piped stdout (contained by the parent — never redirected into a fixture
-// capture), and the four wide-to-multibyte conversions are pure in-memory
+// capture: __printf_chk and __wprintf_chk write to redirected stdout so
+// their output stays off the JSON channel. The four conversions are in-memory
 // replays over the C/POSIX default locale. Markers embed rc and content.
 // ---------------------------------------------------------------------------
 
@@ -31317,9 +31329,10 @@ fn fortify_wave05_reset_errno() {
 
 fn fortify_printf_contained_actual() -> Result<String, String> {
     let fmt = CString::new("chk=%d").map_err(|_| "printf fmt NUL".to_string())?;
-    // SAFETY: the %d argument matches the format; stdout is the harness
-    // subprocess's pipe, contained by the parent.
-    let rc = unsafe { frankenlibc_abi::fortify_abi::__printf_chk(0, fmt.as_ptr(), 5_i32) };
+    // SAFETY: the NUL-terminated format consumes one matching int.
+    let rc = run_with_stdout_redirected_to_devnull(|| unsafe {
+        frankenlibc_abi::fortify_abi::__printf_chk(0, fmt.as_ptr(), 5_i32)
+    })?;
     Ok(format!("PRINTF_CHK_RC_{rc}"))
 }
 
@@ -34877,11 +34890,15 @@ mod tests {
     }
 
     fn fresh_process_partition_in(mode: Option<&str>) -> bool {
+        fresh_process_output(mode).is_none()
+    }
+
+    fn fresh_process_output(mode: Option<&str>) -> Option<String> {
         const CHILD: &str = "FRANKENLIBC_FIXTURE_COLD_TEST";
         let current = std::thread::current();
         let name = current.name().expect("named libtest thread");
         if std::env::var(CHILD).as_deref() == Ok(name) {
-            return true;
+            return None;
         }
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         if let Some(mode) = mode {
@@ -34898,7 +34915,34 @@ mod tests {
             "{name} fresh process failed: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        false
+        Some(stdout.into_owned())
+    }
+
+    #[test]
+    fn checked_printf_cannot_prefix_a_later_worker_reply() -> std::io::Result<()> {
+        use std::io::Write;
+
+        if let Some(stdout) = fresh_process_output(None) {
+            assert!(
+                stdout.contains("{}\n{}\n") && !stdout.contains("chk=5"),
+                "{stdout}"
+            );
+            return Ok(());
+        }
+        assert_eq!(
+            fortify_printf_contained_actual().map_err(std::io::Error::other)?,
+            "PRINTF_CHK_RC_5"
+        );
+        let mut replies = std::io::stdout().lock();
+        replies.write_all(b"{}\n")?;
+        replies.flush()?;
+        // SAFETY: null requests a flush of all native and host output.
+        unsafe {
+            assert_eq!(frankenlibc_abi::stdio_abi::fflush(std::ptr::null_mut()), 0);
+            assert_eq!(libc::fflush(std::ptr::null_mut()), 0);
+        }
+        replies.write_all(b"{}\n")?;
+        replies.flush()
     }
 
     #[test]

@@ -5321,42 +5321,42 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", mode)"
         },
         {
-          "line": 14756,
+          "line": 14769,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "\"run {function} in a process with FRANKENLIBC_MODE={mode}\""
         },
         {
-          "line": 16985,
+          "line": 16998,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "\"run {function} in a process with FRANKENLIBC_MODE={mode}\""
         },
         {
-          "line": 17387,
+          "line": 17400,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "return Err(format!(\"repeated dlclose requires FRANKENLIBC_MODE={mode}\"));"
         },
         {
-          "line": 34888,
+          "line": 34905,
           "operation": "write",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "command.env(\"FRANKENLIBC_MODE\", mode);"
         },
         {
-          "line": 36617,
+          "line": 36661,
           "operation": "read",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",
           "snippet": "assert_eq!(std::env::var(\"FRANKENLIBC_MODE\").unwrap(), mode);"
         },
         {
-          "line": 38144,
+          "line": 38188,
           "operation": "read",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
           "scope": "other",

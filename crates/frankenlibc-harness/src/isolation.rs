@@ -8,6 +8,59 @@ const MAX_CONFLICTS: usize = 65_536;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const BUDGET: Duration = Duration::from_millis(100);
 
+// Shared across the entire offline campaign. Charge each case dispatched
+// to a fresh worker, separately from the wall-clock bound on scheduling.
+pub(crate) const MAX_REDUCTION_DISPATCHES: usize = 4096;
+
+/// Keep the failing case last. The caller must distinguish an exact
+/// reproduction (true), isolated-equivalent results (false) and any other
+/// change (error). Restart after each successful deletion because an earlier
+/// case may become redundant. This proves single-deletion minimality only.
+pub(crate) fn reduce_conflict(
+    modes: &[&str],
+    prefix: &[usize],
+    remaining: &mut usize,
+    mut reproduce: impl FnMut(&[usize]) -> Result<bool, String>,
+) -> Result<Vec<usize>, String> {
+    if modes.len() > MAX_CASES || prefix.len() < 2 || prefix.len() > modes.len() {
+        return Err("invalid reduction size".into());
+    }
+    let mode = modes.get(prefix[0]).ok_or("missing reduction case")?;
+    if !matches!(*mode, "strict" | "hardened")
+        || prefix.iter().any(|&v| modes.get(v) != Some(mode))
+        || !prefix.is_sorted_by(|a, b| a < b)
+    {
+        return Err("mixed modes or invalid reduction order".into());
+    }
+    let mut probe = |cases: &[usize]| {
+        *remaining = remaining
+            .checked_sub(cases.len())
+            .ok_or("reduction dispatch budget")?;
+        reproduce(cases)
+    };
+    if !probe(prefix)? {
+        return Err("grouped failure did not reproduce".into());
+    }
+    let mut edge = prefix.to_vec();
+    let mut i = 0;
+    while i + 1 < edge.len() {
+        let removed = edge.remove(i);
+        if probe(&edge)? {
+            if edge.len() == 1 {
+                return Err("failing singleton".into());
+            }
+            i = 0;
+        } else {
+            edge.insert(i, removed);
+            i += 1;
+        }
+    }
+    if probe(&edge[..edge.len() - 1])? {
+        return Err("failing predecessors".into());
+    }
+    Ok(edge)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Schedule {
     /// Strict and hardened streams, each in original execution order.
@@ -44,6 +97,9 @@ fn verify(
             }
             membership[v] = 1;
         }
+    }
+    if !plan.singletons.is_sorted() {
+        return Err("changed singleton order");
     }
     for &v in &plan.singletons {
         if membership.get(v) != Some(&0) {
@@ -96,6 +152,9 @@ fn schedule_from(
     // scratch and output: three case tables, three partitions, one matching
     // of at most n/2 edges, and their vector headers, all bounded by MAX_CASES.
     let mut bytes = std::mem::size_of_val(edges) + std::mem::size_of_val(modes) + 1024 * 1024;
+    if bytes > max_bytes {
+        return Err("graph memory");
+    }
     let mut degree = vec![0usize; modes.len()];
     for (i, edge) in edges.iter().enumerate() {
         check_time(start)?;
@@ -153,6 +212,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn two_prior_reads_exhaust_the_stream_but_no_pair_does() {
+        use std::io::Read;
+
+        let mut trials = Vec::new();
+        let mut budget = MAX_REDUCTION_DISPATCHES;
+        let modes = ["strict"; 5];
+        let edge = reduce_conflict(&modes, &[0, 1, 2, 3, 4], &mut budget, |cases| {
+            trials.push(cases.to_vec());
+            let mut input = &b"ab"[..];
+            for &v in cases {
+                if matches!(v, 0 | 2 | 4) && input.read_exact(&mut [0]).is_err() {
+                    assert_eq!(v, 4);
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(edge, [0, 2, 4]);
+        assert_eq!(&trials[trials.len() - 3..], &[[2, 4], [0, 4], [0, 2]]);
+        assert_eq!(
+            MAX_REDUCTION_DISPATCHES - budget,
+            trials.iter().map(Vec::len).sum::<usize>()
+        );
+        let plan = schedule(&modes, &[edge]).unwrap();
+        assert_eq!(plan.singletons, [4]);
+        assert_eq!(plan.shared[0], [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn deleting_a_later_case_can_make_an_earlier_one_redundant() {
+        let mut budget = 32;
+        let edge = reduce_conflict(&["hardened"; 4], &[0, 1, 2, 3], &mut budget, |cases| {
+            Ok(cases.ends_with(&[2, 3]) && (!cases.contains(&1) || cases.contains(&0)))
+        })
+        .unwrap();
+        assert_eq!(edge, [2, 3]);
+    }
+
+    #[test]
+    fn reduction_rejects_bad_evidence_without_retries() {
+        let modes = ["strict", "strict", "hardened", "unknown"];
+        let mut budget = 32;
+        for prefix in [&[][..], &[0], &[1, 0], &[0, 0], &[0, 2], &[0, 4], &[3, 3]] {
+            assert!(reduce_conflict(&modes, prefix, &mut budget, |_| unreachable!()).is_err());
+        }
+        assert_eq!(budget, 32);
+        let pair = [0, 1];
+        for failure in [
+            "grouped failure did not reproduce",
+            "failing singleton",
+            "failing predecessors",
+            "transport",
+        ] {
+            let error = reduce_conflict(&modes, &pair, &mut budget, |cases| match failure {
+                "grouped failure did not reproduce" => Ok(false),
+                "failing singleton" => Ok(true),
+                "failing predecessors" => Ok(cases != [1]),
+                _ => Err("transport".into()),
+            });
+            assert_eq!(error.unwrap_err(), failure);
+        }
+        let mut remaining = 3;
+        let exhausted = reduce_conflict(&modes, &pair, &mut remaining, |cases| {
+            assert_ne!(cases, [0]);
+            Ok(cases.len() == 2)
+        });
+        assert_eq!(exhausted.unwrap_err(), "reduction dispatch budget");
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
     fn modes_partition_even_without_conflicts() {
         let modes = ["hardened", "strict", "hardened", "strict"];
         let plan = schedule(&modes, &[]).unwrap();
@@ -170,6 +301,12 @@ mod tests {
         assert_eq!(plan.shared[0], [1, 2, 3, 4, 5]);
         assert_eq!(plan.singletons, [0, 6]);
         assert_eq!(plan.disjoint, [0, 2]);
+        let mut reversed = plan;
+        reversed.singletons.reverse();
+        assert_eq!(
+            verify(&modes, &edges, &reversed, Instant::now()),
+            Err("changed singleton order")
+        );
     }
 
     #[test]
@@ -218,6 +355,10 @@ mod tests {
         assert!(schedule(&["strict"; MAX_CASES + 1], &[]).is_err());
         assert!(schedule(&modes, &vec![vec![]; MAX_CONFLICTS + 1]).is_err());
         let past = Instant::now() - BUDGET;
+        assert_eq!(
+            schedule_from(&modes, &[], Instant::now(), 1024),
+            Err("graph memory")
+        );
         assert_eq!(
             schedule_from(&modes, &[], past, MAX_BYTES),
             Err("planning timeout")

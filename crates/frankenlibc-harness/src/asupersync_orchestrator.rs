@@ -189,11 +189,34 @@ struct Trial {
     semantics: Vec<serde_json::Value>,
 }
 
+impl Trial {
+    fn matches_reference(&self, offset: usize, reference: &Self, index: usize) -> bool {
+        self.rows[offset].passed && self.semantics[offset] == reference.semantics[index]
+    }
+
+    fn output_failure(&self, offset: usize, reference: &Self, index: usize) -> bool {
+        let row = &self.rows[offset];
+        if row.passed
+            || row.first_failing_field != Some(crate::verify::FailureField::Output)
+            || row.host_parity == Some(false)
+            || !row.errno_check.is_some_and(|e| e.passed())
+        {
+            return false;
+        }
+        // Even a passing errno verdict can hide a changed raw handle or
+        // provider. Only the implementation output may differ.
+        let mut expected = reference.semantics[index].clone();
+        expected["impl_output"] = self.semantics[offset]["impl_output"].clone();
+        expected == self.semantics[offset]
+    }
+}
+
 fn shadow_trial(
     sets: &[FixtureSet],
     isolated: bool,
     mut execute: impl FnMut(&FixtureCase, &str) -> CaseExecution,
     trials: &mut Vec<serde_json::Value>,
+    processes: &mut std::collections::BTreeSet<u32>,
 ) -> Result<Trial, String> {
     let route = if isolated { "isolated" } else { "direct" };
     let mut semantics = Vec::new();
@@ -235,6 +258,7 @@ fn shadow_trial(
         if !process.matches(&row.mode)
             || process.child.as_ref() != Some(&request)
             || (!isolated && *pid != process.pid)
+            || ((isolated || *sequence == 1) && !processes.insert(process.pid))
         {
             return Err(format!(
                 "wrong process or dispatch order for {}",
@@ -254,7 +278,7 @@ pub fn run_isolation_shadow<E>(
 where
     E: FnMut(&FixtureCase, &str) -> CaseExecution,
 {
-    use crate::verify::{ErrorVerdict, FailureField, harness_sha256, hex_digest};
+    use crate::verify::{ErrorVerdict, harness_sha256, hex_digest};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
 
@@ -264,6 +288,9 @@ where
     let binary = harness_sha256().ok_or("shadow requires Linux procfs, use --isolate alone")?;
     let sets = shadow_inputs(dir)?;
     let mut trials = Vec::new();
+    let mut processes = BTreeSet::new();
+    let mut reductions = Vec::new();
+    let mut remaining = isolation::MAX_REDUCTION_DISPATCHES;
     let identity = json!({
         "binary_sha256": binary, "sources": SHADOW_PACKS,
         "arch": std::env::consts::ARCH, "os": std::env::consts::OS,
@@ -274,11 +301,11 @@ where
         "diagnostic_only": true, "release_eligible": false, "reference": "isolated",
         "identity": identity, "case_count": 99,
         "model": "one shared process per observed mode plus isolated singletons",
-        "scope": "ten reviewed within-mode pairs only",
+        "scope": "ten reviewed pairs and deletion trials on unexplained same-mode output failures",
         "withheld": ["dlclose_double_close_strict", "dlclose_double_close_hardened"],
     });
     let attempt = (|| -> Result<(), String> {
-        let reference = shadow_trial(&sets, true, worker(true)?, &mut trials)?;
+        let reference = shadow_trial(&sets, true, worker(true)?, &mut trials, &mut processes)?;
         let rows = &reference.rows;
         let ids: Vec<_> = rows.iter().map(|r| r.trace_id.as_str()).collect();
         if ids.len() != 99
@@ -313,7 +340,13 @@ where
                 });
             }
             subset.retain(|s| !s.cases.is_empty());
-            let trial = shadow_trial(&subset, isolated, worker(isolated)?, &mut trials)?;
+            let trial = shadow_trial(
+                &subset,
+                isolated,
+                worker(isolated)?,
+                &mut trials,
+                &mut processes,
+            )?;
             if trial.rows.iter().map(|r| r.trace_id.as_str()).ne(expected) {
                 return Err("changed shadow dispatch order".into());
             }
@@ -325,10 +358,12 @@ where
         let grouped_differences: Vec<_> = all
             .iter()
             .copied()
-            .filter(|&i| !grouped.rows[i].passed || grouped.semantics[i] != reference.semantics[i])
+            .filter(|&i| !grouped.matches_reference(i, &reference, i))
             .collect();
         report["grouped_differences"] = json!(grouped_differences);
         let mut conflicts = Vec::new();
+        let mut explained = BTreeSet::new();
+        let mut reviewed = BTreeSet::new();
         for mode in ["strict", "hardened"] {
             let position = |symbol: &str| {
                 rows.iter()
@@ -343,30 +378,80 @@ where
                 ("ctime_r", "environ"),
             ] {
                 let pair = [position(a)?, position(b)?];
+                reviewed.insert(pair);
                 let trial = replay(&pair, false)?;
-                if trial.semantics[0] != reference.semantics[pair[0]] || !trial.rows[0].passed {
+                if !trial.matches_reference(0, &reference, pair[0]) {
                     return Err(format!("changed predecessor {mode} {a}"));
                 }
-                let target = &trial.rows[1];
-                if target.passed && trial.semantics[1] == reference.semantics[pair[1]] {
+                if trial.matches_reference(1, &reference, pair[1]) {
                     continue;
                 }
-                if target.first_failing_field != Some(FailureField::Output)
-                    || target.host_parity == Some(false)
-                    || !target.errno_check.is_some_and(|e| e.passed())
-                {
+                if !trial.output_failure(1, &reference, pair[1]) {
                     return Err(format!("unclassified interaction {mode} {a} -> {b}"));
                 }
                 // Deleting either vertex must restore its counterpart in a
                 // fresh stream of the same type, independently of --isolate.
                 for v in pair {
                     let single = replay(&[v], false)?;
-                    if !single.rows[0].passed || single.semantics[0] != reference.semantics[v] {
+                    if !single.matches_reference(0, &reference, v) {
                         return Err(format!("unresolved singleton {}", ids[v]));
                     }
                 }
+                // Sharing a target symbol alone cannot explain a different
+                // grouped failure (including a different raw return value).
+                if grouped.output_failure(pair[1], &reference, pair[1])
+                    && trial.semantics[1] == grouped.semantics[pair[1]]
+                {
+                    explained.insert(pair[1]);
+                }
                 conflicts.push(pair.to_vec());
             }
+        }
+        for &target in &grouped_differences {
+            if explained.contains(&target) || !grouped.output_failure(target, &reference, target) {
+                continue;
+            }
+            // Only admit stable predecessors. If this drops a necessary
+            // interaction, the first fresh reproduction fails closed.
+            let prefix: Vec<_> = (0..target)
+                .filter(|&i| {
+                    modes[i] == modes[target] && grouped.matches_reference(i, &reference, i)
+                })
+                .chain([target])
+                .collect();
+            let mut probes = Vec::new();
+            let result = isolation::reduce_conflict(&modes, &prefix, &mut remaining, |cases| {
+                probes.push(cases.to_vec());
+                let trial = replay(cases, false)?;
+                for (offset, &i) in cases.iter().enumerate() {
+                    if trial.matches_reference(offset, &reference, i) {
+                        continue;
+                    }
+                    if i == target
+                        && trial.output_failure(offset, &reference, target)
+                        && trial.semantics[offset] == grouped.semantics[target]
+                    {
+                        return Ok(true);
+                    }
+                    return Err(format!("unexpected reduction result for {}", ids[i]));
+                }
+                Ok(false)
+            });
+            reductions.push(json!({
+                "target": target, "prefix": prefix, "probes": probes,
+                "conflict": result.as_ref().ok(), "error": result.as_ref().err(),
+            }));
+            let edge = result?;
+            if let &[a, b] = edge.as_slice()
+                && reviewed.contains(&[a, b])
+            {
+                return Err(format!(
+                    "inconsistent repeated interaction for {}",
+                    ids[target]
+                ));
+            }
+            conflicts.push(edge);
+            explained.insert(target);
         }
         conflicts.sort_unstable();
         report["conflicts"] = json!(conflicts);
@@ -389,9 +474,7 @@ where
         if !plan.singletons.is_empty() {
             let regrouped = replay(&plan.singletons, false)?;
             for (offset, &i) in plan.singletons.iter().enumerate() {
-                if !regrouped.rows[offset].passed
-                    || regrouped.semantics[offset] != reference.semantics[i]
-                {
+                if !regrouped.matches_reference(offset, &reference, i) {
                     regrouped_differences.push(ids[i]);
                 }
             }
@@ -408,7 +491,7 @@ where
             }
             let trial = replay(batch, isolated)?;
             for (offset, &i) in batch.iter().enumerate() {
-                if !trial.rows[offset].passed || trial.semantics[offset] != reference.semantics[i] {
+                if !trial.matches_reference(offset, &reference, i) {
                     differences.push(ids[i]);
                 }
             }
@@ -420,14 +503,13 @@ where
         if !regrouped_differences.is_empty() {
             return Err("regrouped cases differ from full isolation".into());
         }
-        if grouped_differences
-            .iter()
-            .any(|i| !conflicts.iter().any(|pair| pair[1] == *i))
-        {
+        if grouped_differences.iter().any(|i| !explained.contains(i)) {
             return Err("unexplained grouped difference".into());
         }
         Ok(())
     })();
+    report["reductions"] = json!(reductions);
+    report["reduction_dispatches"] = json!(isolation::MAX_REDUCTION_DISPATCHES - remaining);
     report["fallback"] = json!(attempt.err());
     report["trials"] = serde_json::Value::Array(trials);
     Ok(report)

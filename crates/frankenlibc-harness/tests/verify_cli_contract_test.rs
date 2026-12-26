@@ -386,17 +386,25 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
         "incomplete isolated reference or grouped comparison",
     )?;
     let mut pairs = BTreeSet::new();
+    let mut pids = BTreeSet::new();
+    let mut clean = BTreeSet::new();
+    let mut failed = BTreeSet::new();
     for trial in trials {
         let isolated = trial["route"] == "isolated";
         let rows = json_array(trial, "dispatch")?;
         let mut streams = BTreeMap::new();
-        let mut pids = BTreeSet::new();
+        let mut indices = Vec::new();
         let mut denials = 0;
         require(
             rows.len() == json_array(trial, "semantics")?.len(),
             "missing raw results",
         )?;
         for row in rows {
+            let index = controls
+                .iter()
+                .position(|r| r["trace_id"] == row["trace_id"])
+                .ok_or("unknown dispatch")?;
+            indices.push(index);
             let mode = json_string(row, "mode")?;
             let process = &row["runtime_mode"];
             let pid = json_u64(process, "pid")?;
@@ -409,7 +417,7 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
                     && process["environment"] == mode
                     && process["child"]["isolated"] == isolated
                     && process["child"]["sequence"] == (if isolated { 1 } else { *sequence })
-                    && (if isolated {
+                    && (if isolated || *sequence == 1 {
                         pids.insert(pid)
                     } else {
                         *worker == pid
@@ -428,7 +436,25 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
                 )?;
             }
         }
+        require(
+            indices.is_sorted_by(|a, b| a < b),
+            "reordered or duplicate dispatch",
+        )?;
         require(rows.len() != 99 || denials == 2, "lost a hardened denial")?;
+        if !isolated {
+            let matches = |j: usize| {
+                rows[j]["passed"] == true
+                    && trial["semantics"][j] == trials[0]["semantics"][indices[j]]
+            };
+            if (0..indices.len()).all(matches) {
+                clean.insert(indices);
+            } else if let Some(last) = indices.len().checked_sub(1)
+                && rows[last]["passed"] == false
+                && (0..last).all(matches)
+            {
+                failed.insert(indices);
+            }
+        }
         if !isolated && let [first, second] = rows.as_slice() {
             pairs.insert((
                 json_string(first, "mode")?,
@@ -455,6 +481,42 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
     require(
         json_string(&doc, "schedule_sha256")?.len() == 64,
         "missing schedule",
+    )?;
+    let edges: Vec<Vec<usize>> =
+        serde_json::from_value(doc["conflicts"].clone()).map_err(|e| e.to_string())?;
+    let singletons: Vec<usize> =
+        serde_json::from_value(doc["schedule"]["singletons"].clone()).map_err(|e| e.to_string())?;
+    for edge in &edges {
+        require(
+            edge.len() >= 2
+                && failed.contains(edge)
+                && edge.iter().any(|v| singletons.contains(v))
+                && edge
+                    .iter()
+                    .all(|&v| controls[v]["mode"] == controls[edge[0]]["mode"]),
+            format!("missing same-mode failure or cover for {edge:?}"),
+        )?;
+        for i in 0..edge.len() {
+            let mut subset = edge.clone();
+            subset.remove(i);
+            require(
+                clean.contains(&subset),
+                format!("missing clean deletion of {} from {edge:?}", edge[i]),
+            )?;
+        }
+    }
+    let mut dispatched = 0;
+    for reduction in json_array(&doc, "reductions")? {
+        let edge: Vec<usize> =
+            serde_json::from_value(reduction["conflict"].clone()).map_err(|e| e.to_string())?;
+        require(edges.contains(&edge), "lost a reduced conflict")?;
+        for probe in json_array(reduction, "probes")? {
+            dispatched += probe.as_array().ok_or("missing deletion trial")?.len() as u64;
+        }
+    }
+    require(
+        dispatched <= 4096 && dispatched == json_u64(&doc, "reduction_dispatches")?,
+        "invalid reduction budget",
     )?;
     let differences = json_array(&doc, "differences")?;
     if differences.is_empty() {
