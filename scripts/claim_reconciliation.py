@@ -19,6 +19,8 @@ independent goals whose execution cannot yet be verified.
 To run the native controller trials during a full check, explicitly set
 FLC_GENTOO_RELEASE_LIBRARY to the interposer and FLC_CLAIM_RECON_ROUTING_FIXTURES
 to the directory containing the RCH build of fixture_routing_influence.
+With that explicit library, FLC_CLAIM_RECON_STARTUP=1 also runs the paired
+startup gates in private directories. Neither replay builds a library.
 Exit codes: 0 = accepted, 1 = blocked, 2 = missing critical snapshot input.
 """
 
@@ -1847,6 +1849,266 @@ def independent_goals(commit):
     return results
 
 
+STARTUP_GATES = {
+    "heavyweight_runtime_perf": ("scripts/check_heavyweight_runtime_perf.sh", 10, 2),
+    "preload_e2e_battery": ("scripts/check_preload_e2e_battery.sh", 5, 1),
+}
+
+
+def startup_requirements(gate):
+    """Freeze installed executables and the complete case order before launching either arm."""
+    import startup_workload as startup
+    import check_provenance_dag as dag
+
+    heavy = gate == "heavyweight_runtime_perf"
+    host = startup.host_libc().resolve(strict=True)
+    programs = [host, Path("/bin/bash"), REPO_ROOT / "scripts/startup_workload.py",
+                REPO_ROOT / STARTUP_GATES[gate][0]]
+    if not heavy:
+        import shutil
+        for name in ("head", "env"):
+            path = shutil.which(name)
+            dag.require(path, f"startup needs {name}")
+            programs.append(Path(path))
+    cases = {}
+    runtimes = set()
+    for mode, name, label, argv, expected in startup.latency_cases(heavy):
+        key = f"{mode}/{name}/{label}"
+        dag.require(key not in cases, f"duplicate startup workload {key}")
+        runtimes.add(name)
+        static = startup.static_control(name, argv[0])
+        cases[key] = dict(mode=mode, case_type=label, executable=argv[0],
+                          executable_sha256=startup.file_digest(argv[0]),
+                          command_sha256=startup.latency_command(argv),
+                          budget_ppm=2_000_000 if name in ("ls", "cat", "echo") else 3_000_000,
+                          coverage="static_control" if static else "dynamic",
+                          **({"runtime": name} if heavy else {"binary": name}))
+        if expected is not None:
+            cases[key]["expected_output"] = hashlib.sha256(expected).hexdigest()
+    dag.require({"python3", "perl"} <= runtimes, "startup needs python3 and perl")
+    if not heavy:
+        cases["strict/nonexistent/missing_binary"] = dict(
+            mode="strict", binary="nonexistent", case_type="missing_binary")
+    return dict(cases=cases, host=str(host), programs={str(p): dag.digest(p) for p in programs},
+                unavailable_runtimes=sorted(set(startup.RUNTIMES) - runtimes))
+
+
+def startup_fields(row, expected, key):
+    import check_provenance_dag as dag
+
+    for field, value in expected.items():
+        dag.require(field in row and json.dumps(row[field], sort_keys=True) == json.dumps(value, sort_keys=True),
+                    f"startup {key} {field} mismatch")
+
+
+def startup_observation(row, key, case, samples, host, library):
+    """Recompute every percentile and compare the unrounded times to the release budget."""
+    import check_provenance_dag as dag
+
+    def positive(value):
+        return type(value) is int and value > 0
+
+    if case["case_type"] == "missing_binary":
+        ok = row["exit_code"] == 127
+        startup_fields(row, dict(status="EXPECTED_FAIL" if ok else "FAIL",
+                                 message="correctly_failed" if ok else "expected_exit_127",
+                                 ratio_ppm=0 if ok else None), key)
+        dag.require(type(row["exit_code"]) is int and (not ok or positive(row["latency_ns"])),
+                    f"startup {key} invalid negative control")
+        return dict(status=row["status"], reason="" if ok else f"exit {row['exit_code']} expected 127")
+    if "samples_ns" not in row:
+        # A failed command is a real observation, never a successful latency row.
+        dag.require(row["status"] == "FAIL" and row.get("phase") in ("baseline", "preload")
+                    and type(row["exit_code"]) is int and isinstance(row.get("message"), str) and row["message"],
+                    f"startup {key} missing samples")
+        return dict(status="FAIL", reason=f"{row['phase']} exit {row['exit_code']} {row['message']}")
+    times, outputs, bindings = row["samples_ns"], row["sample_output_sha256"], row["bindings"]
+    dynamic = case["coverage"] == "dynamic"
+    phases = {"baseline", "preload"}
+    dag.require(times.keys() == outputs.keys() == phases and bindings.keys() == (phases if dynamic else set()),
+                f"startup {key} missing or extra arms")
+    heavy = "runtime" in case
+    digest = row["output_sha256"]
+    dag.require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+                and digest == case.get("expected_output", digest),
+                f"startup {key} invalid output digest")
+    expected = dict(exit_code=0)
+    for arm, provider in (("baseline", host), ("preload", str(library))):
+        if dynamic:
+            symbols = bindings[arm]
+            dag.require({"malloc", "free"} <= symbols.keys()
+                        and all(p == provider for p in symbols.values()), f"startup {key} {arm} provider mismatch")
+        values, hashes = times[arm], outputs[arm]
+        dag.require(isinstance(values, list) and len(values) == samples and all(map(positive, values)),
+                    f"startup {key} {arm} invalid samples")
+        dag.require(isinstance(hashes, list) and len(hashes) == samples and hashes == outputs["baseline"]
+                    and all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
+                            and h == case.get("expected_output", h) for h in hashes),
+                    f"startup {key} {arm} output mismatch")
+        ordered = sorted(values)
+        if heavy:
+            expected[f"{arm}_p50_ns"] = ordered[(samples - 1) // 2]
+            expected[f"{arm}_p95_ns"] = ordered[(95 * samples - 1) // 100]
+            expected[f"{arm}_p999_ns"] = max(values)
+        else:
+            expected[f"{arm}_p99_ns"] = ordered[(99 * samples - 1) // 100]
+    tail = "p999_ns" if heavy else "p99_ns"
+    base, pre = expected["baseline_" + tail], expected["preload_" + tail]
+    ppm = pre * 1_000_000 // base
+    passed = pre * 1_000_000 <= base * case["budget_ppm"]
+    expected["status"] = "PASS" if passed else "FAIL"
+    if heavy:
+        expected["ratio_p999_ppm"] = ppm
+    else:
+        expected.update(ratio_ppm=ppm, latency_ns=pre, message="")
+    startup_fields(row, expected, key)
+    reason = "" if passed else f"{pre} ns vs {base} ns exceeds {case['budget_ppm']} ppm budget"
+    return dict(status=expected["status"], reason=reason, baseline_ns=base, preload_ns=pre,
+                ratio_ppm=ppm, budget_ppm=case["budget_ppm"], coverage=case["coverage"])
+
+
+def startup_evidence(directory, gate, plan, library, sha, run_id, exit_code):
+    """Read only fixed child outputs. Do not follow a JSONL path supplied by a report."""
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    _, samples, warmups = STARTUP_GATES[gate]
+    heavy = gate == "heavyweight_runtime_perf"
+    path = directory / (gate + ".v1.json")
+    dag.require(not path.is_symlink(), "unexpected startup report path")
+    data = path.read_bytes()
+    report = dag.parse(data)
+    digests = {path.name: hashlib.sha256(data).hexdigest()}
+    startup_fields(report, dict(schema_version=gate + ".v1", bead_id="bd-35hjg.4" if heavy else "bd-35hjg.7",
+                                claim_run=run_id, lib_path=str(library), lib_sha256=sha, sample_count=samples,
+                                warmup_runs=warmups, timeout_sec=10.0,
+                                unavailable_runtimes=plan["unavailable_runtimes"]), gate)
+    if heavy:
+        rows = report["results"]
+        dag.require("results_jsonl" not in report, "unexpected startup JSONL")
+    else:
+        raw = directory / "results.jsonl"
+        dag.require("results" not in report and not raw.is_symlink() and report["results_jsonl"] == str(raw),
+                    "unexpected startup results path")
+        data = raw.read_bytes()
+        digests[raw.name] = hashlib.sha256(data).hexdigest()
+        rows = [dag.parse(line) for line in data.splitlines()]
+    cases = plan["cases"]
+    dag.require(isinstance(rows, list) and len(rows) == len(cases), f"startup {gate} incomplete case count")
+    observed = {}
+    for (key, case), row in zip(cases.items(), rows, strict=True):
+        identity = {k: v for k, v in case.items() if k != "expected_output"}
+        startup_fields(row, dict(claim_run=run_id, lib_sha256=sha, **identity), key)
+        observed[key] = startup_observation(row, key, case, samples, plan["host"], library)
+    failures = [f"{key} {obs['reason']}" for key, obs in observed.items() if obs["status"] == "FAIL"]
+    startup_fields(report, dict(failures=len(failures), overall_status="fail" if failures else "pass"), gate)
+    dag.require(type(exit_code) is int and exit_code == int(bool(failures)),
+                f"startup {gate} runner exit disagrees with observations")
+    dag.require(startup_requirements(gate) == plan and matches_digest(dag.digest(library), sha),
+                "startup inputs changed")
+    return dict(cases=observed, failures=failures, hashes=digests)
+
+
+def startup_command(root, gate, run_id):
+    match = re.fullmatch("[0-9a-f]{32}", run_id)
+    if not match or gate not in STARTUP_GATES:
+        raise ValueError("invalid startup gate or run ID")
+    return ["/bin/bash", STARTUP_GATES[gate][0], "--out-dir", str(root / gate), "--claim-run"]
+
+
+def startup_replay(candidate, commit, builds, run_id):
+    """Run both existing gates on the explicit interposer without invoking a build."""
+    import check_provenance_dag as dag
+    import ws8_build
+    from subsystem_advancement import INPUT_ERRORS
+
+    result = dict(status="incomplete", run_id=run_id, source_commit=commit, measured_build=False,
+                  gates={gate: {} for gate in STARTUP_GATES})
+    pin = os.environ.get("FLC_GENTOO_RELEASE_LIBRARY")
+    if not pin or os.environ.get("FLC_CLAIM_RECON_STARTUP") != "1":
+        return dict(result, reason="live startup needs FLC_GENTOO_RELEASE_LIBRARY and FLC_CLAIM_RECON_STARTUP=1")
+    try:
+        library = candidate.resolve(strict=True)
+        dag.require(library == Path(pin).resolve(strict=True), "startup candidate conflicts with explicit library")
+        sha = dag.digest(library)
+        result.update(candidate=str(library), lib_sha256=sha)
+        measured = builds.get("runs", {}).get("interpose-x86_64", {})
+        if measured.get("status") == "passed":
+            dag.require(commit and measured["source_commit"] == commit and measured["artifact"] == str(candidate)
+                        and ws8_build.matches_digest(measured["artifact_sha256"], sha),
+                        "startup candidate differs from measured interposer")
+            result.update(measured_build=True, build_trace=measured["trace_id"])
+        env = ws8_build.probe_environment()
+        env["FLC_CLAIM_RECON_RUN_ID"] = run_id
+        env.setdefault("FRANKENLIBC_TEST_LIBRARY", str(library))
+        env.setdefault("E2E_EXPECTED_LIBRARY_SHA256", sha)
+        dag.require(Path(env["FRANKENLIBC_TEST_LIBRARY"]).resolve(strict=True) == library
+                    and ws8_build.matches_digest(env["E2E_EXPECTED_LIBRARY_SHA256"], sha),
+                    "conflicting startup library pins")
+        # A developer's shortened smoke test must never become the release workload.
+        for key in ("SAMPLE_COUNT", "WARMUP_RUNS", "TIMEOUT_SEC", "BASH_ENV", "ENV",
+                    "PYTHON3_BUDGET_PPM", "PERL_BUDGET_PPM", "NODE_BUDGET_PPM"):
+            env.pop(key, None)
+        base = REPO_ROOT / "target/conformance"
+        base.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="startup-claim-", dir=base))
+        result["directory"] = repo_relative(root)
+    except INPUT_ERRORS as exc:
+        return dict(result, status="blocked", reason=f"{type(exc).__name__} {exc}")
+
+    reasons = [] if result["measured_build"] else ["diagnostic only, missing current measured interposer"]
+    for gate in STARTUP_GATES:
+        item = result["gates"][gate]
+        try:
+            item["plan"] = startup_requirements(gate)
+        except INPUT_ERRORS as exc:
+            item.update(status="blocked", reason=str(exc))
+    for gate in STARTUP_GATES:
+        item = result["gates"][gate]
+        if "plan" in item:
+            try:
+                # Construct argv from the fixed gate inventory, never from a report.
+                command = startup_command(root, gate, run_id)
+                item["command"] = command
+                with (root / f"{gate}.log").open("xb") as log:
+                    run = subprocess.run(command, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                         timeout=65, check=False)
+                item["exit_code"] = run.returncode
+                if not (root / gate / (gate + ".v1.json")).is_file():
+                    lines = (root / f"{gate}.log").read_text(errors="replace").strip().splitlines()
+                    detail = lines[-1] if lines else "no startup report"
+                    raise ValueError(f"runner exited {run.returncode} — {detail}")
+                observed = startup_evidence(root / gate, gate, item["plan"], library, sha, run_id, run.returncode)
+                item.update(observations=observed, status="failed" if observed["failures"] else "passed",
+                            reason=". ".join(observed["failures"]))
+            except INPUT_ERRORS as exc:
+                item.update(status="blocked", reason=f"{type(exc).__name__} {exc}")
+        if item["reason"]:
+            reasons.append(f"{gate} {item['reason']}")
+    statuses = {item["status"] for item in result["gates"].values()}
+    verdict = next((s for s in ("blocked", "failed") if s in statuses), "incomplete" if reasons else "passed")
+    return dict(result, status=verdict, reason=". ".join(reasons))
+
+
+def verify_startup_handoff(live, run_id, commit, library, interpose):
+    import check_provenance_dag as dag
+
+    sha = interpose["artifact_sha256"]
+    dag.require(live.get("status") == "passed" and live["measured_build"] is True
+                and live["run_id"] == run_id and live["source_commit"] == commit
+                and live["candidate"] == str(library) and live["lib_sha256"] == sha
+                and live["build_trace"] == interpose["trace_id"] and live["gates"].keys() == STARTUP_GATES.keys(),
+                "missing or stale startup replay")
+    root = (REPO_ROOT / live["directory"]).resolve(strict=True)
+    for gate, item in live["gates"].items():
+        plan = startup_requirements(gate)
+        directory = root / gate
+        command = startup_command(root, gate, run_id)
+        startup_fields(item, dict(plan=plan, command=command, status="passed", exit_code=0, reason=""), gate)
+        observed = startup_evidence(directory, gate, plan, library, sha, run_id, 0)
+        startup_fields(item, dict(observations=observed), gate)
+
+
 ROUTING_GATE = "scripts/check_runtime_math_routing_influence_e2e.sh"
 
 
@@ -2020,6 +2282,17 @@ def scoped_report(report, scope, matrix, replacement):
         result = dict(status="incomplete", required=rows,
                       reason=". ".join(f"{key} {row['reason']}" for key, row in rows.items()))
         command = f"bash scripts/check_closure_gate.sh --admit {first}"
+        if name == "interposition_and_startup":
+            # Startup timings cannot certify ISA coverage, complete L1 smoke or
+            # steady-state performance. Keep the independent obligations visible.
+            live = result["startup"] = startup_replay(candidate, commit, checks["release_builds"], run_id)
+            if live["status"] == "blocked" or (live["status"] == "failed" and live["measured_build"]):
+                result["status"] = live["status"]
+            location = live.get("directory", "scripts/startup_workload.py")
+            result["reason"] = "\n\n".join(filter(None, (f"Startup {live['status']} in {location}.",
+                                                         live["reason"], result["reason"])))
+            command = shlex.join(["env", f"FLC_GENTOO_RELEASE_LIBRARY={candidate}", "FLC_CLAIM_RECON_STARTUP=1",
+                                  "python3", "scripts/claim_reconciliation.py", "--scope", "full"])
         if name == "controller_influence":
             # The three production families do not cover the separate module
             # ablations, bootstrap/reentry and architecture requirements.
@@ -2101,6 +2374,7 @@ def read_full_claim(output, run_id, candidate, commit, exit_code):
     dag.require(live["expected_trials"] == list(replayed["exit_codes"])
                 and json.dumps(live["observations"], sort_keys=True) == json.dumps(replayed, sort_keys=True),
                 "routing handoff differs from trial evidence")
+    verify_startup_handoff(checks["interposition_and_startup"].get("startup", {}), run_id, commit, library, interpose)
     return []
 
 
@@ -2146,6 +2420,16 @@ def scoped_markdown(report):
                 lines += [result["reason"], ""]
             lines += [f"Evidence in `{result['evidence_path']}`", "",
                       "```bash", result["replay_command"], "```", ""]
+            for gate, item in result.get("startup", {}).get("gates", {}).items():
+                if cases := item.get("observations", {}).get("cases"):
+                    tail = "Max" if gate == "heavyweight_runtime_perf" else "p99"
+                    lines += [f"### {gate} · {tail} startup latency", "",
+                              "| Mode / workload / case | Coverage | Host ns | Preload ns | Ratio ppm | Budget ppm | Result |",
+                              "|---|---|---:|---:|---:|---:|---|"]
+                    for key, row in cases.items():
+                        fields = ("coverage", "baseline_ns", "preload_ns", "ratio_ppm", "budget_ppm", "status")
+                        lines.append(f"| {key} | " + " | ".join(str(row.get(k, "—")) for k in fields) + " |")
+                    lines.append("")
             if trials := result.get("routing", {}).get("observations"):
                 lines += ["### Faults caught on the first access", "",
                           "Each count covers three buffers. The 256-byte malloc segments check every access. "

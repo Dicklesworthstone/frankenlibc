@@ -441,8 +441,10 @@ def required_workloads(contract, plan):
 
 
 def host_libc():
-    return next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
-                if line.endswith("/libc.so.6"))
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        if line.endswith("/libc.so.6"):
+            return Path(line.split(maxsplit=5)[5])
+    raise ValueError("no loaded host libc.so.6 for startup comparison")
 
 
 def rlimit_symbols(imports, functions):
@@ -520,6 +522,17 @@ def latency_cases(heavy):
         yield "strict", "cat", "pipe", ["/bin/cat", "/etc/hosts"], None
 
 
+def latency_command(argv):
+    return hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode()).hexdigest()
+
+
+def static_control(name, program):
+    if name != "busybox":
+        return False
+    headers = subprocess.check_output(["readelf", "-lW", program], timeout=5)
+    return b"INTERP" not in headers
+
+
 def listing_bytes(output):
     # /proc's link count changes when unrelated processes start or exit.
     # Compare permissions, ownership, size, date and every other entry.
@@ -537,12 +550,14 @@ class LatencySettings(NamedTuple):
 def latency_row(case, library, host, budget, settings):
     samples, warmups, timeout, heavy = settings
     mode, name, label, argv, expected = case
-    row = dict(mode=mode, budget_ppm=budget, exit_code=0, status="FAIL", bindings={})
+    row = dict(mode=mode, case_type=label, command_sha256=latency_command(argv),
+               budget_ppm=budget, exit_code=0, status="FAIL", bindings={})
     if heavy:
         row.update(runtime=name, ratio_p999_ppm=None)
     else:
-        row.update(binary=name, case_type=label, latency_ns=None, ratio_ppm=None, message="")
+        row.update(binary=name, latency_ns=None, ratio_ppm=None, message="")
     times = {"baseline": [], "preload": []}
+    fingerprints = {"baseline": [], "preload": []}
     phase = "baseline"
 
     def failed(reason, code=0):
@@ -552,10 +567,7 @@ def latency_row(case, library, host, budget, settings):
 
     try:
         row.update(executable=argv[0], executable_sha256=file_digest(argv[0]))
-        static = False
-        if name == "busybox":
-            headers = subprocess.check_output(["readelf", "-lW", argv[0]], timeout=5)
-            static = b"INTERP" not in headers
+        static = static_control(name, argv[0])
         row["coverage"] = "static_control" if static else "dynamic"
         # Preserve the shell startup and pipefail checks in both arms. Verify
         # the environment after shell initialization, including in timed runs.
@@ -594,6 +606,7 @@ def latency_row(case, library, host, budget, settings):
                     return failed("invalid clock interval")
                 elif index >= 0:
                     times[phase].append(elapsed)
+                    fingerprints[phase].append(hashlib.sha256(outputs[phase]).hexdigest())
             if outputs["preload"] != outputs["baseline"]:
                 phase = "preload"
                 return failed("stdout mismatch")
@@ -606,7 +619,8 @@ def latency_row(case, library, host, budget, settings):
 
     # Keep the existing nearest-rank p99 and max-as-p99.9 budgets. Neither
     # loader diagnostics nor warmups contribute to a percentile.
-    row.update(samples_ns=times, output_sha256=hashlib.sha256(outputs["baseline"]).hexdigest())
+    row.update(samples_ns=times, sample_output_sha256=fingerprints,
+               output_sha256=hashlib.sha256(outputs["baseline"]).hexdigest())
     for phase, values in times.items():
         ordered = sorted(values)
         if len(ordered) != samples:
@@ -629,7 +643,16 @@ def latency_gate(gate, args):
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--claim-run", action="store_true")
     options = parser.parse_args(args)
+    if options.claim_run:
+        run_id = os.environ.get("FLC_CLAIM_RECON_RUN_ID", "")
+        if (not re.fullmatch("[0-9a-f]{32}", run_id) or not options.out_dir
+                or not os.environ.get("FRANKENLIBC_TEST_LIBRARY")
+                or not os.environ.get("E2E_EXPECTED_LIBRARY_SHA256")):
+            parser.error("claim run needs a fresh output directory, run ID and pinned library")
+        # Never accept a cached successful report after an interrupted run.
+        options.out_dir.mkdir(parents=True, exist_ok=False)
     heavy = gate == "heavyweight_runtime_perf"
     if not heavy and gate != "preload_e2e_battery":
         parser.error("unknown latency gate")
@@ -699,9 +722,17 @@ def latency_gate(gate, args):
                          message="correctly_failed" if ok else "expected_exit_127",
                          latency_ns=elapsed if ok else None, ratio_ppm=0 if ok else None,
                          timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
-        parent = options.out_dir or root / "target" / gate
-        parent.mkdir(parents=True, exist_ok=True)
-        results = Path(tempfile.mkdtemp(prefix="run.", dir=parent)) / "results.jsonl"
+    if options.claim_run:
+        report["claim_run"] = run_id
+        for row in rows:
+            row.update(claim_run=run_id, lib_sha256=digest)
+    if not heavy:
+        if options.claim_run:
+            results = out / "results.jsonl"
+        else:
+            parent = options.out_dir or root / "target" / gate
+            parent.mkdir(parents=True, exist_ok=True)
+            results = Path(tempfile.mkdtemp(prefix="run.", dir=parent)) / "results.jsonl"
         results.write_text("".join(json.dumps(row) + "\n" for row in rows))
         report["results_jsonl"] = str(results.resolve())
     if file_digest(library, plugin=True) != digest:

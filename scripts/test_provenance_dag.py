@@ -838,6 +838,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
     env = dict(os.environ, FLC_GENTOO_RELEASE_DATA=str(tmp_path / "no campaign"),
                FLC_GENTOO_RELEASE_LIBRARY=str(tmp_path / "no candidate"))
     env.pop("FLC_CLAIM_RECON_ROUTING_FIXTURES", None)
+    env.pop("FLC_CLAIM_RECON_STARTUP", None)
     for scope in ("bounded", "full"):
         path = tmp_path / f"{scope} report.json"
         human = tmp_path / "reports" / f"{scope} report.md"
@@ -865,6 +866,9 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
             if result["status"] != "passed":
                 assert result["reason"] in text and result["reason"] in run.stdout
         assert checks["gentoo"]["status"] == "blocked"
+        startup = checks["interposition_and_startup"]["startup"]
+        assert startup["status"] == "incomplete" and "FLC_CLAIM_RECON_STARTUP=1" in startup["reason"]
+        assert startup["gates"] == {"heavyweight_runtime_perf": {}, "preload_e2e_battery": {}}
         controller = checks["controller_influence"]
         assert controller["status"] == controller["routing"]["status"] == "incomplete"
         assert len(controller["routing"]["expected_trials"]) == 39
@@ -1417,6 +1421,174 @@ def test_routing_keeps_segment_and_arena_controls_independent(tmp_path, stem, fi
         assert "| malloc 256 B | synchronous_socket_send | 3 | 3 | 3 | Allocator | Socket |" in markdown
 
 
+def startup_parser_inputs(root, candidate, commit, run_id):
+    """Parser controls only. Use exact integer times on the budget boundary."""
+    digest = dag.digest(candidate)
+    startup = dict(status="passed", measured_build=True, run_id=run_id, source_commit=commit,
+                   candidate=str(candidate), lib_sha256=digest, build_trace="3" * 32,
+                   directory=str(root), gates={}, reason="")
+    for gate, count, warmups in (("heavyweight_runtime_perf", 10, 2), ("preload_e2e_battery", 5, 1)):
+        directory = root / gate
+        directory.mkdir(parents=True)
+        plan = claims.startup_requirements(gate)
+        heavy = count == 10
+        rows = []
+        for case in plan["cases"].values():
+            row = dict(case, claim_run=run_id, lib_sha256=digest)
+            rows.append(row)
+            if case["case_type"] == "missing_binary":
+                row.update(status="EXPECTED_FAIL", exit_code=127, message="correctly_failed", ratio_ppm=0,
+                           latency_ns=100)
+                continue
+            stdout = row.pop("expected_output", "a" * 64)
+            base, pre = 2_000_000, case["budget_ppm"] * 2
+            row.update(status="PASS", bindings={}, output_sha256=stdout, exit_code=0,
+                       samples_ns={"baseline": [base] * count, "preload": [pre] * count},
+                       sample_output_sha256={"baseline": [stdout] * count, "preload": [stdout] * count})
+            if case["coverage"] == "dynamic":
+                for arm, provider in (("baseline", plan["host"]), ("preload", str(candidate))):
+                    row["bindings"][arm] = {"malloc": provider, "free": provider}
+            if heavy:
+                # The median is distinct from the p95 and max.
+                for arm, value in (("baseline", base), ("preload", pre)):
+                    row["samples_ns"][arm][:5] = [value // 2] * 5
+                    row[arm + "_p50_ns"] = value // 2
+                    row[arm + "_p95_ns"] = row[arm + "_p999_ns"] = value
+                row["ratio_p999_ppm"] = case["budget_ppm"]
+            else:
+                row.update(baseline_p99_ns=base, preload_p99_ns=pre, ratio_ppm=case["budget_ppm"],
+                           latency_ns=pre, message="")
+        report = dict(schema_version=gate + ".v1", claim_run=run_id, lib_path=str(candidate), lib_sha256=digest,
+                      bead_id="bd-35hjg.4" if heavy else "bd-35hjg.7", failures=0, overall_status="pass",
+                      sample_count=count, warmup_runs=warmups, timeout_sec=10.0,
+                      unavailable_runtimes=plan["unavailable_runtimes"])
+        if heavy:
+            report["results"] = rows
+        else:
+            raw = directory / "results.jsonl"
+            raw.write_bytes(jsonl(rows))
+            report["results_jsonl"] = str(raw)
+        (directory / (gate + ".v1.json")).write_text(json.dumps(report))
+        observations = claims.startup_evidence(directory, gate, plan, candidate, digest, run_id, 0)
+        startup["gates"][gate] = dict(
+            status="passed", reason="", observations=observations, plan=plan, exit_code=0,
+            command=["/bin/bash", f"scripts/check_{gate}.sh", "--out-dir", str(directory), "--claim-run"])
+    return startup
+
+
+def test_startup_requires_both_pins_before_execution(tmp_path, monkeypatch):
+    candidate = tmp_path / "input"
+    candidate.write_bytes(b"test bytes")
+    args = (candidate, "a" * 40, {}, "b" * 32)
+    monkeypatch.delenv("FLC_GENTOO_RELEASE_LIBRARY", raising=False)
+    monkeypatch.setenv("FLC_CLAIM_RECON_STARTUP", "1")
+    assert claims.startup_replay(*args)["status"] == "incomplete"
+    monkeypatch.setenv("FLC_GENTOO_RELEASE_LIBRARY", str(candidate))
+    monkeypatch.setenv("FLC_CLAIM_RECON_STARTUP", "0")
+    assert claims.startup_replay(*args)["status"] == "incomplete"
+    monkeypatch.setenv("FLC_CLAIM_RECON_STARTUP", "1")
+    monkeypatch.setenv("E2E_EXPECTED_LIBRARY_SHA256", "d" * 64)
+    monkeypatch.setenv("FRANKENLIBC_TEST_LIBRARY", str(candidate))
+    assert "conflicting startup" in claims.startup_replay(*args)["reason"]
+    row = dict(status="passed", source_commit=args[1], artifact=str(candidate), artifact_sha256="e" * 64)
+    run = claims.startup_replay(candidate, args[1], {"runs": {"interpose-x86_64": row}}, args[3])
+    assert run["status"] == "blocked" and "measured interposer" in run["reason"]
+    for gate, identifier in (("other", args[3]), ("heavyweight_runtime_perf", "--verbose"),
+                             ("preload_e2e_battery", "c" * 31)):
+        with pytest.raises(ValueError, match="invalid startup"):
+            claims.startup_command(tmp_path, gate, identifier)
+
+
+def test_startup_claim_gate_refuses_cached_reports_and_unpinned_runs(tmp_path):
+    gate = dag.ROOT / "scripts/check_preload_e2e_battery.sh"
+    command = ["bash", gate, "--out-dir", tmp_path, "--claim-run"]
+    cached = tmp_path / "preload_e2e_battery.v1.json"
+    cached.write_text('{"overall_status":"pass"}')
+    env = {"PATH": os.defpath, "FLC_CLAIM_RECON_RUN_ID": "1" * 32}
+    out = subprocess.run(command, env=env, capture_output=True, timeout=10)
+    assert out.returncode == 2 and b"pinned library" in out.stderr
+    env.update(FRANKENLIBC_TEST_LIBRARY=str(tmp_path / "no.so"), E2E_EXPECTED_LIBRARY_SHA256="f" * 64)
+    out = subprocess.run(command, env=env, capture_output=True, timeout=10)
+    assert out.returncode != 0 and b"File exists" in out.stderr
+    assert cached.read_text() == '{"overall_status":"pass"}'
+
+
+def test_startup_rejects_partial_swapped_and_mislabeled_rows(tmp_path):
+    candidate = tmp_path / "input"
+    candidate.write_bytes(b"test bytes")
+    run_id = "1" * 32
+    gate = "preload_e2e_battery"
+    inputs = startup_parser_inputs(tmp_path, candidate, "2" * 40, run_id)
+    directory = tmp_path / gate
+    args = (directory, gate, inputs["gates"][gate]["plan"], candidate, dag.digest(candidate), run_id)
+    raw = directory / "results.jsonl"
+    rows = [dag.parse(line) for line in raw.read_bytes().splitlines()]
+    for invalid in (rows[:-1], [rows[1], *rows[1:]], rows[::-1], rows + rows[:1]):
+        raw.write_bytes(jsonl(invalid))
+        with pytest.raises(ValueError, match="startup"):
+            claims.startup_evidence(*args, 0)
+    for field, value in (("mode", "hardened"), ("claim_run", "3" * 32), ("lib_sha256", "b" * 64),
+                         ("command_sha256", "4" * 64), ("executable_sha256", "c" * 64), ("status", "FAIL"),
+                         ("exit_code", False), ("coverage", "static_control"), ("budget_ppm", 9_000_000),
+                         ("output_sha256", "d" * 64), ("baseline_p99_ns", 1), ("ratio_ppm", 1)):
+        invalid = copy.deepcopy(rows)
+        invalid[0][field] = value
+        raw.write_bytes(jsonl(invalid))
+        with pytest.raises(ValueError, match="startup"):
+            claims.startup_evidence(*args, 0)
+    for path, value in (
+        (("bindings", "preload", "malloc"), inputs["gates"][gate]["plan"]["host"]),
+        (("samples_ns", "preload", 0), True),
+        (("samples_ns", "baseline", 0), 0),
+        (("sample_output_sha256", "preload", 0), "e" * 64),
+    ):
+        invalid = copy.deepcopy(rows)
+        invalid[0][path[0]][path[1]][path[2]] = value
+        raw.write_bytes(jsonl(invalid))
+        with pytest.raises(ValueError, match="startup"):
+            claims.startup_evidence(*args, 0)
+    raw.write_bytes(jsonl([*rows[:-1], dict(rows[-1], exit_code=0)]))
+    with pytest.raises(ValueError, match="missing_binary"):
+        claims.startup_evidence(*args, 0)
+    raw.write_bytes(jsonl(rows))
+    report_path = directory / (gate + ".v1.json")
+    report = dag.parse(report_path.read_bytes())
+    for change in (dict(sample_count=1), dict(warmup_runs=False), dict(results_jsonl="different"),
+                   dict(claim_run="5" * 32), dict(unavailable_runtimes=["perl"]), dict(failures=False)):
+        report_path.write_text(json.dumps(dict(report, **change)))
+        with pytest.raises(ValueError, match="startup"):
+            claims.startup_evidence(*args, 0)
+
+
+def test_startup_one_ns_over_budget_fails_despite_equal_printed_ppm(tmp_path):
+    candidate = tmp_path / "input"
+    candidate.write_bytes(b"test bytes")
+    run_id = "1" * 32
+    gate = "heavyweight_runtime_perf"
+    inputs = startup_parser_inputs(tmp_path, candidate, "2" * 40, run_id)
+    directory = tmp_path / gate
+    args = (directory, gate, inputs["gates"][gate]["plan"], candidate, dag.digest(candidate), run_id)
+    path = directory / (gate + ".v1.json")
+    report = dag.parse(path.read_bytes())
+    row = report["results"][0]
+    row["samples_ns"]["preload"][-1] += 1
+    row["preload_p95_ns"] += 1
+    row["preload_p999_ns"] += 1
+    assert row["ratio_p999_ppm"] == row["budget_ppm"] == 3_000_000
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="status mismatch"):
+        claims.startup_evidence(*args, 0)
+    row["status"] = "FAIL"
+    report.update(failures=1, overall_status="fail")
+    path.write_text(json.dumps(report))
+    failures = claims.startup_evidence(*args, 1)["failures"]
+    assert len(failures) == 1 and "6000001 ns vs 2000000 ns" in failures[0]
+    with pytest.raises(ValueError, match="runner exit"):
+        claims.startup_evidence(*args, 0)
+    with pytest.raises(ValueError, match="runner exit"):
+        claims.startup_evidence(*args, True)
+
+
 def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):
     # Exercise report handoff only. The real gate above still blocks a full release.
     output = tmp_path / "report.json"
@@ -1440,6 +1612,8 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
                    observations=observations, expected_trials=list(observations["exit_codes"]),
                    evidence_path=str(directory / "routing.json"))
     checks["controller_influence"]["routing"] = routing
+    startup = startup_parser_inputs(tmp_path / "startup", candidate, commit, run_id)
+    checks["interposition_and_startup"]["startup"] = startup
     full = dict(checks=checks, source_commit=commit, candidate=str(candidate), run_id=run_id, consistency_status="pass")
     report = dict(scope="full", full_claim=full, report_artifact_path=str(output), status="pass",
                   summary=dict(errors=0, critical=0), findings=[])
@@ -1450,6 +1624,18 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
 
     assert read() == []
     assert claims.read_full_claim(output, run_id, candidate, commit, 1)
+    for key, value in (("status", "incomplete"), ("measured_build", False), ("run_id", "4" * 32),
+                       ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),
+                       ("build_trace", "7" * 32), ("gates", {})):
+        modified = dict(interposition_and_startup=dict(status="passed", startup=dict(startup, **{key: value})))
+        with pytest.raises(ValueError, match="startup"):
+            read(full_claim=dict(full, checks=dict(checks, **modified)))
+    for field, value in (("command", []), ("observations", {}), ("plan", {}), ("exit_code", False)):
+        changed = copy.deepcopy(startup)
+        changed["gates"]["heavyweight_runtime_perf"][field] = value
+        modified = dict(interposition_and_startup=dict(status="passed", startup=changed))
+        with pytest.raises(ValueError, match="startup"):
+            read(full_claim=dict(full, checks=dict(checks, **modified)))
     for key, value in (("status", "incomplete"), ("measured_build", False), ("run_id", "4" * 32),
                        ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),
                        ("exit_code", False), ("exit_code", 1), ("build_trace", "7" * 32), ("expected_trials", []), ("observations", {})):
