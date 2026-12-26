@@ -547,6 +547,19 @@ class LatencySettings(NamedTuple):
     heavy: bool
 
 
+def latency_shell(label, probe):
+    # Keep the timed command unchanged. For the untimed pipeline trace, only
+    # cat may emit bindings. The loader writes a line in several pieces and
+    # head's concurrent trace can split the caller from its provider.
+    if label == "pipe":
+        command = ('LD_DEBUG=bindings ' if probe else '') + '"$@" | head -1'
+    else:
+        command = 'exec "$@"'
+    return ('[[ ${LD_PRELOAD-} == "$1" && ${FRANKENLIBC_MODE-} == "$2" ]] || exit 125; '
+            '[[ -z $1 || ( ${LD_PRELOAD@a} == *x* && ${FRANKENLIBC_MODE@a} == *x* ) ]] || exit 125; '
+            'shift 2; ' + command)
+
+
 def latency_row(case, library, host, budget, settings):
     samples, warmups, timeout, heavy = settings
     mode, name, label, argv, expected = case
@@ -571,11 +584,9 @@ def latency_row(case, library, host, budget, settings):
         row["coverage"] = "static_control" if static else "dynamic"
         # Preserve the shell startup and pipefail checks in both arms. Verify
         # the environment after shell initialization, including in timed runs.
-        launch = ('[[ ${LD_PRELOAD-} == "$1" && ${FRANKENLIBC_MODE-} == "$2" ]] || exit 125; '
-                  '[[ -z $1 || ( ${LD_PRELOAD@a} == *x* && ${FRANKENLIBC_MODE@a} == *x* ) ]] || exit 125; '
-                  'shift 2; ' + ('"$@" | head -1' if label == "pipe" else 'exec "$@"'))
         for index in range(-warmups, samples + 1):
             probe = index == samples
+            launch = latency_shell(label, probe)
             # Compare live output within a pair so changes between rounds
             # (e.g. /tmp metadata in the root listing) don't spoil the run.
             outputs = {}
@@ -584,7 +595,7 @@ def latency_row(case, library, host, budget, settings):
                 env = dict(os.environ, LC_ALL="C")
                 if phase == "preload":
                     env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode)
-                if probe:
+                if probe and label != "pipe":
                     env["LD_DEBUG"] = "bindings"
                 cmd = ["/bin/bash", "-o", "pipefail", "-c", launch, "--",
                        env.get("LD_PRELOAD", ""), env.get("FRANKENLIBC_MODE", ""), *argv]
@@ -619,8 +630,9 @@ def latency_row(case, library, host, budget, settings):
 
     # Keep the existing nearest-rank p99 and max-as-p99.9 budgets. Neither
     # loader diagnostics nor warmups contribute to a percentile.
+    probe_hashes = {arm: hashlib.sha256(data).hexdigest() for arm, data in outputs.items()}
     row.update(samples_ns=times, sample_output_sha256=fingerprints,
-               output_sha256=hashlib.sha256(outputs["baseline"]).hexdigest())
+               probe_output_sha256=probe_hashes, output_sha256=probe_hashes["baseline"])
     for phase, values in times.items():
         ordered = sorted(values)
         if len(ordered) != samples:

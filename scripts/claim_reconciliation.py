@@ -1932,7 +1932,9 @@ def startup_observation(row, key, case, samples, host, library):
     dag.require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
                 and digest == case.get("expected_output", digest),
                 f"startup {key} invalid output digest")
-    expected = dict(exit_code=0)
+    # The binding probe is a separate pair. Its output may differ from
+    # earlier timings for a live directory listing, but both arms must agree.
+    expected = dict(exit_code=0, probe_output_sha256=dict(baseline=digest, preload=digest))
     for arm, provider in (("baseline", host), ("preload", str(library))):
         if dynamic:
             symbols = bindings[arm]

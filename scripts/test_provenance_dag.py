@@ -1443,6 +1443,7 @@ def startup_parser_inputs(root, candidate, commit, run_id):
             stdout = row.pop("expected_output", "a" * 64)
             base, pre = 2_000_000, case["budget_ppm"] * 2
             row.update(status="PASS", bindings={}, output_sha256=stdout, exit_code=0,
+                       probe_output_sha256=dict(baseline=stdout, preload=stdout),
                        samples_ns={"baseline": [base] * count, "preload": [pre] * count},
                        sample_output_sha256={"baseline": [stdout] * count, "preload": [stdout] * count})
             if case["coverage"] == "dynamic":
@@ -1474,6 +1475,30 @@ def startup_parser_inputs(root, candidate, commit, run_id):
             status="passed", reason="", observations=observations, plan=plan, exit_code=0,
             command=["/bin/bash", f"scripts/check_{gate}.sh", "--out-dir", str(directory), "--claim-run"])
     return startup
+
+
+def test_startup_pipe_traces_only_the_workload_and_keeps_pipefail(tmp_path):
+    import startup_workload as startup
+
+    text = tmp_path / "input"
+    text.write_bytes(b"first\nsecond\n")
+
+    def run(probe, path):
+        return subprocess.run(
+            ["/bin/bash", "-o", "pipefail", "-c", startup.latency_shell("pipe", probe),
+             "--", "", "", "/bin/cat", str(path)],
+            capture_output=True, timeout=10, env={"PATH": os.defpath, "LC_ALL": "C"})
+
+    timed = run(False, text)
+    traced = run(True, text)
+    assert timed.returncode == traced.returncode == 0
+    assert timed.stdout == traced.stdout == b"first\n" and not timed.stderr
+    # A trace from the consuming head or the shell must never mix with cat's.
+    callers = {line.split(b":", 1)[0].strip() for line in traced.stderr.splitlines() if b"binding file " in line}
+    assert len(callers) == 1
+    startup.allocation_bindings(traced.stderr, "/bin/cat", "cat", startup.host_libc())
+    for probe in (False, True):
+        assert run(probe, tmp_path / "missing").returncode != 0
 
 
 def test_startup_requires_both_pins_before_execution(tmp_path, monkeypatch):
@@ -1546,6 +1571,18 @@ def test_startup_rejects_partial_swapped_and_mislabeled_rows(tmp_path):
         invalid[0][path[0]][path[1]][path[2]] = value
         raw.write_bytes(jsonl(invalid))
         with pytest.raises(ValueError, match="startup"):
+            claims.startup_evidence(*args, 0)
+    # The listing has no constant expected hash. A forged summary or either
+    # mismatching probe arm must still be rejected independently.
+    for field in ("output_sha256", "baseline", "preload"):
+        invalid = copy.deepcopy(rows)
+        listing = next(row for row in invalid if row["case_type"] == "list_root")
+        if field == "output_sha256":
+            listing[field] = "e" * 64
+        else:
+            listing["probe_output_sha256"][field] = "e" * 64
+        raw.write_bytes(jsonl(invalid))
+        with pytest.raises(ValueError, match="probe_output_sha256"):
             claims.startup_evidence(*args, 0)
     raw.write_bytes(jsonl([*rows[:-1], dict(rows[-1], exit_code=0)]))
     with pytest.raises(ValueError, match="missing_binary"):
