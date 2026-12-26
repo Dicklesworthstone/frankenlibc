@@ -837,6 +837,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
     gate = dag.ROOT / "scripts/check_claim_reconciliation.sh"
     env = dict(os.environ, FLC_GENTOO_RELEASE_DATA=str(tmp_path / "no campaign"),
                FLC_GENTOO_RELEASE_LIBRARY=str(tmp_path / "no candidate"))
+    env.pop("FLC_CLAIM_RECON_ROUTING_FIXTURES", None)
     for scope in ("bounded", "full"):
         path = tmp_path / f"{scope} report.json"
         human = tmp_path / "reports" / f"{scope} report.md"
@@ -864,6 +865,13 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
             if result["status"] != "passed":
                 assert result["reason"] in text and result["reason"] in run.stdout
         assert checks["gentoo"]["status"] == "blocked"
+        controller = checks["controller_influence"]
+        assert controller["status"] == controller["routing"]["status"] == "incomplete"
+        assert len(controller["routing"]["expected_trials"]) == 21
+        assert controller["routing"]["run_id"] == report["full_claim"]["run_id"]
+        assert "FLC_CLAIM_RECON_ROUTING_FIXTURES" in controller["reason"]
+        assert claims.ROUTING_GATE in controller["replay_command"]
+        assert set(controller["required"]) == {f"bd-reality-202609-lx578q.{n}" for n in (4, 106, 107)}
         assert "summary.json" in run.stdout and "PO-20" in run.stdout
         assert "PO-20" in checks["proofs"]["deferred"]
         coverage = checks["theorem_scope"]
@@ -1250,6 +1258,125 @@ def test_full_consumer_preserves_independent_omissions_when_matrix_missing(tmp_p
     assert "runner exited 2" in claims.full_claim_failures(tmp_path)[0]
 
 
+def routing_parser_inputs(directory, candidate):
+    """Boundary values for the handoff parser only. No native program or build receipt."""
+    from runtime_math_admission_gate import routing_observations
+
+    directory.mkdir()
+    cases = {}
+    counters = "pipeline_decisions_delta=0 bounds_delta=0 tls_hits_delta=0"
+    for suffix, size in (("", 256), ("--large", 32768)):
+        for probe, family, calls in (("hot", 2, 64), ("socket", 13, 130), ("iofd", 12, 130)):
+            for setting, workload in (("on", "adverse"), ("on", "benign"), ("off", "adverse")):
+                enabled = int(setting == "on")
+                adverse = int(workload == "adverse")
+                escalated = enabled * adverse
+                stem = f"hardened-{setting}-{probe}-{workload}{suffix}"
+                fields = (f"probe={probe} bytes={size} adverse={adverse} math_enabled={enabled} "
+                          f"abi_decisions_delta={calls * enabled} pipeline_decisions_delta={enabled} "
+                          f"bounds_delta=1 tls_hits_delta=2 canary_failures_delta={3 * escalated} "
+                          f"math_off_delta={calls * (1-enabled)} escalated_mask={escalated << family} "
+                          f"snap_ok=1 snap_family={family} snap_risk=0 caught_immediate={3 * escalated} "
+                          "caught_within_16=3")
+                if probe == "hot":
+                    fields += (f" heals_delta={64 * adverse} hot_cached_delta=3 cadence_mask={0 if escalated else 15}"
+                               " snap_action=0 warm_ok=1 warm_family=2")
+                elif probe == "socket":
+                    fields += " snap_profile=0 snap_action=0"
+                cases[stem] = fields
+    for mode, setting in (("strict", "on"), ("hardened", "on"), ("hardened", "off")):
+        enabled = int(setting == "on")
+        cases[f"{mode}-{setting}-bench-same-invocation"] = (
+            f"probe=bench mode={mode} math_enabled={enabled} strlen_fl_ns=1.000 strlen_glibc_ns=1.500 "
+            f"sendrecv_fl_ns=2.500 sendrecv_glibc_ns=3.500 abi_decisions_delta={73728 * enabled} "
+            f"{counters} ffi_pcc_delta={589824 * enabled} hot_cached_delta=0 math_off_delta={663552 * (1-enabled)}")
+    assert len(cases) == 21
+    for stem, line in cases.items():
+        (directory / f"{stem}.out").write_text(line + "\n")
+        (directory / f"{stem}.err").write_text("")
+    (directory / "status.tsv").write_text("".join(f"{stem}\t0\n" for stem in cases))
+    data = routing_observations(directory)
+    assert list(data["exit_codes"]) == list(cases) and data["failures"] == []
+    report = dict(data, schema_version="runtime_math_routing_influence_report.v1",
+                  bead_id="bd-reality-202609-lx578q.4", lib_path=str(candidate), lib_sha256=dag.digest(candidate))
+    (directory / "routing.json").write_text(json.dumps(report))
+    return data
+
+
+def test_routing_replay_requires_both_explicit_inputs(tmp_path, monkeypatch):
+    candidate = tmp_path / "unmeasured.so"
+    candidate.write_bytes(b"parser test")
+    monkeypatch.delenv("FLC_GENTOO_RELEASE_LIBRARY", raising=False)
+    monkeypatch.setenv("FLC_CLAIM_RECON_ROUTING_FIXTURES", str(tmp_path))
+    args = (candidate, "1" * 40, {}, "2" * 32)
+    assert claims.routing_replay(*args)["status"] == "incomplete"
+    monkeypatch.setenv("FLC_GENTOO_RELEASE_LIBRARY", str(candidate))
+    monkeypatch.setenv("FRANKENLIBC_TEST_LIBRARY", str(candidate))
+    monkeypatch.setenv("E2E_EXPECTED_LIBRARY_SHA256", "0" * 64)
+    blocked = claims.routing_replay(*args)
+    assert blocked["status"] == "blocked" and "pin mismatch" in blocked["reason"] and "log" not in blocked
+    for key, value in (("source_commit", "9" * 40), ("artifact", "/wrong"), ("artifact_sha256", "a" * 64)):
+        measured = dict(status="passed", artifact=str(candidate), source_commit=args[1],
+                        artifact_sha256=dag.digest(candidate))
+        measured[key] = value
+        result = claims.routing_replay(candidate, args[1], {"runs": {"interpose-x86_64": measured}}, args[3])
+        assert result["status"] == "blocked" and "differs from measured" in result["reason"]
+        assert "log" not in result
+    monkeypatch.delenv("E2E_EXPECTED_LIBRARY_SHA256")
+    monkeypatch.setenv("FRANKENLIBC_TEST_LIBRARY", sys.executable)
+    assert "conflicting" in claims.routing_replay(*args)["reason"]
+
+
+def test_routing_summary_cannot_override_raw_observations(tmp_path):
+    from runtime_math_admission_gate import routing_observations
+
+    candidate = tmp_path / "input"
+    candidate.write_bytes(b"test bytes")
+    directory = tmp_path / "trials"
+    original = routing_parser_inputs(directory, candidate)
+    args = (directory, candidate, dag.digest(candidate))
+    assert claims.routing_evidence(*args, 0) == original
+    with pytest.raises(ValueError, match="runner exit"):
+        claims.routing_evidence(*args, 1)
+    report = directory / "routing.json"
+    initial = report.read_text()
+    for key, value in (("lib_path", "unrelated"), ("lib_sha256", "0" * 64),
+                       ("bead_id", "other"), ("schema_version", "other")):
+        report.write_text(json.dumps(dict(dag.parse(initial), **{key: value})))
+        with pytest.raises(ValueError, match="routing candidate"):
+            claims.routing_evidence(*args, 0)
+    changed = dag.parse(initial)
+    changed["interventions"]["hot_string_memory"]["hardened_math_on_adverse"]["math_enabled"] = True
+    report.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="interventions disagrees"):
+        claims.routing_evidence(*args, 0)
+    report.write_text(initial)
+    exits = directory / "status.tsv"
+    text = exits.read_text()
+    for contents, why in ((text + text, "duplicate"), (text.split("\n", 1)[1], "missing"),
+                          (text + "foreign\t0\n", "unexpected")):
+        exits.write_text(contents)
+        with pytest.raises(ValueError, match=why):
+            claims.routing_evidence(*args, 0)
+    exits.write_text(text.replace("strict-on-bench-same-invocation\t0", "strict-on-bench-same-invocation\t124"))
+    (directory / "hardened-on-socket-benign.err").write_text("unexpected loader diagnostic\n")
+    probe = directory / "hardened-on-hot-adverse--large.out"
+    probe.write_text(probe.read_text().replace("snap_family=2", "snap_family=1"))
+    observed = routing_observations(directory)
+    assert observed["overall_status"] == "fail" and len(observed["failures"]) == 3
+    for message in ("bench-same-invocation exited 124", "socket-benign.err", "32768.hot_string_memory"):
+        assert any(message in failure for failure in observed["failures"])
+    with pytest.raises(ValueError, match="disagrees with raw trials"):
+        claims.routing_evidence(*args, 0)
+    report.write_text(json.dumps(dict(dag.parse(initial), **observed)))
+    assert claims.routing_evidence(*args, 1) == observed
+    with pytest.raises(ValueError, match="runner exit"):
+        claims.routing_evidence(*args, 0)
+    candidate.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="candidate changed"):
+        claims.routing_evidence(*args, 1)
+
+
 def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):
     # Exercise report handoff only. The real gate above still blocks a full release.
     output = tmp_path / "report.json"
@@ -1265,6 +1392,14 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
         runs[key] = dict(status="passed", artifact=str(path), artifact_sha256=dag.digest(path), source_commit=commit)
     checks = {name: dict(status="passed") for name in claims.FULL_CHECKS}
     checks["release_builds"]["runs"] = runs
+    runs["interpose-x86_64"]["trace_id"] = "3" * 32
+    directory = tmp_path / "observations"
+    observations = routing_parser_inputs(directory, candidate)
+    routing = dict(status="passed", measured_build=True, run_id=run_id, source_commit=commit,
+                   candidate=str(candidate), lib_sha256=dag.digest(candidate), exit_code=0, build_trace="3" * 32,
+                   observations=observations, expected_trials=list(observations["exit_codes"]),
+                   evidence_path=str(directory / "routing.json"))
+    checks["controller_influence"]["routing"] = routing
     full = dict(checks=checks, source_commit=commit, candidate=str(candidate), run_id=run_id, consistency_status="pass")
     report = dict(scope="full", full_claim=full, report_artifact_path=str(output), status="pass",
                   summary=dict(errors=0, critical=0), findings=[])
@@ -1275,6 +1410,12 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
 
     assert read() == []
     assert claims.read_full_claim(output, run_id, candidate, commit, 1)
+    for key, value in (("status", "incomplete"), ("measured_build", False), ("run_id", "4" * 32),
+                       ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),
+                       ("exit_code", False), ("exit_code", 1), ("build_trace", "7" * 32), ("expected_trials", []), ("observations", {})):
+        modified = dict(controller_influence=dict(status="passed", routing=dict(routing, **{key: value})))
+        with pytest.raises(ValueError, match="routing"):
+            read(full_claim=dict(full, checks=dict(checks, **modified)))
     for change, reason in (
         (dict(run_id="3" * 32), "stale or unrelated"),
         (dict(source_commit="4" * 40), "source or candidate"),

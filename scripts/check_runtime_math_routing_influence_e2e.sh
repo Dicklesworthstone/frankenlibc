@@ -20,15 +20,29 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DRIVER="${SCRIPT_DIR}/rch_build_preflight.sh"
+# A release reader can request an isolated run, never an implicit build or a
+# shared summary from another invocation.
+if (( $# )); then
+    if [[ $# != 2 || $1 != --replay || $2 != /* || -z ${FLC_FIXTURE_REUSE_DIR:-} ||
+          -z ${FRANKENLIBC_TEST_LIBRARY:-} || -z ${E2E_EXPECTED_LIBRARY_SHA256:-} ]]; then
+        echo "usage: $0 [--replay NEW_ABSOLUTE_DIRECTORY] (requires caller, library and SHA-256 pins)" >&2
+        exit 2
+    fi
+fi
 LIB_PATH="$("$DRIVER" --smoke-library --fixtures)" || exit 2
 
-OUT_DIR="${REPO_ROOT}/target/runtime_math_routing_influence_e2e"
-mkdir -p "${OUT_DIR}"
-
 LIB_SHA256="$(sha256sum "${LIB_PATH}" | awk '{print $1}')"
-WORK_DIR="$(mktemp -d "${OUT_DIR}/run.XXXXXX")"
+if (( $# )); then
+    WORK_DIR="$2"
+    mkdir -- "$WORK_DIR" || exit 2
+    REPORT_JSON=""
+else
+    OUT_DIR="${REPO_ROOT}/target/runtime_math_routing_influence_e2e"
+    mkdir -p "${OUT_DIR}"
+    WORK_DIR="$(mktemp -d "${OUT_DIR}/run.XXXXXX")"
+    REPORT_JSON="${OUT_DIR}/runtime_math_routing_influence_report.v1.json"
+fi
 FIXTURE_SRC="${WORK_DIR}/fixture_routing_influence.c"
-REPORT_JSON="${OUT_DIR}/runtime_math_routing_influence_report.v1.json"
 
 cat > "${FIXTURE_SRC}" <<'ENDC'
 #define _GNU_SOURCE
@@ -682,8 +696,6 @@ echo "Library: ${LIB_PATH} (sha256=${LIB_SHA256})"
 
 cd "$WORK_DIR" || exit 2
 echo "Routing observations: $WORK_DIR"
-observations=()
-failed=0
 observe() {
   local limit="$1" mode="$2" math="$3" probe="$4" rc=0
   shift 4
@@ -695,9 +707,7 @@ observe() {
   cat "$stem.err" >&2
   if (( rc != 0 )); then
     echo "FAIL: $stem exited $rc" >&2
-    failed=1
   fi
-  observations+=("$(<"$stem.out")")
 }
 for size in small large; do
   flags=()
@@ -714,70 +724,34 @@ observe 30 strict on --bench-same-invocation
 observe 30 hardened on --bench-same-invocation
 observe 30 hardened off --bench-same-invocation
 printf '%s  %s\n' "$LIB_SHA256" "$LIB_PATH" | sha256sum --check --strict
-if (( failed )); then exit 1; fi
-python3 -IB - "$SCRIPT_DIR" "$LIB_PATH" "$LIB_SHA256" "$REPORT_JSON" "${observations[@]}" <<'PY'
+python3 -IB - "$SCRIPT_DIR" "$LIB_PATH" "$LIB_SHA256" "$REPORT_JSON" <<'PY'
 import json
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
-from ws8_build import routing_failures
+from runtime_math_admission_gate import routing_observations
 
-lib_path, lib_sha256, report_path, *observations = sys.argv[2:]
-
-
-def parse_kv(line: str) -> dict:
-    if len(line.splitlines()) != 1:
-        raise ValueError("expected exactly one routing observation")
-    out = {}
-    for tok in line.strip().split():
-        k, v = tok.split("=", 1)
-        if k in out:
-            raise ValueError(f"duplicate routing observation: {k}")
-        try:
-            out[k] = int(v)
-        except ValueError:
-            try:
-                out[k] = float(v)
-            except ValueError:
-                out[k] = v
-    return out
-
-
-def interventions(rows):
-    families = ("hot_string_memory", "synchronous_socket_send", "synchronous_iofd_pread")
-    cases = ("hardened_math_on_adverse", "hardened_math_on_benign", "hardened_math_off_adverse")
-    return {family: dict(zip(cases, rows[i:i + 3], strict=True)) for family, i in zip(families, (0, 3, 6))}
-
-
-rows = [parse_kv(row) for row in observations]
-bench_strict, bench_hard_on, bench_hard_off = rows[18:]
-
+lib_path, lib_sha256, report_path = sys.argv[2:]
 report = {
     "schema_version": "runtime_math_routing_influence_report.v1",
     "bead_id": "bd-reality-202609-lx578q.4",
     "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "lib_path": lib_path,
     "lib_sha256": lib_sha256,
-    "interventions": interventions(rows[:9]),
-    "large_interventions": interventions(rows[9:18]),
-    "same_invocation_benchmarks": {
-        "strict_math_on": bench_strict,
-        "hardened_math_on": bench_hard_on,
-        "hardened_math_off": bench_hard_off,
-    },
+    **routing_observations(Path.cwd()),
 }
 
-failures = routing_failures(report["interventions"], report["large_interventions"], report["same_invocation_benchmarks"])
-report.update(failures=failures, overall_status="fail" if failures else "pass")
 with open("routing.json", "x", encoding="utf-8") as fh:
     json.dump(report, fh, indent=2)
     fh.write("\n")
-with open(report_path, "w", encoding="utf-8") as fh:
-    json.dump(report, fh, indent=2)
-    fh.write("\n")
+if report_path:
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2)
+        fh.write("\n")
 
-if failures:
+if failures := report["failures"]:
     sys.exit("\n".join(f"FAIL: {failure}" for failure in failures))
-print(f"PASS: wrote causal routing influence report to {report_path}")
+print(f"PASS: wrote causal routing influence report to {report_path or Path.cwd() / 'routing.json'}")
 PY

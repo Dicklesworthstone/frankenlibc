@@ -16,6 +16,9 @@ Canonical sources:
 The default emits the deterministic consistency snapshot. Explicit bounded
 scope lists exclusions. Full scope also replays release evidence and reports
 independent goals whose execution cannot yet be verified.
+To run the native controller trials during a full check, explicitly set
+FLC_GENTOO_RELEASE_LIBRARY to the interposer and FLC_CLAIM_RECON_ROUTING_FIXTURES
+to the directory containing the RCH build of fixture_routing_influence.
 Exit codes: 0 = accepted, 1 = blocked, 2 = missing critical snapshot input.
 """
 
@@ -28,6 +31,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -1843,6 +1847,97 @@ def independent_goals(commit):
     return results
 
 
+ROUTING_GATE = "scripts/check_runtime_math_routing_influence_e2e.sh"
+
+
+def routing_evidence(directory, library, sha, exit_code):
+    """Recompute every observation from the private child run, including failed controls."""
+    import check_provenance_dag as dag
+    import ws8_build
+    from runtime_math_admission_gate import routing_observations
+
+    report = dag.parse((directory / "routing.json").read_bytes())
+    dag.require(report["schema_version"] == "runtime_math_routing_influence_report.v1"
+                and report["bead_id"] == "bd-reality-202609-lx578q.4"
+                and report["lib_path"] == str(library)
+                and ws8_build.matches_digest(report["lib_sha256"], sha)
+                and ws8_build.matches_digest(dag.digest(library), sha), "routing candidate changed")
+    observed = routing_observations(directory)
+    for field, expected in observed.items():
+        # A JSON boolean compares equal to a Python integer. Compare the typed wire values.
+        if json.dumps(report[field], sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise ValueError(f"routing {field} disagrees with raw trials")
+    dag.require(isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                and exit_code == int(bool(observed["failures"])), "routing runner exit disagrees with observations")
+    return observed
+
+
+def routing_replay(candidate, commit, builds, run_id):
+    """Only explicit opt-in can execute native code. Never compile during reconciliation."""
+    import check_provenance_dag as dag
+    import ws8_build
+    from runtime_math_admission_gate import routing_trials
+    from subsystem_advancement import INPUT_ERRORS
+
+    fixtures = os.environ.get("FLC_CLAIM_RECON_ROUTING_FIXTURES")
+    result = dict(status="incomplete", run_id=run_id, expected_trials=[row[0] for row in routing_trials()],
+                  measured_build=False, source_commit=commit)
+    if not fixtures or not os.environ.get("FLC_GENTOO_RELEASE_LIBRARY"):
+        return dict(result, reason="live routing needs FLC_GENTOO_RELEASE_LIBRARY and "
+                    "FLC_CLAIM_RECON_ROUTING_FIXTURES containing the RCH caller")
+    try:
+        library = candidate.resolve(strict=True)
+        dag.require(library == Path(os.environ["FLC_GENTOO_RELEASE_LIBRARY"]).resolve(strict=True),
+                    "routing candidate conflicts with explicit library")
+        fixtures = Path(fixtures).resolve(strict=True)
+        measured = builds.get("runs", {}).get("interpose-x86_64", {})
+        sha = dag.digest(library)
+        result.update(candidate=str(library), lib_sha256=sha, fixture_dir=repo_relative(fixtures))
+        if measured.get("status") == "passed":
+            dag.require(commit and measured["source_commit"] == commit and measured["artifact"] == str(candidate)
+                        and ws8_build.matches_digest(measured["artifact_sha256"], sha),
+                        "routing candidate differs from measured interposer")
+            result.update(measured_build=True, build_trace=measured["trace_id"])
+        env = ws8_build.probe_environment()
+        env["FLC_FIXTURE_REUSE_DIR"] = str(fixtures)
+        env.setdefault("FRANKENLIBC_TEST_LIBRARY", str(library))
+        dag.require(Path(env["FRANKENLIBC_TEST_LIBRARY"]).resolve(strict=True) == library,
+                    "conflicting routing library pins")
+        env.setdefault("E2E_EXPECTED_LIBRARY_SHA256", sha)
+        dag.require(ws8_build.matches_digest(env["E2E_EXPECTED_LIBRARY_SHA256"], sha), "routing SHA-256 pin mismatch")
+        base = REPO_ROOT / "target/runtime_math_routing_influence_e2e"
+        base.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="claim-", dir=base))
+        directory = root / "trials"
+        log = root / "gate.log"
+        result["log"] = repo_relative(log)
+        with log.open("xb") as stream:
+            run = subprocess.run(["bash", ROUTING_GATE, "--replay", directory], cwd=REPO_ROOT, env=env,
+                                 stdout=stream, stderr=subprocess.STDOUT, timeout=120, check=False)
+        result["exit_code"] = run.returncode
+        if not (directory / "routing.json").is_file():
+            lines = log.read_text(errors="replace").strip().splitlines()
+            detail = lines[-1] if lines else "no routing report"
+            raise ValueError(f"routing runner exited {run.returncode} — {detail}")
+        name = "fixture_routing_influence"
+        source, command = ws8_build.runtime_fixtures(directory)[name]
+        _, _, caller = ws8_build.prepare_fixture(fixtures, source, name, command, reuse_only=True)
+        dag.require(ws8_build.matches_digest(caller["executable_sha256"], dag.digest(directory / name)),
+                    "staged routing caller changed")
+        result.update(caller=caller, evidence_path=repo_relative(directory / "routing.json"))
+        observed = routing_evidence(directory, library, sha, run.returncode)
+        result["observations"] = observed
+    except INPUT_ERRORS as exc:
+        return dict(result, status="blocked", reason=f"{type(exc).__name__} {exc}")
+
+    reason = "" if result["measured_build"] else "diagnostic only, missing current measured interposer"
+    if failures := observed["failures"]:
+        reason = ". ".join(filter(None, (reason, f"{len(failures)} routing failures")))
+        reason += "\n\n" + "\n".join(f"- {failure}" for failure in failures)
+        return dict(result, status="failed", reason=reason)
+    return dict(result, status="incomplete" if reason else "passed", reason=reason)
+
+
 def scoped_report(report, scope, matrix, replacement):
     """Add the requested decision without changing the historical consistency snapshot."""
     import generate_proof_obligations_binder as binder
@@ -1858,6 +1953,7 @@ def scoped_report(report, scope, matrix, replacement):
 
     candidate = env_path("FLC_GENTOO_RELEASE_LIBRARY", REPO_ROOT / "target/release/libfrankenlibc_abi.so")
     data = env_path("FLC_GENTOO_RELEASE_DATA", REPO_ROOT / "artifacts/gentoo-tests")
+    run_id = os.environ.get("FLC_CLAIM_RECON_RUN_ID") or secrets.token_hex(16)
     checks = {}
     findings = []
 
@@ -1921,15 +2017,30 @@ def scoped_report(report, scope, matrix, replacement):
                        for name, ids in INDEPENDENT_GOALS.items()}
     for name, rows in independent.items():
         first = next(iter(rows))
-        check(name, REPO_ROOT / "tests/conformance/verification_matrix.json",
-              f"bash scripts/check_closure_gate.sh --admit {first}",
-              lambda: dict(status="incomplete", required=rows,
-                           reason=". ".join(f"{key} {row['reason']}" for key, row in rows.items())))
+        result = dict(status="incomplete", required=rows,
+                      reason=". ".join(f"{key} {row['reason']}" for key, row in rows.items()))
+        command = f"bash scripts/check_closure_gate.sh --admit {first}"
+        if name == "controller_influence":
+            # The three production families do not cover the separate module
+            # ablations, bootstrap/reentry and architecture requirements.
+            live = result["routing"] = routing_replay(candidate, commit, checks["release_builds"], run_id)
+            if live["status"] == "blocked" or (live["status"] == "failed" and live["measured_build"]):
+                result["status"] = live["status"]
+            location = live.get("evidence_path", live.get("log", ROUTING_GATE))
+            result["reason"] = "\n\n".join(filter(None, (f"Routing {live['status']} in {location}.",
+                                                         live["reason"], result["reason"])))
+            args = ["env", f"FRANKENLIBC_TEST_LIBRARY={candidate}"]
+            if fixtures := os.environ.get("FLC_CLAIM_RECON_ROUTING_FIXTURES"):
+                args.append(f"FLC_FIXTURE_REUSE_DIR={fixtures}")
+            if sha := live.get("lib_sha256"):
+                args.append(f"E2E_EXPECTED_LIBRARY_SHA256={sha}")
+            command = shlex.join([*args, "bash", ROUTING_GATE])
+        check(name, REPO_ROOT / "tests/conformance/verification_matrix.json", command, lambda: result)
     enrich_findings(findings)
     for finding in findings:
         if finding["field"] in checks:
             finding["remediation"] = checks[finding["field"]]["replay_command"]
-    report["full_claim"] = dict(run_id=os.environ.get("FLC_CLAIM_RECON_RUN_ID") or secrets.token_hex(16),
+    report["full_claim"] = dict(run_id=run_id,
                                source_commit=commit, candidate=repo_relative(candidate), checks=checks,
                                consistency_status=report["status"])
     if findings:
@@ -1975,6 +2086,21 @@ def read_full_claim(output, run_id, candidate, commit, exit_code):
                     and measured["source_commit"] == commit
                     and matches_digest(measured["artifact_sha256"], dag.digest(REPO_ROOT / path)),
                     f"{key} full claim candidate changed since measurement")
+    live = checks["controller_influence"].get("routing", {})
+    interpose = runs["interpose-x86_64"]
+    library = (REPO_ROOT / candidate).resolve(strict=True)
+    dag.require(live.get("status") == "passed" and live["measured_build"] is True
+                and live["run_id"] == run_id and live["source_commit"] == commit
+                and live["candidate"] == str(library) and live["exit_code"] == 0
+                and live["build_trace"] == interpose["trace_id"]
+                and matches_digest(live["lib_sha256"], interpose["artifact_sha256"]),
+                "missing or stale controller routing replay")
+    evidence = REPO_ROOT / live["evidence_path"]
+    dag.require(evidence.name == "routing.json", "unexpected routing evidence path")
+    replayed = routing_evidence(evidence.parent, library, interpose["artifact_sha256"], live["exit_code"])
+    dag.require(live["expected_trials"] == list(replayed["exit_codes"])
+                and json.dumps(live["observations"], sort_keys=True) == json.dumps(replayed, sort_keys=True),
+                "routing handoff differs from trial evidence")
     return []
 
 
@@ -2020,6 +2146,17 @@ def scoped_markdown(report):
                 lines += [result["reason"], ""]
             lines += [f"Evidence in `{result['evidence_path']}`", "",
                       "```bash", result["replay_command"], "```", ""]
+            if trials := result.get("routing", {}).get("observations"):
+                lines += ["### Faults caught on the first access", "",
+                          "Each control uses three separate buffers. A dash means the trial returned no usable row.", "",
+                          "| Bytes | Operation | Adverse | Benign | Adverse, math off |",
+                          "|---:|---|---:|---:|---:|"]
+                for size, group in ((256, "interventions"), (32768, "large_interventions")):
+                    for family, cases in trials[group].items():
+                        counts = [str(cases.get("hardened_math_" + key, {}).get("caught_immediate", "—"))
+                                  for key in ("on_adverse", "on_benign", "off_adverse")]
+                        lines.append(f"| {size} | {family} | " + " | ".join(counts) + " |")
+                lines.append("")
             if name == "replacement" and "blocked_obligations" in result:
                 lines += [f"Standalone matrix in `{result['evidence']}`",
                           f"Required rows in `{result['contract']}`", ""]

@@ -17,6 +17,7 @@ from collections import Counter
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 
+import runtime_math_admission_gate as admission
 import startup_workload
 import ws8_build
 from check_membrane_access import paired_latency
@@ -760,6 +761,40 @@ class SmokeLibrary(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ws8_build.scheduler_test_count(invalid)
 
+    def test_routing_replay_cannot_dispatch_or_fall_back_to_an_ambient_build(self):
+        script = "check_runtime_math_routing_influence_e2e.sh"
+        shutil.copy2(ROOT / "scripts" / script, self.scripts)
+        path = self.root / "private"
+        pins = dict(FLC_FIXTURE_REUSE_DIR=str(self.root), FRANKENLIBC_TEST_LIBRARY=sys.executable,
+                    E2E_EXPECTED_LIBRARY_SHA256=digest(Path(sys.executable)))
+        for key in pins:
+            with self.subTest(missing=key):
+                result = self.invoke(script, "--replay", path, **{k: v for k, v in pins.items() if k != key})
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("requires caller", result.stderr)
+        for args in (("--replay",), ("--replay", "relative"), ("--replay", path, "extra"), ("--unknown", path)):
+            with self.subTest(args=args):
+                result = self.invoke(script, *args, **pins)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn("usage:", result.stderr)
+        self.assertFalse(path.exists())
+        self.assertFalse((self.root / "target").exists())
+
+    def test_routing_wire_fields_are_complete_and_typed(self):
+        bench = ("probe=bench mode=strict math_enabled=1 strlen_fl_ns=1.250 strlen_glibc_ns=2.500 "
+                 "sendrecv_fl_ns=3.750 sendrecv_glibc_ns=4.000 abi_decisions_delta=0 "
+                 "pipeline_decisions_delta=0 bounds_delta=0 tls_hits_delta=0 ffi_pcc_delta=0 "
+                 "hot_cached_delta=0 math_off_delta=0\n")
+        self.assertEqual(admission.routing_row(bench, "bench")["strlen_fl_ns"], 1.25)
+        for bad in ("", bench * 2, "unknown=0 " + bench, "mode=strict " + bench,
+                    bench.replace("bounds_delta=0 ", ""), bench.replace("math_enabled=1", "math_enabled=1.0"),
+                    bench.replace("hits_delta=0", "hits_delta=18446744073709551616"),
+                    *(bench.replace("1.250", value) for value in ("nan", "inf", "1e9", "-1.0", "0x1", "1"))):
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                admission.routing_row(bad, "bench")
+        with self.assertRaises(ValueError):
+            admission.routing_row(bench, "hot")
+
     def test_routing_controls_at_boundaries_and_one_field_outside(self):
         # Parser inputs only. No library, live caller or release report is produced.
         hot, socket, iofd = "hot_string_memory", "synchronous_socket_send", "synchronous_iofd_pread"
@@ -790,7 +825,7 @@ class SmokeLibrary(unittest.TestCase):
         for cases in groups.values():
             for row in cases.values():
                 row["bytes"] = 256
-        self.assertEqual(ws8_build.routing_failures(groups, large, pairs), [])
+        self.assertEqual(admission.routing_failures(groups, large, pairs), [])
         rows = {f"{size}.{family}.{case}": row for size, data in ((256, groups), (32768, large))
                 for family, cases in data.items() for case, row in cases.items()}
         for label, row in {**rows, **pairs}.items():
@@ -807,15 +842,15 @@ class SmokeLibrary(unittest.TestCase):
                     else:
                         wrong = value - 1 if value else 1
                     row[key] = wrong
-                    errors = ws8_build.routing_failures(groups, large, pairs)
+                    errors = admission.routing_failures(groups, large, pairs)
                     row[key] = value
                     self.assertEqual(len(errors), 1, errors)
                     self.assertIn(label, errors[0])
         groups[hot][adverse]["snap_family"] = 1
         groups[socket][benign]["caught_immediate"] = 3
         del groups[iofd][disabled]["math_off_delta"]
-        self.assertEqual(len(ws8_build.routing_failures(groups, large, pairs)), 3)
-        self.assertEqual(len(ws8_build.routing_failures(large, large, pairs)), 9)
+        self.assertEqual(len(admission.routing_failures(groups, large, pairs)), 3)
+        self.assertEqual(len(admission.routing_failures(large, large, pairs)), 9)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_runtime_suite_stops_on_single_blocked_build_before_components(self):

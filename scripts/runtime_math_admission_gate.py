@@ -29,7 +29,9 @@ Exit codes:
   2 = missing required artifact
 """
 import json
+import math
 import os
+import re
 import sys
 import time
 import hashlib
@@ -41,6 +43,159 @@ try:
     import tomllib
 except ModuleNotFoundError:
     tomllib = None
+
+
+def routing_trials():
+    """Map each required child process to its observation, independent of the files present."""
+    for group, suffix in (("interventions", ""), ("large_interventions", "--large")):
+        for probe, family in (("hot", "hot_string_memory"), ("socket", "synchronous_socket_send"),
+                              ("iofd", "synchronous_iofd_pread")):
+            for math_mode, history in (("on", "adverse"), ("on", "benign"), ("off", "adverse")):
+                stem = f"hardened-{math_mode}-{probe}-{history}{suffix}"
+                yield stem, group, family, f"hardened_math_{math_mode}_{history}", probe
+    for mode, math_mode in (("strict", "on"), ("hardened", "on"), ("hardened", "off")):
+        yield (f"{mode}-{math_mode}-bench-same-invocation", "same_invocation_benchmarks",
+               None, f"{mode}_math_{math_mode}", "bench")
+
+
+def routing_row(line, probe):
+    """Decode one complete native result. Only the four paired timings are fractional."""
+    if len(line.splitlines()) != 1:
+        raise ValueError("expected exactly one routing observation")
+    fields = {"probe", "math_enabled", "abi_decisions_delta", "pipeline_decisions_delta",
+              "bounds_delta", "tls_hits_delta", "math_off_delta"}
+    if probe == "bench":
+        fields.update(("mode", "ffi_pcc_delta", "hot_cached_delta", "strlen_fl_ns", "strlen_glibc_ns",
+                       "sendrecv_fl_ns", "sendrecv_glibc_ns"))
+    else:
+        fields.update(("bytes", "adverse", "canary_failures_delta", "escalated_mask", "snap_ok",
+                       "snap_family", "snap_risk", "caught_immediate", "caught_within_16"))
+        if probe == "hot":
+            fields.update(("heals_delta", "hot_cached_delta", "cadence_mask", "snap_action", "warm_ok", "warm_family"))
+        if probe == "socket":
+            fields.update(("snap_profile", "snap_action"))
+    row = {}
+    for token in line.split():
+        key, _, value = token.partition("=")
+        if key in row or key not in fields:
+            raise ValueError(f"duplicate or unexpected routing field {key}")
+        if key in ("probe", "mode"):
+            row[key] = value
+        elif key.endswith("_ns") and re.fullmatch(r"[0-9]+\.[0-9]{3}", value) and math.isfinite(float(value)):
+            row[key] = float(value)
+        elif not key.endswith("_ns") and re.fullmatch("[0-9]{1,20}", value) and int(value) < 1 << 64:
+            row[key] = int(value)
+        else:
+            raise ValueError(f"invalid routing field {key}")
+    if missing := fields - row.keys():
+        raise ValueError(f"missing routing fields {sorted(missing)}")
+    return row
+
+
+def routing_observations(directory):
+    """Reconstruct the verdict from this run's process exits, stdout and stderr."""
+    trials = list(routing_trials())
+    exits = {}
+    for line in (directory / "status.tsv").read_text().splitlines():
+        stem, code = line.split("\t")
+        if stem in exits or not re.fullmatch("[0-9]{1,3}", code):
+            raise ValueError(f"duplicate or invalid routing exit for {stem}")
+        exits[stem] = int(code)
+    expected = {trial[0] for trial in trials}
+    for label, names in (("exit", set(exits)), ("stdout", {p.stem for p in directory.glob("*.out")}),
+                         ("stderr", {p.stem for p in directory.glob("*.err")})):
+        if names != expected:
+            raise ValueError(f"routing {label} missing {sorted(expected - names)}, unexpected {sorted(names - expected)}")
+    results = {}
+    failures = []
+    for stem, group, family, case, probe in trials:
+        rows = results.setdefault(group, {})
+        if family:
+            rows = rows.setdefault(family, {})
+        if exits[stem]:
+            failures.append(f"{stem} exited {exits[stem]}")
+        if (directory / f"{stem}.err").stat().st_size:
+            failures.append(f"{stem} emitted diagnostics in {stem}.err")
+        try:
+            rows[case] = routing_row((directory / f"{stem}.out").read_text(), probe)
+        except ValueError as exc:
+            failures.append(f"{stem}.out {exc}")
+    failures.extend(routing_failures(results["interventions"], results["large_interventions"],
+                                     results["same_invocation_benchmarks"]))
+    return dict(results, exit_codes=exits, failures=failures, overall_status="fail" if failures else "pass")
+
+
+def routing_failures(interventions, large_interventions, comparisons):
+    """Evaluate every matched control even if the first family already failed."""
+    failures = []
+
+    def check(label, row, *, exact=None, minimum=None, maximum=None):
+        for relation, requirements in (("=", exact), (">=", minimum), ("<=", maximum)):
+            for key, bound in (requirements or {}).items():
+                value = row.get(key)
+                if (type(value) is not int or value < 0
+                        or (relation == "=" and value != bound)
+                        or (relation == ">=" and value < bound)
+                        or (relation == "<=" and value > bound)):
+                    failures.append(f"{label}.{key} expected {relation} {bound}, got {value!r}")
+
+    def check_trials(rows, size, name, probe, family, calls):
+        for case, history, enabled in (("hardened_math_on_adverse", 1, 1),
+                                       ("hardened_math_on_benign", 0, 1),
+                                       ("hardened_math_off_adverse", 1, 0)):
+            label = f"{size}.{name}.{case}"
+            row = rows.get(name, {}).get(case)
+            if not row:
+                failures.append(f"{label} missing observation")
+                continue
+            if row.get("probe") != probe:
+                failures.append(f"{label}.probe expected {probe}")
+            check(label, row, exact=dict(bytes=size, adverse=history, math_enabled=enabled, caught_within_16=3))
+            if enabled:
+                mask = row.get("escalated_mask")
+                if type(mask) is not int or mask < 0 or ((mask >> family) & 1) != history:
+                    failures.append(f"{label}.escalated_mask expected bit {family} = {history}, got {mask!r}")
+            else:
+                check(label, row, exact=dict(abi_decisions_delta=0), minimum=dict(math_off_delta=calls))
+            if history and enabled:
+                check(label, row, exact=dict(snap_ok=1, snap_family=family, caught_immediate=3),
+                      minimum=dict(abi_decisions_delta=calls, canary_failures_delta=3))
+            else:
+                check(label, row, maximum=dict(caught_immediate=1))
+            if probe == "hot":
+                check(label, row, exact=dict(heals_delta=64 * history,
+                                             cadence_mask=0 if history and enabled else 15))
+                if enabled:
+                    check(label, row, minimum=dict(pipeline_decisions_delta=1))
+                    if history:
+                        check(label, row, minimum=dict(hot_cached_delta=3))
+                else:
+                    check(label, row, exact=dict(pipeline_decisions_delta=0))
+
+    for size, rows in ((256, interventions), (32768, large_interventions)):
+        check_trials(rows, size, "hot_string_memory", "hot", 2, 64)
+        check_trials(rows, size, "synchronous_socket_send", "socket", 13, 130)
+        check_trials(rows, size, "synchronous_iofd_pread", "iofd", 12, 130)
+
+    for label, mode, enabled in (("strict_math_on", "strict", 1), ("hardened_math_on", "hardened", 1),
+                                 ("hardened_math_off", "hardened", 0)):
+        row = comparisons.get(label)
+        if not row:
+            failures.append(f"{label} missing observation")
+            continue
+        if row.get("probe") != "bench" or row.get("mode") != mode:
+            failures.append(f"{label} expected {mode} benchmark")
+        check(label, row, exact=dict(math_enabled=enabled))
+        for key in ("strlen_fl_ns", "strlen_glibc_ns", "sendrecv_fl_ns", "sendrecv_glibc_ns"):
+            value = row.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                failures.append(f"{label}.{key} expected positive finite time, got {value!r}")
+        if not enabled:
+            check(label, row, exact=dict(abi_decisions_delta=0, pipeline_decisions_delta=0, ffi_pcc_delta=0),
+                  minimum=dict(math_off_delta=663552))
+        elif mode == "hardened":
+            check(label, row, minimum=dict(abi_decisions_delta=73728, ffi_pcc_delta=589824))
+    return failures
 
 
 def load_json(path: Path) -> Any:

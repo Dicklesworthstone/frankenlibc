@@ -1679,6 +1679,16 @@ The optional Markdown report uses the same observations as the JSON. Both scopes
 
 The full check reads existing evidence without launching builds or package trials. Select the measured interposer with `FLC_GENTOO_RELEASE_LIBRARY`, its package campaign with `FLC_GENTOO_RELEASE_DATA`, and the two measured standalone libraries with `WS8_E2E_X86_ARTIFACT` and `WS8_E2E_AARCH64_ARTIFACT`. Inspect `full_claim.checks` for missing evidence and replay commands. The reader still lacks independent execution checks for several goals, including the installed soak and terminal tooling. Those goals remain incomplete even when their tracking issues are closed.
 
+To run the controller probes during a full check, set `FLC_CLAIM_RECON_ROUTING_FIXTURES` as well. This opts into executing the selected interposer in fresh child processes. Use the directory containing the RCH-built `fixture_routing_influence/` and its build receipt. For example, after running `scripts/check_runtime_math_routing_influence_e2e.sh`, set `run` to the directory printed after “Routing observations” and use its `build` directory. If you reused an existing RCH build, use that directory instead.
+
+```bash
+FLC_GENTOO_RELEASE_LIBRARY="$interposer" FLC_CLAIM_RECON_ROUTING_FIXTURES="$run/build" \
+  bash scripts/check_claim_reconciliation.sh target/conformance/routing-claim.json \
+    --scope full --markdown target/conformance/routing-claim.md
+```
+
+Inspect `full_claim.checks.controller_influence.routing` for the individual string, socket and file-read trials, paired glibc measurements and the private run log. Only a matching current release build can earn credit. Bounded checks never run these probes.
+
 The symbol taxonomy is what makes this staged model legible:
 
 - `Implemented` + `RawSyscall` symbols apply to both artifacts.
