@@ -6,7 +6,7 @@
 # 2. The design controller's greedy selection works correctly
 #
 # Exit 0 = PASS, nonzero = FAIL
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -14,37 +14,31 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 echo "=== Submodular-Knapsack Monitor Scheduler E2E Test (bd-06bxm.4) ==="
 echo ""
 
-# Run the specific unit tests
-echo "--- Running per_call_monitor test ---"
-output=$(cargo test --package frankenlibc-membrane --lib per_call_monitor -- --test-threads=1 2>&1)
-if ! echo "${output}" | grep -q "1 passed"; then
-  echo "${output}"
-  echo "FAIL: per_call_monitor test did not pass"
-  exit 1
-fi
-echo "PASS: per_call_monitor_count_bounded_by_budget test passed"
-echo ""
+# Both named properties live in design::tests. Run the module once so they
+# share a binary and a single worker reservation. Preserve Cargo's exit code.
+cd "$REPO_ROOT" || exit 2
+sbh check --need 20G || exit 2
+mkdir -p target
+run="$(mktemp -d "$REPO_ROOT/target/scheduler.XXXXXXXX")"
+export CARGO_TARGET_DIR="$run/cargo-target"
+export RCH_ENV_ALLOWLIST="${RCH_ENV_ALLOWLIST:+$RCH_ENV_ALLOWLIST,}CARGO_TARGET_DIR"
+RCH_REQUIRE_REMOTE=1 rch exec --require-remote --source-content-receipt -- \
+  cargo test --locked -j 1 -p frankenlibc-membrane --lib runtime_math::design::tests:: \
+  -- --test-threads=1 --color never 2>&1 | tee "$run/libtest.log"
+count="$(python3 -B - "$SCRIPT_DIR" "$run/libtest.log" <<'PY'
+from pathlib import Path
+import sys
 
-echo "--- Running greedy_selection test ---"
-output=$(cargo test --package frankenlibc-membrane --lib greedy_selection -- --test-threads=1 2>&1)
-if ! echo "${output}" | grep -q "1 passed"; then
-  echo "${output}"
-  echo "FAIL: greedy_selection test did not pass"
-  exit 1
-fi
-echo "PASS: greedy_selection_achieves_submodular_optimality_bound test passed"
-echo ""
+sys.path.insert(0, sys.argv[1])
+from ws8_build import scheduler_test_count
 
-# Verify the design module compiles with expected interface
-echo "--- Verifying design module interface ---"
-output=$(cargo test --package frankenlibc-membrane --lib design::tests -- --test-threads=1 2>&1)
-if ! echo "${output}" | grep -q "9 passed"; then
-  echo "${output}"
-  echo "FAIL: design module tests did not all pass"
-  exit 1
-fi
-echo "PASS: All 9 design module tests passed"
-echo ""
+try:
+    print(scheduler_test_count(Path(sys.argv[2]).read_text()))
+except ValueError as exc:
+    sys.exit(str(exc))
+PY
+)"
+echo "PASS: all $count design module tests passed"
 
 # Write summary JSON
 SUMMARY_FILE="${REPO_ROOT}/tests/conformance/submodular_scheduler_e2e.v1.json"
@@ -56,7 +50,7 @@ cat > "${SUMMARY_FILE}" <<EOF
   "tests": {
     "per_call_monitor_count_bounded": "pass",
     "greedy_selection_submodular_bound": "pass",
-    "design_module_tests": "pass (9/9)"
+    "design_module_tests": "pass ($count/$count)"
   },
   "overall_status": "pass"
 }

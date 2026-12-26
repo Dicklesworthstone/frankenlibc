@@ -3,18 +3,20 @@
 #
 # Verifies that:
 # 1. OBSERVE_FEEDBACK is enabled in shipped artifact
-# 2. Each kernel output reaches a decision (decisions counter increments)
-# 3. Kernel state vector shows non-zero activity after workload
+# 2. Consultations increase during the workload
+# 3. The ABI and pointer pipeline counts explain the measured increase
 #
 # Exit 0 = PASS, nonzero = FAIL
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
+DRIVER="$SCRIPT_DIR/rch_build_preflight.sh"
+LIB_PATH="$("$DRIVER" --smoke-library --fixtures)" || exit 2
 
 OUT_DIR="${REPO_ROOT}/target/runtime_math_liveness_e2e"
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}" || exit 2
+OUT_DIR="$(mktemp -d "$OUT_DIR/run.XXXXXXXX")" || exit 2
 
 echo "=== Runtime-Math Liveness Gates E2E Test (bd-06bxm.6) ==="
 echo "Library: ${LIB_PATH}"
@@ -22,9 +24,9 @@ echo ""
 
 # Create C fixture that exercises runtime-math and captures kernel state
 FIXTURE_SRC="${OUT_DIR}/fixture_liveness.c"
-FIXTURE_BIN="${OUT_DIR}/fixture_liveness"
 
-cat > "${FIXTURE_SRC}" <<'ENDC'
+cat > "${FIXTURE_SRC}" <<'ENDC' || exit 2
+#define _GNU_SOURCE
 /* fixture_liveness.c — verify runtime-math kernels are live */
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,12 +40,18 @@ cat > "${FIXTURE_SRC}" <<'ENDC'
 extern int __frankenlibc_is_runtime_ready(void) __attribute__((weak));
 extern int __frankenlibc_is_feedback_enabled(void) __attribute__((weak));
 extern uint64_t __frankenlibc_decision_count(void) __attribute__((weak));
-extern char* __frankenlibc_kernel_snapshot_json(void) __attribute__((weak));
-extern void __frankenlibc_free_snapshot_json(char*) __attribute__((weak));
+/* RuntimeRouteCountsSnapshot in runtime_policy.rs. These queries neither
+ * initialize the pointer pipeline nor force recording in strict mode. */
+struct route_counts {
+    uint64_t abi, pipeline, bounds, tls_hits, canary_failures, fingerprint_failures;
+    uint64_t pcc, cached, bypasses;
+    uint32_t cadence_mask, escalated_mask;
+};
+extern int __frankenlibc_runtime_route_counts(struct route_counts *) __attribute__((weak));
 
 int main(int argc, char** argv) {
     if (!__frankenlibc_is_runtime_ready || !__frankenlibc_is_feedback_enabled ||
-        !__frankenlibc_decision_count) {
+        !__frankenlibc_decision_count || !__frankenlibc_runtime_route_counts) {
         fprintf(stderr, "FAIL: FFI symbols not resolved\n");
         return 2;
     }
@@ -60,7 +68,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    struct route_counts before = {0}, after = {0};
     uint64_t decisions_before = __frankenlibc_decision_count();
+    if (__frankenlibc_runtime_route_counts(&before) != 1) return 2;
 
     /* Exercise diverse syscall families to trigger kernel observations */
 
@@ -106,14 +116,13 @@ int main(int argc, char** argv) {
     (void)cmp;
 
     /* Write operations */
-    char tmpfile[] = "/tmp/liveness_test_XXXXXX";
-    fd = mkstemp(tmpfile);
+    fd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
     if (fd >= 0) {
         write(fd, "test\n", 5);
         close(fd);
-        unlink(tmpfile);
     }
 
+    if (__frankenlibc_runtime_route_counts(&after) != 1) return 2;
     uint64_t decisions_after = __frankenlibc_decision_count();
     uint64_t decisions_delta = decisions_after - decisions_before;
 
@@ -127,18 +136,18 @@ int main(int argc, char** argv) {
     }
 
     /* Gate 2: Decisions must have incremented (kernel outputs reached) */
-    if (decisions_delta == 0) {
+    if (decisions_after <= decisions_before) {
         fprintf(stderr, "GATE_FAIL: no decisions recorded after workload\n");
         return 1;
     }
 
-    /* Gate 3: Export kernel snapshot if available */
-    if (__frankenlibc_kernel_snapshot_json && __frankenlibc_free_snapshot_json) {
-        char* snapshot = __frankenlibc_kernel_snapshot_json();
-        if (snapshot) {
-            printf("kernel_snapshot=%s\n", snapshot);
-            __frankenlibc_free_snapshot_json(snapshot);
-        }
+    /* Gate 3: do not count independent bounds checks or fast PCC exits. */
+    printf("abi=%lu pipeline=%lu\n", after.abi - before.abi, after.pipeline - before.pipeline);
+    if (after.abi < before.abi || after.pipeline < before.pipeline ||
+        after.abi - before.abi > decisions_delta ||
+        after.pipeline - before.pipeline != decisions_delta - (after.abi - before.abi)) {
+        fprintf(stderr, "GATE_FAIL: consultation delta disagrees with route counters\n");
+        return 1;
     }
 
     printf("PASS: runtime-math kernels are live (feedback=%d, decisions=%lu)\n",
@@ -147,17 +156,13 @@ int main(int argc, char** argv) {
 }
 ENDC
 
-echo "--- Compiling fixture ---"
-if ! gcc -O2 -o "${FIXTURE_BIN}" "${FIXTURE_SRC}"; then
-  echo "FAIL: compilation failed"
-  exit 1
-fi
+FIXTURE_BIN="$("$DRIVER" --fixture-binary fixture_liveness "$OUT_DIR")" || exit 2
 echo "Compiled: ${FIXTURE_BIN}"
 echo ""
 
 # Test 1: Hardened mode liveness
 echo "--- Test 1: Hardened mode liveness gates ---"
-output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD="${LIB_PATH}" timeout 15 "${FIXTURE_BIN}" 2>&1)
+output=$(timeout 15 env FRANKENLIBC_MODE=hardened LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" 2>&1)
 rc=$?
 echo "${output}"
 if [[ ${rc} -ne 0 ]]; then
@@ -175,7 +180,7 @@ echo ""
 
 # Test 2: Strict mode liveness
 echo "--- Test 2: Strict mode liveness gates ---"
-output=$(FRANKENLIBC_MODE=strict LD_PRELOAD="${LIB_PATH}" timeout 15 "${FIXTURE_BIN}" 2>&1)
+output=$(timeout 15 env FRANKENLIBC_MODE=strict LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" 2>&1)
 rc=$?
 echo "${output}"
 if [[ ${rc} -ne 0 ]]; then
@@ -191,21 +196,21 @@ fi
 echo "PASS: strict mode liveness verified (${decisions} decisions)"
 echo ""
 
-# Test 3: Verify OBSERVE_FEEDBACK cannot be disabled
+# Test 3: Verify OBSERVE_FEEDBACK with no mode or math override
 echo "--- Test 3: OBSERVE_FEEDBACK enabled by default gate ---"
 # Run with default mode and verify feedback is enabled
-output=$(LD_PRELOAD="${LIB_PATH}" timeout 10 "${FIXTURE_BIN}" 2>&1)
-if echo "${output}" | grep -q "feedback_enabled=1"; then
+if output=$(timeout 10 env -u FRANKENLIBC_MODE -u FRANKENLIBC_RUNTIME_MATH LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" 2>&1) &&
+    grep -q "feedback_enabled=1" <<<"$output"; then
   echo "PASS: OBSERVE_FEEDBACK enabled by default"
 else
-  echo "FAIL: OBSERVE_FEEDBACK not enabled by default"
+  echo "FAIL: default feedback check failed: $output"
   exit 1
 fi
 echo ""
 
 # Write summary JSON
 SUMMARY_FILE="${REPO_ROOT}/tests/conformance/runtime_math_liveness_e2e.v1.json"
-cat > "${SUMMARY_FILE}" <<EOF
+cat > "${SUMMARY_FILE}" <<EOF || exit 1
 {
   "schema_version": "runtime_math_liveness_e2e.v1",
   "bead_id": "bd-06bxm.6",

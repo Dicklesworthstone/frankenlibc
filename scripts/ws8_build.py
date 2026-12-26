@@ -845,13 +845,13 @@ def select_library_path(*, existing_only=False, e2e=False, fixtures=False):
         keys.append("FRANKENLIBC_E2E_LIB_PATH")
     if fixtures:
         keys.append("FRANKENLIBC_LIB")
-    expected = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") if fixtures else None
+    expected = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256")
     supplied = {key: pathlib.Path(os.environ[key]).resolve(strict=True) for key in keys if os.environ.get(key)}
     if supplied:
         library = next(iter(supplied.values()))
         if not all(library.samefile(path) for path in supplied.values()):
             raise ValueError("conflicting library pins: " + ", ".join(supplied))
-    elif fixtures and (existing_only or expected):
+    elif expected or (fixtures and existing_only):
         raise ValueError("fixture replay requires an explicit library pin")
     elif existing_only:
         # The legacy CRT probe explicitly runs against an existing build.
@@ -1382,6 +1382,29 @@ def stdio_fixtures():
     }
 
 
+def runtime_fixtures(directory):
+    """Keep generated probes in their run directory, including both ELF startup layouts."""
+    startup = ["-O2", "-pthread", "-Wl,-init,probe_elf_init"]
+    variants = {
+        "fixture_runtime_ready_arm": (
+            ROOT / "tests/integration/fixture_runtime_ready_arm.cpp",
+            ["-std=c++17", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror"], ["-pthread", "-ldl"]),
+        "fixture_cxx_ctors": (directory / "fixture_cxx_ctors.cpp", ["-O2"], []),
+        "fixture_observe_feedback": (directory / "fixture_observe_feedback.c", ["-O2"], []),
+        "fixture_pcc_double_free": (directory / "fixture_pcc_double_free.c", ["-O2", "-fno-builtin"], []),
+        "fixture_liveness": (directory / "fixture_liveness.c", ["-O2", "-fno-builtin"], []),
+        "fixture_routing_influence": (directory / "fixture_routing_influence.c",
+                                      ["-O2", "-pthread", "-fPIE", "-pie"], ["-ldl"]),
+        "fixture_killswitch": (directory / "fixture_killswitch.c", [*startup, "-fPIE", "-pie"], ["-ldl"]),
+        # PIC keeps weak imports dynamic even in the fixed-address executable.
+        "fixture_killswitch_nonpie": (directory / "fixture_killswitch.c", [*startup, "-fPIC", "-no-pie"], ["-ldl"]),
+    }
+    return {
+        name: (source, ["g++" if source.suffix == ".cpp" else "gcc", *flags, source.name, "-o", "probe", *libs])
+        for name, (source, flags, libs) in variants.items()
+    }
+
+
 def prepare_fixture(directory, source, name, command, *, reuse_only=False):
     """Publish a complete fixture atomically. A failed link leaves other remote results reusable."""
     # RCH hashes the shell-quoted command. It quotes arguments containing
@@ -1426,6 +1449,97 @@ def prepare_fixture(directory, source, name, command, *, reuse_only=False):
 def on_rch_worker():
     return (os.environ.get("RCH_CARGO_WRAPPER_ORIGIN") == "rch"
             and os.environ.get("RCH_CARGO_WRAPPER_BYPASS") == "1")
+
+
+def routing_failures(interventions, large_interventions, comparisons):
+    """Evaluate every matched control even if the first family already failed."""
+    failures = []
+
+    def check(label, row, *, exact=None, minimum=None, maximum=None):
+        for relation, requirements in (("=", exact), (">=", minimum), ("<=", maximum)):
+            for key, bound in (requirements or {}).items():
+                value = row.get(key)
+                if (type(value) is not int or value < 0
+                        or (relation == "=" and value != bound)
+                        or (relation == ">=" and value < bound)
+                        or (relation == "<=" and value > bound)):
+                    failures.append(f"{label}.{key} expected {relation} {bound}, got {value!r}")
+
+    def check_trials(rows, size, name, probe, family, calls):
+        for case, history, enabled in (("hardened_math_on_adverse", 1, 1),
+                                       ("hardened_math_on_benign", 0, 1),
+                                       ("hardened_math_off_adverse", 1, 0)):
+            row = rows[name][case]
+            label = f"{size}.{name}.{case}"
+            if row.get("probe") != probe:
+                failures.append(f"{label}.probe expected {probe}")
+            check(label, row, exact=dict(bytes=size, adverse=history, math_enabled=enabled, caught_within_16=3))
+            if enabled:
+                mask = row.get("escalated_mask")
+                if type(mask) is not int or mask < 0 or ((mask >> family) & 1) != history:
+                    failures.append(f"{label}.escalated_mask expected bit {family} = {history}, got {mask!r}")
+            else:
+                check(label, row, exact=dict(abi_decisions_delta=0), minimum=dict(math_off_delta=calls))
+            if history and enabled:
+                check(label, row, exact=dict(snap_ok=1, snap_family=family, caught_immediate=3),
+                      minimum=dict(abi_decisions_delta=calls, canary_failures_delta=3))
+            else:
+                check(label, row, maximum=dict(caught_immediate=1))
+            if probe == "hot":
+                check(label, row, exact=dict(heals_delta=64 * history,
+                                             cadence_mask=0 if history and enabled else 15))
+                if enabled:
+                    check(label, row, minimum=dict(pipeline_decisions_delta=1))
+                    if history:
+                        check(label, row, minimum=dict(hot_cached_delta=3))
+                else:
+                    check(label, row, exact=dict(pipeline_decisions_delta=0))
+
+    for size, rows in ((256, interventions), (32768, large_interventions)):
+        check_trials(rows, size, "hot_string_memory", "hot", 2, 64)
+        check_trials(rows, size, "synchronous_socket_send", "socket", 13, 130)
+        check_trials(rows, size, "synchronous_iofd_pread", "iofd", 12, 130)
+
+    for label, mode, enabled in (("strict_math_on", "strict", 1), ("hardened_math_on", "hardened", 1),
+                                 ("hardened_math_off", "hardened", 0)):
+        row = comparisons[label]
+        if row.get("probe") != "bench" or row.get("mode") != mode:
+            failures.append(f"{label} expected {mode} benchmark")
+        check(label, row, exact=dict(math_enabled=enabled))
+        for key in ("strlen_fl_ns", "strlen_glibc_ns", "sendrecv_fl_ns", "sendrecv_glibc_ns"):
+            value = row.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                failures.append(f"{label}.{key} expected positive finite time, got {value!r}")
+    check("hardened_math_off", comparisons["hardened_math_off"],
+          exact=dict(abi_decisions_delta=0, pipeline_decisions_delta=0, ffi_pcc_delta=0),
+          minimum=dict(math_off_delta=663552))
+    check("hardened_math_on", comparisons["hardened_math_on"],
+          minimum=dict(abi_decisions_delta=73728, ffi_pcc_delta=589824))
+    return failures
+
+
+def scheduler_test_count(output):
+    """Require one complete libtest run of the production design module."""
+    required = {
+        "plan_respects_budget", "hardened_selects_at_least_as_many_probes",
+        "high_risk_forces_safety_probes", "identifiability_increases_with_observations",
+        "identifiability_matches_information_volume_after_updates_and_forgetting",
+        "fast_path_over_budget_shrinks_budget_and_defers_expensive_topology_probes",
+        "high_risk_keeps_topology_probes_eligible_even_when_over_budget",
+        "summary_tracks_last_selected_plan", "per_call_monitor_count_bounded_by_budget",
+        "greedy_selection_achieves_submodular_optimality_bound", "rank_one_logdet_gain_matches_full_update",
+    }
+    tests = re.findall(r"^test runtime_math::design::tests::(\w+) \.\.\. ok$", output, re.M)
+    if missing := required - set(tests):
+        raise ValueError(f"missing scheduler tests: {sorted(missing)}")
+    count = len(tests)
+    summaries = [line for line in output.splitlines() if line.startswith("test result:")]
+    if (len(set(tests)) != count or len(summaries) != 1
+            or re.findall(r"^running (\d+) tests$", output, re.M) != [str(count)]
+            or not summaries[0].startswith(f"test result: ok. {count} passed; 0 failed; 0 ignored;")
+            or "[RCH] local" in output):
+        raise ValueError("ambiguous or incomplete scheduler test run")
+    return count
 
 
 def fixture_test_binary(output, package, target, retrieved):
@@ -1485,7 +1599,8 @@ def build_fixture_test(package, target):
 
 def stage_fixture(name, bin_dir):
     """Use the CI suite's checked executable, or compile the spec command once on RCH."""
-    if native := stdio_fixtures().get(name):
+    runtime = runtime_fixtures(bin_dir).get(name)
+    if native := runtime or stdio_fixtures().get(name):
         source, command = native
         output = name
     else:
@@ -1508,6 +1623,10 @@ def stage_fixture(name, bin_dir):
     else:
         if reuse:
             directory = pathlib.Path(reuse).resolve(strict=True)
+        elif runtime:
+            # The feedback and strict probes share a run, never an ambient target binary.
+            directory = bin_dir / "build"
+            directory.mkdir(exist_ok=True)
         else:
             (ROOT / "target").mkdir(exist_ok=True)
             directory = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "target", prefix="fixture-"))

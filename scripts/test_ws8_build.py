@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -459,12 +460,17 @@ class SmokeLibrary(unittest.TestCase):
         cached.symlink_to(sys.executable)
         for script in ("bd1qy_mutex_fixture_run.sh", "bd1f35_thread_stress_run.sh", "check_allocator_e2e.sh",
                        "bd15n2_fixture_gap_fill_run.sh", "c_fixture_suite.sh", "check_setjmp_native.sh",
-                       "check_stdio_native.sh"):
+                       "check_stdio_native.sh", "check_runtime_math_live_e2e.sh", "check_runtime_ready_arm_e2e.sh",
+                       "check_observe_feedback_e2e.sh", "check_strict_observation_e2e.sh", "check_pcc_double_free_e2e.sh",
+                       "check_runtime_math_liveness_e2e.sh", "check_runtime_math_routing_influence_e2e.sh",
+                       "check_runtime_math_killswitch_e2e.sh"):
             shutil.copy2(ROOT / "scripts" / script, self.scripts)
             for settings, reason in (
                 ({"FRANKENLIBC_LIB": str(self.root / "missing.so")}, "missing.so"),
                 ({"FRANKENLIBC_E2E_LIB_PATH": str(cached), "FRANKENLIBC_TEST_LIBRARY": __file__}, "conflicting"),
                 ({"E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "explicit library pin"),
+                ({"FRANKENLIBC_TEST_LIBRARY": str(cached), "E2E_EXPECTED_LIBRARY_SHA256": "0" * 64},
+                 "SHA-256 mismatch"),
             ):
                 with self.subTest(script=script, reason=reason):
                     result = self.invoke(script, **settings)
@@ -677,6 +683,8 @@ class SmokeLibrary(unittest.TestCase):
         for args, env, reason in (
             (["--existing-only"], {}, "no existing"),
             ([], {"FRANKENLIBC_TEST_LIBRARY": host}, "missing runtime exports"),
+            ([], {"FRANKENLIBC_TEST_LIBRARY": host, "E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "SHA-256 mismatch"),
+            ([], {"E2E_EXPECTED_LIBRARY_SHA256": digest(Path(host))}, "explicit library pin"),
             ([], {"FRANKENLIBC_SMOKE_LIB_PATH": str(ambiguous)}, "invalid smoke library path"),
             ([], {"FRANKENLIBC_TEST_LIBRARY": host, "FRANKENLIBC_SMOKE_LIB_PATH": sys.executable}, "conflicting"),
             (["--unknown"], {}, "usage:"),
@@ -687,6 +695,127 @@ class SmokeLibrary(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn(reason, result.stderr)
                 self.assertFalse((self.root / "target").exists())
+
+    def test_arming_rejects_conflicting_option_before_build(self):
+        script = "check_runtime_ready_arm_e2e.sh"
+        shutil.copy2(ROOT / "scripts" / script, self.scripts)
+        result = self.invoke(script, "--library", sys.executable, FRANKENLIBC_TEST_LIBRARY=__file__)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("conflicting library pins", result.stderr)
+        self.assertFalse((self.root / "target").exists())
+
+    def test_runtime_probes_require_their_own_build_receipts(self):
+        builds = self.root / "receipts"
+        builds.mkdir()
+        variants = ws8_build.runtime_fixtures(self.root)
+        self.assertEqual(set(variants), {
+            "fixture_runtime_ready_arm", "fixture_cxx_ctors", "fixture_observe_feedback",
+            "fixture_pcc_double_free", "fixture_liveness", "fixture_routing_influence",
+            "fixture_killswitch", "fixture_killswitch_nonpie",
+        })
+        for name, (source, command) in variants.items():
+            with self.subTest(name=name):
+                if source.parent == self.root and not source.exists():
+                    source.write_text("/* No worker build is permitted during replay. */\n")
+                self.assertEqual(command[0], "g++" if source.suffix == ".cpp" else "gcc")
+                self.assertEqual(command[command.index("-o") - 1:command.index("-o") + 2], [source.name, "-o", "probe"])
+                if name.startswith("fixture_killswitch"):
+                    self.assertIn("-Wl,-init,probe_elf_init", command)
+                    self.assertIn("-no-pie" if name.endswith("_nonpie") else "-pie", command)
+                if name in ("fixture_runtime_ready_arm", "fixture_pcc_double_free", "fixture_liveness"):
+                    self.assertIn("-fno-builtin", command)
+                if name == "fixture_runtime_ready_arm":
+                    dest = self.root / "tests/integration"
+                    dest.mkdir(parents=True)
+                    shutil.copy2(source, dest)
+                stale = self.root / name
+                stale.write_bytes(b"stale probe")
+                stale.chmod(0o755)
+                result = self.invoke("rch_build_preflight.sh", "--fixture-binary", name, self.root,
+                                     FLC_FIXTURE_REUSE_DIR=str(builds))
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn("missing or indirect fixture build", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(stale.read_bytes(), b"stale probe")
+        self.assertEqual(list(builds.iterdir()), [])
+
+    def test_scheduler_requires_every_real_design_test_once(self):
+        source = (ROOT / "crates/frankenlibc-membrane/src/runtime_math/design.rs").read_text()
+        names = re.findall(r"#\[test\]\s+fn (\w+)\(\)", source)
+        self.assertGreaterEqual(len(names), 11)
+
+        def transcript(cases):
+            return "\n".join([
+                f"running {len(cases)} tests",
+                *(f"test runtime_math::design::tests::{name} ... ok" for name in cases),
+                f"test result: ok. {len(cases)} passed; 0 failed; 0 ignored; 0 measured; 80 filtered out",
+            ])
+
+        complete = transcript(names)
+        self.assertEqual(ws8_build.scheduler_test_count(complete), len(names))
+        for invalid in (transcript([]), transcript(names[:9]), transcript(names + names[:1]),
+                        transcript([*names[:-1], "different_test"]), complete + "\n" + complete,
+                        complete.replace("0 ignored", "1 ignored"), complete.replace("0 failed", "1 failed"),
+                        complete.replace("design::", "other::", 1), "[RCH] local\n" + complete):
+            with self.assertRaises(ValueError):
+                ws8_build.scheduler_test_count(invalid)
+
+    def test_routing_controls_at_boundaries_and_one_field_outside(self):
+        # Parser inputs only. No library, live caller or release report is produced.
+        hot, socket, iofd = "hot_string_memory", "synchronous_socket_send", "synchronous_iofd_pread"
+        adverse, benign, disabled = "hardened_math_on_adverse", "hardened_math_on_benign", "hardened_math_off_adverse"
+        groups = {}
+        for label, probe, family, minimum in ((hot, "hot", 2, 64), (socket, "socket", 13, 130), (iofd, "iofd", 12, 130)):
+            groups[label] = {
+                adverse: dict(probe=probe, adverse=1, math_enabled=1, escalated_mask=1 << family,
+                              snap_ok=1, snap_family=family, caught_immediate=3, caught_within_16=3,
+                              abi_decisions_delta=minimum, canary_failures_delta=3),
+                benign: dict(probe=probe, adverse=0, math_enabled=1, escalated_mask=0,
+                             caught_immediate=1, caught_within_16=3),
+                disabled: dict(probe=probe, adverse=1, math_enabled=0, abi_decisions_delta=0,
+                               math_off_delta=minimum, caught_immediate=1, caught_within_16=3),
+            }
+        groups[hot][adverse].update(heals_delta=64, pipeline_decisions_delta=1, hot_cached_delta=3, cadence_mask=0)
+        groups[hot][benign].update(heals_delta=0, pipeline_decisions_delta=1, cadence_mask=15)
+        groups[hot][disabled].update(heals_delta=64, pipeline_decisions_delta=0, cadence_mask=15)
+        times = dict(probe="bench", strlen_fl_ns=1.0, strlen_glibc_ns=1.0, sendrecv_fl_ns=2.0, sendrecv_glibc_ns=2.0)
+        pairs = {
+            "strict_math_on": dict(times, mode="strict", math_enabled=1),
+            "hardened_math_on": dict(times, mode="hardened", math_enabled=1,
+                                     abi_decisions_delta=73728, ffi_pcc_delta=589824),
+            "hardened_math_off": dict(times, mode="hardened", math_enabled=0, abi_decisions_delta=0,
+                                      pipeline_decisions_delta=0, ffi_pcc_delta=0, math_off_delta=663552),
+        }
+        large = {key: {case: dict(row, bytes=32768) for case, row in cases.items()} for key, cases in groups.items()}
+        for cases in groups.values():
+            for row in cases.values():
+                row["bytes"] = 256
+        self.assertEqual(ws8_build.routing_failures(groups, large, pairs), [])
+        rows = {f"{size}.{family}.{case}": row for size, data in ((256, groups), (32768, large))
+                for family, cases in data.items() for case, row in cases.items()}
+        for label, row in {**rows, **pairs}.items():
+            for key, value in list(row.items()):
+                with self.subTest(label=label, key=key):
+                    if isinstance(value, str):
+                        wrong = "other"
+                    elif key.endswith("_ns"):
+                        wrong = float("nan")
+                    elif key == "escalated_mask":
+                        wrong = 0 if value else 0xffff
+                    elif key == "caught_immediate" and value == 1:
+                        wrong = 2
+                    else:
+                        wrong = value - 1 if value else 1
+                    row[key] = wrong
+                    errors = ws8_build.routing_failures(groups, large, pairs)
+                    row[key] = value
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn(label, errors[0])
+        groups[hot][adverse]["snap_family"] = 1
+        groups[socket][benign]["caught_immediate"] = 3
+        del groups[iofd][disabled]["math_off_delta"]
+        self.assertEqual(len(ws8_build.routing_failures(groups, large, pairs)), 3)
+        self.assertEqual(len(ws8_build.routing_failures(large, large, pairs)), 9)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_runtime_suite_stops_on_single_blocked_build_before_components(self):

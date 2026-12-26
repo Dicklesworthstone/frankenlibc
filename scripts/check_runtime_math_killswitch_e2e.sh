@@ -23,23 +23,21 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-LIB_PATH=""
-if [[ "${1:-}" != "--compile-fixture" ]]; then
-  LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
-fi
+DRIVER="${SCRIPT_DIR}/rch_build_preflight.sh"
+LIB_PATH="$("$DRIVER" --smoke-library --fixtures)" || exit 2
 
 OUT_DIR="${REPO_ROOT}/target/runtime_math_killswitch_e2e"
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}" || exit 2
+WORK_DIR="$(mktemp -d "$OUT_DIR/run.XXXXXXXX")" || exit 2
 
 echo "=== Runtime-Math Kill-Switch E2E Test (bd-06bxm.9) ==="
 echo "Library: ${LIB_PATH}"
 echo ""
 
 # Create C fixture to test kill-switch
-FIXTURE_SRC="${OUT_DIR}/fixture_killswitch.c"
-FIXTURE_BIN="${OUT_DIR}/fixture_killswitch"
+FIXTURE_SRC="${WORK_DIR}/fixture_killswitch.c"
 
-cat > "${FIXTURE_SRC}" <<'ENDC'
+cat > "${FIXTURE_SRC}" <<'ENDC' || exit 2
 #define _GNU_SOURCE
 #include <dlfcn.h>
 /* fixture_killswitch.c — verify FRANKENLIBC_RUNTIME_MATH kill-switch */
@@ -531,25 +529,15 @@ int main(int argc, char** argv) {
 }
 ENDC
 
-echo "--- Compiling fixture ---"
-if [[ "${1:-}" == "--compile-fixture" ]]; then
-  # Internal RCH job entry: generate the source on the worker because target/
-  # is deliberately excluded from source synchronization.
-  gcc -O2 -pthread -fPIE -pie -Wl,-init,probe_elf_init -o "${FIXTURE_BIN}" "${FIXTURE_SRC}" -ldl || exit $?
-  # PIC code keeps weak diagnostic imports dynamically resolvable even though
-  # -no-pie makes the executable itself fixed-address (ELF ET_EXEC).
-  gcc -O2 -pthread -fPIC -no-pie -Wl,-init,probe_elf_init -o "${FIXTURE_BIN}_nonpie" "${FIXTURE_SRC}" -ldl
-  exit $?
-fi
-if ! RCH_REQUIRE_REMOTE=1 rch exec --job --result-dir target/runtime_math_killswitch_e2e -- bash scripts/check_runtime_math_killswitch_e2e.sh --compile-fixture; then
-  echo "FAIL: compilation failed"
-  exit 1
+FIXTURE_BIN="$("$DRIVER" --fixture-binary fixture_killswitch "$WORK_DIR")" || exit 2
+if [[ "${1:-}" == --startup-auxv || "${1:-}" == --thread-signal ]]; then
+  NONPIE_BIN="$("$DRIVER" --fixture-binary fixture_killswitch_nonpie "$WORK_DIR")" || exit 2
 fi
 echo "Compiled: ${FIXTURE_BIN}"
 echo ""
 
 if [[ "${1:-}" == "--startup-auxv" ]]; then
-  for probe_bin in "${FIXTURE_BIN}" "${FIXTURE_BIN}_nonpie"; do
+  for probe_bin in "${FIXTURE_BIN}" "$NONPIE_BIN"; do
     for probe_mode in strict hardened; do
       timeout 15 env -u FRANKENLIBC_STARTUP_DELEGATE FRANKENLIBC_MODE="${probe_mode}" LD_PRELOAD="${LIB_PATH}" "${probe_bin}" --startup-auxv || exit 1
     done
@@ -593,7 +581,7 @@ if [[ "${1:-}" == "--policy-cost" ]]; then
 fi
 
 if [[ "${1:-}" == "--thread-signal" ]]; then
-  for probe_bin in "${FIXTURE_BIN}" "${FIXTURE_BIN}_nonpie"; do
+  for probe_bin in "${FIXTURE_BIN}" "$NONPIE_BIN"; do
     echo "Constructor fixture: ${probe_bin}"
     timeout 15 env -u LD_PRELOAD FRANKENLIBC_PROBE_CONSTRUCTOR=1 "${probe_bin}" --constructor-host-control
     rc=$?
@@ -734,7 +722,7 @@ echo ""
 
 # Write summary JSON
 SUMMARY_FILE="${OUT_DIR}/runtime_math_killswitch_e2e.v1.json"
-cat > "${SUMMARY_FILE}" <<EOF
+cat > "${SUMMARY_FILE}" <<EOF || exit 1
 {
   "schema_version": "runtime_math_killswitch_e2e.v1",
   "bead_id": "bd-06bxm.9",

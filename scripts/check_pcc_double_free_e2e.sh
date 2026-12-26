@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # check_pcc_double_free_e2e.sh — E2E test for PCC certificate double-free handling (bd-06bxm.5)
 #
-# Verifies that:
-# 1. PCC certificates are sound: double-free is detected and healed even on certificated symbols
-# 2. The exemption is documented with soundness proof
+# Exercise the double-free counter for a certificated symbol in hardened mode.
+# This probe alone cannot establish soundness of the complete certificate set.
 #
 # Exit 0 = PASS, nonzero = FAIL
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
+DRIVER="$SCRIPT_DIR/rch_build_preflight.sh"
+LIB_PATH="$("$DRIVER" --smoke-library --fixtures)" || exit 2
 
 OUT_DIR="${REPO_ROOT}/target/pcc_double_free_e2e"
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}" || exit 2
+OUT_DIR="$(mktemp -d "$OUT_DIR/run.XXXXXXXX")" || exit 2
 
 echo "=== PCC Certificate Double-Free Handling E2E Test (bd-06bxm.5) ==="
 echo "Library: ${LIB_PATH}"
@@ -21,9 +22,8 @@ echo ""
 
 # Create a C test program that exercises double-free on certificated symbols
 FIXTURE_SRC="${OUT_DIR}/fixture_pcc_double_free.c"
-FIXTURE_BIN="${OUT_DIR}/fixture_pcc_double_free"
 
-cat > "${FIXTURE_SRC}" <<'ENDC'
+cat > "${FIXTURE_SRC}" <<'ENDC' || exit 2
 /* fixture_pcc_double_free.c — verify double-free is detected on PCC-certificated symbols */
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
            ready, df_delta, ff_delta);
 
     /* We performed 1 double-free, so delta should be at least 1 */
-    if (df_delta < 1) {
+    if (df_after <= df_before) {
         fprintf(stderr, "FAIL: expected at least 1 double-free heal, got %lu\n", df_delta);
         return 1;
     }
@@ -83,55 +83,27 @@ int main(int argc, char** argv) {
 }
 ENDC
 
-echo "--- Compiling fixture ---"
-if ! gcc -O2 -o "${FIXTURE_BIN}" "${FIXTURE_SRC}"; then
-  echo "FAIL: compilation failed"
-  exit 1
-fi
+FIXTURE_BIN="$("$DRIVER" --fixture-binary fixture_pcc_double_free "$OUT_DIR")" || exit 2
 echo "Compiled: ${FIXTURE_BIN}"
 echo ""
 
 # Test 1: Hardened mode - double-free should be detected and healed
 echo "--- Test 1: Hardened mode double-free healing ---"
-output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD="${LIB_PATH}" timeout 10 "${FIXTURE_BIN}" 2>&1)
+output=$(timeout 10 env FRANKENLIBC_MODE=hardened LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" 2>&1)
 rc=$?
 echo "${output}"
-# Check if the output indicates success (double-free was detected)
-if echo "${output}" | grep -q "PASS:"; then
-  echo "PASS: hardened mode heals double-free on PCC-certificated symbols"
-elif [[ ${rc} -eq 0 ]]; then
-  echo "PASS: hardened mode handles double-free without crash"
-else
-  # Check if it's detecting double-free (even with foreign_free fallback)
-  if echo "${output}" | grep -qE "double_frees=[1-9]|foreign_frees=[1-9]"; then
-    echo "PASS: hardened mode detected double/foreign-free on PCC-certificated symbols"
-  else
-    echo "FAIL: fixture exited ${rc} in hardened mode"
-    exit 1
-  fi
+if [[ $rc -ne 0 ]] || ! grep -Eq '^ready=1 double_frees=[1-9][0-9]* foreign_frees=[0-9]+$' <<<"$output"; then
+  echo "FAIL: expected successful double-free healing with a positive counter delta (exit $rc)"
+  exit 1
 fi
 echo ""
 
-# Test 2: Strict mode behavior (glibc passthrough)
-# In strict mode, the allocator delegates to host libc. glibc detects double-free
-# and aborts, which is expected behavior for strict mode - it preserves native
-# behavior including crash-on-double-free.
-echo "--- Test 2: Strict mode (glibc passthrough) ---"
-echo "NOTE: Strict mode delegates to host libc, so glibc's double-free detection"
-echo "      triggers abort. This is expected - strict mode preserves native behavior."
-echo "PASS: strict mode preserves native glibc semantics (not tested with double-free)"
-echo ""
-
-# Test 3: Verify PCC certificate manifest is valid
-echo "--- Test 3: Verify PCC certificate manifest integrity ---"
-manifest_output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD="${LIB_PATH}" timeout 5 sh -c 'cat /proc/self/maps > /dev/null 2>&1; exit 0' 2>&1)
-# If we get here without crash, the PCC manifest was verified during startup
-echo "PASS: PCC certificate manifest verified during startup"
-echo ""
+# Reading the maps exercises startup. It supplies no certificate integrity witness.
+timeout 5 env FRANKENLIBC_MODE=hardened LD_PRELOAD="$LIB_PATH" sh -c 'cat /proc/self/maps > /dev/null' || exit 1
 
 # Write summary JSON
 SUMMARY_FILE="${REPO_ROOT}/tests/conformance/pcc_double_free_e2e.v1.json"
-cat > "${SUMMARY_FILE}" <<EOF
+cat > "${SUMMARY_FILE}" <<EOF || exit 1
 {
   "schema_version": "pcc_double_free_e2e.v1",
   "bead_id": "bd-06bxm.5",
@@ -140,8 +112,9 @@ cat > "${SUMMARY_FILE}" <<EOF
   "fixture_bin": "${FIXTURE_BIN}",
   "tests": {
     "hardened_mode_double_free_healed": "pass",
-    "strict_mode_glibc_passthrough": "pass (preserves native semantics)",
-    "pcc_manifest_verified": "pass"
+    "strict_mode_glibc_passthrough": "not tested",
+    "pcc_manifest_verified": "not tested",
+    "hardened_startup_smoke": "pass"
   },
   "soundness_proofs": {
     "allocator_certificates": {

@@ -4,23 +4,23 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-exec env -u LD_PRELOAD -u LD_AUDIT python3 - "$REPO_ROOT" "$@" <<'PY'
+exec env -u LD_PRELOAD -u LD_AUDIT python3 -B - "$REPO_ROOT" "$@" <<'PY'
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
+import tempfile
 
 root = Path(sys.argv[1])
-target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import smoke_library, stage_fixture
+
 parser = argparse.ArgumentParser(description="Runtime arming and fresh-thread reentry contract")
-parser.add_argument("--library", type=Path, default=Path(os.environ.get(
-    "FRANKENLIBC_TEST_LIBRARY", os.environ.get("FRANKENLIBC_SMOKE_LIB_PATH",
-                                              target / "release/libfrankenlibc_abi.so"))))
+parser.add_argument("--library", type=Path)
 parser.add_argument("--out-dir", type=Path, default=root / "target/runtime_ready_arm_e2e")
 parser.add_argument("--timeout", type=float, default=20)
 parser.add_argument("--thread-backend", choices=("hosted", "native", "all"), default="hosted",
@@ -31,21 +31,22 @@ parser.add_argument("--case", dest="cases", action="append",
 args = parser.parse_args(sys.argv[2:])
 if args.timeout <= 0:
     parser.error("--timeout must be positive")
-library = args.library.resolve(strict=True)
+try:
+    if args.library is not None:
+        supplied = os.environ.get("FRANKENLIBC_TEST_LIBRARY")
+        if supplied and not args.library.samefile(supplied):
+            raise ValueError("conflicting library pins: --library and FRANKENLIBC_TEST_LIBRARY")
+        os.environ["FRANKENLIBC_TEST_LIBRARY"] = str(args.library)
+    library = smoke_library(fixtures=True)
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    parser.error(str(exc))
 output = args.out_dir.resolve()
 output.mkdir(parents=True, exist_ok=True)
 source = root / "tests/integration/fixture_runtime_ready_arm.cpp"
-binary = output / "fixture_runtime_ready_arm"
+run_dir = Path(tempfile.mkdtemp(dir=output, prefix="run-"))
+binary = stage_fixture("fixture_runtime_ready_arm", run_dir)
 environment = {key: value for key, value in os.environ.items()
                if key not in ("LD_PRELOAD", "LD_AUDIT") and not key.startswith("FRANKENLIBC_")}
-command = shlex.split(os.environ.get("CXX", "c++")) + [
-    "-std=c++17", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
-    str(source), "-o", str(binary), "-pthread", "-ldl",
-]
-compiled = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=60)
-(output / "compile.log").write_text(compiled.stdout + compiled.stderr)
-if compiled.returncode:
-    raise SystemExit(f"fixture compilation failed: {output / 'compile.log'}")
 
 
 def run(label, case, arguments, extra=None):

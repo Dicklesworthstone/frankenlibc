@@ -9,10 +9,19 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-LIB_PATH="$("${SCRIPT_DIR}/rch_build_preflight.sh" --smoke-library)" || exit 2
+DRIVER="$SCRIPT_DIR/rch_build_preflight.sh"
+LIB_PATH="$("$DRIVER" --smoke-library --fixtures)" || exit 2
 
-OUT_DIR="${REPO_ROOT}/target/observe_feedback_e2e"
-mkdir -p "${OUT_DIR}"
+base="$REPO_ROOT/target/observe_feedback_e2e"
+mkdir -p "$base" || exit 2
+if [[ $# == 2 && $1 == --out-dir ]]; then
+  OUT_DIR="$2"
+  mkdir "$OUT_DIR" || exit 2
+elif [[ $# == 0 || ( $# == 1 && $1 == --strict-probe ) ]]; then
+  OUT_DIR="$(mktemp -d "$base/run.XXXXXXXX")" || exit 2
+else
+  exit 2
+fi
 
 echo "=== OBSERVE_FEEDBACK E2E Test (bd-06bxm.2) ==="
 echo "Library: ${LIB_PATH}"
@@ -20,9 +29,9 @@ echo ""
 
 # Create a C test program that exercises FFI exports
 FIXTURE_SRC="${OUT_DIR}/fixture_observe_feedback.c"
-FIXTURE_BIN="${OUT_DIR}/fixture_observe_feedback"
 
-cat > "${FIXTURE_SRC}" <<'ENDC'
+cat > "${FIXTURE_SRC}" <<'ENDC' || exit 2
+#define _GNU_SOURCE
 /* fixture_observe_feedback.c — verify feedback is enabled and decisions are counted */
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,13 +85,11 @@ int main(int argc, char** argv) {
     stat("/etc/passwd", &st);
     stat("/etc/hosts", &st);
 
-    /* Create and remove a temp file */
-    char tmpfile[] = "/tmp/frankenlibc_feedback_test_XXXXXX";
-    fd = mkstemp(tmpfile);
+    /* Exercise a write without leaving a named file in a shared directory. */
+    fd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
     if (fd >= 0) {
         write(fd, "test\n", 5);
         close(fd);
-        unlink(tmpfile);
     }
 
     uint64_t decisions_after = __frankenlibc_decision_count();
@@ -111,17 +118,16 @@ int main(int argc, char** argv) {
 }
 ENDC
 
-echo "--- Compiling fixture ---"
-if ! gcc -O2 -o "${FIXTURE_BIN}" "${FIXTURE_SRC}"; then
-  echo "FAIL: compilation failed"
-  exit 1
+FIXTURE_BIN="$("$DRIVER" --fixture-binary fixture_observe_feedback "$OUT_DIR")" || exit 2
+if [[ "${1:-}" == --strict-probe ]]; then
+  exec timeout 10 env FRANKENLIBC_MODE=strict LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" --require-decisions
 fi
 echo "Compiled: ${FIXTURE_BIN}"
 echo ""
 
 # Test 1: Strict mode (feedback enabled but fast path skips decisions)
 echo "--- Test 1: Strict mode (feedback enabled, decisions may be skipped) ---"
-output=$(FRANKENLIBC_MODE=strict LD_PRELOAD="${LIB_PATH}" timeout 10 "${FIXTURE_BIN}" 2>&1)
+output=$(timeout 10 env FRANKENLIBC_MODE=strict LD_PRELOAD="${LIB_PATH}" "${FIXTURE_BIN}" 2>&1)
 rc=$?
 echo "${output}"
 if [[ ${rc} -ne 0 ]]; then
@@ -133,7 +139,7 @@ echo ""
 
 # Test 2: Hardened mode (feedback enabled and decisions counted)
 echo "--- Test 2: Hardened mode (feedback enabled, decisions counted) ---"
-output=$(FRANKENLIBC_MODE=hardened LD_PRELOAD="${LIB_PATH}" timeout 10 "${FIXTURE_BIN}" --require-decisions 2>&1)
+output=$(timeout 10 env FRANKENLIBC_MODE=hardened LD_PRELOAD="${LIB_PATH}" "${FIXTURE_BIN}" --require-decisions 2>&1)
 rc=$?
 echo "${output}"
 if [[ ${rc} -ne 0 ]]; then
@@ -145,7 +151,7 @@ echo ""
 
 # Write summary JSON
 SUMMARY_FILE="${REPO_ROOT}/tests/conformance/observe_feedback_e2e.v1.json"
-cat > "${SUMMARY_FILE}" <<EOF
+cat > "${SUMMARY_FILE}" <<EOF || exit 1
 {
   "schema_version": "observe_feedback_e2e.v1",
   "bead_id": "bd-06bxm.2",
