@@ -1038,7 +1038,7 @@
           "snippet": "FRANKENLIBC_E2E_LIB_PATH=sys.executable, E2E_EXPECTED_LIBRARY_SHA256=\"0\" * 64)"
         },
         {
-          "line": 885,
+          "line": 906,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -1729,7 +1729,7 @@
       "write_count": 0
     },
     {
-      "access_count": 13,
+      "access_count": 15,
       "accesses": [
         {
           "line": 279,
@@ -1772,6 +1772,20 @@
           "path": "scripts/check_allocation_integrity.py",
           "scope": "scripts",
           "snippet": "child_env.update(FRANKENLIBC_LOG=str(runtime_log), FRANKENLIBC_HEAL_LOG=\"0\")"
+        },
+        {
+          "line": 718,
+          "operation": "reference",
+          "path": "scripts/check_runtime_math_routing_influence_e2e.sh",
+          "scope": "scripts",
+          "snippet": "const char *logging = getenv(\"FRANKENLIBC_HEAL_LOG\");"
+        },
+        {
+          "line": 750,
+          "operation": "write",
+          "path": "scripts/check_runtime_math_routing_influence_e2e.sh",
+          "scope": "scripts",
+          "snippet": "FRANKENLIBC_HEAL_LOG=\"$log\" LD_PRELOAD=\"$LIB_PATH\" \"$FIXTURE_BIN\" \"$probe\" \"$@\" >\"$stem.out\" 2>\"$stem.err\" || rc=$?"
         },
         {
           "line": 1915,
@@ -1840,8 +1854,8 @@
         "safety_impact": "medium"
       },
       "read_count": 2,
-      "reference_count": 6,
-      "write_count": 5
+      "reference_count": 7,
+      "write_count": 6
     },
     {
       "access_count": 2,
@@ -6511,14 +6525,14 @@
           "snippet": "if output=$(timeout 10 env -u FRANKENLIBC_MODE -u FRANKENLIBC_RUNTIME_MATH LD_PRELOAD=\"$LIB_PATH\" \"$FIXTURE_BIN\" 2>&1) &&"
         },
         {
-          "line": 657,
+          "line": 691,
           "operation": "reference",
           "path": "scripts/check_runtime_math_routing_influence_e2e.sh",
           "scope": "scripts",
           "snippet": "getenv(\"FRANKENLIBC_MODE\") ? getenv(\"FRANKENLIBC_MODE\") : \"strict\","
         },
         {
-          "line": 703,
+          "line": 749,
           "operation": "write",
           "path": "scripts/check_runtime_math_routing_influence_e2e.sh",
           "scope": "scripts",
@@ -7666,35 +7680,35 @@
           "snippet": "assert modes[mode][\"FRANKENLIBC_MODE\"] == mode"
         },
         {
-          "line": 1038,
+          "line": 1059,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "([\"env\", \"TZ=UTC\", \"FRANKENLIBC_MODE=strict\", \"echo\"], \"cannot override\"),"
         },
         {
-          "line": 3671,
+          "line": 3692,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "(b\"A=1\\n\" if not prefix else b\"A=2\\n\") + b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=lib\\n\")"
         },
         {
-          "line": 3680,
+          "line": 3701,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "for injected in (b\"\", b\"FRANKENLIBC_MODE=strict\\nLD_PRELOAD=lib\\n\","
         },
         {
-          "line": 3681,
+          "line": 3702,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=other\\n\","
         },
         {
-          "line": 3682,
+          "line": 3703,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10680,7 +10694,7 @@
           "snippet": "if output=$(timeout 10 env -u FRANKENLIBC_MODE -u FRANKENLIBC_RUNTIME_MATH LD_PRELOAD=\"$LIB_PATH\" \"$FIXTURE_BIN\" 2>&1) &&"
         },
         {
-          "line": 703,
+          "line": 749,
           "operation": "write",
           "path": "scripts/check_runtime_math_routing_influence_e2e.sh",
           "scope": "scripts",
@@ -11088,7 +11102,7 @@
           "snippet": "([], {\"FRANKENLIBC_TEST_LIBRARY\": host, \"FRANKENLIBC_SMOKE_LIB_PATH\": sys.executable}, \"conflicting\"),"
         },
         {
-          "line": 3020,
+          "line": 3041,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -11880,7 +11894,7 @@
           "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$LIB_PATH\" FRANKENLIBC_SMOKE_LIB_PATH=\"$LIB_PATH\""
         },
         {
-          "line": 27,
+          "line": 30,
           "operation": "read",
           "path": "scripts/check_runtime_math_routing_influence_e2e.sh",
           "scope": "scripts",
@@ -12223,28 +12237,28 @@
           "snippet": "path = os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FLC_ERRNO_TEST_LIBRARY\"))"
         },
         {
-          "line": 1314,
+          "line": 1317,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(candidate))"
         },
         {
-          "line": 1326,
+          "line": 1329,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", sys.executable)"
         },
         {
-          "line": 2106,
+          "line": 2146,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", \"\")"
         },
         {
-          "line": 2109,
+          "line": 2149,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -12342,7 +12356,7 @@
           "snippet": "pins = dict(FLC_FIXTURE_REUSE_DIR=str(self.root), FRANKENLIBC_TEST_LIBRARY=sys.executable,"
         },
         {
-          "line": 3020,
+          "line": 3041,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",

@@ -867,7 +867,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         assert checks["gentoo"]["status"] == "blocked"
         controller = checks["controller_influence"]
         assert controller["status"] == controller["routing"]["status"] == "incomplete"
-        assert len(controller["routing"]["expected_trials"]) == 21
+        assert len(controller["routing"]["expected_trials"]) == 39
         assert controller["routing"]["run_id"] == report["full_claim"]["run_id"]
         assert "FLC_CLAIM_RECON_ROUTING_FIXTURES" in controller["reason"]
         assert claims.ROUTING_GATE in controller["replay_command"]
@@ -1265,18 +1265,21 @@ def routing_parser_inputs(directory, candidate):
     directory.mkdir()
     cases = {}
     counters = "pipeline_decisions_delta=0 bounds_delta=0 tls_hits_delta=0"
-    for suffix, size in (("", 256), ("--large", 32768)):
+    for suffix, size in (("", 256), ("--aligned", 256), ("--large", 32768)):
         for probe, family, calls in (("hot", 2, 64), ("socket", 13, 130), ("iofd", 12, 130)):
-            for setting, workload in (("on", "adverse"), ("on", "benign"), ("off", "adverse")):
+            for setting, workload, logging in (("on", "adverse", 1), ("on", "adverse", 0),
+                                               ("on", "benign", 1), ("off", "adverse", 1)):
                 enabled = int(setting == "on")
                 adverse = int(workload == "adverse")
                 escalated = enabled * adverse
-                stem = f"hardened-{setting}-{probe}-{workload}{suffix}"
-                fields = (f"probe={probe} bytes={size} adverse={adverse} math_enabled={enabled} "
-                          f"abi_decisions_delta={calls * enabled} pipeline_decisions_delta={enabled} "
-                          f"bounds_delta=1 tls_hits_delta=2 canary_failures_delta={3 * escalated} "
+                caught = 3 if escalated or not suffix else 0
+                stem = f"hardened-{setting}-{probe}-{workload}{suffix}" + ("" if logging else "-log-off")
+                fields = (f"probe={probe} aligned={int(suffix == '--aligned')} heal_log={logging} "
+                          f"bytes={size} adverse={adverse} math_enabled={enabled} "
+                          f"abi_decisions_delta={calls * enabled} pipeline_decisions_delta={enabled if suffix else 0} "
+                          f"bounds_delta=1 tls_hits_delta={3 if suffix else 0} canary_failures_delta={caught} "
                           f"math_off_delta={calls * (1-enabled)} escalated_mask={escalated << family} "
-                          f"snap_ok=1 snap_family={family} snap_risk=0 caught_immediate={3 * escalated} "
+                          f"snap_ok=1 snap_family={family} snap_risk=0 caught_immediate={caught} "
                           "caught_within_16=3")
                 if probe == "hot":
                     fields += (f" heals_delta={64 * adverse} hot_cached_delta=3 cadence_mask={0 if escalated else 15}"
@@ -1290,7 +1293,7 @@ def routing_parser_inputs(directory, candidate):
             f"probe=bench mode={mode} math_enabled={enabled} strlen_fl_ns=1.000 strlen_glibc_ns=1.500 "
             f"sendrecv_fl_ns=2.500 sendrecv_glibc_ns=3.500 abi_decisions_delta={73728 * enabled} "
             f"{counters} ffi_pcc_delta={589824 * enabled} hot_cached_delta=0 math_off_delta={663552 * (1-enabled)}")
-    assert len(cases) == 21
+    assert len(cases) == 39
     for stem, line in cases.items():
         (directory / f"{stem}.out").write_text(line + "\n")
         (directory / f"{stem}.err").write_text("")
@@ -1375,6 +1378,43 @@ def test_routing_summary_cannot_override_raw_observations(tmp_path):
     candidate.write_bytes(b"changed")
     with pytest.raises(ValueError, match="candidate changed"):
         claims.routing_evidence(*args, 1)
+
+
+@pytest.mark.parametrize("stem,field,before,after,reason", [
+    ("socket-adverse", "snap_family", 13, 1, "snap_family"),
+    ("hot-adverse--aligned", "warm_family", 2, 1, "warm_family"),
+    ("hot-adverse--large-log-off", "heal_log", 0, 1, "heal_log"),
+    ("socket-adverse-log-off", "snap_action", 0, 2, "snap_action differs"),
+    ("socket-adverse--large-log-off", "snap_profile", 0, 1, "snap_profile differs"),
+    ("iofd-adverse--aligned-log-off", "snap_risk", 0, 1, "snap_risk differs"),
+    ("iofd-benign--aligned", "aligned", 1, 0, "aligned expected"),
+    ("socket-benign", "caught_immediate", 3, 1, "caught_immediate expected = 3"),
+    ("socket-benign--aligned", "caught_immediate", 0, 3, "caught_immediate expected <= 1"),
+    ("hot-benign--aligned", "tls_hits_delta", 3, 0, "tls_hits_delta"),
+])
+def test_routing_keeps_segment_and_arena_controls_independent(tmp_path, stem, field, before, after, reason):
+    from runtime_math_admission_gate import routing_observations
+
+    directory = tmp_path / "trials"
+    candidate = tmp_path / "input"
+    candidate.write_bytes(b"test bytes")
+    routing_parser_inputs(directory, candidate)
+    probe = directory / f"hardened-on-{stem}.out"
+    probe.write_text(probe.read_text().replace(f"{field}={before}", f"{field}={after}"))
+    observed = routing_observations(directory)
+    assert len(observed["failures"]) == 1 and reason in observed["failures"][0]
+    assert observed["overall_status"] == "fail"
+    result = dict(status="failed", routing=dict(observations=observed), evidence_path=str(directory),
+                  replay_command=claims.ROUTING_GATE)
+    report = dict(scope="full", status="fail", findings=[], full_claim=dict(
+        run_id="run", source_commit="source", candidate="library", consistency_status="pass",
+        checks=dict(controller_influence=result)))
+    markdown = claims.scoped_markdown(report)
+    assert markdown.count("| posix_memalign 256 B |") == 3
+    assert markdown.count("| malloc 256 B |") == 3
+    assert markdown.count("| malloc 32768 B |") == 3
+    if field == "snap_family":
+        assert "| malloc 256 B | synchronous_socket_send | 3 | 3 | 3 | Allocator | Socket |" in markdown
 
 
 def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):

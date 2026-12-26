@@ -45,14 +45,31 @@ except ModuleNotFoundError:
     tomllib = None
 
 
+ROUTING_ALLOCATIONS = (
+    ("interventions", "", 256),
+    ("aligned_interventions", "--aligned", 256),
+    ("large_interventions", "--large", 32768),
+)
+ROUTING_CASES = (
+    ("on", "adverse", "on"),
+    ("on", "adverse", "off"),
+    ("on", "benign", "on"),
+    ("off", "adverse", "on"),
+)
+
+
 def routing_trials():
     """Map each required child process to its observation, independent of the files present."""
-    for group, suffix in (("interventions", ""), ("large_interventions", "--large")):
+    for group, suffix, _ in ROUTING_ALLOCATIONS:
         for probe, family in (("hot", "hot_string_memory"), ("socket", "synchronous_socket_send"),
                               ("iofd", "synchronous_iofd_pread")):
-            for math_mode, history in (("on", "adverse"), ("on", "benign"), ("off", "adverse")):
+            for math_mode, history, log in ROUTING_CASES:
                 stem = f"hardened-{math_mode}-{probe}-{history}{suffix}"
-                yield stem, group, family, f"hardened_math_{math_mode}_{history}", probe
+                case = f"hardened_math_{math_mode}_{history}"
+                if log == "off":
+                    stem += "-log-off"
+                    case += "_log_off"
+                yield stem, group, family, case, probe
     for mode, math_mode in (("strict", "on"), ("hardened", "on"), ("hardened", "off")):
         yield (f"{mode}-{math_mode}-bench-same-invocation", "same_invocation_benchmarks",
                None, f"{mode}_math_{math_mode}", "bench")
@@ -68,7 +85,7 @@ def routing_row(line, probe):
         fields.update(("mode", "ffi_pcc_delta", "hot_cached_delta", "strlen_fl_ns", "strlen_glibc_ns",
                        "sendrecv_fl_ns", "sendrecv_glibc_ns"))
     else:
-        fields.update(("bytes", "adverse", "canary_failures_delta", "escalated_mask", "snap_ok",
+        fields.update(("aligned", "heal_log", "bytes", "adverse", "canary_failures_delta", "escalated_mask", "snap_ok",
                        "snap_family", "snap_risk", "caught_immediate", "caught_within_16"))
         if probe == "hot":
             fields.update(("heals_delta", "hot_cached_delta", "cadence_mask", "snap_action", "warm_ok", "warm_family"))
@@ -120,12 +137,11 @@ def routing_observations(directory):
             rows[case] = routing_row((directory / f"{stem}.out").read_text(), probe)
         except ValueError as exc:
             failures.append(f"{stem}.out {exc}")
-    failures.extend(routing_failures(results["interventions"], results["large_interventions"],
-                                     results["same_invocation_benchmarks"]))
+    failures.extend(routing_failures(results))
     return dict(results, exit_codes=exits, failures=failures, overall_status="fail" if failures else "pass")
 
 
-def routing_failures(interventions, large_interventions, comparisons):
+def routing_failures(results):
     """Evaluate every matched control even if the first family already failed."""
     failures = []
 
@@ -139,44 +155,67 @@ def routing_failures(interventions, large_interventions, comparisons):
                         or (relation == "<=" and value > bound)):
                     failures.append(f"{label}.{key} expected {relation} {bound}, got {value!r}")
 
-    def check_trials(rows, size, name, probe, family, calls):
-        for case, history, enabled in (("hardened_math_on_adverse", 1, 1),
-                                       ("hardened_math_on_benign", 0, 1),
-                                       ("hardened_math_off_adverse", 1, 0)):
-            label = f"{size}.{name}.{case}"
-            row = rows.get(name, {}).get(case)
+    def check_trials(group, suffix, size, name, probe, family, calls):
+        rows = results.get(group, {}).get(name, {})
+        segment = group == "interventions"
+        for math_mode, workload, log in ROUTING_CASES:
+            history = int(workload == "adverse")
+            enabled = int(math_mode == "on")
+            case = f"hardened_math_{math_mode}_{workload}" + ("_log_off" if log == "off" else "")
+            label = f"{'aligned.' if suffix == '--aligned' else ''}{size}.{name}.{case}"
+            row = rows.get(case)
             if not row:
                 failures.append(f"{label} missing observation")
                 continue
             if row.get("probe") != probe:
                 failures.append(f"{label}.probe expected {probe}")
-            check(label, row, exact=dict(bytes=size, adverse=history, math_enabled=enabled, caught_within_16=3))
+            check(label, row, exact=dict(bytes=size, aligned=int(suffix == "--aligned"), heal_log=int(log == "on"),
+                                         adverse=history, math_enabled=enabled, caught_within_16=3))
             if enabled:
                 mask = row.get("escalated_mask")
                 if type(mask) is not int or mask < 0 or ((mask >> family) & 1) != history:
                     failures.append(f"{label}.escalated_mask expected bit {family} = {history}, got {mask!r}")
             else:
                 check(label, row, exact=dict(abi_decisions_delta=0), minimum=dict(math_off_delta=calls))
-            if history and enabled:
-                check(label, row, exact=dict(snap_ok=1, snap_family=family, caught_immediate=3),
-                      minimum=dict(abi_decisions_delta=calls, canary_failures_delta=3))
+            escalated = history and enabled
+            if escalated:
+                check(label, row, exact=dict(snap_ok=1, snap_family=family),
+                      minimum=dict(abi_decisions_delta=calls))
+                # The heap-backed healing mirrors must not change the caller's
+                # decision. Risk is in ppm. Sequence numbers and aggregate route
+                # counts can legitimately differ when formatting diagnostics.
+                if log == "off" and (logged := rows.get("hardened_math_on_adverse")):
+                    for field in ("snap_risk", "snap_action", "snap_profile"):
+                        if field in logged and row.get(field) != logged[field]:
+                            failures.append(f"{label}.{field} differs with healing log enabled")
+            # segment_remaining_hardened_for_slot verifies *every* access.
+            # Both arena sizes must independently demonstrate warm cadence.
+            if segment or escalated:
+                check(label, row, exact=dict(caught_immediate=3), minimum=dict(canary_failures_delta=3))
             else:
-                check(label, row, maximum=dict(caught_immediate=1))
+                check(label, row, maximum=dict(caught_immediate=1), minimum=dict(tls_hits_delta=3))
             if probe == "hot":
                 check(label, row, exact=dict(heals_delta=64 * history,
-                                             cadence_mask=0 if history and enabled else 15))
+                                             cadence_mask=0 if escalated else 15))
                 if enabled:
-                    check(label, row, minimum=dict(pipeline_decisions_delta=1))
+                    check(label, row, exact=dict(warm_ok=1, warm_family=family))
                     if history:
                         check(label, row, minimum=dict(hot_cached_delta=3))
+                if segment:
+                    check(label, row, exact=dict(pipeline_decisions_delta=0, tls_hits_delta=0))
+                elif enabled:
+                    check(label, row, minimum=dict(pipeline_decisions_delta=1))
+                    if history:
+                        check(label, row, minimum=dict(tls_hits_delta=3))
                 else:
                     check(label, row, exact=dict(pipeline_decisions_delta=0))
 
-    for size, rows in ((256, interventions), (32768, large_interventions)):
-        check_trials(rows, size, "hot_string_memory", "hot", 2, 64)
-        check_trials(rows, size, "synchronous_socket_send", "socket", 13, 130)
-        check_trials(rows, size, "synchronous_iofd_pread", "iofd", 12, 130)
+    for allocation in ROUTING_ALLOCATIONS:
+        check_trials(*allocation, "hot_string_memory", "hot", 2, 64)
+        check_trials(*allocation, "synchronous_socket_send", "socket", 13, 130)
+        check_trials(*allocation, "synchronous_iofd_pread", "iofd", 12, 130)
 
+    comparisons = results.get("same_invocation_benchmarks", {})
     for label, mode, enabled in (("strict_math_on", "strict", 1), ("hardened_math_on", "hardened", 1),
                                  ("hardened_math_off", "hardened", 0)):
         row = comparisons.get(label)

@@ -813,9 +813,15 @@ class SmokeLibrary(unittest.TestCase):
                 disabled: dict(probe=probe, adverse=1, math_enabled=0, abi_decisions_delta=0,
                                math_off_delta=minimum, caught_immediate=1, caught_within_16=3),
             }
-        groups[hot][adverse].update(heals_delta=64, pipeline_decisions_delta=1, hot_cached_delta=3, cadence_mask=0)
-        groups[hot][benign].update(heals_delta=0, pipeline_decisions_delta=1, cadence_mask=15)
+        groups[hot][adverse].update(heals_delta=64, pipeline_decisions_delta=1, hot_cached_delta=3, cadence_mask=0,
+                                    warm_ok=1, warm_family=2, tls_hits_delta=3)
+        groups[hot][benign].update(heals_delta=0, pipeline_decisions_delta=1, cadence_mask=15, warm_ok=1, warm_family=2)
         groups[hot][disabled].update(heals_delta=64, pipeline_decisions_delta=0, cadence_mask=15)
+        for cases in groups.values():
+            cases[benign]["tls_hits_delta"] = cases[disabled]["tls_hits_delta"] = 3
+            for row in cases.values():
+                row["heal_log"] = 1
+            cases[adverse + "_log_off"] = dict(cases[adverse], heal_log=0)
         times = dict(probe="bench", strlen_fl_ns=1.0, strlen_glibc_ns=1.0, sendrecv_fl_ns=2.0, sendrecv_glibc_ns=2.0)
         pairs = {
             "strict_math_on": dict(times, mode="strict", math_enabled=1),
@@ -824,12 +830,24 @@ class SmokeLibrary(unittest.TestCase):
             "hardened_math_off": dict(times, mode="hardened", math_enabled=0, abi_decisions_delta=0,
                                       pipeline_decisions_delta=0, ffi_pcc_delta=0, math_off_delta=663552),
         }
-        large = {key: {case: dict(row, bytes=32768) for case, row in cases.items()} for key, cases in groups.items()}
-        for cases in groups.values():
-            for row in cases.values():
-                row["bytes"] = 256
-        self.assertEqual(admission.routing_failures(groups, large, pairs), [])
-        rows = {f"{size}.{family}.{case}": row for size, data in ((256, groups), (32768, large))
+
+        def allocations(size, aligned):
+            return {key: {case: dict(row, bytes=size, aligned=aligned) for case, row in cases.items()}
+                    for key, cases in groups.items()}
+
+        large, aligned, segments = allocations(32768, 0), allocations(256, 1), allocations(256, 0)
+        for family, cases in segments.items():
+            for case, row in cases.items():
+                row.update(caught_immediate=3, canary_failures_delta=3)
+                if family == hot:
+                    row.update(pipeline_decisions_delta=0, tls_hits_delta=0)
+                elif case in (benign, disabled):
+                    del row["tls_hits_delta"]
+        results = dict(interventions=segments, aligned_interventions=aligned,
+                       large_interventions=large, same_invocation_benchmarks=pairs)
+        self.assertEqual(admission.routing_failures(results), [])
+        rows = {f"{size}.{family}.{case}": row
+                for size, data in ((256, segments), ("aligned.256", aligned), (32768, large))
                 for family, cases in data.items() for case, row in cases.items()}
         for label, row in {**rows, **pairs}.items():
             for key, value in list(row.items()):
@@ -845,15 +863,18 @@ class SmokeLibrary(unittest.TestCase):
                     else:
                         wrong = value - 1 if value else 1
                     row[key] = wrong
-                    errors = admission.routing_failures(groups, large, pairs)
+                    errors = admission.routing_failures(results)
                     row[key] = value
                     self.assertEqual(len(errors), 1, errors)
                     self.assertIn(label, errors[0])
-        groups[hot][adverse]["snap_family"] = 1
-        groups[socket][benign]["caught_immediate"] = 3
-        del groups[iofd][disabled]["math_off_delta"]
-        self.assertEqual(len(admission.routing_failures(groups, large, pairs)), 3)
-        self.assertEqual(len(admission.routing_failures(large, large, pairs)), 9)
+        # A cached result cannot qualify an always-checked segment, or vice versa.
+        self.assertTrue(admission.routing_failures(dict(results, interventions=aligned)))
+        self.assertTrue(admission.routing_failures(dict(results, aligned_interventions=segments)))
+        segments[hot][adverse]["snap_family"] = 1
+        aligned[socket][benign]["caught_immediate"] = 3
+        del large[iofd][disabled]["math_off_delta"]
+        self.assertEqual(len(admission.routing_failures(results)), 3)
+        self.assertEqual(len(admission.routing_failures(dict(results, interventions={}))), 14)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
     def test_runtime_suite_stops_on_single_blocked_build_before_components(self):

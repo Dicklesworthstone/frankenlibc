@@ -2,17 +2,20 @@
 # check_runtime_math_routing_influence_e2e.sh — Causal Runtime-Math Routing Proof (bd-reality-202609-lx578q.4)
 #
 # Tests the following hypotheses on a release libfrankenlibc_abi.so:
-# 1. Hot cached hardened families (StringMemory) observe runtime adverse signals,
+# 1. Cached arena buffers (256 B aligned and 32 KiB) observe runtime adverse signals,
 #    update CACHED_HOT_HARDENED_DECISION, override static FFI-PCC fast-exit, tighten
 #    TLS_CACHE warm integrity cadence (1-in-16 -> 1-in-1), and catch non-tail heap
 #    canary corruption on strlen() call #1, while matched benign and math=off controls
 #    keep 1-in-16 warm cadence (and still catch corruption within 16 reads).
-# 2. Synchronously kernel-routed syscall families (Socket send/recv) consume
-#    escalated RuntimeDecision via known_remaining_for_decision, blocking a
+# 2. Synchronously routed Socket and IoFd calls consume the escalated
+#    RuntimeDecision via tracked_region_fits_for_decision, blocking a
 #    canary-corrupted heap buffer with -1/EFAULT on send() call #1 after adverse
 #    Socket history while allowing all valid syscalls/buffers and matching benign
 #    + math=off controls.
-# 3. Strict mode output and errno match live host glibc in the same invocation, and
+# 3. Ordinary 256 B malloc segments always reject corruption immediately, even
+#    with benign history or math off. Every adverse decision must survive both
+#    settings of the healing log, including internal allocations and copies.
+# 4. Strict mode output and errno match live host glibc in the same invocation, and
 #    separated route counts + real ns/op timings against dlmopen(LM_ID_NEWLM, "libc.so.6")
 #    are recorded without invented numbers or weakened gates.
 set -euo pipefail
@@ -102,9 +105,36 @@ static int require_exports(void) {
     return 1;
 }
 
-/* Keep the original small-buffer controls. Hardened segments check integrity
- * on every access. Also exercise the separate arena path above the 16,344 B
- * segment limit, where cache cadence and pipeline consultations are observable. */
+/* Use the public aligned allocator to exercise the cached arena at the same
+ * requested size as the always-checked segment. Keep the 32 KiB malloc case
+ * independent of both. Each process runs exactly one intervention. */
+static int aligned_arena;
+static int log_enabled;
+
+static void *probe_buffer(size_t bytes) {
+    if (!aligned_arena) return malloc(bytes);
+    void *p = NULL;
+    if (posix_memalign(&p, 64, bytes) != 0 || (uintptr_t)p % 64 != 0) return NULL;
+    return p;
+}
+
+/* A repair must not leave the thread's caller hidden permanently. A subsequent
+ * top-level allocation must publish its own decision and count the certificate. */
+static int check_allocator_resume(void) {
+    if (!__frankenlibc_is_runtime_math_enabled()) return 1;
+    void *(*volatile alloc)(size_t) = malloc;
+    struct route_counts_snapshot before = {0}, after = {0};
+    struct decision_snapshot snap = {0};
+    if (__frankenlibc_runtime_route_counts(&before) != 1) return 0;
+    void *p = alloc(64);
+    if (!p) return 0;
+    int ok = __frankenlibc_runtime_decision_snapshot(&snap) == 1 && snap.family == 1 &&
+             __frankenlibc_runtime_route_counts(&after) == 1 &&
+             after.ffi_pcc_decisions > before.ffi_pcc_decisions;
+    free(p);
+    return ok;
+}
+
 static int run_hot_probe(int adverse, size_t bytes) {
     if (!require_exports()) return 2;
 
@@ -117,7 +147,7 @@ static int run_hot_probe(int adverse, size_t bytes) {
     memset_fn(buf_a, 'A', 64);
 
     for (int b = 0; b < 3; ++b) {
-        buf_b[b] = (char *)malloc(bytes);
+        buf_b[b] = probe_buffer(bytes);
         if (!buf_b[b]) return 2;
         memset_fn(buf_b[b], 0, 256);
         memcpy(buf_b[b], "0123456789abcdef", 17);
@@ -128,9 +158,8 @@ static int run_hot_probe(int adverse, size_t bytes) {
     if (__frankenlibc_runtime_route_counts(&before_routes) != 1) return 2;
     uint64_t heals_before = __frankenlibc_healing_action_count(1);
 
-    /* A fresh large allocation can force a cold pipeline lookup. Do not
-     * assume a small allocation went through the pipeline. */
-    char *cold_buf = (char *)malloc(bytes == 256 ? 128 : bytes);
+    /* A cold allocation on the same path as the three probe buffers. */
+    char *cold_buf = probe_buffer(bytes == 256 ? 128 : bytes);
     if (!cold_buf) return 2;
     memcpy(cold_buf, "cold_miss_probe", 16);
     if (strlen_fn(cold_buf) != 15) return 2;
@@ -176,7 +205,7 @@ static int run_hot_probe(int adverse, size_t bytes) {
         errno = 0;
         size_t first_len = strlen_fn(buf_b[b]);
         int saved_errno = errno;
-        if (saved_errno != 0) {
+        if (saved_errno != 0 || (first_len != 0 && first_len != 16)) {
             for (int r = 0; r <= b; ++r) {
                 *((volatile unsigned char *)buf_b[r] + bytes) = orig_canary[r];
             }
@@ -213,12 +242,12 @@ static int run_hot_probe(int adverse, size_t bytes) {
     free(cold_buf);
     free(buf_a);
 
-    printf("probe=hot bytes=%zu adverse=%d math_enabled=%d heals_delta=%lu abi_decisions_delta=%lu "
+    printf("probe=hot aligned=%d heal_log=%d bytes=%zu adverse=%d math_enabled=%d heals_delta=%lu abi_decisions_delta=%lu "
            "pipeline_decisions_delta=%lu bounds_delta=%lu tls_hits_delta=%lu "
            "canary_failures_delta=%lu hot_cached_delta=%lu math_off_delta=%lu "
            "cadence_mask=%u escalated_mask=%u snap_ok=%d snap_family=%u snap_action=%u "
            "snap_risk=%u warm_ok=%d warm_family=%u caught_immediate=%d caught_within_16=%d\n",
-           bytes, adverse,
+           aligned_arena, log_enabled, bytes, adverse,
            __frankenlibc_is_runtime_math_enabled(),
            heals_after - heals_before,
            after_routes.abi_kernel_decisions - before_routes.abi_kernel_decisions,
@@ -252,7 +281,7 @@ static int run_socket_probe(int adverse, size_t bytes) {
     unsigned char *buf[3] = {NULL, NULL, NULL};
     unsigned char rx[16] = {0};
     for (int b = 0; b < 3; ++b) {
-        buf[b] = (unsigned char *)malloc(bytes);
+        buf[b] = probe_buffer(bytes);
         if (!buf[b]) return 2;
         memset(buf[b], 0, 256);
         memcpy(buf[b], "PINGPONG", 8);
@@ -293,7 +322,7 @@ static int run_socket_probe(int adverse, size_t bytes) {
 
     /* The history uses stack buffers and can evict arena entries. Revisit
      * the actual source buffers after it, before testing warm cache hits. */
-    if (bytes > 256) {
+    if (bytes > 256 || aligned_arena) {
         for (int b = 0; b < 3; ++b) {
             if (send(sv[0], buf[b], 8, 0) != 8 || recv(sv[1], rx, 8, 0) != 8 ||
                 memcmp(rx, "PINGPONG", 8) != 0) return 2;
@@ -312,6 +341,9 @@ static int run_socket_probe(int adverse, size_t bytes) {
         errno = 0;
         ssize_t first_rc = send(sv[0], buf[b], 8, 0);
         int first_errno = errno;
+        if (b == 0) {
+            snap_ok = __frankenlibc_runtime_decision_snapshot(&snap);
+        }
         if (first_rc == 8) {
             if (recv(sv[1], rx, 8, 0) != 8) {
                 for (int r = 0; r <= b; ++r) {
@@ -321,9 +353,11 @@ static int run_socket_probe(int adverse, size_t bytes) {
             }
         } else if (first_rc == -1 && first_errno == EFAULT) {
             ++caught_immediate;
-        }
-        if (b == 0) {
-            snap_ok = __frankenlibc_runtime_decision_snapshot(&snap);
+        } else {
+            for (int r = 0; r <= b; ++r) {
+                *((volatile unsigned char *)buf[r] + bytes) = orig_canary[r];
+            }
+            return 2;
         }
     }
 
@@ -354,11 +388,11 @@ static int run_socket_probe(int adverse, size_t bytes) {
     close(sv[0]);
     close(sv[1]);
 
-    printf("probe=socket bytes=%zu adverse=%d math_enabled=%d abi_decisions_delta=%lu "
+    printf("probe=socket aligned=%d heal_log=%d bytes=%zu adverse=%d math_enabled=%d abi_decisions_delta=%lu "
            "pipeline_decisions_delta=%lu bounds_delta=%lu tls_hits_delta=%lu canary_failures_delta=%lu "
            "math_off_delta=%lu escalated_mask=%u snap_ok=%d snap_family=%u snap_profile=%u "
            "snap_action=%u snap_risk=%u caught_immediate=%d caught_within_16=%d\n",
-           bytes, adverse,
+           aligned_arena, log_enabled, bytes, adverse,
            __frankenlibc_is_runtime_math_enabled(),
            after_routes.abi_kernel_decisions - before_routes.abi_kernel_decisions,
            after_routes.pipeline_kernel_decisions - before_routes.pipeline_kernel_decisions,
@@ -394,7 +428,7 @@ static int run_iofd_probe(int adverse, size_t bytes) {
 
     unsigned char *buf[3] = {NULL, NULL, NULL};
     for (int b = 0; b < 3; ++b) {
-        buf[b] = (unsigned char *)malloc(bytes);
+        buf[b] = probe_buffer(bytes);
         if (!buf[b]) {
             close(fd);
             return 2;
@@ -434,7 +468,7 @@ static int run_iofd_probe(int adverse, size_t bytes) {
         }
     }
 
-    if (bytes > 256) {
+    if (bytes > 256 || aligned_arena) {
         for (int b = 0; b < 3; ++b) {
             if (pread(fd, buf[b], 8, 0) != 8 || memcmp(buf[b], "IOFD_OK!", 8) != 0) {
                 close(fd);
@@ -495,11 +529,11 @@ static int run_iofd_probe(int adverse, size_t bytes) {
     }
     close(fd);
 
-    printf("probe=iofd bytes=%zu adverse=%d math_enabled=%d abi_decisions_delta=%lu "
+    printf("probe=iofd aligned=%d heal_log=%d bytes=%zu adverse=%d math_enabled=%d abi_decisions_delta=%lu "
            "pipeline_decisions_delta=%lu bounds_delta=%lu tls_hits_delta=%lu canary_failures_delta=%lu "
            "math_off_delta=%lu escalated_mask=%u snap_ok=%d snap_family=%u snap_risk=%u "
            "caught_immediate=%d caught_within_16=%d\n",
-           bytes, adverse,
+           aligned_arena, log_enabled, bytes, adverse,
            __frankenlibc_is_runtime_math_enabled(),
            after_routes.abi_kernel_decisions - before_routes.abi_kernel_decisions,
            after_routes.pipeline_kernel_decisions - before_routes.pipeline_kernel_decisions,
@@ -676,16 +710,27 @@ static int run_same_invocation_bench(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && !(argc == 3 && strcmp(argv[2], "--large") == 0)) return 2;
-    const size_t bytes = argc == 3 ? 32768 : 256;
-    if (strcmp(argv[1], "--hot-adverse") == 0) return run_hot_probe(1, bytes);
-    if (strcmp(argv[1], "--hot-benign") == 0) return run_hot_probe(0, bytes);
-    if (strcmp(argv[1], "--socket-adverse") == 0) return run_socket_probe(1, bytes);
-    if (strcmp(argv[1], "--socket-benign") == 0) return run_socket_probe(0, bytes);
-    if (strcmp(argv[1], "--iofd-adverse") == 0) return run_iofd_probe(1, bytes);
-    if (strcmp(argv[1], "--iofd-benign") == 0) return run_iofd_probe(0, bytes);
-    if (strcmp(argv[1], "--bench-same-invocation") == 0) return run_same_invocation_bench();
-    return 2;
+    if (argc != 2 && argc != 3) return 2;
+    if (argc == 2 && strcmp(argv[1], "--bench-same-invocation") == 0) return run_same_invocation_bench();
+    aligned_arena = argc == 3 && strcmp(argv[2], "--aligned") == 0;
+    if (argc == 3 && !aligned_arena && strcmp(argv[2], "--large") != 0) return 2;
+    const size_t bytes = argc == 3 && !aligned_arena ? 32768 : 256;
+    const char *logging = getenv("FRANKENLIBC_HEAL_LOG");
+    if (!logging || (strcmp(logging, "on") && strcmp(logging, "off"))) return 2;
+    log_enabled = strcmp(logging, "on") == 0;
+    int rc;
+    if (strcmp(argv[1], "--hot-adverse") == 0) rc = run_hot_probe(1, bytes);
+    else if (strcmp(argv[1], "--hot-benign") == 0) rc = run_hot_probe(0, bytes);
+    else if (strcmp(argv[1], "--socket-adverse") == 0) rc = run_socket_probe(1, bytes);
+    else if (strcmp(argv[1], "--socket-benign") == 0) rc = run_socket_probe(0, bytes);
+    else if (strcmp(argv[1], "--iofd-adverse") == 0) rc = run_iofd_probe(1, bytes);
+    else if (strcmp(argv[1], "--iofd-benign") == 0) rc = run_iofd_probe(0, bytes);
+    else return 2;
+    if (!rc && !check_allocator_resume()) {
+        fprintf(stderr, "FAIL: top-level malloc did not publish and count a new allocator decision\n");
+        return 2;
+    }
+    return rc;
 }
 ENDC
 
@@ -697,11 +742,12 @@ echo "Library: ${LIB_PATH} (sha256=${LIB_SHA256})"
 cd "$WORK_DIR" || exit 2
 echo "Routing observations: $WORK_DIR"
 observe() {
-  local limit="$1" mode="$2" math="$3" probe="$4" rc=0
-  shift 4
+  local limit="$1" mode="$2" math="$3" probe="$4" log="$5" rc=0
+  shift 5
   local stem="$mode-$math-${probe#--}${1:-}"
+  if [[ $log == off ]]; then stem+=-log-off; fi
   timeout "$limit" env FRANKENLIBC_MODE="$mode" FRANKENLIBC_RUNTIME_MATH="$math" \
-    LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" "$probe" "$@" >"$stem.out" 2>"$stem.err" || rc=$?
+    FRANKENLIBC_HEAL_LOG="$log" LD_PRELOAD="$LIB_PATH" "$FIXTURE_BIN" "$probe" "$@" >"$stem.out" 2>"$stem.err" || rc=$?
   printf '%s\t%d\n' "$stem" "$rc" >> status.tsv
   cat "$stem.out"
   cat "$stem.err" >&2
@@ -709,20 +755,21 @@ observe() {
     echo "FAIL: $stem exited $rc" >&2
   fi
 }
-for size in small large; do
+for size in small aligned large; do
   flags=()
-  if [[ $size == large ]]; then flags=(--large); fi
+  if [[ $size != small ]]; then flags=("--$size"); fi
   for family in hot socket iofd; do
     limit=30
     if [[ $family == hot ]]; then limit=20; fi
-    observe "$limit" hardened on "--$family-adverse" "${flags[@]}"
-    observe "$limit" hardened on "--$family-benign" "${flags[@]}"
-    observe "$limit" hardened off "--$family-adverse" "${flags[@]}"
+    observe "$limit" hardened on "--$family-adverse" on "${flags[@]}"
+    observe "$limit" hardened on "--$family-adverse" off "${flags[@]}"
+    observe "$limit" hardened on "--$family-benign" on "${flags[@]}"
+    observe "$limit" hardened off "--$family-adverse" on "${flags[@]}"
   done
 done
-observe 30 strict on --bench-same-invocation
-observe 30 hardened on --bench-same-invocation
-observe 30 hardened off --bench-same-invocation
+observe 30 strict on --bench-same-invocation on
+observe 30 hardened on --bench-same-invocation on
+observe 30 hardened off --bench-same-invocation on
 printf '%s  %s\n' "$LIB_SHA256" "$LIB_PATH" | sha256sum --check --strict
 python3 -IB - "$SCRIPT_DIR" "$LIB_PATH" "$LIB_SHA256" "$REPORT_JSON" <<'PY'
 import json

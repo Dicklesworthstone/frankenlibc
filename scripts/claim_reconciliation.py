@@ -2148,14 +2148,24 @@ def scoped_markdown(report):
                       "```bash", result["replay_command"], "```", ""]
             if trials := result.get("routing", {}).get("observations"):
                 lines += ["### Faults caught on the first access", "",
-                          "Each control uses three separate buffers. A dash means the trial returned no usable row.", "",
-                          "| Bytes | Operation | Adverse | Benign | Adverse, math off |",
-                          "|---:|---|---:|---:|---:|"]
-                for size, group in ((256, "interventions"), (32768, "large_interventions")):
+                          "Each count covers three buffers. The 256-byte malloc segments check every access. "
+                          "The two arena cases test whether adverse history changes the check frequency.", "",
+                          "The last two columns show the decision family after an adverse call with healing "
+                          "mirrors enabled and disabled. A dash means the trial returned no usable row.", "",
+                          "| Allocation | Operation | Adverse | Benign | Adverse, math off | Family, log on | Family, log off |",
+                          "|---|---|---:|---:|---:|---|---|"]
+                family_names = {1: "Allocator", 2: "StringMemory", 12: "IoFd", 13: "Socket"}
+                for allocation, group in (("malloc 256 B", "interventions"),
+                                          ("posix_memalign 256 B", "aligned_interventions"),
+                                          ("malloc 32768 B", "large_interventions")):
                     for family, cases in trials[group].items():
                         counts = [str(cases.get("hardened_math_" + key, {}).get("caught_immediate", "—"))
                                   for key in ("on_adverse", "on_benign", "off_adverse")]
-                        lines.append(f"| {size} | {family} | " + " | ".join(counts) + " |")
+                        for suffix in ("", "_log_off"):
+                            row = cases.get("hardened_math_on_adverse" + suffix, {})
+                            actual = row.get("snap_family") if row.get("snap_ok") == 1 else None
+                            counts.append(family_names.get(actual, str(actual) if actual is not None else "—"))
+                        lines.append(f"| {allocation} | {family} | " + " | ".join(counts) + " |")
                 lines.append("")
             if name == "replacement" and "blocked_obligations" in result:
                 lines += [f"Standalone matrix in `{result['evidence']}`",
