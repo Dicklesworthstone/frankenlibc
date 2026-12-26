@@ -7631,28 +7631,28 @@
           "snippet": "'[[ -z $1 || ( ${LD_PRELOAD@a} == *x* && ${FRANKENLIBC_MODE@a} == *x* ) ]] || exit 125; '"
         },
         {
-          "line": 597,
+          "line": 613,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 601,
+          "line": 617,
           "operation": "reference",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.get(\"LD_PRELOAD\", \"\"), env.get(\"FRANKENLIBC_MODE\", \"\"), *argv]"
         },
         {
-          "line": 671,
+          "line": 687,
           "operation": "reference",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "for key in (\"LD_PRELOAD\", \"LD_LIBRARY_PATH\", \"LD_AUDIT\", \"LD_DEBUG\", \"LD_DEBUG_OUTPUT\", \"FRANKENLIBC_MODE\"):"
         },
         {
-          "line": 725,
+          "line": 741,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
@@ -12230,7 +12230,7 @@
           "snippet": "\"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
-          "line": 663,
+          "line": 679,
           "operation": "read",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
@@ -12272,28 +12272,28 @@
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", sys.executable)"
         },
         {
-          "line": 1516,
+          "line": 1534,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(candidate))"
         },
         {
-          "line": 1535,
+          "line": 1553,
           "operation": "write",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "env.update(FRANKENLIBC_TEST_LIBRARY=str(tmp_path / \"no.so\"), E2E_EXPECTED_LIBRARY_SHA256=\"f\" * 64)"
         },
         {
-          "line": 2369,
+          "line": 2387,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", \"\")"
         },
         {
-          "line": 2372,
+          "line": 2390,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",

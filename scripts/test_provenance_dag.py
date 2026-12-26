@@ -1477,6 +1477,24 @@ def startup_parser_inputs(root, candidate, commit, run_id):
     return startup
 
 
+def test_startup_mismatch_survives_replay_without_exposing_stdout():
+    import startup_workload as startup
+
+    host = startup.host_libc()
+    expected, actual = b"first\nprivateX\n", b"first\nprivateY\n"
+    case = ("strict", "echo", "echo_hello", ["/bin/echo", "first\nprivateY"], expected)
+    row = startup.latency_row(case, host, host, 2_000_000, startup.LatencySettings(1, 0, 10, False))
+    assert row["phase"] == "baseline" and row["exit_code"] == 0
+    observed = claims.startup_observation(row, "echo", {"case_type": "echo_hello"}, 1, host, host)
+    assert observed["status"] == "FAIL"
+    reason = observed["reason"]
+    assert "sample 1 at byte offset 13, line 2" in reason and "private" not in reason
+    assert all(hashlib.sha256(value).hexdigest() in reason for value in (expected, actual))
+    settings = startup.LatencySettings(1, 2, 10, False)
+    assert "binding probe at byte offset 0" in startup.stdout_mismatch(b"", actual, 1, settings)
+    assert "warmup 2 at byte offset 6, line 2" in startup.stdout_mismatch(expected, b"first\n", -1, settings)
+
+
 def test_startup_pipe_traces_only_the_workload_and_keeps_pipefail(tmp_path):
     import startup_workload as startup
 

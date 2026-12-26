@@ -560,6 +560,22 @@ def latency_shell(label, probe):
             'shift 2; ' + command)
 
 
+def stdout_mismatch(expected, actual, index, settings):
+    """Keep enough evidence for intermittent differences without logging file contents."""
+    if index < 0:
+        stage = f"warmup {index + settings.warmups + 1}"
+    elif index == settings.samples:
+        stage = "binding probe"
+    else:
+        stage = f"sample {index + 1}"
+    offset = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
+                  min(len(expected), len(actual)))
+    line = expected.count(b"\n", 0, offset) + 1
+    return (f"stdout mismatch in {stage} at byte offset {offset}, line {line}, "
+            f"expected {len(expected)} bytes sha256={hashlib.sha256(expected).hexdigest()}, "
+            f"got {len(actual)} bytes sha256={hashlib.sha256(actual).hexdigest()}")
+
+
 def latency_row(case, library, host, budget, settings):
     samples, warmups, timeout, heavy = settings
     mode, name, label, argv, expected = case
@@ -606,7 +622,7 @@ def latency_row(case, library, host, budget, settings):
                     return failed("command failed", result.returncode)
                 outputs[phase] = listing_bytes(result.stdout) if label == "list_root" else result.stdout
                 if expected is not None and result.stdout != expected:
-                    return failed("stdout mismatch")
+                    return failed(stdout_mismatch(expected, result.stdout, index, settings))
                 if probe:
                     if not static:
                         provider = library if phase == "preload" else host
@@ -620,7 +636,7 @@ def latency_row(case, library, host, budget, settings):
                     fingerprints[phase].append(hashlib.sha256(outputs[phase]).hexdigest())
             if outputs["preload"] != outputs["baseline"]:
                 phase = "preload"
-                return failed("stdout mismatch")
+                return failed(stdout_mismatch(outputs["baseline"], outputs["preload"], index, settings))
         if file_digest(argv[0]) != row["executable_sha256"]:
             return failed("workload executable changed")
     except subprocess.TimeoutExpired:
