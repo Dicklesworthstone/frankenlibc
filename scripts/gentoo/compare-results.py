@@ -28,8 +28,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     try:
-        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-        instrumented = json.loads(Path(args.instrumented).read_text(encoding="utf-8"))
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"), object_pairs_hook=runner["unique_fields"])
+        instrumented = json.loads(Path(args.instrumented).read_text(encoding="utf-8"),
+                                  object_pairs_hook=runner["unique_fields"])
         comparison = compare_results(baseline, instrumented)
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         comparison = {"verdict": "INVALID", "reasons": [str(exc)]}

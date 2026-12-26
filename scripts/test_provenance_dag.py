@@ -1365,6 +1365,34 @@ def test_full_bindings_cannot_shrink_the_inventory_by_losing_one_family():
         claims.binding_check(dict(required=required, records=[*rows, extra, record(target, "unresolved")]))
 
 
+def test_full_campaign_preserves_package_identities_across_overlapping_tiers():
+    atom = "sys-apps/coreutils"
+    cohorts = {level: ({atom}, {}) for level in ("tier1", "top100")}
+    cases = [dict(name="first", occurrence=i, baseline="PASS", instrumented="PASS") for i in (1, 2)]
+    package = dict(package=atom, status="NEUTRAL", run_id="a" * 32, tests=2, test_pass=2,
+                   cases=cases, commands=[["first"], ["second"]], unresolved=[])
+    gates = [dict(gate_level=level, results=dict(campaign=dict(id="b" * 32), packages=[copy.deepcopy(package)]))
+             for level in cohorts]
+    complete = {level: [] for level in cohorts}
+    assert claims.campaign_observations(gates[::-1], cohorts) == (complete, [])
+    for field, value in (("run_id", "c" * 32), ("commands", [["second"], ["first"]]),
+                         ("cases", cases[:1] * 2), ("test_pass", 1)):
+        altered = copy.deepcopy(gates)
+        altered[1]["results"]["packages"][0][field] = value
+        missing, conflicts = claims.campaign_observations(altered, cohorts)
+        assert f"top100 {atom} differs across tiers" in conflicts
+        assert not missing["tier1"]
+        if field in ("cases", "test_pass"):
+            assert missing["top100"] == [atom]
+    extra = copy.deepcopy(gates)
+    extra[0]["results"]["packages"].append(package)
+    assert f"tier1 duplicate package {atom}" in claims.campaign_observations(extra, cohorts)[1]
+    gates[1]["results"]["campaign"]["id"] = "d" * 32
+    assert "top100 changed package campaign" in claims.campaign_observations(gates, cohorts)[1]
+    gates[1].pop("results")
+    assert claims.campaign_observations(gates, cohorts) == ({"tier1": [], "top100": [atom]}, [])
+
+
 def test_full_campaign_replays_inputs_before_accepting_gate_totals(tmp_path):
     from gentoo import release_gate
 

@@ -57,6 +57,15 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key}")
+        result[key] = value
+    return result
+
+
 def phase_witness(package: str, version: str, use: str, ebuild: str) -> None:
     """Run in a fresh test-phase child. Report the actual memcpy provider."""
     import ctypes
@@ -118,12 +127,16 @@ def parse_test_log(log_path: Path, exit_code: int, duration_seconds: float) -> M
             result.reasons.append("incomplete_phase")
         if starts:
             try:
-                phase = json.loads(lines[starts[0]].split(" ", 1)[1])
+                phase = json.loads(lines[starts[0]].split(" ", 1)[1], object_pairs_hook=unique_fields)
                 if not isinstance(phase, dict):
                     raise ValueError
                 result.phase = phase
-            except ValueError:
+            except json.JSONDecodeError:
                 result.reasons.append("invalid_phase")
+            except ValueError as exc:
+                result.reasons.append("invalid_phase")
+                if str(exc):
+                    result.reasons.append(str(exc))
             if ends and lines[ends[0]] != f"FLC_TEST_END {result.phase.get('run_id')}":
                 result.reasons.append("wrong_phase_end")
             lines = lines[starts[0]+1:ends[0] if ends else None]
@@ -291,6 +304,25 @@ def collect_healing(result: ModeResult, log_files: list[Path]) -> None:
     result.healing_actions = sum(actions.values())
 
 
+def package_command(image: str, package: str, mode: str, out_dir: Path, timeout_seconds: int,
+                    franken_mode: str, library: Path, run_id: str) -> list[str]:
+    """Construct the exact per-attempt command for capture and read-only release replay."""
+    enabled = {"baseline": "0", "instrumented": "1"}[mode]
+    logs = out_dir / mode
+    installed = "/opt/frankenlibc/lib/libfrankenlibc_abi.so"
+    return [
+        "docker", "run", "--pull=never", "--rm",
+        "--mount", f"type=bind,src={logs.resolve()},dst=/var/log/frankenlibc",
+        "--mount", f"type=bind,src={library.resolve()},dst={installed},readonly",
+        "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/opt/frankenlibc/test-runner.py,readonly",
+        "-e", f"FRANKENLIBC_PORTAGE_ENABLE={enabled}", "-e", f"FRANKENLIBC_MODE={franken_mode}",
+        "-e", f"FRANKENLIBC_TEST_RUN={run_id}", "-e", f"FRANKENLIBC_TEST_IMAGE={image}",
+        "-e", "FEATURES=test", "-e", "NOCOLOR=true",
+        image, "timeout", "--signal=TERM", "--kill-after=30", str(timeout_seconds),
+        "emerge", "--oneshot", "--nodeps", "--usepkg=n", "--quiet-build=n", package,
+    ]
+
+
 def run_mode(
     image: str,
     package: str,
@@ -303,26 +335,14 @@ def run_mode(
     run_id: str,
 ) -> ModeResult:
     log_file = out_dir / f"{mode}.log"
-    enabled = "0" if mode == "baseline" else "1"
     if dry_run:
         return ModeResult(0, 0, 0, 0, 0, [], str(log_file), dry_run=True, reasons=["dry_run"],
-                          frankenlibc_log=str(out_dir / "frankenlibc.jsonl") if enabled == "1" else "")
+                          frankenlibc_log=str(out_dir / "frankenlibc.jsonl") if mode == "instrumented" else "")
     logs = out_dir / mode
     logs.mkdir()
     if not library.is_file() or not image.startswith("sha256:"):
         return ModeResult(0, 0, 0, 0, 0, [], str(log_file), reasons=["image_or_library_unavailable"])
-    installed = "/opt/frankenlibc/lib/libfrankenlibc_abi.so"
-    cmd = [
-        "docker", "run", "--pull=never", "--rm",
-        "--mount", f"type=bind,src={logs.resolve()},dst=/var/log/frankenlibc",
-        "--mount", f"type=bind,src={library.resolve()},dst={installed},readonly",
-        "--mount", f"type=bind,src={Path(__file__).resolve()},dst=/opt/frankenlibc/test-runner.py,readonly",
-        "-e", f"FRANKENLIBC_PORTAGE_ENABLE={enabled}", "-e", f"FRANKENLIBC_MODE={franken_mode}",
-        "-e", f"FRANKENLIBC_TEST_RUN={run_id}", "-e", f"FRANKENLIBC_TEST_IMAGE={image}",
-        "-e", "FEATURES=test", "-e", "NOCOLOR=true",
-        image, "timeout", "--signal=TERM", "--kill-after=30", str(timeout_seconds),
-        "emerge", "--oneshot", "--nodeps", "--usepkg=n", "--quiet-build=n", package,
-    ]
+    cmd = package_command(image, package, mode, out_dir, timeout_seconds, franken_mode, library, run_id)
     started = time.monotonic()
     with log_file.open("xb") as stream:
         try:
@@ -483,6 +503,8 @@ def main() -> int:
                                               cwd=Path(__file__).resolve().parents[2]).strip(),
             "image": image,
             "build_sha256": digest(args.library) if args.library.is_file() else "",
+            "runner_sha256": digest(Path(__file__)),
+            "timeout_seconds": args.timeout_seconds,
             "mode": args.frankenlibc_mode,
         }
     all_results = []
@@ -522,6 +544,7 @@ def main() -> int:
                     "frankenlibc_mode": item["telemetry"]["frankenlibc_mode"],
                     "verdict": item["telemetry"]["verdict"],
                     "baseline_total_tests": item["baseline"]["total_tests"],
+                    "baseline_observations": item["baseline"]["observations"],
                     "instrumented_total_tests": item["instrumented"]["total_tests"],
                     "new_failures": item["telemetry"]["new_failures"],
                     "new_passes": item["telemetry"]["new_passes"],

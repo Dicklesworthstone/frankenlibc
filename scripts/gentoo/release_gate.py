@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import math
 import re
@@ -26,7 +27,8 @@ from typing import Any, Dict, List, Optional, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIGS_DIR = REPO_ROOT / "configs" / "gentoo"
 DATA_DIR = REPO_ROOT / "data" / "gentoo"
-RUNNER = runpy.run_path(str(Path(__file__).with_name("test-runner.py")))
+RUNNER_PATH = Path(__file__).with_name("test-runner.py")
+RUNNER = runpy.run_path(str(RUNNER_PATH))
 LEVELS = {"tier1": "tier1-core-infrastructure", "top20": "tier2-security-critical", "top100": "all tiers"}
 
 
@@ -53,18 +55,9 @@ def check_candidate(library: Path) -> None:
         raise ValueError(f"{library}: missing FrankenLibC exports {sorted(missing)}")
 
 
-def unique_fields(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key}")
-        result[key] = value
-    return result
-
-
 def read_object(path: Path) -> dict:
     try:
-        data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+        data = json.loads(path.read_bytes(), object_pairs_hook=RUNNER["unique_fields"])
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -322,6 +315,63 @@ def index_packages(rows: list, expected: set[str]) -> dict:
     return indexed
 
 
+def replay_lane(attempt: Path, name: str, package: str, campaign: dict, library: Path):
+    """Read the per-attempt record before consulting the package comparison."""
+    snapshot = attempt / f"{name}.json"
+    log = attempt / f"{name}.log"
+    for path in (snapshot, log, attempt / name):
+        if path.resolve() != path:
+            raise ValueError(f"indirect {name} evidence: {path}")
+    saved = read_object(snapshot)
+    if saved["log_file"] != str(log) or saved["dry_run"] is not False:
+        raise ValueError(f"wrong {name} log or simulation")
+    lane = RUNNER["read_lane"](saved)
+    phase = lane.phase
+    if (phase.get("package") != package or phase.get("run_id") != attempt.name
+            or any(phase.get(k) != campaign[k] for k in ("mode", "image", "build_sha256"))):
+        raise ValueError(f"{name} phase does not match campaign in {log}: {lane.reasons}")
+    expected = RUNNER["package_command"](campaign["image"], package, name, attempt,
+                                         campaign["timeout_seconds"], campaign["mode"], library, attempt.name)
+    if lane.command != expected:
+        if not isinstance(lane.command, list):
+            raise ValueError(f"{name}:wrong_command (expected argument list)")
+        index = next((i for i, pair in enumerate(zip(lane.command, expected)) if pair[0] != pair[1]),
+                     min(len(lane.command), len(expected)))
+        raise ValueError(f"{name}:wrong_command at argv[{index}] in {snapshot}")
+    return lane, saved
+
+
+def compare_capture(name: str, captured: dict, reported: dict, lane) -> None:
+    """A package summary must agree with the original capture, including value types."""
+    if not isinstance(reported, dict):
+        raise ValueError(f"missing {name} trial")
+    for field in sorted(captured.keys() | reported.keys()):
+        if (field not in captured or field not in reported
+                or not RUNNER["same_evidence"](captured[field], reported[field])):
+            reason = f"inconsistent:{field}"
+            if reason not in lane.reasons:
+                lane.reasons.append(reason)
+
+
+def baseline_inventory(records) -> dict:
+    """Keep the original test identities even if either raw log later disappears."""
+    if not isinstance(records, list):
+        raise ValueError("missing baseline_observations")
+    expected = {}
+    counts = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid baseline observation")
+        name, occurrence, status = record["name"], record["occurrence"], record["status"]
+        if (not isinstance(name, str) or not name.strip() or type(occurrence) is not int
+                or occurrence != counts.get(name, 0) + 1 or status not in ("PASS", "FAIL", "SKIP")):
+            raise ValueError(f"invalid baseline observation {name!r} occurrence {occurrence}")
+        counts[name] = occurrence
+        if status != "SKIP":
+            expected[name, occurrence] = status
+    return expected
+
+
 def load_validation_results(data_dir: Path, level: str, library: Path,
                             selection: set[str]) -> ValidationResults:
     """Replay the requested campaign. Fast summaries never establish executed tests."""
@@ -340,6 +390,12 @@ def load_validation_results(data_dir: Path, level: str, library: Path,
         raise ValueError("invalid or stale campaign identity")
     if campaign["build_sha256"] != RUNNER["digest"](library):
         raise ValueError("campaign library changed")
+    runner_digest = campaign.get("runner_sha256")
+    if (not isinstance(runner_digest, str) or not runner_digest.isascii()
+            or not hmac.compare_digest(runner_digest, RUNNER["digest"](RUNNER_PATH))):
+        raise ValueError("missing or changed campaign test runner")
+    if type(campaign.get("timeout_seconds")) is not int or campaign["timeout_seconds"] <= 0:
+        raise ValueError("invalid campaign timeout")
     result.campaign = campaign
     if type(summary["package_count"]) is not int or summary["package_count"] != len(selection):
         raise ValueError("wrong campaign size")
@@ -347,7 +403,7 @@ def load_validation_results(data_dir: Path, level: str, library: Path,
     perf = read_object(data_dir / "perf-results" / "perf_benchmark_results.v1.json")
     regression = read_object(data_dir / "regression_report.v1.json")
     for report in (perf, regression):
-        if (report["schema_version"] != "v1" or report["campaign"] != campaign
+        if (report["schema_version"] != "v1" or not RUNNER["same_evidence"](report["campaign"], campaign)
                 or report["dry_run"] is not False or type(report["total_packages"]) is not int
                 or report["total_packages"] != len(selection)):
             raise ValueError("inconsistent regression or performance evidence")
@@ -363,46 +419,77 @@ def load_validation_results(data_dir: Path, level: str, library: Path,
         row = rows[package]
         run_id = row["run_id"]
         directory = data_dir / RUNNER["sanitize"](package)
-        entry = {"package": package, "run_id": run_id, "status": "incomplete"}
+        attempt = directory / run_id
+        entry = {"package": package, "run_id": run_id, "status": "incomplete", "attempt": str(attempt)}
         result.packages.append(entry)
         try:
+            # The inventory sets the denominator only. A pass requires both original logs.
+            inventory_error = None
+            try:
+                required = baseline_inventory(row.get("baseline_observations"))
+            except (KeyError, ValueError) as exc:
+                inventory_error = f"invalid baseline_observations: {exc}"
+                required = {}
+            result.test_total += len(required)
+            result.unresolved += len(required)
+            entry.update(tests=len(required), unresolved=[
+                dict(name=name, occurrence=occurrence, baseline=status, instrumented=None)
+                for (name, occurrence), status in required.items()
+            ])
+            base, original_base = replay_lane(attempt, "baseline", package, campaign, library)
+            # A shortened summary must not erase tests still in the raw baseline either.
+            for key, status in baseline_inventory(base.observations).items():
+                if key not in required:
+                    required[key] = status
+                    result.test_total += 1
+                    result.unresolved += 1
+                    entry["tests"] += 1
+                    entry["unresolved"].append(dict(name=key[0], occurrence=key[1], baseline=status,
+                                                    instrumented=None))
+            result.baseline_pass += base.passed
+            entry.update(baseline_pass=base.passed, skipped=base.skipped)
+            inst, original_inst = replay_lane(attempt, "instrumented", package, campaign, library)
             trial = read_object(directory / "result.json")
-            if (trial["campaign"] != campaign or trial["run_id"] != run_id or trial["package"] != package
+            if (not RUNNER["same_evidence"](trial["campaign"], campaign) or trial["run_id"] != run_id
+                    or trial["package"] != package or trial["version"] != base.phase["version"]
                     or trial["dry_run"] is not False):
                 raise ValueError("wrong trial identity")
-            lanes = []
-            for name in ("baseline", "instrumented"):
-                saved = trial[name]
-                path = directory / run_id / f"{name}.log"
-                if path.resolve() != path or Path(saved["log_file"]) != path or saved["dry_run"] is not False:
-                    raise ValueError(f"wrong {name} log or simulation")
-                lane = RUNNER["read_lane"](saved)
-                phase = lane.phase
-                if (phase.get("package") != package or phase.get("run_id") != run_id
-                        or any(phase.get(k) != campaign[k] for k in ("mode", "image", "build_sha256"))):
-                    raise ValueError(f"{name} phase does not match campaign")
-                lanes.append(lane)
-            base, inst = lanes
+            compare_capture("baseline", original_base, trial.get("baseline"), base)
+            compare_capture("instrumented", original_inst, trial.get("instrumented"), inst)
             comparison = RUNNER["compare_mode_results"](base, inst)
             entry.update(logs=[base.log_file, inst.log_file], digests=[base.log_sha256, inst.log_sha256],
+                         commands=[base.command, inst.command], exit_codes=[base.exit_code, inst.exit_code],
                          version=base.phase["version"], providers=[base.phase["provider"], inst.phase["provider"]],
-                         unresolved=comparison["unresolved"], reasons=comparison["reasons"])
-            # Freeze eligibility on baseline executions before considering losses.
-            eligible_tests = base.passed + base.failed
-            result.test_total += eligible_tests
-            result.baseline_pass += base.passed
+                         reasons=comparison["reasons"])
+            baseline = {(r["name"], r["occurrence"]): r["status"] for r in base.observations}
             observed = {(r["name"], r["occurrence"]): r["status"] for r in inst.observations}
-            for test in base.observations:
-                if test["status"] == "SKIP":
-                    continue
-                status = observed.get((test["name"], test["occurrence"]))
-                result.test_pass += int(status == "PASS")
-                result.unresolved += int(status not in ("PASS", "FAIL"))
+            unresolved = {(r["name"], r["occurrence"]): r for r in comparison["unresolved"]}
+            entry["cases"] = []
+            for key, expected_status in required.items():
+                status = observed.get(key)
+                case = dict(name=key[0], occurrence=key[1], baseline=baseline.get(key), instrumented=status)
+                entry["cases"].append(case)
+                if baseline.get(key) != expected_status or status not in ("PASS", "FAIL"):
+                    unresolved[key] = case
+                else:
+                    result.test_pass += int(status == "PASS")
+                    result.unresolved -= 1
+            entry["unresolved"] = list(unresolved.values())
+            if inventory_error:
+                raise ValueError(inventory_error)
+            if not RUNNER["same_evidence"](row["baseline_observations"], base.observations):
+                raise ValueError("baseline_observations disagree with replay")
             if (not RUNNER["same_evidence"](comparison, trial["comparison"])
                     or row["verdict"] != comparison["verdict"]
                     or not RUNNER["same_evidence"](row["unresolved"], comparison["unresolved"])
                     or comparison["verdict"] in {"SIMULATED", "INCOMPLETE"}):
                 raise ValueError(f"incomplete or inconsistent test results {comparison['reasons']}")
+            for field, value in (("frankenlibc_mode", campaign["mode"]), ("baseline_total_tests", base.total_tests),
+                                 ("instrumented_total_tests", inst.total_tests),
+                                 ("new_failures", comparison["new_failures"]), ("new_passes", comparison["new_passes"]),
+                                 ("reasons", comparison["reasons"])):
+                if not RUNNER["same_evidence"](row.get(field), value):
+                    raise ValueError(f"package summary {field} disagrees with replay")
             timing = timings[package]
             if (timing["run_id"] != run_id or timing["dry_run"] is not False
                     or type(timing["build_time_baseline_s"]) not in (int, float)
@@ -416,11 +503,14 @@ def load_validation_results(data_dir: Path, level: str, library: Path,
             result.new_regressions += len(failures)
             result.build_success += 1
             overheads.append(100 * (inst.duration_seconds - base.duration_seconds) / base.duration_seconds)
-            entry.update(status=comparison["verdict"], baseline_pass=base.passed, test_pass=inst.passed,
-                         tests=eligible_tests, skipped=base.skipped, overhead_pct=overheads[-1])
+            entry.update(status=comparison["verdict"], test_pass=inst.passed, overhead_pct=overheads[-1])
         except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
             entry["error"] = str(exc)
-            result.evidence_errors.append(f"{package}: {exc}")
+            detail = f"{package}: {exc}"
+            if entry.get("unresolved"):
+                first = entry["unresolved"][0]
+                detail += f" — unresolved {first['name']!r} occurrence {first['occurrence']} in {attempt}"
+            result.evidence_errors.append(detail)
     if overheads:
         result.avg_overhead_pct = math.fsum(overheads) / len(overheads)
     else:

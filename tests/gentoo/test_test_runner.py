@@ -24,6 +24,14 @@ def load_test_runner_module(repo_root: Path):
     return module
 
 
+def cli_result(proc: subprocess.CompletedProcess) -> dict:
+    """Keep the CLI status and diagnostics visible when a child emits malformed output."""
+    try:
+        return json.loads(proc.stdout)
+    except ValueError as exc:
+        raise AssertionError(f"invalid JSON at exit {proc.returncode}: {proc.stderr[-300:]}") from exc
+
+
 class TestModeResultComparison(unittest.TestCase):
     """Tests for baseline vs instrumented comparison."""
 
@@ -62,7 +70,7 @@ class TestModeResultComparison(unittest.TestCase):
         proc = subprocess.run([sys.executable, self.repo_root / "scripts/gentoo/compare-results.py", *files],
                               text=True, capture_output=True, timeout=10, check=False)
         self.assertEqual(proc.returncode, expected_exit, proc.stdout + proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), result)
+        self.assertEqual(cli_result(proc), result)
         return result
 
     def test_regression_detection(self) -> None:
@@ -157,6 +165,25 @@ class TestModeResultComparison(unittest.TestCase):
             stream.write("changed\n")
         self.assertIn("inconsistent:log_sha256", self.module.read_lane(asdict(inst)).reasons)
 
+    def test_conflicting_controls_do_not_use_the_last_value(self):
+        baseline = self.lane("baseline", "PASS: one\n")
+        instrumented = self.lane("instrumented", "PASS: one\n")
+        self.assertEqual(self.compare(baseline, instrumented, 0)["verdict"], "NEUTRAL")
+        path = self.root / "baseline.json"
+        path.write_text('{"exit_code":124,' + path.read_text()[1:])
+        proc = subprocess.run([sys.executable, self.repo_root / "scripts/gentoo/compare-results.py",
+                               path, self.root / "instrumented.json"], text=True, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(cli_result(proc), {"verdict": "INVALID", "reasons": ["duplicate JSON key exit_code"]})
+
+        log = Path(instrumented.log_file)
+        log.write_text(log.read_text().replace("FLC_TEST_BEGIN {", 'FLC_TEST_BEGIN {"enabled":"0",', 1))
+        observed = self.module.parse_test_log(log, 0, 60)
+        observed.command = instrumented.command
+        result = self.compare(baseline, observed, 2)
+        self.assertIn("instrumented:duplicate JSON key enabled", result["reasons"])
+        self.assertEqual(result["verdict"], "INCOMPLETE")
+
 
 class TestLogParsing(unittest.TestCase):
     """Tests for test log parsing."""
@@ -234,7 +261,7 @@ class TestLogParsing(unittest.TestCase):
         cmd = [sys.executable, self.repo_root / "scripts/gentoo/test-runner.py",
                "--package", "sys-apps/coreutils", "--output", self.tmp_path]
         preview = subprocess.run([*cmd, "--dry-run"], capture_output=True, text=True, timeout=10, check=True)
-        summary = json.loads(preview.stdout)
+        summary = cli_result(preview)
         self.assertTrue(summary["dry_run"])
         self.assertEqual(summary["neutral_or_pass"], 0)
         row = summary["telemetry"]["packages"][0]
@@ -246,7 +273,7 @@ class TestLogParsing(unittest.TestCase):
                                  directory / "baseline.json", directory / "instrumented.json"],
                                 capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(replay.returncode, 2)
-        self.assertEqual(json.loads(replay.stdout)["verdict"], "SIMULATED")
+        self.assertEqual(cli_result(replay)["verdict"], "SIMULATED")
         for extra in ([], ["--dry-run", "--write-baseline"]):
             rejected = subprocess.run([*cmd, *extra], capture_output=True, timeout=10, check=False)
             self.assertEqual(rejected.returncode, 2)

@@ -11,8 +11,9 @@ Validates:
 """
 from __future__ import annotations
 
-import json
+import copy
 import importlib.util
+import json
 import subprocess
 import sys
 import tempfile
@@ -418,6 +419,8 @@ class TestCampaignReplay(unittest.TestCase):
         self.library = self.root / "control-input"
         self.library.write_bytes(b"synthetic release control")
         self.campaign = {"id": "1"*32, "image": "sha256:" + "2"*64, "mode": "hardened",
+                         "runner_sha256": rg_mod.RUNNER["digest"](GATE_SCRIPT.with_name("test-runner.py")),
+                         "timeout_seconds": 1800,
                          "source": rg_mod.source_commit(), "build_sha256": rg_mod.RUNNER["digest"](self.library)}
 
     def prepare(self, level="tier1"):
@@ -428,7 +431,8 @@ class TestCampaignReplay(unittest.TestCase):
             directory = self.root / rg_mod.RUNNER["sanitize"](atom)
             attempt = directory / run_id
             attempt.mkdir(parents=True)
-            trial = {"campaign": self.campaign, "package": atom, "run_id": run_id, "dry_run": False}
+            trial = {"campaign": self.campaign, "package": atom, "version": "unit-1",
+                     "run_id": run_id, "dry_run": False}
             lanes = []
             for label in ("baseline", "instrumented"):
                 active = label == "instrumented"
@@ -441,13 +445,31 @@ class TestCampaignReplay(unittest.TestCase):
                 path.write_text("FLC_TEST_BEGIN " + json.dumps(phase) +
                                 "\nPASS: first\nPASS: second\nSKIP: optional\nFLC_TEST_END " + run_id + "\n")
                 lane = rg_mod.RUNNER["parse_test_log"](path, 0, 115 if active else 100)
-                lane.command = ["emerge", atom]
+                # Construct argv independently. Reusing the production command builder
+                # here would hide a missing mount or a swapped enable switch.
+                runner = GATE_SCRIPT.with_name("test-runner.py")
+                image = self.campaign["image"]
+                lane.command = [
+                    "docker", "run", "--pull=never", "--rm",
+                    "--mount", f"type=bind,src={attempt / label},dst=/var/log/frankenlibc",
+                    "--mount", f"type=bind,src={self.library},dst=/opt/frankenlibc/lib/libfrankenlibc_abi.so,readonly",
+                    "--mount", f"type=bind,src={runner},dst=/opt/frankenlibc/test-runner.py,readonly",
+                    "-e", f"FRANKENLIBC_PORTAGE_ENABLE={int(active)}", "-e", "FRANKENLIBC_MODE=hardened",
+                    "-e", f"FRANKENLIBC_TEST_RUN={run_id}", "-e", f"FRANKENLIBC_TEST_IMAGE={image}",
+                    "-e", "FEATURES=test", "-e", "NOCOLOR=true",
+                    image, "timeout", "--signal=TERM", "--kill-after=30", "1800",
+                    "emerge", "--oneshot", "--nodeps", "--usepkg=n", "--quiet-build=n", atom,
+                ]
                 trial[label] = asdict(lane)
+                (attempt / f"{label}.json").write_text(json.dumps(trial[label]))
                 lanes.append(lane)
             trial["comparison"] = rg_mod.RUNNER["compare_mode_results"](*lanes)
             (directory / "result.json").write_text(json.dumps(trial))
             results.append(trial)
-            rows.append({"package": atom, "run_id": run_id, "verdict": "NEUTRAL", "unresolved": []})
+            rows.append({"package": atom, "run_id": run_id, "verdict": "NEUTRAL", "unresolved": [],
+                         "frankenlibc_mode": "hardened", "baseline_observations": trial["baseline"]["observations"],
+                         "baseline_total_tests": 3, "instrumented_total_tests": 3,
+                         "new_failures": [], "new_passes": [], "reasons": []})
         self.summary = {"campaign": self.campaign, "dry_run": False, "package_count": len(expected),
                         "telemetry": {"packages": rows}}
         (self.root / "summary.json").write_text(json.dumps(self.summary))
@@ -499,6 +521,118 @@ class TestCampaignReplay(unittest.TestCase):
         self.assertEqual(len(missing), 1)
         self.assertEqual(missing[0]["unresolved"][0]["name"], "second")
 
+    def test_command_changes_in_both_records_are_rejected(self):
+        trial = self.prepare()[0]
+        control = self.check_cli("tier1", 1)[0]
+        self.assertEqual([issue["check"] for issue in control["issues"]], ["candidate"])
+        observed = {p["package"]: p for p in control["results"]["packages"]}
+        for label in ("baseline", "instrumented"):
+            attempt = Path(trial[label]["log_file"]).parent
+            capture = attempt / f"{label}.json"
+            saved = attempt.parent / "result.json"
+            command = trial[label]["command"]
+            original = saved.read_bytes()
+            other = "instrumented" if label == "baseline" else "baseline"
+            mutations = [
+                ["true", trial["package"]], trial[other]["command"], command[:-2] + command[-1:],
+                command[:-1] + ["--pretend", trial["package"]],
+            ]
+            # Keep the trailing package unchanged. In particular test both image references,
+            # both mounts of executable inputs, and the switch independently of the witness.
+            for index in (5, 7, 9, 11, 13, 15, 17, 19, 22, 26, 27):
+                mutations.append([*command[:index], "changed", *command[index+1:]])
+            for changed in mutations:
+                with self.subTest(lane=label, args=changed):
+                    broken = copy.deepcopy(trial)
+                    broken[label]["command"] = changed
+                    saved.write_text(json.dumps(broken))
+                    capture.write_text(json.dumps(broken[label]))
+                    gate = self.check_cli("tier1", 1)[0]
+                    self.assertEqual(gate["results"]["test_total"], 38)
+                    self.assertEqual(gate["results"]["test_pass"], 36)
+                    self.assertEqual(gate["results"]["unresolved"], 2)
+                    affected = [row for row in gate["results"]["packages"] if observed[row["package"]] != row]
+                    self.assertEqual([r["package"] for r in affected], [trial["package"]])
+                    self.assertEqual(affected[0]["status"], "incomplete")
+                    self.assertIn(f"{label}:wrong_command at argv[", affected[0]["error"])
+                    self.assertIn(str(capture), affected[0]["error"])
+            saved.write_bytes(original)
+            capture.write_text(json.dumps(trial[label]))
+        self.assertEqual(self.check_cli("tier1", 1)[0], control)
+
+    def test_lost_trial_or_paired_observations_cannot_reduce_the_baseline(self):
+        trial = self.prepare()[0]
+        directory = Path(trial["baseline"]["log_file"]).parents[1]
+        saved = directory / "result.json"
+        for label in ("baseline", "instrumented"):
+            broken = copy.deepcopy(trial)
+            broken.pop(label)
+            saved.write_text(json.dumps(broken))
+            result = self.check_cli("tier1", 1)[0]["results"]
+            self.assertEqual((result["test_total"], result["test_pass"], result["unresolved"]), (38, 36, 2))
+            lost, = [r for r in result["packages"] if r["status"] == "incomplete"]
+            self.assertEqual(lost["error"], f"missing {label} trial")
+            self.assertEqual([r["name"] for r in lost["unresolved"]], ["first", "second"])
+        # Even two agreeing, rehashed logs with matching sidecars must be compared
+        # against the eligible test identities collected with the campaign.
+        shortened = copy.deepcopy(trial)
+        for label in ("baseline", "instrumented"):
+            path = Path(trial[label]["log_file"])
+            path.write_text(path.read_text().replace("PASS: second\n", ""))
+            lane = rg_mod.RUNNER["parse_test_log"](path, 0, trial[label]["duration_seconds"])
+            lane.command = trial[label]["command"]
+            shortened[label] = asdict(lane)
+            path.with_suffix(".json").write_text(json.dumps(shortened[label]))
+        saved.write_text(json.dumps(shortened))
+        gate = self.check_cli("tier1", 1)[0]
+        result = gate["results"]
+        self.assertEqual((result["test_total"], result["test_pass"], result["unresolved"]), (38, 37, 1))
+        lost, = [r for r in result["packages"] if r["status"] == "incomplete"]
+        self.assertIn("baseline_observations", lost["error"])
+        self.assertEqual(lost["unresolved"], [
+            {"name": "second", "occurrence": 1, "baseline": None, "instrumented": None},
+        ])
+        self.assertIn("unresolved 'second' occurrence 1", gate["issues"][0]["message"])
+
+    def test_summary_cannot_discard_observed_baseline_tests(self):
+        trial = self.prepare()[0]
+        for records in (None, [], trial["baseline"]["observations"][:1],
+                        [dict(name="first", occurrence=True, status="PASS")]):
+            with self.subTest(records=records):
+                summary = copy.deepcopy(self.summary)
+                summary["telemetry"]["packages"][0]["baseline_observations"] = records
+                (self.root / "summary.json").write_text(json.dumps(summary))
+                gate = self.check_cli("tier1", 1)[0]
+                self.assertIn("baseline_observations", gate["issues"][0]["message"])
+                self.assertEqual(gate["results"]["test_total"], 38)
+                self.assertEqual(gate["results"]["build_success"], 18)
+
+    def test_capture_is_required_and_package_summary_is_checked(self):
+        trial = self.prepare()[0]
+        capture = Path(trial["instrumented"]["log_file"]).with_suffix(".json")
+        original = capture.read_bytes()
+        capture.write_text(json.dumps(dict(trial["instrumented"], exit_code=124)))
+        failed = self.check_cli("tier1", 1)[0]
+        self.assertIn("instrumented:inconsistent:exit_code", failed["issues"][0]["message"])
+        capture.write_bytes(original)
+        summary = self.root / "summary.json"
+        for key, bad in (("frankenlibc_mode", "strict"), ("baseline_total_tests", 3.0),
+                         ("instrumented_total_tests", 2), ("reasons", ["timeout"]),
+                         ("new_failures", ["FAIL: second"]), ("new_passes", ["FAIL: first"])):
+            with self.subTest(field=key):
+                changed = copy.deepcopy(self.summary)
+                changed["telemetry"]["packages"][0][key] = bad
+                summary.write_text(json.dumps(changed))
+                failed = self.check_cli("tier1", 1)[0]
+                self.assertIn(f"package summary {key}", failed["issues"][0]["message"])
+        for key, value, reason in (("timeout_seconds", True, "timeout"), ("timeout_seconds", 0, "timeout"),
+                                   ("runner_sha256", "0" * 64, "test runner")):
+            with self.subTest(field=key):
+                changed = copy.deepcopy(self.summary)
+                changed["campaign"][key] = value
+                summary.write_text(json.dumps(changed))
+                self.assertIn(reason, self.check_cli("tier1", 1)[0]["issues"][0]["message"])
+
     def test_one_field_package_identity_challenges_keep_counts(self):
         trial = self.prepare()[0]
         lane = trial["instrumented"]
@@ -514,7 +648,7 @@ class TestCampaignReplay(unittest.TestCase):
         for field, value in (("name", "renamed"), ("occurrence", 2),
                              ("occurrence", True), ("occurrence", 1.0)):
             with self.subTest(field=field, value=value):
-                changed = json.loads(original)
+                changed = copy.deepcopy(trial)
                 changed["instrumented"]["observations"][0][field] = value
                 saved.write_text(json.dumps(changed))
                 gate = self.check_cli("tier1", 1)[0]
@@ -580,7 +714,7 @@ class TestCLI(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, f"stderr: {result.stderr[-300:]}")
             self.assertTrue(output.exists())
-            data = json.loads(output.read_text())
+            data = rg_mod.read_object(output)
             self.assertEqual(data["schema_version"], "v1")
             self.assertEqual(data["bead"], "bd-2icq.17")
             self.assertTrue(data["dry_run"])
@@ -599,7 +733,7 @@ class TestCLI(unittest.TestCase):
                 capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0)
-            data = json.loads(output.read_text())
+            data = rg_mod.read_object(output)
             self.assertEqual(len(data["gates"]), 1)
 
     def test_terminal_mode(self) -> None:

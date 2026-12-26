@@ -1373,6 +1373,54 @@ def proof_check(commit):
                 observed=verified, challenges=challenges, missing_executions=missing, log=repo_relative(log))
 
 
+def campaign_observations(gates, cohorts):
+    """Count each run once, even when it contributes to both a tier and the top 100."""
+    from gentoo import release_gate
+
+    same = release_gate.RUNNER["same_evidence"]
+    campaign = None
+    missing, packages, conflicts = {}, {}, []
+    for gate in gates:
+        level = gate["gate_level"]
+        results = gate.get("results", {})
+        if level in missing or level not in cohorts:
+            raise ValueError(f"duplicate or unexpected Gentoo gate {level}")
+        if results:
+            if campaign is None:
+                campaign = results["campaign"]
+            if not campaign or not same(campaign, results["campaign"]):
+                conflicts.append(f"{level} changed package campaign")
+        eligible, exclusions = cohorts[level]
+        remaining, seen = set(eligible), set()
+        for row in results.get("packages", []):
+            atom = row["package"]
+            if atom in seen:
+                conflicts.append(f"{level} duplicate package {atom}")
+            seen.add(atom)
+            if atom in exclusions and row["status"] == "excluded" and row.get("reason") == exclusions[atom]:
+                continue
+            if atom not in eligible:
+                conflicts.append(f"{level} unexpected package {atom}")
+                continue
+            if not same(packages.setdefault(atom, row), row):
+                conflicts.append(f"{level} {atom} differs across tiers")
+            if row["status"] == "incomplete":
+                continue
+            cases = row.get("cases", [])
+            ids = {(case["name"], case["occurrence"]) for case in cases}
+            if (not row.get("run_id") or row["status"] not in ("NEUTRAL", "REGRESSION", "IMPROVEMENT")
+                    or not cases or len(ids) != len(cases) or len(ids) != row["tests"] or row["unresolved"]
+                    or any(case[lane] not in ("PASS", "FAIL") for case in cases for lane in ("baseline", "instrumented"))
+                    or row["test_pass"] != sum(case["instrumented"] == "PASS" for case in cases)):
+                conflicts.append(f"{level} {atom} inconsistent package test observations")
+                continue
+            remaining.discard(atom)
+        missing[level] = sorted(remaining)
+    if set(missing) != set(cohorts):
+        raise ValueError("missing or duplicated Gentoo gate")
+    return missing, conflicts
+
+
 def campaign_check(data_dir, candidate):
     """Re-read raw baseline and instrumented trials, including failed and excluded packages."""
     from gentoo import release_gate
@@ -1382,21 +1430,15 @@ def campaign_check(data_dir, candidate):
     expected = {level: sorted(pair[0]) for level, pair in cohorts.items()}
     excluded = {level: pair[1] for level, pair in cohorts.items()}
     replay = release_gate.run_gate_check(levels, data_dir, library=candidate).to_dict()
-    errors, missing = [], {}
-    for gate in replay["gates"]:
-        level = gate["gate_level"]
-        results = gate.get("results", {})
-        observed = {row["package"] for row in results.get("packages", [])
-                    if row.get("run_id") and row["status"] != "incomplete"}
-        missing[level] = sorted(cohorts[level][0] - observed)
-        errors.extend(issue["message"] for issue in gate["issues"])
-    if set(missing) != set(levels) or len(replay["gates"]) != len(levels):
-        raise ValueError("missing or duplicated Gentoo gate")
+    missing, conflicts = campaign_observations(replay["gates"], cohorts)
+    errors = conflicts + [issue["message"] for gate in replay["gates"] for issue in gate["issues"]]
     if any(missing.values()):
         errors.append("missing complete package trials")
-    status = "blocked" if any(missing.values()) else "failed" if replay["release_blocked"] else "passed"
+    status = "failed" if replay["release_blocked"] or conflicts else "passed"
+    if any(missing.values()) and not conflicts:
+        status = "blocked"
     return dict(status=status, reason=". ".join(dict.fromkeys(errors)), expected=expected,
-                excluded=excluded, missing=missing, gates=replay["gates"])
+                excluded=excluded, missing=missing, conflicts=conflicts, gates=replay["gates"])
 
 
 # The completion contract names the required IDs. Pin their meaning separately:
