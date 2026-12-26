@@ -199,6 +199,7 @@ allowed = [re.compile(p) for p in ALLOWED]
 
 func = None
 hits = {}
+instructions = 0
 header = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 insn = re.compile(r"^\s+[0-9a-f]+:\s+(?:(?:lock|rep|repe|repne|notrack|bnd|data16|cs|ds|ss|es|fs|gs)\s+)*([a-z0-9]+)\b")
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
@@ -210,6 +211,7 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     m = insn.match(line)
     if not m or func is None:
         continue
+    instructions += 1
     mn = m.group(1)
     ext = MNEMONIC.get(mn)
     if ext is None and (mn.startswith("v") and mn not in ("verr", "verw")):
@@ -220,6 +222,9 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
         hits.setdefault(func, {}).setdefault(ext, 0)
         hits[func][ext] += 1
 
+if not instructions:
+    sys.exit("no instructions decoded for baseline ISA check")
+print(f"decoded_instructions={instructions}")
 bad = 0
 for func in sorted(hits):
     ok = any(p.search(func) for p in allowed)
@@ -247,6 +252,8 @@ import sys
 with open(sys.argv[2], encoding="utf-8") as fh:
     sm = json.load(fh)
 math_syms = {row["symbol"] for row in sm["symbols"] if row.get("module") == "math_abi"}
+if not math_syms:
+    sys.exit("empty math ABI inventory")
 
 func = None
 hdr = re.compile(r"^[0-9a-f]+ <(.+)>:$")

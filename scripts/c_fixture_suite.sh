@@ -650,6 +650,7 @@ python3 - "${ROOT}" "${RUN_DIR}" "${BEAD_ID}" "${LIB_PATH}" "${FIXTURE_RUNNER}" 
   "${total}" "${passes}" "${fails}" "${matched_sources[@]}" <<'PY'
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -687,6 +688,8 @@ results = {
     'artifact_index': str((run / 'artifact_index.json').relative_to(root)),
     'fixtures': []
 }
+if claim_run := os.environ.get("FLC_CLAIM_RECON_RUN_ID"):
+    results["claim_run"] = claim_run
 
 for mode in ['strict', 'hardened']:
     for name, source in sorted(sources.items()):

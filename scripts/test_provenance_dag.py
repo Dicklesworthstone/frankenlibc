@@ -839,6 +839,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
                FLC_GENTOO_RELEASE_LIBRARY=str(tmp_path / "no candidate"))
     env.pop("FLC_CLAIM_RECON_ROUTING_FIXTURES", None)
     env.pop("FLC_CLAIM_RECON_STARTUP", None)
+    env.pop("FLC_CLAIM_RECON_ISA_FIXTURES", None)
     for scope in ("bounded", "full"):
         path = tmp_path / f"{scope} report.json"
         human = tmp_path / "reports" / f"{scope} report.md"
@@ -869,6 +870,10 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         startup = checks["interposition_and_startup"]["startup"]
         assert startup["status"] == "incomplete" and "FLC_CLAIM_RECON_STARTUP=1" in startup["reason"]
         assert startup["gates"] == {"heavyweight_runtime_perf": {}, "preload_e2e_battery": {}}
+        isa = checks["interposition_and_startup"]["baseline_isa"]
+        assert isa["status"] == "incomplete" and "FLC_CLAIM_RECON_ISA_FIXTURES" in isa["reason"]
+        assert isa["cpus"] == ["Nehalem", "qemu64"] and isa["run_id"] == report["full_claim"]["run_id"]
+        assert "FLC_CLAIM_RECON_ISA_FIXTURES" in text
         controller = checks["controller_influence"]
         assert controller["status"] == controller["routing"]["status"] == "incomplete"
         assert len(controller["routing"]["expected_trials"]) == 39
@@ -1644,6 +1649,180 @@ def test_startup_one_ns_over_budget_fails_despite_equal_printed_ppm(tmp_path):
         claims.startup_evidence(*args, True)
 
 
+def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
+    """Parser controls only. None of the temporary caller bytes are run."""
+    import startup_workload as startup
+    import ws8_build
+
+    fixtures = root / "callers"
+    monkeypatch.setenv("FLC_CLAIM_RECON_ISA_FIXTURES", str(fixtures))
+    for row in dag.parse((dag.ROOT / claims.ISA_SPEC).read_bytes())["fixtures"]:
+        source = dag.ROOT / row["source"]
+        ((name, command),) = ws8_build.fixture_commands(source, row)
+        entry = fixtures / name
+        probe = entry / "caller/probe"
+        probe.parent.mkdir(parents=True)
+        probe.write_bytes(name.encode())
+        probe.chmod(0o755)
+        hashes = {k: dag.digest(p) for k, p in ws8_build.fixture_inputs(source).items()}
+        files = [dict(path=k, sha256=v) for k, v in hashes.items()]
+        receipt = dict(schema="rch.source_content_receipt.v1", worker_id="parser-test", build_id=name,
+                       root_count=1, roots=[dict(is_primary=True, files=files)], command_exit_code=0,
+                       command_sha256=hashlib.sha256(" ".join(command).encode()).hexdigest())
+        log = entry / "rch.log"
+        log.write_text("[RCH] source content receipt: " + json.dumps(receipt))
+        record = dict(command=command, input_sha256=hashes, source_sha256=dag.digest(source),
+                      worker_id="parser-test", build_id=name, log_sha256=dag.digest(log), executable_sha256=dag.digest(probe))
+        (entry / "build.json").write_text(json.dumps(record))
+    if not shutil.which("qemu-x86_64"):
+        (root / "qemu-x86_64").symlink_to(sys.executable)
+        monkeypatch.setenv("PATH", str(root) + os.pathsep + os.environ["PATH"])
+    plan = claims.isa_requirements(fixtures)
+    work = root / "work"
+    work.mkdir()
+    corpus = work / "sort.in"
+    corpus.write_bytes(b"pear\napple\nfig\n")
+    inputs = startup.isa_inputs(plan["qemu"], candidate, corpus)
+    rows = []
+    for cpu in ("Nehalem", "qemu64"):
+        for argv, output in startup.isa_programs(corpus):
+            for mode in ("strict", "hardened"):
+                row = dict(cpu=cpu, argv=argv, mode=mode, library=str(candidate), claim_run=run_id,
+                           qemu=plan["qemu"], inputs=inputs)
+                for phase in ("run", "probe"):
+                    directory = work / f"guest-{len(rows)}-{phase}"
+                    directory.mkdir()
+                    row[phase] = {}
+                    for arm, provider in (("host", startup.host_libc()), ("preload", candidate)):
+                        stdout = output or b"root listing\n"
+                        stderr = b""
+                        if phase == "probe":
+                            stderr = "".join(f"binding file {argv[0]} [0] to {provider} [0]: normal symbol "
+                                             f"\x60{symbol}'\n" for symbol in ("malloc", "free")).encode()
+                        (directory / f"{arm}.stdout").write_bytes(stdout)
+                        (directory / f"{arm}.stderr").write_bytes(stderr)
+                        obs = dict(exit_code=0, stdout_sha256=hashlib.sha256(stdout).hexdigest(),
+                                   stderr_sha256=hashlib.sha256(stderr).hexdigest())
+                        if phase == "probe":
+                            obs["bindings"] = dict(malloc=str(provider), free=str(provider))
+                        row[phase][arm] = obs
+                rows.append(row)
+    (work / "programs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    sha = dag.digest(candidate)
+    lines = [f"lib={candidate}", f"sha256={sha}", f"artifacts={work}", "decoded_instructions=100",
+             "functions_with_extensions=1 unlisted=0", "math_abi_exports=1268 non_math_abi_math_calls=0"]
+    for cpu in ("native", "Nehalem", "qemu64"):
+        folder = root / cpu
+        (folder / "bin").mkdir(parents=True)
+        builds = folder / "builds.json"
+        builds.write_text(json.dumps(plan["callers"]))
+        cases = []
+        for name, record in plan["callers"].items():
+            (folder / "bin" / name).write_bytes(name.encode())
+            for mode in ("strict", "hardened"):
+                directory = folder / mode / name
+                directory.mkdir(parents=True)
+                stdout = b"fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n" \
+                    if name == "fixture_malloc_stress" else name.encode()
+                (directory / "stdout.txt").write_bytes(stdout)
+                (directory / "stderr.txt").write_bytes(b"")
+                (directory / "runtime.jsonl").write_bytes(b"")
+                (directory / "exit_code").write_text("0\n")
+                cases.append(dict(name=name, mode=mode, source_sha256=record["source_sha256"],
+                                  binary_sha256=record["executable_sha256"], stdout_sha256=dag.digest(directory / "stdout.txt"),
+                                  stderr_sha256=dag.digest(directory / "stderr.txt"), runtime_sha256=dag.digest(directory / "runtime.jsonl"),
+                                  exit_code=0, **{"pass": True}))
+        runner = "" if cpu == "native" else f"{plan['qemu']} -cpu {cpu}"
+        report = dict(claim_run=run_id, run_id=cpu, lib_path=str(candidate), lib_sha256=sha, runner=runner,
+                      runner_sha256=plan["files"]["scripts/c_fixture_suite.sh"], spec_sha256=plan["files"][claims.ISA_SPEC],
+                      fixture_builds_sha256=dag.digest(builds), total=len(cases), passes=len(cases), fails=0, fixtures=cases)
+        (folder / "results.json").write_text(json.dumps(report))
+        lines.append(f"fixture_results[{cpu}]={folder}/results.json")
+    (root / "gate.log").write_text("\n".join([*lines, "check_baseline_isa: PASS", ""]))
+    observations = claims.isa_evidence(root, candidate, sha, plan, run_id, 0)
+    return dict(status="passed", measured_build=True, run_id=run_id, source_commit=commit,
+                candidate=str(candidate), lib_sha256=sha, build_trace="3" * 32, directory=str(root),
+                command=["/bin/bash", claims.ISA_GATE, "--measured", str(candidate.parents[2]), "1",
+                         "--reuse-dir", str(fixtures)], fixtures=str(fixtures),
+                plan=plan, cpus=["Nehalem", "qemu64"], exit_code=0, reason="", observations=observations)
+
+
+def test_isa_requires_pinned_inputs_without_build_fallback(tmp_path, monkeypatch):
+    candidate = tmp_path / "lib.so"
+    candidate.write_bytes(b"parser control")
+    args = (candidate, "1" * 40, {}, "2" * 32)
+    for key in ("FLC_GENTOO_RELEASE_LIBRARY", "FLC_CLAIM_RECON_ISA_FIXTURES", "FRANKENLIBC_LIB",
+                "FRANKENLIBC_SMOKE_LIB_PATH", "FRANKENLIBC_TEST_LIBRARY", "FRANKENLIBC_E2E_LIB_PATH",
+                "E2E_EXPECTED_LIBRARY_SHA256"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("FLC_CLAIM_RECON_ISA_FIXTURES", str(tmp_path))
+    assert claims.isa_replay(*args)["status"] == "incomplete"
+    monkeypatch.setenv("FLC_GENTOO_RELEASE_LIBRARY", str(candidate))
+    row = dict(status="passed", source_commit=args[1], artifact=str(candidate), artifact_sha256="b" * 64)
+    invalid = claims.isa_replay(candidate, args[1], {"runs": {"interpose-x86_64": row}}, args[3])
+    assert invalid["status"] == "blocked" and "measured interposer" in invalid["reason"]
+    blocked = claims.isa_replay(*args)
+    assert blocked["status"] == "blocked" and "command" not in blocked
+    assert list(tmp_path.iterdir()) == [candidate]
+    monkeypatch.setenv("E2E_EXPECTED_LIBRARY_SHA256", "d" * 64)
+    assert "conflicting" in claims.isa_replay(*args)["reason"]
+
+
+def test_isa_rechecks_captured_guest_and_fixture_files(tmp_path, monkeypatch):
+    candidate = tmp_path / "library"
+    candidate.write_bytes(b"parser control")
+    root = tmp_path / "isa"
+    run_id = "1" * 32
+    live = isa_parser_inputs(root, candidate, "2" * 40, run_id, monkeypatch)
+    args = root, candidate, dag.digest(candidate), live["plan"], run_id
+    observed = claims.isa_evidence(*args, 0)
+    assert not observed["failures"] and observed["programs"]["cases"] == 16
+    assert list(observed["suites"]) == ["native", "Nehalem", "qemu64"]
+    with pytest.raises(ValueError, match="runner exit"):
+        claims.isa_evidence(*args, False)
+
+    def reject(path, changed, reason):
+        original = path.read_bytes()
+        path.write_bytes(changed)
+        with pytest.raises(ValueError, match=reason):
+            claims.isa_evidence(*args, 0)
+        path.write_bytes(original)
+
+    log = root / "gate.log"
+    reject(log, log.read_bytes().replace(b"unlisted=0", b"unlisted=1"), "runner exit")
+    reject(log, log.read_bytes().replace(b"decoded_instructions=100", b"decoded_instructions=0"), "decoded")
+    work = root / "work"
+    programs = work / "programs.jsonl"
+    rows = programs.read_bytes().splitlines()
+    reject(programs, b"\n".join(rows[:-1]), "incomplete")
+    reject(programs, b"\n".join([*rows[:-1], rows[0]]), "mismatch")
+    reject(programs, programs.read_bytes().replace(run_id.encode(), b"old", 1), "claim_run")
+    reject(work / "guest-0-run/preload.stdout", b"wrong\n", "stdout mismatch")
+    reject(work / "guest-0-run/preload.stderr", b"ignored\n", "stderr")
+    reject(work / "guest-0-probe/preload.stderr", (work / "guest-0-probe/host.stderr").read_bytes(),
+           "provider mismatch")
+    reject(root / "native/strict/fixture_malloc/exit_code", b"1\n", "exit_code")
+    reject(root / "qemu64/hardened/fixture_malloc/runtime.jsonl", b"changed", "runtime_sha256")
+    reject(root / "Nehalem/bin/fixture_malloc", b"different caller", "caller changed")
+    results = root / "qemu64/results.json"
+    original = dag.parse(results.read_bytes())
+    for key, value in (("claim_run", "other"), ("runner", ""), ("passes", False),
+                       ("lib_sha256", "0" * 64), ("spec_sha256", "0" * 64)):
+        reject(results, json.dumps(dict(original, **{key: value})).encode(), key)
+    cases = original["fixtures"]
+    reject(results, json.dumps(dict(original, fixtures=cases[:-1])).encode(), "missing baseline ISA")
+    reject(results, json.dumps(dict(original, fixtures=cases[:-1] + [cases[0]])).encode(), "duplicate")
+    # Even consistent local hashes cannot certify divergence from native.
+    output = root / "qemu64/strict/fixture_malloc/stdout.txt"
+    output.write_bytes(b"changed")
+    next(r for r in cases if r["mode"] == "strict" and r["name"] == "fixture_malloc")["stdout_sha256"] = dag.digest(output)
+    results.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match="runner exit"):
+        claims.isa_evidence(*args, 0)
+    log.write_text(log.read_text().replace("check_baseline_isa: PASS", "check_baseline_isa: FAILED (1)"))
+    assert claims.isa_evidence(*args, 1)["failures"] == ["qemu64/strict/fixture_malloc differs from native"]
+
+
 def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):
     # Exercise report handoff only. The real gate above still blocks a full release.
     output = tmp_path / "report.json"
@@ -1677,7 +1856,18 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
         output.write_text(json.dumps(dict(report, **changes)))
         return claims.read_full_claim(output, run_id, candidate, commit, 0)
 
+    with pytest.raises(ValueError, match="missing or stale baseline ISA"):
+        read()
+    isa = isa_parser_inputs(tmp_path / "isa", candidate, commit, run_id, monkeypatch)
+    checks["interposition_and_startup"]["baseline_isa"] = isa
     assert read() == []
+    for key, value in (("status", "incomplete"), ("measured_build", False), ("run_id", "4" * 32),
+                       ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),
+                       ("build_trace", "7" * 32), ("command", []), ("cpus", ["Nehalem"]), ("exit_code", False),
+                       ("plan", {}), ("observations", {})):
+        modified = dict(checks["interposition_and_startup"], baseline_isa=dict(isa, **{key: value}))
+        with pytest.raises(ValueError, match="baseline ISA"):
+            read(full_claim=dict(full, checks=dict(checks, interposition_and_startup=modified)))
     assert claims.read_full_claim(output, run_id, candidate, commit, 1)
     for key, value in (("status", "incomplete"), ("measured_build", False), ("run_id", "4" * 32),
                        ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),

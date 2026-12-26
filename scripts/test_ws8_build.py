@@ -3787,8 +3787,8 @@ class BaselineIsaPrograms(unittest.TestCase):
     echo = ["/bin/echo", "baseline-isa"]
 
     def pair(self, library, expected=b"baseline-isa\n", trace=False):
-        return startup_workload.isa_program_pair(
-            self.qemu, "Nehalem", self.echo, "strict", library, expected, 10, trace)
+        case = startup_workload.IsaCase("Nehalem", self.echo, expected, "strict")
+        return startup_workload.isa_program_pair(self.qemu, case, library, 10, trace)
 
     def test_guest_output_and_provider(self):
         # A host/host control exercises the probe without qualifying a candidate.
@@ -3815,11 +3815,11 @@ class BaselineIsaPrograms(unittest.TestCase):
             self.pair(host, expected=b"wrong\n")
         # Both invocations succeed but only the guest candidate sees the mode.
         with self.assertRaisesRegex(ValueError, "stdout mismatch in guest comparison"):
-            startup_workload.isa_program_pair(
-                self.qemu, "Nehalem", ["/usr/bin/env"], "strict", host, None, 10, False)
+            case = startup_workload.IsaCase("Nehalem", ["/usr/bin/env"], None, "strict")
+            startup_workload.isa_program_pair(self.qemu, case, host, 10, False)
         with self.assertRaisesRegex(ValueError, "host exit="):
-            startup_workload.isa_program_pair(
-                self.qemu, "Nehalem", ["/dev/null/missing"], "strict", host, None, 10, False)
+            case = startup_workload.IsaCase("Nehalem", ["/dev/null/missing"], None, "strict")
+            startup_workload.isa_program_pair(self.qemu, case, host, 10, False)
 
     def test_reject_host_or_changed_library_and_bad_parameters(self):
         host = startup_workload.host_libc()

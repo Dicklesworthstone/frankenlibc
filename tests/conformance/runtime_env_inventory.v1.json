@@ -909,7 +909,7 @@
       "write_count": 11
     },
     {
-      "access_count": 20,
+      "access_count": 22,
       "accesses": [
         {
           "line": 823,
@@ -973,6 +973,20 @@
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "--config env.FRANKENLIBC_E2E_LIB_PATH.force=true \\"
+        },
+        {
+          "line": 2295,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
+        },
+        {
+          "line": 1755,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
           "line": 419,
@@ -1065,7 +1079,7 @@
         "safety_impact": "low"
       },
       "read_count": 3,
-      "reference_count": 13,
+      "reference_count": 15,
       "write_count": 4
     },
     {
@@ -1976,7 +1990,7 @@
       "write_count": 5
     },
     {
-      "access_count": 45,
+      "access_count": 47,
       "accesses": [
         {
           "line": 606,
@@ -2042,7 +2056,7 @@
           "snippet": ".env_remove(\"FRANKENLIBC_LIB\")"
         },
         {
-          "line": 297,
+          "line": 304,
           "operation": "write",
           "path": "scripts/check_baseline_isa.sh",
           "scope": "scripts",
@@ -2068,6 +2082,13 @@
           "path": "scripts/check_stdio_native.sh",
           "scope": "scripts",
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
+        },
+        {
+          "line": 2295,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
           "line": 40,
@@ -2145,6 +2166,13 @@
           "path": "scripts/python3_preload_profile.sh",
           "scope": "scripts",
           "snippet": "\"${FRANKENLIBC_LIB:-}\""
+        },
+        {
+          "line": 1754,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FLC_GENTOO_RELEASE_LIBRARY\", \"FLC_CLAIM_RECON_ISA_FIXTURES\", \"FRANKENLIBC_LIB\","
         },
         {
           "line": 420,
@@ -2307,11 +2335,11 @@
         "safety_impact": "medium"
       },
       "read_count": 27,
-      "reference_count": 9,
+      "reference_count": 11,
       "write_count": 9
     },
     {
-      "access_count": 61,
+      "access_count": 62,
       "accesses": [
         {
           "line": 280,
@@ -2529,6 +2557,13 @@
           "path": "scripts/check_ucr33_loader_closure_qualification.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_LOG\": str(heal_log_deny),"
+        },
+        {
+          "line": 2309,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"BASH_ENV\", \"ENV\", \"V3_LIB\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\"):"
         },
         {
           "line": 87,
@@ -2754,7 +2789,7 @@
         "safety_impact": "medium"
       },
       "read_count": 9,
-      "reference_count": 35,
+      "reference_count": 36,
       "write_count": 18
     },
     {
@@ -3148,7 +3183,7 @@
       "write_count": 12
     },
     {
-      "access_count": 719,
+      "access_count": 720,
       "accesses": [
         {
           "line": 196,
@@ -7176,6 +7211,13 @@
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"}),"
         },
         {
+          "line": 2309,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"BASH_ENV\", \"ENV\", \"V3_LIB\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\"):"
+        },
+        {
           "line": 681,
           "operation": "write",
           "path": "scripts/e2e_suite.sh",
@@ -7659,11 +7701,11 @@
           "snippet": "command = [\"env\", \"FRANKENLIBC_MODE=strict\", f\"LD_PRELOAD={library}\", \"/nonexistent_binary\"]"
         },
         {
-          "line": 788,
+          "line": 812,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
-          "snippet": "command.extend([\"-E\", f\"FRANKENLIBC_MODE={mode}\", \"-E\", f\"LD_PRELOAD={library}\"])"
+          "snippet": "options.extend([\"-E\", f\"FRANKENLIBC_MODE={case.mode}\", \"-E\", f\"LD_PRELOAD={library}\"])"
         },
         {
           "line": 85,
@@ -8203,7 +8245,7 @@
         "safety_impact": "high"
       },
       "read_count": 66,
-      "reference_count": 233,
+      "reference_count": 234,
       "write_count": 425
     },
     {
@@ -10966,7 +11008,7 @@
       "write_count": 0
     },
     {
-      "access_count": 23,
+      "access_count": 25,
       "accesses": [
         {
           "line": 110,
@@ -11067,11 +11109,25 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
+          "line": 2296,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_SMOKE_LIB_PATH\"):"
+        },
+        {
           "line": 185,
           "operation": "read",
           "path": "scripts/run_user_workload_replay_traces.sh",
           "scope": "scripts",
           "snippet": "path_text = os.environ.get(\"FRANKENLIBC_ABI_LIB\") or os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\")"
+        },
+        {
+          "line": 1755,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
           "line": 419,
@@ -11143,7 +11199,7 @@
         "safety_impact": "low"
       },
       "read_count": 5,
-      "reference_count": 10,
+      "reference_count": 12,
       "write_count": 8
     },
     {
@@ -11345,7 +11401,7 @@
       "write_count": 2
     },
     {
-      "access_count": 161,
+      "access_count": 163,
       "accesses": [
         {
           "line": 93,
@@ -12174,35 +12230,42 @@
           "snippet": "E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" \\"
         },
         {
-          "line": 2045,
+          "line": 2048,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
         },
         {
-          "line": 2047,
+          "line": 2050,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library"
         },
         {
-          "line": 2167,
+          "line": 2295,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
+        },
+        {
+          "line": 2401,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
         },
         {
-          "line": 2168,
+          "line": 2402,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library,"
         },
         {
-          "line": 2307,
+          "line": 2546,
           "operation": "write",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -12265,42 +12328,49 @@
           "snippet": "path = os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FLC_ERRNO_TEST_LIBRARY\"))"
         },
         {
-          "line": 1321,
+          "line": 1326,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(candidate))"
         },
         {
-          "line": 1333,
+          "line": 1338,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", sys.executable)"
         },
         {
-          "line": 1534,
+          "line": 1539,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(candidate))"
         },
         {
-          "line": 1553,
+          "line": 1558,
           "operation": "write",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "env.update(FRANKENLIBC_TEST_LIBRARY=str(tmp_path / \"no.so\"), E2E_EXPECTED_LIBRARY_SHA256=\"f\" * 64)"
         },
         {
-          "line": 2387,
+          "line": 1755,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
+        },
+        {
+          "line": 2577,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", \"\")"
         },
         {
-          "line": 2390,
+          "line": 2580,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -12488,7 +12558,7 @@
         "safety_impact": "low"
       },
       "read_count": 18,
-      "reference_count": 66,
+      "reference_count": 68,
       "write_count": 77
     },
     {

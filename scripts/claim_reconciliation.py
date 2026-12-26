@@ -20,7 +20,9 @@ To run the native controller trials during a full check, explicitly set
 FLC_GENTOO_RELEASE_LIBRARY to the interposer and FLC_CLAIM_RECON_ROUTING_FIXTURES
 to the directory containing the RCH build of fixture_routing_influence.
 With that explicit library, FLC_CLAIM_RECON_STARTUP=1 also runs the paired
-startup gates in private directories. Neither replay builds a library.
+startup gates in private directories. Set FLC_CLAIM_RECON_ISA_FIXTURES to
+the existing RCH fixture directory for the baseline CPU replay. These
+checks never build libraries or missing callers.
 Exit codes: 0 = accepted, 1 = blocked, 2 = missing critical snapshot input.
 """
 
@@ -31,6 +33,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2111,6 +2114,237 @@ def verify_startup_handoff(live, run_id, commit, library, interpose):
         startup_fields(item, dict(observations=observed), gate)
 
 
+ISA_GATE = "scripts/check_baseline_isa.sh"
+ISA_CPUS = ("Nehalem", "qemu64")
+ISA_SPEC = "tests/conformance/c_fixture_spec.json"
+
+
+def isa_requirements(fixtures):
+    """Freeze the checked-in spec and verify the actual caller builds before launch."""
+    import check_provenance_dag as dag
+    import ws8_build
+
+    qemu = shutil.which("qemu-x86_64")
+    dag.require(qemu and Path(qemu).is_absolute(), "baseline ISA needs qemu-x86_64")
+    spec = dag.parse((REPO_ROOT / ISA_SPEC).read_bytes())
+    callers = {}
+    for row in spec["fixtures"]:
+        source = REPO_ROOT / row["source"]
+        ((name, command),) = ws8_build.fixture_commands(source, row)
+        dag.require(name == row["id"] and name not in callers, f"invalid baseline ISA fixture {name}")
+        _, _, callers[name] = ws8_build.prepare_fixture(fixtures, source, name, command, reuse_only=True)
+    dag.require("fixture_malloc_stress" in callers, "missing baseline ISA stress fixture")
+    files = (ISA_GATE, ISA_SPEC, "scripts/c_fixture_suite.sh", "scripts/startup_workload.py", "support_matrix.json")
+    return dict(qemu=qemu, qemu_sha256=dag.digest(Path(qemu)), callers=callers,
+                files={p: dag.digest(REPO_ROOT / p) for p in files})
+
+
+def isa_program_evidence(work, library, plan, run_id):
+    """Read the actual untraced output and loader traces for both arms of every case."""
+    import check_provenance_dag as dag
+    import startup_workload as startup
+
+    corpus = work / "sort.in"
+    dag.require(corpus.read_bytes() == b"pear\napple\nfig\n", "baseline ISA sort input changed")
+    inputs = startup.isa_inputs(plan["qemu"], library, corpus)
+    dag.require(inputs[plan["qemu"]] == plan["qemu_sha256"], "baseline ISA emulator changed")
+    cases = [startup.IsaCase(cpu, argv, expected, mode) for cpu in ISA_CPUS
+             for argv, expected in startup.isa_programs(corpus) for mode in ("strict", "hardened")]
+    rows = (work / "programs.jsonl").read_bytes().splitlines()
+    dag.require(len(rows) == len(cases), "incomplete baseline ISA programs")
+    failures = []
+    for number, case in enumerate(cases):
+        row = dag.parse(rows[number])
+        key = f"baseline ISA {case.cpu}/{case.mode}/{case.argv[0]}"
+        startup_fields(row, dict(cpu=case.cpu, mode=case.mode, argv=case.argv, claim_run=run_id,
+                                 library=str(library), qemu=plan["qemu"], inputs=inputs), key)
+        for phase in ("run", "probe"):
+            directory = work / f"guest-{number}-{phase}"
+            if "error" in row[phase]:
+                failures.append(f"{key} {phase} {row[phase]['error']}")
+                continue
+            observed = {}
+            for arm, provider in (("host", startup.host_libc()), ("preload", library)):
+                stdout = (directory / f"{arm}.stdout").read_bytes()
+                stderr = (directory / f"{arm}.stderr").read_bytes()
+                _, observed[arm] = startup.isa_observation(
+                    arm, provider, case, phase == "probe", (row[phase][arm]["exit_code"], stdout, stderr))
+            startup_fields(row, {phase: observed}, key)
+            dag.require(observed["host"]["stdout_sha256"] == observed["preload"]["stdout_sha256"],
+                        f"{key} {phase} guest output mismatch")
+    return dict(cases=len(rows), sha256=dag.digest(work / "programs.jsonl"), failures=failures)
+
+
+def isa_fixture_evidence(path, runner, plan, library, sha, run_id):
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    root = path.parent
+    report = dag.parse(path.read_bytes())
+    builds = root / "builds.json"
+    callers = plan["callers"]
+    expected = {(name, mode) for name in callers for mode in ("strict", "hardened")}
+    dag.require(path.name == "results.json" and dag.parse(builds.read_bytes()) == callers,
+                "baseline ISA fixture builds changed")
+    startup_fields(report, dict(claim_run=run_id, run_id=root.name, lib_path=str(library), lib_sha256=sha,
+                                runner=runner, runner_sha256=plan["files"]["scripts/c_fixture_suite.sh"],
+                                spec_sha256=plan["files"][ISA_SPEC], fixture_builds_sha256=dag.digest(builds),
+                                total=len(expected)), "baseline ISA fixture suite")
+    failures, outcomes = [], {}
+    for row in report["fixtures"]:
+        name, mode = row["name"], row["mode"]
+        key = f"{mode}/{name}"
+        dag.require((name, mode) in expected, f"unexpected or duplicate baseline ISA fixture {key}")
+        expected.remove((name, mode))
+        case = root / mode / name
+        code = int((case / "exit_code").read_text())
+        binary = dag.digest(root / "bin" / name)
+        dag.require(matches_digest(callers[name]["executable_sha256"], binary), f"baseline ISA caller changed {name}")
+        streams = {stream: dag.digest(case / f"{stream}.txt") for stream in ("stdout", "stderr")}
+        startup_fields(row, dict(exit_code=code, source_sha256=callers[name]["source_sha256"],
+                                 binary_sha256=binary, runtime_sha256=dag.digest(case / "runtime.jsonl"),
+                                 stdout_sha256=streams["stdout"], stderr_sha256=streams["stderr"],
+                                 **{"pass": code == 0}), f"baseline ISA {key}")
+        if code:
+            failures.append(f"{key} exit {code}")
+        elif name == "fixture_malloc_stress":
+            dag.require((case / "stdout.txt").read_bytes() ==
+                        b"fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n"
+                        and not (case / "stderr.txt").stat().st_size, f"baseline ISA stress output {key}")
+        outcomes[key] = streams
+    dag.require(not expected, f"missing baseline ISA fixtures {sorted(expected)}")
+    startup_fields(report, dict(passes=len(outcomes) - len(failures), fails=len(failures)), "baseline ISA totals")
+    return dict(path=repo_relative(path), sha256=dag.digest(path), cases=len(outcomes), failures=failures), outcomes
+
+
+def isa_evidence(root, library, sha, plan, run_id, exit_code):
+    """A successful process alone cannot establish what ran on either CPU."""
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    log = (root / "gate.log").read_text(errors="replace")
+
+    def field(pattern):
+        matches = re.findall("^" + pattern + "$", log, re.M)
+        dag.require(len(matches) == 1, f"missing or duplicate baseline ISA observation {pattern}")
+        return matches[0]
+
+    work = Path(field(r"artifacts=(.+)")).resolve(strict=True)
+    dag.require(work.parent == root and field(r"lib=(.+)") == str(library)
+                and matches_digest(field(r"sha256=(.+)"), sha) and matches_digest(sha, dag.digest(library)),
+                "baseline ISA candidate changed")
+    decoded = int(field(r"decoded_instructions=([1-9]\d*)"))
+    functions, unlisted = map(int, field(r"functions_with_extensions=(\d+) unlisted=(\d+)"))
+    exports, calls = map(int, field(r"math_abi_exports=([1-9]\d*) non_math_abi_math_calls=(\d+)"))
+    programs = isa_program_evidence(work, library, plan, run_id)
+    failures = list(programs["failures"])
+    if unlisted or calls:
+        failures.append(f"{unlisted} unlisted functions, {calls} internal math calls")
+    suites = {}
+    labels = ("native", *ISA_CPUS)
+    dag.require(re.findall(r"^fixture_results\[([^]]+)\]=", log, re.M) == list(labels),
+                "missing or unexpected baseline ISA CPU suite")
+    for cpu in labels:
+        path = Path(field(rf"fixture_results\[{cpu}\]=(.+)"))
+        runner = "" if cpu == "native" else f"{plan['qemu']} -cpu {cpu}"
+        suite, streams = isa_fixture_evidence(path, runner, plan, library, sha, run_id)
+        suites[cpu] = suite
+        failures.extend(f"{cpu}/{message}" for message in suite["failures"])
+        if cpu == "native":
+            reference = streams
+        elif not suite["failures"] and not suites["native"]["failures"]:
+            for key, result in streams.items():
+                if result != reference[key]:
+                    failures.append(f"{cpu}/{key} differs from native")
+    summary = field(r"check_baseline_isa: (PASS|FAILED \(\d+\))")
+    dag.require(type(exit_code) is int and exit_code == int(bool(failures)) and (summary == "PASS") == (not failures),
+                "baseline ISA runner exit contradicts evidence")
+    return dict(decoded_instructions=decoded, functions_with_extensions=functions, unlisted=unlisted,
+                math_abi_exports=exports, non_math_abi_math_calls=calls, log_sha256=dag.digest(root / "gate.log"),
+                programs=programs, suites=suites, failures=failures)
+
+
+def isa_arguments(library, fixtures, measured):
+    build = ["--measured", str(library.parents[2]), "1"] if measured else []
+    return [*build, "--reuse-dir", str(fixtures)]
+
+
+def isa_replay(candidate, commit, builds, run_id):
+    """Run the actual gate on existing callers. A stale build is diagnostic only."""
+    import check_provenance_dag as dag
+    import ws8_build
+    from subsystem_advancement import INPUT_ERRORS
+
+    result = dict(status="incomplete", cpus=list(ISA_CPUS), run_id=run_id, source_commit=commit, measured_build=False)
+    pin = os.environ.get("FLC_GENTOO_RELEASE_LIBRARY")
+    directory = os.environ.get("FLC_CLAIM_RECON_ISA_FIXTURES")
+    if not pin or not directory:
+        return dict(result, reason="baseline ISA needs FLC_GENTOO_RELEASE_LIBRARY and FLC_CLAIM_RECON_ISA_FIXTURES")
+    try:
+        dag.require(re.fullmatch("[0-9a-f]{32}", run_id), "invalid baseline ISA run ID")
+        library = candidate.resolve(strict=True)
+        dag.require(Path(pin).resolve(strict=True) == library, "conflicting baseline ISA candidate")
+        sha = dag.digest(library)
+        result.update(candidate=str(library), lib_sha256=sha)
+        measured = builds.get("runs", {}).get("interpose-x86_64", {})
+        if measured.get("status") == "passed":
+            dag.require(commit and measured["source_commit"] == commit and measured["artifact"] == str(candidate)
+                        and ws8_build.matches_digest(measured["artifact_sha256"], sha),
+                        "baseline ISA candidate differs from measured interposer")
+            result.update(measured_build=True, build_trace=measured["trace_id"])
+        for key in ("FRANKENLIBC_LIB", "FRANKENLIBC_TEST_LIBRARY", "FRANKENLIBC_E2E_LIB_PATH",
+                    "FRANKENLIBC_SMOKE_LIB_PATH"):
+            if os.environ.get(key):
+                dag.require(library.samefile(os.environ[key]), f"conflicting baseline ISA pin {key}")
+        dag.require(ws8_build.matches_digest(os.environ.get("E2E_EXPECTED_LIBRARY_SHA256", sha), sha),
+                    "conflicting baseline ISA SHA-256")
+        fixtures = Path(directory).resolve(strict=True)
+        plan = isa_requirements(fixtures)
+        base = REPO_ROOT / "target/conformance"
+        base.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="isa-claim-", dir=base))
+        args = isa_arguments(library, fixtures, result["measured_build"])
+        result.update(directory=repo_relative(root), fixtures=str(fixtures), plan=plan)
+        env = ws8_build.probe_environment()
+        for key in ("BASH_ENV", "ENV", "V3_LIB", "FRANKENLIBC_MODE", "FRANKENLIBC_LOG"):
+            env.pop(key, None)
+        env.update(FLC_CLAIM_RECON_RUN_ID=run_id, LIB=str(library), E2E_EXPECTED_LIBRARY_SHA256=sha,
+                   QEMU=plan["qemu"], QEMU_CPUS=" ".join(ISA_CPUS), TIMEOUT_SECONDS="60",
+                   KEEP_ISA_ARTIFACTS="1", TMPDIR=str(root))
+        with (root / "gate.log").open("xb") as log:
+            process = subprocess.run(["/bin/bash", ISA_GATE, *args], cwd=REPO_ROOT, env=env, stdout=log,
+                                     stderr=subprocess.STDOUT, timeout=180, check=False)
+        result.update(command=process.args, exit_code=process.returncode)
+        dag.require(isa_requirements(fixtures) == plan, "baseline ISA inputs changed during execution")
+        observations = isa_evidence(root, library, sha, plan, run_id, process.returncode)
+        result["observations"] = observations
+        reasons = [] if result["measured_build"] else ["diagnostic only, missing current measured interposer"]
+        reasons.extend(observations["failures"])
+        status = "failed" if process.returncode else "incomplete" if reasons else "passed"
+        return dict(result, status=status, reason=". ".join(reasons))
+    except INPUT_ERRORS as exc:
+        return dict(result, status="blocked", reason=f"{type(exc).__name__} {exc}")
+
+
+def verify_isa_handoff(live, run_id, commit, library, interpose):
+    import check_provenance_dag as dag
+
+    sha = interpose["artifact_sha256"]
+    directory = os.environ.get("FLC_CLAIM_RECON_ISA_FIXTURES")
+    dag.require(directory and live.get("status") == "passed" and live["measured_build"] is True
+                and live["run_id"] == run_id and live["source_commit"] == commit
+                and live["candidate"] == str(library) and live["lib_sha256"] == sha
+                and live["build_trace"] == interpose["trace_id"], "missing or stale baseline ISA replay")
+    fixtures = Path(directory).resolve(strict=True)
+    plan = isa_requirements(fixtures)
+    expected = ["/bin/bash", ISA_GATE, *isa_arguments(library, fixtures, True)]
+    startup_fields(live, dict(plan=plan, cpus=list(ISA_CPUS), command=expected,
+                              fixtures=str(fixtures), exit_code=0, reason=""), "baseline ISA")
+    root = (REPO_ROOT / live["directory"]).resolve(strict=True)
+    observations = isa_evidence(root, library, sha, plan, run_id, 0)
+    startup_fields(live, dict(observations=observations), "baseline ISA")
+
+
 ROUTING_GATE = "scripts/check_runtime_math_routing_influence_e2e.sh"
 
 
@@ -2285,16 +2519,21 @@ def scoped_report(report, scope, matrix, replacement):
                       reason=". ".join(f"{key} {row['reason']}" for key, row in rows.items()))
         command = f"bash scripts/check_closure_gate.sh --admit {first}"
         if name == "interposition_and_startup":
-            # Startup timings cannot certify ISA coverage, complete L1 smoke or
-            # steady-state performance. Keep the independent obligations visible.
+            # Keep full L1 smoke and steady-state performance independent.
             live = result["startup"] = startup_replay(candidate, commit, checks["release_builds"], run_id)
-            if live["status"] == "blocked" or (live["status"] == "failed" and live["measured_build"]):
-                result["status"] = live["status"]
+            isa = result["baseline_isa"] = isa_replay(candidate, commit, checks["release_builds"], run_id)
+            if any(row["status"] == "blocked" for row in (isa, live)):
+                result["status"] = "blocked"
+            elif any(row["status"] == "failed" and row["measured_build"] for row in (isa, live)):
+                result["status"] = "failed"
             location = live.get("directory", "scripts/startup_workload.py")
-            result["reason"] = "\n\n".join(filter(None, (f"Startup {live['status']} in {location}.",
-                                                         live["reason"], result["reason"])))
-            command = shlex.join(["env", f"FLC_GENTOO_RELEASE_LIBRARY={candidate}", "FLC_CLAIM_RECON_STARTUP=1",
-                                  "python3", "scripts/claim_reconciliation.py", "--scope", "full"])
+            result["reason"] = "\n\n".join(filter(None, (
+                f"Startup {live['status']} in {location}.", live["reason"],
+                f"Baseline ISA {isa['status']} in {isa.get('directory', ISA_GATE)}.", isa["reason"], result["reason"])))
+            args = ["env", f"FLC_GENTOO_RELEASE_LIBRARY={candidate}", "FLC_CLAIM_RECON_STARTUP=1"]
+            if fixtures := os.environ.get("FLC_CLAIM_RECON_ISA_FIXTURES"):
+                args.append(f"FLC_CLAIM_RECON_ISA_FIXTURES={fixtures}")
+            command = shlex.join([*args, "python3", "scripts/claim_reconciliation.py", "--scope", "full"])
         if name == "controller_influence":
             # The three production families do not cover the separate module
             # ablations, bootstrap/reentry and architecture requirements.
@@ -2377,6 +2616,7 @@ def read_full_claim(output, run_id, candidate, commit, exit_code):
                 and json.dumps(live["observations"], sort_keys=True) == json.dumps(replayed, sort_keys=True),
                 "routing handoff differs from trial evidence")
     verify_startup_handoff(checks["interposition_and_startup"].get("startup", {}), run_id, commit, library, interpose)
+    verify_isa_handoff(checks["interposition_and_startup"].get("baseline_isa", {}), run_id, commit, library, interpose)
     return []
 
 
@@ -2422,6 +2662,16 @@ def scoped_markdown(report):
                 lines += [result["reason"], ""]
             lines += [f"Evidence in `{result['evidence_path']}`", "",
                       "```bash", result["replay_command"], "```", ""]
+            if isa := result.get("baseline_isa", {}).get("observations"):
+                lines += ["### Baseline x86-64", "",
+                          f"Decoded {isa['decoded_instructions']:,} instructions. "
+                          f"Found {isa['unlisted']} unlisted functions and {isa['non_math_abi_math_calls']} "
+                          f"internal math calls. Ran {isa['programs']['cases']} paired program cases "
+                          f"with {len(isa['programs']['failures'])} failed comparisons.", "",
+                          "| CPU | C cases | Failures | Results |", "|---|---:|---:|---|"]
+                for cpu, suite in isa["suites"].items():
+                    lines.append(f"| {cpu} | {suite['cases']} | {len(suite['failures'])} | `{suite['path']}` |")
+                lines.append("")
             for gate, item in result.get("startup", {}).get("gates", {}).items():
                 if cases := item.get("observations", {}).get("cases"):
                     tail = "Max" if gate == "heavyweight_runtime_perf" else "p99"
