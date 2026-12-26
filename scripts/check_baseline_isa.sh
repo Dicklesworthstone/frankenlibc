@@ -13,7 +13,9 @@
 #      listed -- an unguarded `vzeroupper` in memcpy is how this started.
 #   2. DYNAMIC: the C fixture suite (scripts/c_fixture_suite.sh, strict and
 #      hardened) and a few real programs run under qemu-user on CPU models
-#      without those extensions, where any such instruction is SIGILL. This
+#      without those extensions, where any such instruction is SIGILL. The
+#      real programs must also match an unpreloaded guest on the same CPU
+#      and resolve allocation calls to the selected library. This
 #      catches a guarded kernel whose CALLER forgot the guard, which (1) cannot.
 #
 # With V3_LIB pointing at a `--profile release-x86-64-v3` build, also checks
@@ -280,15 +282,25 @@ echo "--- Check 2: runs on CPUs without the extensions (qemu-user) ---"
 corpus_dir="${work}"
 printf 'pear\napple\nfig\n' > "${corpus_dir}/sort.in"
 
-# Runs the C fixture suite against LIB, natively or under a runner, and prints
-# the path of its results.json.
+# A failed fixture must not hide a separate guest program failure. In
+# particular ld.so can ignore a preload and still return success from echo.
+if ! python3 -B "${ROOT}/scripts/startup_workload.py" baseline-isa "${corpus_dir}" \
+    "${QEMU}" "${LIB}" "${lib_sha}" "${TIMEOUT_SECONDS}" "${cpu_models[@]}"; then
+  echo "FAIL: guest program output or interposition check failed"
+  failures=$((failures + 1))
+fi
+
+# Collect all CPU results even when a completed suite reports failed cases.
+# A setup error or absent report still stops the run immediately.
 run_fixture_suite() {
-  local label="$1" runner="$2" log="${corpus_dir}/fixtures-$1.log"
-  if ! FRANKENLIBC_LIB="${LIB}" FIXTURE_FILTER='fixture_*.c' FIXTURE_RUNNER="${runner}" TIMEOUT_SECONDS="${TIMEOUT_SECONDS}" \
-      bash "${ROOT}/scripts/c_fixture_suite.sh" "${fixture_args[@]}" > "${log}" 2>&1; then
+  local label="$1" runner="$2" log="${corpus_dir}/fixtures-$1.log" rc=0
+  FRANKENLIBC_LIB="${LIB}" FIXTURE_FILTER='fixture_*.c' FIXTURE_RUNNER="${runner}" TIMEOUT_SECONDS="${TIMEOUT_SECONDS}" \
+      bash "${ROOT}/scripts/c_fixture_suite.sh" "${fixture_args[@]}" > "${log}" 2>&1 || rc=$?
+  if (( rc )); then
     echo "check_baseline_isa: c_fixture_suite.sh (${label}) failed" >&2
     tail -n 20 "${log}" >&2
-    exit 1
+    if (( rc != 1 )); then exit 2; fi
+    failures=$((failures + 1))
   fi
   local run_dir
   run_dir="$(sed -n 's/^run_dir=//p' "${log}")"
@@ -297,18 +309,28 @@ run_fixture_suite() {
     tail -n 20 "${log}" >&2
     exit 2
   fi
-  echo "${run_dir}/results.json"
+  suite_results="${run_dir}/results.json"
+  suite_status="${rc}"
+  echo "fixture_results[${label}]=${suite_results}"
 }
 
 # An emulated CPU must change no fixture outcome. Each fixture/mode exit code,
 # stdout, and stderr are compared with a successful native run of the same
 # suite against the same library. Both runs must cover the entire spec.
-native_results="$(run_fixture_suite native "")"
+run_fixture_suite native ""
+native_results="${suite_results}"
+native_status="${suite_status}"
 fixture_args=(--reuse-dir "${fixture_args[1]:-$(dirname "${native_results}")/builds}")
 echo "fixture_builds=${fixture_args[1]}"
 for cpu in "${cpu_models[@]}"; do
   echo "[cpu=${cpu}] C fixture suite vs native"
-  cpu_results="$(run_fixture_suite "${cpu}" "${QEMU} -cpu ${cpu}")"
+  run_fixture_suite "${cpu}" "${QEMU} -cpu ${cpu}"
+  cpu_results="${suite_results}"
+  if (( native_status || suite_status )); then
+    # Each failing suite is already counted. Never claim parity for failures.
+    echo "cpu=${cpu} parity unavailable (native rc=${native_status}, guest rc=${suite_status})"
+    continue
+  fi
   if python3 - "${native_results}" "${cpu_results}" "${cpu}" "${ROOT}/tests/conformance/c_fixture_spec.json" \
       "${LIB}" "${lib_sha}" "${QEMU} -cpu ${cpu}" "${ROOT}/scripts/c_fixture_suite.sh" <<'PY'
 import hashlib
@@ -345,10 +367,13 @@ def outcomes(path, runner):
                 or f["source_sha256"] != records[name]["source_sha256"]):
             raise SystemExit(f"{path}: wrong fixture build for {name} {mode}")
         case_dir = run_dir / mode / name
-        streams = [(case_dir / (stream + ".txt")).read_bytes() for stream in ("stdout", "stderr")]
-        if [hashlib.sha256(data).hexdigest() for data in streams] != [f["stdout_sha256"], f["stderr_sha256"]]:
-            raise SystemExit(f"{path}: output changed for {name} {mode}")
-        out[(name, mode)] = (f["exit_code"], *streams)
+        stdout = (case_dir / "stdout.txt").read_bytes()
+        stderr = (case_dir / "stderr.txt").read_bytes()
+        if hashlib.sha256(stdout).hexdigest() != f["stdout_sha256"]:
+            raise SystemExit(f"{path}: stdout changed for {name} {mode}")
+        if hashlib.sha256(stderr).hexdigest() != f["stderr_sha256"]:
+            raise SystemExit(f"{path}: stderr changed for {name} {mode}")
+        out[(name, mode)] = (f["exit_code"], stdout, stderr)
     if out.keys() != expected or report["total"] != len(expected):
         raise SystemExit(f"{path}: fixture set differs from spec: {sorted(out.keys() ^ expected)}")
     # Equal native and emulated failures do not establish realloc integrity.
@@ -388,23 +413,6 @@ PY
     echo "FAIL: cpu=${cpu} fixture outcomes or outputs differ from native"
     failures=$((failures + 1))
   fi
-  for cmd in "/bin/echo baseline-isa" "/bin/ls -la /" "/usr/bin/sort ${corpus_dir}/sort.in" \
-      "/usr/bin/python3 -c print(sum(range(100)))"; do
-    read -r -a argv <<< "${cmd}"
-    [[ -x "${argv[0]}" ]] || continue
-    for mode in strict hardened; do
-      set +e
-      timeout "${TIMEOUT_SECONDS}" env FRANKENLIBC_MODE="${mode}" LD_PRELOAD="${LIB}" \
-        "${QEMU}" -cpu "${cpu}" "${argv[@]}" > /dev/null 2> "${corpus_dir}/stderr"
-      rc=$?
-      set -e
-      if [[ "${rc}" -ne 0 ]]; then
-        echo "FAIL: cpu=${cpu} mode=${mode} rc=${rc}: ${cmd}"
-        head -n 5 "${corpus_dir}/stderr"
-        failures=$((failures + 1))
-      fi
-    done
-  done
 done
 echo ""
 

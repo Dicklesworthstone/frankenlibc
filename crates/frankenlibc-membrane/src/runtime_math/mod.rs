@@ -499,6 +499,7 @@ impl ApiFamily {
 #[cold]
 #[inline(never)]
 fn emit_upgrade_to_safe_variant_log(
+    mode: SafetyLevel,
     family: ApiFamily,
     risk_ppm: u32,
     full_trigger_ppm: u32,
@@ -515,10 +516,11 @@ fn emit_upgrade_to_safe_variant_log(
     if write!(
         &mut buf,
         "{{\"schema_version\":\"1.0\",\"timestamp\":\"1970-01-01T00:00:00Z\",\"pid\":{pid},\
-\"event\":\"runtime_math_upgrade_to_safe_variant\",\"seq\":{seq},\
+\"event\":\"runtime_math_upgrade_to_safe_variant\",\"seq\":{seq},\"runtime_mode\":\"{}\",\
 \"family\":\"{}\",\"action\":\"UpgradeToSafeVariant\",\"membrane_action\":\"Repair(UpgradeToSafeVariant)\",\"risk_ppm\":{risk_ppm},\
 \"full_trigger_ppm\":{full_trigger_ppm},\"repair_trigger_ppm\":{repair_trigger_ppm},\
 \"evidence_seqno\":{evidence_seqno}}}",
+        mode_name(mode),
         family.as_str()
     )
     .is_ok()
@@ -532,8 +534,8 @@ fn emit_upgrade_to_safe_variant_log(
 #[cold]
 #[inline(never)]
 fn emit_quarantine_depth_transition_log(
-    from_depth: usize,
-    to_depth: usize,
+    mode: SafetyLevel,
+    (from_depth, to_depth): (usize, usize),
     contention: u32,
     adverse_ppm: u32,
     escape_rate_ppm: u32,
@@ -550,10 +552,11 @@ fn emit_quarantine_depth_transition_log(
     if write!(
         &mut buf,
         "{{\"schema_version\":\"1.0\",\"timestamp\":\"1970-01-01T00:00:00Z\",\"pid\":{pid},\
-\"event\":\"quarantine_depth_transition\",\"seq\":{seq},\
+\"event\":\"quarantine_depth_transition\",\"seq\":{seq},\"runtime_mode\":\"{}\",\
 \"from_depth\":{from_depth},\"to_depth\":{to_depth},\"contention\":{contention},\
 \"adverse_ppm\":{adverse_ppm},\"escape_rate_ppm\":{escape_rate_ppm},\
-\"epochs\":{epochs},\"total_hits\":{total_hits}}}"
+\"epochs\":{epochs},\"total_hits\":{total_hits}}}",
+        mode_name(mode)
     )
     .is_ok()
     {
@@ -3026,6 +3029,7 @@ impl RuntimeMathKernel {
             ) && self.risk.upper_bound_ppm(ctx.family) >= limits.repair_trigger_ppm
             {
                 emit_upgrade_to_safe_variant_log(
+                    mode,
                     ctx.family,
                     risk_upper_bound_ppm,
                     limits.full_validation_trigger_ppm,
@@ -5722,8 +5726,8 @@ impl RuntimeMathKernel {
             if let Some((previous_depth, depth, escape_rate_ppm, epochs, hits)) = transition {
                 let _floating_environment = floating_environment::Guard::enter();
                 emit_quarantine_depth_transition_log(
-                    previous_depth,
-                    depth,
+                    mode,
+                    (previous_depth, depth),
                     peak_contention,
                     self.risk.upper_bound_ppm(ApiFamily::Allocator),
                     escape_rate_ppm,
@@ -5765,8 +5769,8 @@ impl RuntimeMathKernel {
         if let Some((previous_depth, depth, escape_rate_ppm, epochs, hits)) = transition {
             let _floating_environment = floating_environment::Guard::enter();
             emit_quarantine_depth_transition_log(
-                previous_depth,
-                depth,
+                mode,
+                (previous_depth, depth),
                 peak_contention,
                 self.risk.upper_bound_ppm(ApiFamily::Allocator),
                 escape_rate_ppm,

@@ -93,14 +93,14 @@ class RuntimeAccounting:
         if entry.event in DIAGNOSTICS:
             seq = entry.raw.get("seq")
             if (type(entry.raw.get("pid")) is not int or not 0 < entry.pid < 2**31
-                    or type(seq) is not int or not 0 < seq < 2**64 or entry.schema_version != "1.0"):
+                    or type(seq) is not int or not 0 < seq < 2**64 or entry.schema_version != "1.0"
+                    or entry.runtime_mode not in ("strict", "hardened", "off")):
                 self.issues.add("unattributed_diagnostic")
                 return
-        elif entry.event in ("repair", "deny", "exit_summary"):
-            self.modes.add(entry.runtime_mode)
-        else:
+        elif entry.event not in ("repair", "deny", "exit_summary"):
             self.issues.add("unexpected_record")
             return
+        self.modes.add(entry.runtime_mode)
         self.processes[entry.pid].record(entry)
 
     def report(self, expected_pids: list[int] | None = None) -> dict:

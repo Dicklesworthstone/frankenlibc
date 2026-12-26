@@ -1540,6 +1540,9 @@ fn e2e_hardened_upgrade_to_safe_variant_and_quarantine_adaptation_emit_jsonl() {
             "--nocapture",
         ])
         .env("FRANKENLIBC_WAVE3_LOG_CHILD", "1")
+        // The kernel above explicitly chooses Hardened. A logger that reads
+        // the ambient setting instead of the decision would report Strict.
+        .env("FRANKENLIBC_MODE", "strict")
         .env("FRANKENLIBC_LOG", &log_path)
         .output()
         .expect("child test process must execute");
@@ -1573,6 +1576,18 @@ fn e2e_hardened_upgrade_to_safe_variant_and_quarantine_adaptation_emit_jsonl() {
 
     let log_text = String::from_utf8(raw_bytes).expect("FRANKENLIBC_LOG must be valid UTF-8");
     let rows = parse_jsonl_rows(&log_text);
+    for row in &rows {
+        if matches!(
+            row.get("event").and_then(Value::as_str),
+            Some("runtime_math_upgrade_to_safe_variant" | "quarantine_depth_transition")
+        ) {
+            assert_eq!(
+                row.get("runtime_mode").and_then(Value::as_str),
+                Some("hardened"),
+                "diagnostic must identify its decision mode: {row}"
+            );
+        }
+    }
     let has_upgrade = rows.iter().any(|row| {
         row.get("event").and_then(Value::as_str) == Some("runtime_math_upgrade_to_safe_variant")
             && row.get("action").and_then(Value::as_str) == Some("UpgradeToSafeVariant")

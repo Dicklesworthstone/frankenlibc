@@ -2042,11 +2042,11 @@
           "snippet": ".env_remove(\"FRANKENLIBC_LIB\")"
         },
         {
-          "line": 287,
+          "line": 297,
           "operation": "write",
           "path": "scripts/check_baseline_isa.sh",
           "scope": "scripts",
-          "snippet": "if ! FRANKENLIBC_LIB=\"${LIB}\" FIXTURE_FILTER='fixture_*.c' FIXTURE_RUNNER=\"${runner}\" TIMEOUT_SECONDS=\"${TIMEOUT_SECONDS}\" \\"
+          "snippet": "FRANKENLIBC_LIB=\"${LIB}\" FIXTURE_FILTER='fixture_*.c' FIXTURE_RUNNER=\"${runner}\" TIMEOUT_SECONDS=\"${TIMEOUT_SECONDS}\" \\"
         },
         {
           "line": 133,
@@ -2419,28 +2419,28 @@
           "snippet": ".env(\"FRANKENLIBC_LOG\", &path)"
         },
         {
-          "line": 1543,
+          "line": 1546,
           "operation": "write",
           "path": "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs",
           "scope": "membrane",
           "snippet": ".env(\"FRANKENLIBC_LOG\", &log_path)"
         },
         {
-          "line": 1574,
+          "line": 1577,
           "operation": "reference",
           "path": "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs",
           "scope": "membrane",
           "snippet": "let log_text = String::from_utf8(raw_bytes).expect(\"FRANKENLIBC_LOG must be valid UTF-8\");"
         },
         {
-          "line": 1599,
+          "line": 1614,
           "operation": "reference",
           "path": "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs",
           "scope": "membrane",
           "snippet": "\"FRANKENLIBC_LOG must contain structured upgrade_to_safe_variant JSONL record; got:\\n{log_text}\""
         },
         {
-          "line": 1603,
+          "line": 1618,
           "operation": "reference",
           "path": "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs",
           "scope": "membrane",
@@ -3148,7 +3148,7 @@
       "write_count": 12
     },
     {
-      "access_count": 718,
+      "access_count": 719,
       "accesses": [
         {
           "line": 196,
@@ -5265,6 +5265,13 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"hardened\")"
         },
         {
+          "line": 1545,
+          "operation": "write",
+          "path": "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs",
+          "scope": "membrane",
+          "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
+        },
+        {
           "line": 1017,
           "operation": "read",
           "path": "crates/frankenlibc_conformance/src/lib.rs",
@@ -5466,13 +5473,6 @@
           "path": "scripts/check_allocator_e2e_completion_contract.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_MODE\","
-        },
-        {
-          "line": 397,
-          "operation": "write",
-          "path": "scripts/check_baseline_isa.sh",
-          "scope": "scripts",
-          "snippet": "timeout \"${TIMEOUT_SECONDS}\" env FRANKENLIBC_MODE=\"${mode}\" LD_PRELOAD=\"${LIB}\" \\"
         },
         {
           "line": 22,
@@ -7631,32 +7631,39 @@
           "snippet": "'[[ -z $1 || ( ${LD_PRELOAD@a} == *x* && ${FRANKENLIBC_MODE@a} == *x* ) ]] || exit 125; '"
         },
         {
-          "line": 613,
+          "line": 617,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 617,
+          "line": 621,
           "operation": "reference",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.get(\"LD_PRELOAD\", \"\"), env.get(\"FRANKENLIBC_MODE\", \"\"), *argv]"
         },
         {
-          "line": 687,
+          "line": 691,
           "operation": "reference",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "for key in (\"LD_PRELOAD\", \"LD_LIBRARY_PATH\", \"LD_AUDIT\", \"LD_DEBUG\", \"LD_DEBUG_OUTPUT\", \"FRANKENLIBC_MODE\"):"
         },
         {
-          "line": 741,
+          "line": 745,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "command = [\"env\", \"FRANKENLIBC_MODE=strict\", f\"LD_PRELOAD={library}\", \"/nonexistent_binary\"]"
+        },
+        {
+          "line": 788,
+          "operation": "write",
+          "path": "scripts/startup_workload.py",
+          "scope": "scripts",
+          "snippet": "command.extend([\"-E\", f\"FRANKENLIBC_MODE={mode}\", \"-E\", f\"LD_PRELOAD={library}\"])"
         },
         {
           "line": 85,
@@ -8197,7 +8204,7 @@
       },
       "read_count": 66,
       "reference_count": 233,
-      "write_count": 424
+      "write_count": 425
     },
     {
       "access_count": 3,
@@ -12230,7 +12237,7 @@
           "snippet": "\"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
-          "line": 679,
+          "line": 683,
           "operation": "read",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",

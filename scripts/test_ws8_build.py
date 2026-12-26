@@ -3780,5 +3780,59 @@ class StartupReplay(unittest.TestCase):
                     startup_workload.verify(path, digest)
 
 
+@unittest.skipUnless(shutil.which("qemu-x86_64") and os.uname().machine == "x86_64",
+                     "requires qemu-x86_64 and native x86-64 programs")
+class BaselineIsaPrograms(unittest.TestCase):
+    qemu = shutil.which("qemu-x86_64")
+    echo = ["/bin/echo", "baseline-isa"]
+
+    def pair(self, library, expected=b"baseline-isa\n", trace=False):
+        return startup_workload.isa_program_pair(
+            self.qemu, "Nehalem", self.echo, "strict", library, expected, 10, trace)
+
+    def test_guest_output_and_provider(self):
+        # A host/host control exercises the probe without qualifying a candidate.
+        host = startup_workload.host_libc()
+        for trace in (False, True):
+            arms = self.pair(host, trace=trace)
+            for arm in ("host", "preload"):
+                self.assertEqual(arms[arm]["stdout_sha256"], hashlib.sha256(b"baseline-isa\n").hexdigest())
+                if trace:
+                    for symbol in ("malloc", "free"):
+                        self.assertTrue(host.samefile(arms[arm]["bindings"][symbol]))
+
+    def test_ignored_preload_and_wrong_provider(self):
+        with self.assertRaisesRegex(ValueError, "preload exit=0 stderr=.*cannot be preloaded"):
+            self.pair("/dev/null/missing.so")
+        libm = next(line.split(maxsplit=5)[5] for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libm.so.6"))
+        with self.assertRaisesRegex(ValueError, "provider mismatch"):
+            self.pair(libm, trace=True)
+
+    def test_wrong_bytes_and_missing_executable(self):
+        host = startup_workload.host_libc()
+        with self.assertRaisesRegex(ValueError, "stdout"):
+            self.pair(host, expected=b"wrong\n")
+        # Both invocations succeed but only the guest candidate sees the mode.
+        with self.assertRaisesRegex(ValueError, "stdout mismatch in guest comparison"):
+            startup_workload.isa_program_pair(
+                self.qemu, "Nehalem", ["/usr/bin/env"], "strict", host, None, 10, False)
+        with self.assertRaisesRegex(ValueError, "host exit="):
+            startup_workload.isa_program_pair(
+                self.qemu, "Nehalem", ["/dev/null/missing"], "strict", host, None, 10, False)
+
+    def test_reject_host_or_changed_library_and_bad_parameters(self):
+        host = startup_workload.host_libc()
+        for library, timeout, cpus, reason in (
+            (host, 10, ["Nehalem"], "interposer"),
+            (sys.executable, 10, ["Nehalem"], "interposer"),
+            (host, 10, ["qemu64", "qemu64"], "CPU list"),
+            (host, "nan", ["Nehalem"], "timeout"),
+        ):
+            with self.subTest(library=library, cpus=cpus, timeout=timeout), self.assertRaisesRegex(ValueError, reason):
+                startup_workload.baseline_isa_programs(
+                    ROOT, self.qemu, library, "0" * 64, timeout, *cpus)
+
+
 if __name__ == "__main__":
     unittest.main()

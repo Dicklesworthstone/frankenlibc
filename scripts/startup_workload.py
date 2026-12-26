@@ -568,6 +568,10 @@ def stdout_mismatch(expected, actual, index, settings):
         stage = "binding probe"
     else:
         stage = f"sample {index + 1}"
+    return output_difference(expected, actual, stage)
+
+
+def output_difference(expected, actual, stage):
     offset = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
                   min(len(expected), len(actual)))
     line = expected.count(b"\n", 0, offset) + 1
@@ -774,13 +778,92 @@ def latency_gate(gate, args):
     return int(bool(failures))
 
 
+def isa_program_pair(qemu, cpu, argv, mode, library, expected, timeout, trace):
+    """Run the same guest twice. Only the candidate gets the mode and library."""
+    outputs = {}
+    observations = {}
+    for arm, provider in (("host", host_libc()), ("preload", library)):
+        command = [qemu, "-cpu", cpu]
+        if arm == "preload":
+            command.extend(["-E", f"FRANKENLIBC_MODE={mode}", "-E", f"LD_PRELOAD={library}"])
+        if trace:
+            command.extend(["-E", "LD_DEBUG=bindings"])
+        result = subprocess.run([*command, *argv], env={"LC_ALL": "C", "PATH": os.defpath},
+                                timeout=timeout, capture_output=True)
+        if result.returncode or (result.stderr and not trace):
+            raise ValueError(f"{arm} exit={result.returncode} stderr={result.stderr[:256]!r}")
+        output = listing_bytes(result.stdout) if argv[0] == "/bin/ls" else result.stdout
+        if argv[0] == "/bin/ls" and not output:
+            raise ValueError(f"{arm} empty root listing")
+        if expected is not None and output != expected:
+            raise ValueError(output_difference(expected, output, arm))
+        outputs[arm] = output
+        observations[arm] = dict(exit_code=result.returncode, stdout_sha256=hashlib.sha256(output).hexdigest(),
+                                 stderr_sha256=hashlib.sha256(result.stderr).hexdigest())
+        if trace:
+            observations[arm]["bindings"] = allocation_bindings(
+                result.stderr, argv[0], Path(argv[0]).name, provider)
+    if outputs["host"] != outputs["preload"]:
+        raise ValueError(output_difference(outputs["host"], outputs["preload"], "guest comparison"))
+    return observations
+
+
+def baseline_isa_programs(directory, qemu, library, checksum, timeout, *cpus):
+    """Keep normal runs and loader probes separate, including for non-PIE Python."""
+    qemu = shutil.which(qemu)
+    timeout = float(timeout)
+    if not qemu or not cpus or len(set(cpus)) != len(cpus) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("invalid emulator, CPU list or timeout")
+    library = Path(library).resolve(strict=True)
+    # ld.so splits LD_PRELOAD on colons and whitespace. The observed library
+    # must be the single object whose bytes were fingerprinted.
+    if (re.search(r"[:\s]", str(library)) or library.samefile(host_libc())
+            or file_digest(library, plugin=True) != checksum):
+        raise ValueError("missing or changed ISA interposer")
+    corpus = directory / "sort.in"
+    programs = (
+        (["/bin/echo", "baseline-isa"], b"baseline-isa\n"),
+        (["/bin/ls", "-la", "/"], None),
+        (["/usr/bin/sort", str(corpus)], b"apple\nfig\npear\n"),
+        (["/usr/bin/python3", "-c", "print(sum(range(100)))"], b"4950\n"),
+    )
+    inputs = [qemu, *(argv[0] for argv, _ in programs)]
+
+    def fingerprints():
+        return {p: file_digest(p) for p in inputs} | {
+            str(p): file_digest(p, plugin=True) for p in (library, host_libc(), corpus)}
+
+    before = fingerprints()
+    errors = 0
+    with (directory / "programs.jsonl").open("x") as log:
+        for cpu in cpus:
+            for argv, expected in programs:
+                for mode in ("strict", "hardened"):
+                    row = dict(cpu=cpu, argv=argv, mode=mode, library=str(library), qemu=qemu, inputs=before)
+                    for phase, trace in (("run", False), ("probe", True)):
+                        try:
+                            row[phase] = isa_program_pair(qemu, cpu, argv, mode, library, expected, timeout, trace)
+                        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                            row[phase] = dict(error=str(exc))
+                            print(f"FAIL: cpu={cpu} mode={mode} {argv[0]} {phase}: {exc}", file=sys.stderr)
+                            errors += 1
+                    print(json.dumps(row), file=log, flush=True)
+    if fingerprints() != before or before[str(library)] != checksum:
+        raise ValueError("baseline ISA inputs changed")
+    if errors:
+        raise ValueError(f"{errors} failed ISA program comparisons")
+    print(f"PASS: {len(cpus) * len(programs) * 2} ISA program cases matched host output and providers")
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["rlimit"]:
             rlimit_startup()
             raise SystemExit(0)
         action, filename, *args = sys.argv[1:]
-        if action == "latency":
+        if action == "baseline-isa" and len(args) >= 5:
+            baseline_isa_programs(Path(filename), *args)
+        elif action == "latency":
             raise SystemExit(latency_gate(filename, args))
         elif action == "record" and args:
             print(record(Path(filename), args))
@@ -801,6 +884,7 @@ if __name__ == "__main__":
                     sys.stdout.buffer.write(field.encode() + b"\0")
         else:
             raise ValueError("expected record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME, "
-                             "replay RUN_DIR HOSTNAME CASE..., rlimit or latency GATE [--out-dir DIR]")
+                             "replay RUN_DIR HOSTNAME CASE..., rlimit, latency GATE [--out-dir DIR] "
+                             "or baseline-isa DIR QEMU LIB SHA256 TIMEOUT CPU...")
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"startup_workload: {error}")

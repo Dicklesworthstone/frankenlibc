@@ -262,11 +262,25 @@ class LogParserTests(unittest.TestCase):
                      [dict(row, runtime_mode="strict"), end], [dict(row, healing_action="unknown"), end],
                      [row, dict(end, size_clamps=0, double_frees=1)]):
             self.assertIsNone(self.account(rows, [10])["exact"])
-        diagnostic = dict(event="quarantine_depth_transition", pid=10, seq=1,
-                          schema_version="1.0", timestamp="1970-01-01T00:00:00Z")
-        result = self.account([diagnostic, self.summary(seq=2, runtime_log_written_records=1)], [10])
-        self.assertTrue(result["complete"], result)
-        self.assertEqual(result["exact"]["repair_decisions"], 0)
+
+    def test_diagnostics_need_the_same_mode_but_never_count_as_repairs(self):
+        end = self.summary(seq=2, runtime_log_written_records=1)
+        for event in ("quarantine_depth_transition", "runtime_math_upgrade_to_safe_variant"):
+            diagnostic = dict(event=event, pid=10, seq=1, schema_version="1.0",
+                              timestamp="1970-01-01T00:00:00Z")
+            complete = dict(diagnostic, runtime_mode="hardened")
+            result = self.account([complete, end], [10])
+            self.assertTrue(result["complete"], result)
+            self.assertEqual(result["exact"]["repair_decisions"], 0)
+            for fields, reason in [
+                ({}, "unattributed_diagnostic"),
+                ({"runtime_mode": "unknown"}, "unattributed_diagnostic"),
+                ({"runtime_mode": "strict"}, "mixed_runtime_modes"),
+            ]:
+                with self.subTest(event=event, fields=fields):
+                    result = self.account([dict(diagnostic, **fields), end], [10])
+                    self.assertIsNone(result["exact"])
+                    self.assertIn(reason, result["issues"])
 
     def test_deployed_runtime_sink_rejects_missing_deny_symbol(self) -> None:
         parser = self.log_parser.LogParser(strict=True)
