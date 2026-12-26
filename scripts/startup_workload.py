@@ -53,14 +53,15 @@ RUNTIMES = {
 }
 
 
-def allocation_bindings(trace, executable, runtime, expected):
+def allocation_bindings(trace, executable, runtime, expected, *, required=("malloc", "free")):
     """Require external allocation calls from the workload itself or its runtime DSO."""
     libraries = {"python3": r"libpython3\.\d+[a-z]*\.so", "perl": r"libperl\.so", "node": r"libnode\.so"}
     program = Path(executable)
+    watched = {"memcmp", "strlen", "memcpy", *required}
     found = {}
     for line in trace.decode(errors="replace").splitlines():
         match = re.search(r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `([^']+)'", line)
-        if not match or match[3] not in ("malloc", "free", "memcmp", "strlen", "memcpy"):
+        if not match or match[3] not in watched:
             continue
         owner = Path(match[1])
         if owner != program and not (runtime in libraries
@@ -74,7 +75,7 @@ def allocation_bindings(trace, executable, runtime, expected):
         if not provider.samefile(expected):
             raise ValueError(f"{runtime} provider mismatch: {line}")
         found[match[3]] = str(provider)
-    if not {"malloc", "free"} <= found.keys():
+    if not set(required) <= found.keys():
         raise ValueError(f"allocation bindings not observed: {runtime} via {expected}")
     return found
 
@@ -439,6 +440,69 @@ def required_workloads(contract, plan):
     return selected
 
 
+def host_libc():
+    return next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
+                if line.endswith("/libc.so.6"))
+
+
+def rlimit_symbols(imports, functions):
+    """FORTIFY may redirect the fixture's stdio calls to checked exports."""
+    required = {"malloc", "free", "setrlimit", "mmap"}
+    for name in functions:
+        variants = imports.intersection((name, f"__{name}_chk"))
+        if not variants:
+            raise ValueError(f"allocator fixture missing {name} import")
+        required.update(variants)
+    return required
+
+
+def rlimit_startup():
+    """Run both early resource caps in fresh processes with an unpreloaded supervisor."""
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root / "scripts"))
+    from ws8_build import digest, matches_digest, smoke_library, stage_fixture
+
+    library = smoke_library(fixtures=True, existing_only=bool(os.environ.get("FLC_FIXTURE_REUSE_DIR")))
+    checksum = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") or digest(library)
+    (root / "target").mkdir(exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="rlimit-startup-", dir=root / "target"))
+    print(f"Allocator startup evidence: {run}", flush=True)
+    program = stage_fixture("fixture_rlimit_as_first", run)
+    executable_sha = digest(program)
+    table = subprocess.check_output(["readelf", "--dyn-syms", "--wide", program], text=True, timeout=10)
+    imports = set(re.findall(r"\bUND\s+(\w+)", table))
+    cases = (
+        ("address", [], b"realloc ok\n42 done\n", rlimit_symbols(imports, ("realloc", "printf", "fprintf"))),
+        ("data", ["rlimit_data"],
+         b"rlimit_data_10mb: enomem_12mb=1 probe_before=1 dprintf_fprintf=200 probe_after=1\n",
+         rlimit_symbols(imports, ("dprintf", "fprintf"))),
+    )
+    with (run / "results.jsonl").open("x") as log:
+        for label, args, expected, required in cases:
+            for mode in ("host", "strict", "hardened"):
+                env = {"LC_ALL": "C", "PATH": os.defpath}
+                provider = host_libc()
+                if mode != "host":
+                    env.update(FRANKENLIBC_MODE=mode, LD_PRELOAD=str(library))
+                    provider = library
+                # Keep the first capped allocation free of tracing effects.
+                for trace in (False, True):
+                    if trace:
+                        env["LD_DEBUG"] = "bindings"
+                    result = subprocess.run([program, *args], env=env, capture_output=True, timeout=15)
+                    if result.returncode or result.stdout != expected or (result.stderr and not trace):
+                        raise ValueError(f"{label}/{mode} trace={trace}: exit={result.returncode} "
+                                         f"stdout={result.stdout!r} stderr={result.stderr[-512:]!r}")
+                    if trace:
+                        symbols = allocation_bindings(result.stderr, program, label, provider, required=required)
+                        row = dict(case=label, mode=mode, bindings=symbols, stdout=result.stdout.decode(),
+                                   executable_sha256=executable_sha, library_sha256=checksum)
+                        print(json.dumps(row), file=log, flush=True)
+                        print(f"rlimit {label}/{mode} passed")
+    if not matches_digest(digest(library), checksum) or not matches_digest(digest(program), executable_sha):
+        raise ValueError("allocator startup inputs changed during execution")
+
+
 def latency_cases(heavy):
     for mode in (("strict",) if heavy else ("strict", "hardened")):
         for name, (case, args, expected) in RUNTIMES.items():
@@ -601,8 +665,7 @@ def latency_gate(gate, args):
     digest = file_digest(library, plugin=True)
     if digest != (os.environ.get("E2E_EXPECTED_LIBRARY_SHA256") or digest):
         parser.error("selected library changed after preflight")
-    host = next(Path(line.split(maxsplit=5)[5]) for line in Path("/proc/self/maps").read_text().splitlines()
-                if line.endswith("/libc.so.6"))
+    host = host_libc()
     cases = list(latency_cases(heavy))
     if heavy and not {"python3", "perl"} <= {case[1] for case in cases}:
         print("FAIL: need python3 and perl", file=sys.stderr)
@@ -654,6 +717,9 @@ def latency_gate(gate, args):
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["rlimit"]:
+            rlimit_startup()
+            raise SystemExit(0)
         action, filename, *args = sys.argv[1:]
         if action == "latency":
             raise SystemExit(latency_gate(filename, args))
@@ -676,6 +742,6 @@ if __name__ == "__main__":
                     sys.stdout.buffer.write(field.encode() + b"\0")
         else:
             raise ValueError("expected record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME, "
-                             "replay RUN_DIR HOSTNAME CASE... or latency GATE [--out-dir DIR]")
+                             "replay RUN_DIR HOSTNAME CASE..., rlimit or latency GATE [--out-dir DIR]")
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"startup_workload: {error}")

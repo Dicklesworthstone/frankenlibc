@@ -53,7 +53,14 @@ impl Drop for TempDir {
 }
 
 fn run_cmd(root: &Path, program: &str, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(program);
+    // Fixture paths are data for the checked runners, never commands here.
+    let mut cmd = match program {
+        "bash" => Command::new("bash"),
+        "python3" => Command::new("python3"),
+        "cargo" => Command::new("cargo"),
+        "rustfmt" => Command::new("rustfmt"),
+        _ => unreachable!("unknown test runner {program}"),
+    };
     cmd.current_dir(root).args(args);
     for (key, val) in extra_env {
         cmd.env(key, val);
@@ -523,34 +530,17 @@ fn rc202611_unified_slab_magazine_allocator_wiring() {
 #[test]
 fn rc202611_unified_allocator_live_rlimit_verify() {
     let root = workspace_root();
-    let lib = root.join("target/release/libfrankenlibc_abi.so");
-    assert!(lib.is_file(), "release .so required at {}", lib.display());
-    let lib_str = lib.to_str().expect("utf8 path");
-    let tmp = TempDir::new("rlimit_alloc_live");
-    let bin = tmp.path().join("fixture_rlimit_as_first");
-    let bin_str = bin.to_str().expect("utf8 path");
-    assert_cmd_ok(
+    let out = assert_cmd_ok(
         &root,
-        "cc",
-        &[
-            "-O2",
-            "tests/integration/fixture_rlimit_as_first.c",
-            "-o",
-            bin_str,
-        ],
+        "python3",
+        &["-IB", "scripts/startup_workload.py", "rlimit"],
         &[],
     );
-    for mode in ["strict", "hardened"] {
-        let out = assert_cmd_ok(
-            &root,
-            bin_str,
-            &[],
-            &[("LD_PRELOAD", lib_str), ("FRANKENLIBC_MODE", mode)],
-        );
-        assert!(
-            out.contains("realloc ok") && out.contains("42 done"),
-            "mode={mode} unexpected output:\n{out}"
-        );
+    for label in ["address", "data"] {
+        for mode in ["host", "strict", "hardened"] {
+            let marker = format!("rlimit {label}/{mode} passed");
+            assert_eq!(out.lines().filter(|line| *line == marker).count(), 1, "{out}");
+        }
     }
 }
 

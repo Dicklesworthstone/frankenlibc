@@ -711,6 +711,7 @@ class SmokeLibrary(unittest.TestCase):
         builds.mkdir()
         variants = ws8_build.runtime_fixtures(self.root)
         self.assertEqual(set(variants), {
+            "fixture_rlimit_as_first",
             "fixture_runtime_ready_arm", "fixture_cxx_ctors", "fixture_observe_feedback",
             "fixture_pcc_double_free", "fixture_liveness", "fixture_routing_influence",
             "fixture_killswitch", "fixture_killswitch_nonpie",
@@ -724,11 +725,12 @@ class SmokeLibrary(unittest.TestCase):
                 if name.startswith("fixture_killswitch"):
                     self.assertIn("-Wl,-init,probe_elf_init", command)
                     self.assertIn("-no-pie" if name.endswith("_nonpie") else "-pie", command)
-                if name in ("fixture_runtime_ready_arm", "fixture_pcc_double_free", "fixture_liveness"):
+                if name in ("fixture_runtime_ready_arm", "fixture_pcc_double_free", "fixture_liveness",
+                            "fixture_rlimit_as_first"):
                     self.assertIn("-fno-builtin", command)
-                if name == "fixture_runtime_ready_arm":
+                if name in ("fixture_runtime_ready_arm", "fixture_rlimit_as_first"):
                     dest = self.root / "tests/integration"
-                    dest.mkdir(parents=True)
+                    dest.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, dest)
                 stale = self.root / name
                 stale.write_bytes(b"stale probe")
@@ -945,6 +947,15 @@ class SmokeLibrary(unittest.TestCase):
 
 
 class StartupWorkload(unittest.TestCase):
+    def test_limit_probe_requires_each_imported_stdio_variant(self):
+        names = ("fprintf", "dprintf")
+        for imports in (set(names), {"__fprintf_chk", "__dprintf_chk"},
+                        {"fprintf", "__fprintf_chk", "dprintf"}):
+            self.assertEqual(startup_workload.rlimit_symbols(imports, names),
+                             imports | {"malloc", "free", "mmap", "setrlimit"})
+        with self.assertRaisesRegex(ValueError, "missing dprintf"):
+            startup_workload.rlimit_symbols({"fprintf", "printf", "__dprintf_chk_extra"}, names)
+
     def test_listing_ignores_only_live_proc_links(self):
         proc = b"dr-xr-xr-x   901 root root 0 Aug 29 21:34 proc\n"
         listing = proc + proc.replace(b"proc", b"private")
