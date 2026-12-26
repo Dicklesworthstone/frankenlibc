@@ -7610,49 +7610,49 @@
           "snippet": "injected = [f\"FRANKENLIBC_MODE={mode}\\n\".encode(), b\"LD_PRELOAD=\" + os.fsencode(lib_path) + b\"\\n\"]"
         },
         {
-          "line": 486,
+          "line": 488,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.update(FRANKENLIBC_MODE=mode, LD_PRELOAD=str(library))"
         },
         {
-          "line": 562,
+          "line": 574,
           "operation": "read",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "launch = ('[[ ${LD_PRELOAD-} == \"$1\" && ${FRANKENLIBC_MODE-} == \"$2\" ]] || exit 125; '"
         },
         {
-          "line": 563,
+          "line": 575,
           "operation": "read",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "'[[ -z $1 || ( ${LD_PRELOAD@a} == *x* && ${FRANKENLIBC_MODE@a} == *x* ) ]] || exit 125; '"
         },
         {
-          "line": 574,
+          "line": 586,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 578,
+          "line": 590,
           "operation": "reference",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "env.get(\"LD_PRELOAD\", \"\"), env.get(\"FRANKENLIBC_MODE\", \"\"), *argv]"
         },
         {
-          "line": 636,
+          "line": 659,
           "operation": "reference",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
           "snippet": "for key in (\"LD_PRELOAD\", \"LD_LIBRARY_PATH\", \"LD_AUDIT\", \"LD_DEBUG\", \"LD_DEBUG_OUTPUT\", \"FRANKENLIBC_MODE\"):"
         },
         {
-          "line": 690,
+          "line": 713,
           "operation": "write",
           "path": "scripts/startup_workload.py",
           "scope": "scripts",
@@ -11338,7 +11338,7 @@
       "write_count": 2
     },
     {
-      "access_count": 156,
+      "access_count": 161,
       "accesses": [
         {
           "line": 93,
@@ -12167,21 +12167,35 @@
           "snippet": "E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" \\"
         },
         {
-          "line": 1903,
+          "line": 2043,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
         },
         {
-          "line": 1904,
+          "line": 2045,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library"
+        },
+        {
+          "line": 2165,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
+        },
+        {
+          "line": 2166,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library,"
         },
         {
-          "line": 2032,
+          "line": 2305,
           "operation": "write",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -12216,6 +12230,13 @@
           "snippet": "\"FRANKENLIBC_MODE\", \"FRANKENLIBC_TEST_LIBRARY\"):"
         },
         {
+          "line": 651,
+          "operation": "read",
+          "path": "scripts/startup_workload.py",
+          "scope": "scripts",
+          "snippet": "or not os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\")"
+        },
+        {
           "line": 86,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
@@ -12237,28 +12258,42 @@
           "snippet": "path = os.environ.get(\"FRANKENLIBC_TEST_LIBRARY\", os.environ.get(\"FLC_ERRNO_TEST_LIBRARY\"))"
         },
         {
-          "line": 1317,
+          "line": 1321,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(candidate))"
         },
         {
-          "line": 1329,
+          "line": 1333,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", sys.executable)"
         },
         {
-          "line": 2146,
+          "line": 1491,
+          "operation": "reference",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", str(candidate))"
+        },
+        {
+          "line": 1510,
+          "operation": "write",
+          "path": "scripts/test_provenance_dag.py",
+          "scope": "scripts",
+          "snippet": "env.update(FRANKENLIBC_TEST_LIBRARY=str(tmp_path / \"no.so\"), E2E_EXPECTED_LIBRARY_SHA256=\"f\" * 64)"
+        },
+        {
+          "line": 2332,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", \"\")"
         },
         {
-          "line": 2149,
+          "line": 2335,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -12445,9 +12480,9 @@
         "parse_rule": "read a library path for the verification run",
         "safety_impact": "low"
       },
-      "read_count": 17,
-      "reference_count": 63,
-      "write_count": 76
+      "read_count": 18,
+      "reference_count": 66,
+      "write_count": 77
     },
     {
       "access_count": 7,
