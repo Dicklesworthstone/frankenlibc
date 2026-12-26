@@ -61,23 +61,13 @@ struct BloomSlab {
 
 #[allow(unsafe_code)]
 fn alloc_zeroed_atomic_u64_slice(num_words: usize) -> Option<Box<[AtomicU64]>> {
-    const _: () = {
-        assert!(std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>());
-        assert!(std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>());
-    };
-    // `try_reserve_exact` plus `resize` still ends in `alloc_zeroed` (`calloc`),
-    // so large `MAP_ANONYMOUS` pages stay demand-zeroed instead of faulting
-    // during `ValidationPipeline` initialization. Failure is `None`: the caller
-    // keeps queries conservative rather than panicking inside malloc.
-    let mut zeroed = Vec::<u64>::new();
-    if zeroed.try_reserve_exact(num_words).is_err() {
-        return None;
-    }
-    zeroed.resize(num_words, 0);
-    let raw = Box::into_raw(zeroed.into_boxed_slice()) as *mut [AtomicU64];
-    // SAFETY: `AtomicU64` has the exact same size, alignment, and all-zero bit
-    // validity as `u64`, and slice fat-pointer metadata is element count.
-    Some(unsafe { Box::from_raw(raw) })
+    // Let the allocator use demand-zero pages. Reserving then resizing a Vec
+    // writes the entire slab during pipeline startup. Return None on failure
+    // so callers inside malloc can keep queries conservative.
+    let words = Box::<[AtomicU64]>::try_new_zeroed_slice(num_words).ok()?;
+    // SAFETY: Every byte of each fresh, exclusively owned word is zero,
+    // a valid representation of AtomicU64::new(0).
+    Some(unsafe { words.assume_init() }) // ubs:ignore — zeroed allocation, valid AtomicU64 bits
 }
 
 impl BloomSlab {
@@ -370,6 +360,25 @@ impl Default for PointerBloomFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slab_words_start_clear_and_are_independently_writable() {
+        for len in [0, 1, 7, BLOOM_PAGE_WORDS, 65_536] {
+            let words = alloc_zeroed_atomic_u64_slice(len).unwrap();
+            assert_eq!(words.len(), len);
+            for (index, word) in words.iter().enumerate() {
+                assert_eq!(word.swap(index as u64 + 1, Ordering::Relaxed), 0);
+            }
+            for (index, word) in words.iter().enumerate() {
+                assert_eq!(word.load(Ordering::Relaxed), index as u64 + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn unrepresentable_slab_layout_is_fallible() {
+        assert!(alloc_zeroed_atomic_u64_slice(usize::MAX).is_none());
+    }
 
     #[test]
     fn paged_words_match_the_dense_layout_across_block_and_page_boundaries() {
