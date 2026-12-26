@@ -5013,7 +5013,7 @@
           "snippet": ".env(\"FRANKENLIBC_MODE\", ambient)"
         },
         {
-          "line": 532,
+          "line": 548,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/rc202611_closure_backfill_test.rs",
           "scope": "harness",

@@ -12,6 +12,7 @@ Validates:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -363,6 +364,49 @@ class TestSourceCoverage(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), self.binder)
         self.assertEqual({ob["id"] for ob in self.binder["obligations"]},
                          {f"PO-{n:02}" for n in range(1, 25)})
+
+    def test_solver_gate_requires_reviewed_scope_even_for_unexecuted_rows(self) -> None:
+        rows = self.binder["obligations"]
+        row = next(ob for ob in rows if ob["id"] == "PO-15")
+        self.assertEqual(row["status"], "deferred")
+        without = [ob for ob in rows if ob is not row]
+        with tempfile.TemporaryDirectory() as tmp:
+            def replay(label: str, obligations: list[dict]) -> subprocess.CompletedProcess:
+                path = Path(tmp) / f"{label}.json"
+                path.write_text(json.dumps(dict(self.binder, obligations=obligations)))
+                return subprocess.run(
+                    ["bash", str(REPO_ROOT / "scripts/check_proof_obligations.sh"), "--replay-json"],
+                    env=dict(os.environ, FRANKENLIBC_PROOF_BINDER=str(path)), cwd=tmp,
+                    text=True, capture_output=True, timeout=120,
+                )
+
+            for label, change in (
+                ("missing", []),
+                ("renamed", [dict(row, id="PO-99")]),
+                ("statement", [dict(row, statement=rows[0]["statement"])]),
+                ("owner", [dict(row, target_bead="unreviewed")]),
+                ("scope", [dict(row, scope=rows[0]["scope"])]),
+            ):
+                with self.subTest(label=label):
+                    failed = replay(label, without + change)
+                    self.assertEqual(failed.returncode, 1, failed)
+                    self.assertIn("proof scope review", failed.stderr)
+                    self.assertEqual(failed.stdout, "")
+
+            ordered = replay("reversed", list(reversed(rows)))
+            self.assertEqual(ordered.returncode, 0, ordered.stderr)
+            report = json.loads(ordered.stdout)
+            summary = report["events"][-1]
+            self.assertEqual(summary["source_requirements_reviewed"], 50)
+            self.assertEqual(summary["source_documents"], {
+                name: file_sha256(REPO_ROOT / name)
+                for name in ("PLAN_TO_PORT_GLIBC_TO_RUST.md", "PROPOSED_ARCHITECTURE.md")
+            })
+            self.assertEqual(summary["sublemmas_verified"], ["PO-01a", "PO-02a", "PO-03a"])
+            self.assertEqual(summary["discharged_count"], 7)
+            self.assertEqual(summary["deferred_count"], 17)
+            executed = {row["obligation_id"] for row in report["execution"]["obligations"]}
+            self.assertEqual(executed, {ob["id"] for ob in rows if ob["status"] == "discharged"})
 
     def test_independent_statement_review(self) -> None:
         coverage = source_binder.source_coverage(self.binder, REPO_ROOT)

@@ -24,7 +24,7 @@ elif [[ $# != 1 || "$1" != --replay-json ]]; then
     exit 2
 fi
 
-python3 - "${ROOT}" "${BINDER}" "${VERIFIER}" "${REPORT}" "${LOG}" "${SOLVER_LOG}" "$@" <<'PY'
+python3 -IB - "${ROOT}" "${BINDER}" "${VERIFIER}" "${REPORT}" "${LOG}" "${SOLVER_LOG}" "$@" <<'PY'
 import datetime
 import hashlib
 import json
@@ -34,6 +34,10 @@ import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+from check_provenance_dag import parse
+from generate_proof_obligations_binder import SECTIONS, source_coverage
+
 binder_path = pathlib.Path(sys.argv[2])
 verifier_path = pathlib.Path(sys.argv[3])
 report_path = pathlib.Path(sys.argv[4])
@@ -44,7 +48,7 @@ def sha256_file(p: pathlib.Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 def revision():
-    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
+    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=10)
     return git.stdout.strip() if git.returncode == 0 else "unknown"
 
 source_commit = revision()
@@ -55,8 +59,13 @@ if not verifier_path.is_file():
 
 binder_bytes = binder_path.read_bytes()
 binder_sha = hashlib.sha256(binder_bytes).hexdigest()
-binder = json.loads(binder_bytes)
+try:
+    binder = parse(binder_bytes)
+except ValueError as exc:
+    sys.exit(f"FAIL: invalid binder JSON: {exc}")
 obligations = binder.get("obligations", [])
+if not isinstance(obligations, list) or not all(isinstance(o, dict) for o in obligations):
+    sys.exit("FAIL: invalid binder obligations")
 all_binder_ids = [str(o.get("id", "")) for o in obligations]
 if len(set(all_binder_ids)) != len(all_binder_ids) or any(not oid for oid in all_binder_ids):
     sys.exit("FAIL: binder contains duplicate or empty obligation IDs")
@@ -114,12 +123,23 @@ for o in discharged_rows:
                     "production `frankenlibc_membrane::` types"
                 )
 
+# Check the entire reviewed set before running the solver. Matching only
+# executed IDs cannot catch a dropped deferral or a substituted theorem.
+try:
+    coverage = source_coverage(binder, root)
+except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
+    sys.exit(f"FAIL: proof scope review: {exc}")
+documents = {row["document"]: row["document_sha256"] for row in coverage["requirements"]}
+if set(documents) != {filename for filename, _ in SECTIONS.values()}:
+    sys.exit("FAIL: incomplete proof source review")
+
 # Execute the formal verifier live (fail closed on nonzero exit, unknown, or 0 assertions)
 cp = subprocess.run(
     [sys.executable, "-B", str(verifier_path)],
     cwd=str(root),
     capture_output=True,
     text=True,
+    timeout=110,
 )
 if cp.returncode != 0:
     if cp.returncode == 2 and "skipped_missing_solver" in cp.stderr:
@@ -127,8 +147,9 @@ if cp.returncode != 0:
         sys.exit(2)
     sys.exit(f"FAIL: formal verifier exited {cp.returncode}\nstdout={cp.stdout}\nstderr={cp.stderr}")
 
-exec_report = json.loads(cp.stdout)
+exec_report = parse(cp.stdout)
 if (source_commit != revision() or binder_sha != sha256_file(binder_path)
+        or any(sha256_file(root / path) != digest for path, digest in documents.items())
         or exec_report["verifier_sha256"] != sha256_file(verifier_path)):
     sys.exit("FAIL: source, binder or verifier changed during proof execution")
 if exec_report.get("status") != "pass":
@@ -148,8 +169,22 @@ if (
 
 exec_obligations = exec_report.get("obligations", [])
 exec_sublemmas = exec_report.get("sublemmas", [])
-if len(exec_sublemmas) < 3:
-    sys.exit(f"FAIL: expected >= 3 verified narrow sublemmas (PO-01a/02a/03a), found {len(exec_sublemmas)}")
+partial = {o["partial_sublemma"]["id"]: o for o in deferred_rows if "partial_sublemma" in o}
+sublemmas = {row["obligation_id"]: row for row in exec_sublemmas}
+if len(sublemmas) != len(exec_sublemmas) or sublemmas.keys() != partial.keys() or len(sublemmas) < 3:
+    sys.exit("FAIL: executed narrow sublemmas differ from reviewed deferrals")
+for key, parent in partial.items():
+    result = sublemmas[key]
+    if (result.get("status") != "proved" or type(result.get("assertion_count")) is not int
+            or result["assertion_count"] <= 0):
+        sys.exit(f"FAIL: missing or empty sublemma proof: {key}")
+    pins = {a["path"]: a["sha256"] for a in parent["partial_sublemma"]["artifacts"]}
+    queries = [result["smt2_artifact"]]
+    if parent["id"] == "PO-01":
+        queries.append(stdio_smt)
+    if ({q["path"]: q["sha256"] for q in queries} != pins
+            or any(sha256_file(root / path) != sha for path, sha in pins.items())):
+        sys.exit(f"FAIL: narrow proof differs from reviewed artifacts: {key}")
 verified_by_id = {o["obligation_id"]: o for o in exec_obligations}
 if len(verified_by_id) != len(exec_obligations):
     sys.exit("FAIL: verifier report contains duplicate obligation_id entries")
@@ -165,7 +200,7 @@ if (
     mutants_doc.get("all_mutants_rejected") is not True
     or not isinstance(mutants_list, list)
     or type(mutants_doc.get("count")) is not int
-    or mutants_doc["count"] < 4
+    or mutants_doc["count"] < 16
     or len(mutants_list) != mutants_doc["count"]
 ):
     sys.exit(f"FAIL: anti-tautology negative mutants incomplete: {mutants_doc}")
@@ -173,6 +208,10 @@ mutant_obligation_ids = set()
 mutant_ids = set()
 clean_queries = [o["smt2_artifact"] for o in exec_obligations + exec_sublemmas] + [stdio_smt]
 clean_by_digest = {query["sha256"]: query for query in clean_queries}
+query_owner = {o["smt2_artifact"]["sha256"]: o["obligation_id"] for o in exec_obligations}
+query_owner.update({sublemmas[key]["smt2_artifact"]["sha256"]: parent["id"]
+                    for key, parent in partial.items()})
+query_owner[stdio_smt["sha256"]] = "PO-01"
 for m in mutants_list:
     mid = m.get("mutant_id")
     if not isinstance(mid, str) or not mid or mid == "none" or mid in mutant_ids:
@@ -191,6 +230,8 @@ for m in mutants_list:
             sys.exit(f"FAIL: negative mutant {mid} lacks a Z3 counterexample")
         query = m.get("query_sha256")
         baseline = clean_by_digest.get(m.get("clean_query_sha256"))
+        if baseline and query_owner[baseline["sha256"]] != m["obligation_id"]:
+            sys.exit(f"FAIL: negative mutant {mid} belongs to another obligation")
         if (not baseline or not isinstance(query, str) or not re.fullmatch("[0-9a-f]{64}", query)
                 or query == baseline["sha256"]
                 or pathlib.Path(baseline["path"]).name != m["counterexample"].get("mutated_file")):
@@ -269,6 +310,9 @@ log_rows.append({
     "exit_status": 0,
     "discharged_count": len(discharged_rows),
     "deferred_count": len(deferred_rows),
+    "source_documents": documents,
+    "source_requirements_reviewed": len(coverage["requirements"]),
+    "sublemmas_verified": sorted(sublemmas),
     "assertion_count": int(exec_report["total_assertions"]),
     "elapsed_ms": exec_report["elapsed_ms"],
     "mutant_rejection_status": f"all_{len(mutants_list)}_mutants_rejected",

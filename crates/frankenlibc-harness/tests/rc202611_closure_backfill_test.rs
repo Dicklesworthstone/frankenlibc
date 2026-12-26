@@ -323,12 +323,31 @@ fn rc202611_runtime_math_golden_and_signal_gate() {
     assert!(baseline.contains("decide"));
 }
 
+fn proof_run() -> &'static (String, String) {
+    // Both tests use the same output paths. Run the verifier once even when
+    // libtest schedules the tests in parallel.
+    static RUN: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        let root = workspace_root();
+        let out = assert_cmd_ok(&root, "bash", &["scripts/check_proof_obligations.sh"], &[]);
+        let log = read_text(
+            &root,
+            "target/conformance/proof_obligations_execution.log.jsonl",
+        );
+        (out, log)
+    })
+}
+
 #[test]
 fn rc202611_machine_checked_proofs_and_ebr_ordering() {
     let root = workspace_root();
-    let out = assert_cmd_ok(&root, "bash", &["scripts/check_proof_obligations.sh"], &[]);
+    let (out, log) = proof_run();
     assert!(out.contains("PASS: check_proof_obligations"));
-    assert!(out.contains("discharged=4/24"));
+    let proved = log.matches(r#""event": "proof_obligation_executed""#).count();
+    assert!((7..=24).contains(&proved));
+    assert!(out.contains(&format!("discharged={proved}/24, deferred={},", 24 - proved)));
+    assert!(log.contains(r#""source_requirements_reviewed": 50,"#));
+    assert!(log.contains(r#""trace_id": "rc28-proof-po-09""#));
     let ebr = read_text(&root, "crates/frankenlibc-membrane/src/ebr.rs");
     assert!(ebr.contains("Ordering::Release"));
     assert!(ebr.contains("Ordering::Acquire"));
@@ -336,14 +355,11 @@ fn rc202611_machine_checked_proofs_and_ebr_ordering() {
 
 #[test]
 fn rc202611_proof_obligations_negative_mutants() {
-    let root = workspace_root();
-    let out = assert_cmd_ok(&root, "bash", &["scripts/check_proof_obligations.sh"], &[]);
-    assert!(out.contains("mutants_rejected=6/6"));
-    let log = read_text(
-        &root,
-        "target/conformance/proof_obligations_execution.log.jsonl",
-    );
-    assert!(!log.trim().is_empty());
+    let (out, log) = proof_run();
+    let rejected = log.matches(r#""event": "negative_mutant_rejected""#).count();
+    assert!(rejected >= 16);
+    assert!(out.contains(&format!("mutants_rejected={rejected}/{rejected},")));
+    assert_eq!(log.matches("rejected_with_counterexample").count(), rejected);
 }
 
 #[test]
