@@ -3,6 +3,7 @@
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
 #include "fixture_provider.h"
+#include "fixture_temp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,8 +59,8 @@ static int test_write_to_devnull(void) {
 }
 
 static int test_open_create_write_read(void) {
-    char path[] = "/tmp/frankenlibc_fixture_XXXXXX";
-    int fd = mkstemp(path);
+    char path[PATH_MAX];
+    int fd = fixture_mkstemp(path, "frankenlibc_fixture_XXXXXX");
     if (fd < 0) {
         fprintf(stderr, "FAIL: mkstemp: %s\n", strerror(errno));
         return 1;
@@ -171,8 +172,8 @@ static int check_call(const char *what, long rc, int err, long want_rc, int want
 
 static int test_fd_errno_contracts(void) {
     int fails = 0;
-    char path[] = "/tmp/fixture_io_fd_errno_XXXXXX";
-    int fd = mkstemp(path);
+    char path[PATH_MAX];
+    int fd = fixture_mkstemp(path, "fixture_io_fd_errno_XXXXXX");
     if (fd < 0) {
         fprintf(stderr, "FAIL: mkstemp: %s\n", strerror(errno));
         return 1;

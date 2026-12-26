@@ -3,6 +3,7 @@
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
 #define _GNU_SOURCE
+#include "fixture_temp.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,9 +27,8 @@
 #include <unistd.h>
 #include <wchar.h>
 
-static int make_temp_path(char path[64]) {
-    strcpy(path, "/tmp/frankenlibc_fixture_stdio_XXXXXX");
-    int fd = mkstemp(path);
+static int make_temp_path(char path[static PATH_MAX]) {
+    int fd = fixture_mkstemp(path, "frankenlibc_fixture_stdio_XXXXXX");
     if (fd < 0) {
         fprintf(stderr, "FAIL: mkstemp: %s\n", strerror(errno));
         return 1;
@@ -106,7 +106,7 @@ static int test_filebuf_storage(const char *provider_path) {
     FILE *fp = &storage.file;
     fp->_lock = (void *)&lock;
     FILE *original_head = *list;
-    char path[64], bytes[2];
+    char path[PATH_MAX], bytes[2];
     if (make_temp_path(path)) return 1;
     int fd = open(path, O_RDWR);
     if (fd < 0) return 1;
@@ -170,7 +170,7 @@ static int test_filebuf_finish(void) {
     long lock_storage[4] = {0};
     caller.file._lock = (void *)lock_storage;
     caller.jumps = dlsym(RTLD_DEFAULT, "_IO_file_jumps");
-    char path[64];
+    char path[PATH_MAX];
     if (!caller.jumps || make_temp_path(path)) return 1;
     int fd = open(path, O_RDWR);
     if (fd < 0) return 1;
@@ -234,7 +234,7 @@ static int test_filebuf_finish(void) {
 }
 
 static int test_fopen_fileno_setvbuf_setbuf(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -268,7 +268,7 @@ static int test_fopen_fileno_setvbuf_setbuf(void) {
 }
 
 static int test_fputs_fputc_fflush_and_fread_roundtrip(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -350,7 +350,7 @@ static int test_update_stream_eof(FILE *fp, int wide) {
 }
 
 static int test_fgets_fgetc_ungetc_sequence(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -432,7 +432,7 @@ static int test_fgets_fgetc_ungetc_sequence(void) {
 }
 
 static int test_invalid_mode_and_ungetc_eof(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -464,7 +464,7 @@ static int test_invalid_mode_and_ungetc_eof(void) {
 }
 
 static int test_setvbuf_rejects_post_io_change(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -503,7 +503,7 @@ static int test_setvbuf_rejects_post_io_change(void) {
 }
 
 static int test_fread_fwrite_zero_size_contract(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -541,7 +541,7 @@ static int test_fread_fwrite_zero_size_contract(void) {
 extern int abi_fscanf(FILE *, const char *, ...) __asm__("fscanf");
 
 static int test_fprintf_fscanf_fseek_roundtrip(void) {
-    char path[64];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }

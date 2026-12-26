@@ -3,6 +3,7 @@
  * Exit 0 = PASS, nonzero = FAIL with diagnostic to stderr.
  */
 #define _GNU_SOURCE 1
+#include "fixture_temp.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fenv.h>
@@ -35,11 +36,8 @@ static void cleanup_temp_path(const char *path) {
     if (preserve == NULL || strcmp(preserve, "1") != 0) unlink(path);
 }
 
-static int make_temp_path(char path[static 72]) {
-    static const char pattern[] = "/tmp/frankenlibc_fixture_stdio_printf_XXXXXX";
-    _Static_assert(sizeof pattern <= 72, "fixture path exceeds caller buffer");
-    memcpy(path, pattern, sizeof pattern);
-    int fd = mkstemp(path);
+static int make_temp_path(char path[static PATH_MAX]) {
+    int fd = fixture_mkstemp(path, "frankenlibc_fixture_stdio_printf_XXXXXX");
     if (fd < 0) {
         fprintf(stderr, "FAIL: mkstemp: %s\n", strerror(errno));
         return 1;
@@ -223,7 +221,7 @@ static int test_vsprintf_contracts(void) {
 }
 
 static int test_fprintf_contracts(void) {
-    char path[72];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -265,7 +263,7 @@ static int test_fprintf_contracts(void) {
 }
 
 static int test_printf_redirect_contracts(void) {
-    char path[72];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -328,7 +326,7 @@ static int test_printf_redirect_contracts(void) {
 }
 
 static int test_dprintf_contracts(void) {
-    char path[72];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
@@ -365,7 +363,7 @@ static int test_dprintf_contracts(void) {
 }
 
 static int test_vdprintf_contracts(void) {
-    char path[72];
+    char path[PATH_MAX];
     if (make_temp_path(path) != 0) {
         return 1;
     }
