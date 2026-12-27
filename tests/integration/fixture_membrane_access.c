@@ -2,12 +2,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <gnu/libc-version.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Each invocation is a fresh LD_PRELOAD process. No access to a test hook is
  * required, and provider rejection happens before any fault injection. Build
@@ -85,10 +87,13 @@ static int benchmark(const char *library, const char *operation,
         *iterations_arg == '-') return 2;
     int length = strcmp(operation, "strlen-stack") == 0 || strcmp(operation, "strlen-heap") == 0;
     int compare = strcmp(operation, "memcmp-stack") == 0 || strcmp(operation, "memcmp-heap") == 0;
-    int heap = strcmp(operation, "strlen-heap") == 0 || strcmp(operation, "memcmp-heap") == 0;
-    if (!(length || compare)) return 2;
+    int strings = strcmp(operation, "strcmp-stack") == 0 || strcmp(operation, "strcmp-heap") == 0;
+    int copy = strcmp(operation, "memcpy-stack") == 0 || strcmp(operation, "memcpy-heap") == 0;
+    if (!(length || compare || strings || copy)) return 2;
+    int heap = strstr(operation, "-heap") != NULL;
+    int host = strcmp(library, "host") == 0;
     Dl_info info;
-    if (strcmp(library, "host") == 0) {
+    if (host) {
         if (!dladdr(dlsym(RTLD_DEFAULT, "malloc"), &info) ||
             !strstr(info.dli_fname, "libc.so.6")) {
             fprintf(stderr, "provider rejection: host malloc is not GNU libc\n");
@@ -97,6 +102,8 @@ static int benchmark(const char *library, const char *operation,
         library = info.dli_fname;
     }
     bind_symbols(library);
+    int (*compare_strings)(const char *, const char *) = NULL;
+    if (strings) compare_strings = required_symbol("strcmp", library);
     unsigned char stack_left[CAPACITY], stack_right[CAPACITY];
     unsigned char *left = heap ? allocate_bytes(CAPACITY) : stack_left;
     unsigned char *right = heap ? allocate_bytes(CAPACITY) : stack_right;
@@ -104,28 +111,46 @@ static int benchmark(const char *library, const char *operation,
     store_pattern(left, CAPACITY, 0x35);
     store_pattern(right, CAPACITY, 0x35);
     left[n] = right[n] = 0;
-    if (compare && n) right[n - 1] = 0x36;
+    if ((compare || strings) && n) right[n - 1] = 0x36;
     /* Resolve dispatch and warm validation before the timed interval. */
     if (length) (void)string_length((const char *)left);
-    else (void)compare_bytes(left, right, n);
+    else if (strings) (void)compare_strings((const char *)left, (const char *)right);
+    else if (copy) {
+        (void)copy_bytes(right, left, n);
+        store_pattern(right, CAPACITY, 0x67);
+    } else (void)compare_bytes(left, right, n);
     struct timespec start, finish;
     if (clock_gettime(CLOCK_MONOTONIC, &start)) { perror("clock_gettime"); return 2; }
     uint64_t checksum = 0;
+    unsigned long mismatches = 0;
     if (length) {
         for (unsigned long i = 0; i < iterations; ++i)
             checksum += string_length((const char *)left);
+    } else if (copy) {
+        for (unsigned long i = 0; i < iterations; ++i)
+            checksum += copy_bytes(right, left, n) == right;
+    } else if (strings) {
+        const char *a = (const char *)left, *b = (const char *)right;
+        for (unsigned long i = 0; i < iterations; ++i) {
+            int result = (i & 1) ? compare_strings(b, a) : compare_strings(a, b);
+            checksum += n ? ((i & 1) ? result > 0 : result < 0) : result == 0;
+        }
     } else {
         for (unsigned long i = 0; i < iterations; ++i) {
             int result = (i & 1) ? compare_bytes(right, left, n) : compare_bytes(left, right, n);
             checksum += result > 0;
+            mismatches += n ? ((i & 1) ? result <= 0 : result >= 0) : result != 0;
         }
     }
     if (clock_gettime(CLOCK_MONOTONIC, &finish)) { perror("clock_gettime"); return 2; }
     int64_t elapsed = (int64_t)(finish.tv_sec - start.tv_sec) * 1000000000 +
                       finish.tv_nsec - start.tv_nsec;
     uint64_t expected = length ? (uint64_t)n * iterations : (n ? iterations / 2 : 0);
+    if (copy || strings) expected = iterations;
+    int bytes_ok = !copy || (matches(right, n, 0x35) && matches(right + n, CAPACITY - n, 0x67) &&
+                             matches(left, n, 0x35) && left[n] == 0);
     if (heap) { release_bytes(left); release_bytes(right); }
-    if (checksum != expected || elapsed <= 0) {
+    if (checksum != expected || mismatches || !bytes_ok || elapsed <= 0) {
         fprintf(stderr, "benchmark result mismatch or nonpositive clock interval\n");
         return 1;
     }
@@ -133,6 +158,18 @@ static int benchmark(const char *library, const char *operation,
            "\"elapsed_ns\":%lld,\"checksum\":%llu,\"provider\":",
            operation, n, iterations, (long long)elapsed, (unsigned long long)checksum);
     print_json_string(library);
+    /* Bind claim samples to their launch and CPU outside the timed interval.
+     * The runtime's own exit summary supplies the mode for the same PID. */
+    const char *trial = getenv("FLC_STEADY_TRIAL");
+    if (trial) {
+        int math = 0;
+        if (!host) {
+            int (*enabled)(void) = required_symbol("__frankenlibc_is_runtime_math_enabled", library);
+            math = enabled();
+        }
+        printf(",\"pid\":%ld,\"cpu\":%d,\"math\":%d,\"trial\":", (long)getpid(), sched_getcpu(), math);
+        print_json_string(trial);
+    }
     printf(",\"glibc_version\":\"%s\"}\n", gnu_get_libc_version());
     return 0;
 }
@@ -142,7 +179,7 @@ int main(int argc, char **argv) {
         return benchmark(argv[1], argv[3], argv[4], argv[5]);
     if (argc != 4) {
         fprintf(stderr, "usage: %s LIBRARY OPERATION valid|header|canary|end|quarantine\n", argv[0]);
-        fprintf(stderr, "       %s LIBRARY|host benchmark strlen-stack|strlen-heap|memcmp-stack|memcmp-heap LENGTH ITERATIONS\n", argv[0]);
+        fprintf(stderr, "       %s LIBRARY|host benchmark {strlen,memcmp,memcpy,strcmp}-{stack,heap} LENGTH ITERATIONS\n", argv[0]);
         return 2;
     }
     const char *library = argv[1], *operation = argv[2], *fault = argv[3];

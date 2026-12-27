@@ -840,6 +840,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
     env.pop("FLC_CLAIM_RECON_ROUTING_FIXTURES", None)
     env.pop("FLC_CLAIM_RECON_STARTUP", None)
     env.pop("FLC_CLAIM_RECON_ISA_FIXTURES", None)
+    env.pop("FLC_CLAIM_RECON_STEADY_FIXTURES", None)
     for scope in ("bounded", "full"):
         path = tmp_path / f"{scope} report.json"
         human = tmp_path / "reports" / f"{scope} report.md"
@@ -854,6 +855,7 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         if scope == "bounded":
             assert report["status"] == "pass" and "gentoo" in report["excluded"]
             assert "theorem_scope" in report["excluded"]
+            assert "steady_state" in report["excluded"]
             assert all(name in text for name in report["excluded"])
             assert "full_claim" not in report
             continue
@@ -867,6 +869,15 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
             if result["status"] != "passed":
                 assert result["reason"] in text and result["reason"] in run.stdout
         assert checks["gentoo"]["status"] == "blocked"
+        steady = checks["steady_state"]
+        assert steady["status"] == "incomplete" and "FLC_CLAIM_RECON_STEADY_FIXTURES" in steady["reason"]
+        assert "fixture_membrane_access" in steady["replay_command"]
+        required = {r["symbol"] for r in dag.parse((dag.ROOT / "support_matrix.json").read_bytes())["symbols"]
+                    if r.get("perf_class") in ("strict_hotpath", "hardened_hotpath")}
+        assert set(steady["plan"]["required"]) == required
+        assert set(steady["plan"]["uncovered"]) == required - {"strlen", "memcmp", "memcpy", "strcmp"}
+        assert len(steady["plan"]["operations"]) == 8 and steady["plan"]["lengths"] == [0, 1, 7, 15, 31, 63]
+        assert all(symbol in text for symbol in steady["plan"]["uncovered"])
         startup = checks["interposition_and_startup"]["startup"]
         assert startup["status"] == "incomplete" and "FLC_CLAIM_RECON_STARTUP=1" in startup["reason"]
         assert startup["gates"] == {"heavyweight_runtime_perf": {}, "preload_e2e_battery": {}}
@@ -1926,6 +1937,140 @@ def test_fixture_accounting_uses_launched_pid_and_final_verdict():
         ws8_build.fixture_verdict(stdout + b"more\n", fixture, "strict")
 
 
+def steady_parser_inputs(root, candidate, commit, run_id):
+    """A small, independently ordered parser case. No native execution or release credit."""
+    from gentoo.log_parser import COUNTER_FIELDS
+
+    root.mkdir()
+    host = root / "libc.so.6"
+    host.write_bytes(b"host parser input")
+    plan = dict(host=str(host), probe="fixture", cpu=1, lengths=[7], operations=["strcmp-stack"],
+                warmups=1, samples=3, iterations=10, required=["strcmp"], uncovered=[],
+                budgets={"strict": 20, "hardened": 200}, max_cv_pct=15, max_load_factor=0.85)
+    order = [("hardened", "host", "strict"), ("host", "strict", "hardened"),
+             ("strict", "hardened", "host"), ("hardened", "host", "strict")]
+    rows = []
+    for index, arms in enumerate(order, -1):
+        for arm in arms:
+            trial = f"{run_id}-{len(rows)}"
+            pid = len(rows) + 10
+            provider = host if arm == "host" else candidate
+            command = ["fixture", "host" if arm == "host" else str(candidate), "benchmark", "strcmp-stack", "7", "10"]
+            data = dict(trial=trial, pid=pid, cpu=1, math=int(arm != "host"), operation="strcmp-stack",
+                        length=7, iterations=10, checksum=10, provider=str(provider),
+                        elapsed_ns={"host": 10, "strict": 210, "hardened": 2000}[arm])
+            log_sha = None
+            if arm != "host":
+                log = root / f"{len(rows)}.jsonl"
+                zeros = dict.fromkeys(COUNTER_FIELDS, 0)
+                summary = dict(zeros, schema_version="1.0", event="exit_summary", pid=pid, runtime_mode=arm,
+                               seq=1, counter_scope="image", counter_parent_pid=0, counter_baseline=zeros)
+                log.write_text(json.dumps(summary) + "\n")
+                log_sha = dag.digest(log)
+            rows.append(dict(trial=trial, round=index, pid=pid, command=command, arm=arm, exit_code=0,
+                             stdout=json.dumps(data), stderr="", log_sha256=log_sha))
+    (root / "samples.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    observations = claims.steady_evidence(root, plan, candidate, run_id)
+    assert observations["trials"] == 12 and observations["mode_logs"] == 8 and not observations["failures"]
+    assert observations["cases"]["strict/strcmp-stack/7"]["paired_overhead_ns"] == 20
+    return dict(status="passed", measured_build=True, run_id=run_id, source_commit=commit,
+                candidate=str(candidate), lib_sha256=dag.digest(candidate), build_trace="3" * 32,
+                directory=str(root), fixtures=str(root), load_factor=0.2, plan=plan, observations=observations)
+
+
+def test_steady_state_rejects_bad_trials_even_when_the_aggregates_match(tmp_path):
+    candidate = tmp_path / "candidate.so"
+    candidate.write_bytes(b"parser control")
+    root = tmp_path / "raw"
+    live = steady_parser_inputs(root, candidate, "1" * 40, "2" * 32)
+    raw = root / "samples.jsonl"
+    rows = [dag.parse(line) for line in raw.read_bytes().splitlines()]
+
+    def replay(items):
+        raw.write_text("".join(json.dumps(item) + "\n" for item in items))
+        return claims.steady_evidence(root, live["plan"], candidate, live["run_id"])
+
+    for invalid in (rows[1:], rows + [rows[-1]], [rows[1], rows[0], *rows[2:]], rows[:3] + rows[2:-1]):
+        with pytest.raises(ValueError, match="steady-state"):
+            replay(invalid)
+    for field, value in (("round", True), ("arm", "strict"), ("pid", 9), ("exit_code", False),
+                         ("exit_code", 91), ("stderr", "failure"), ("command", []), ("trial", "old"),
+                         ("log_sha256", "0" * 64)):
+        with pytest.raises(ValueError, match="steady-state"):
+            replay([dict(rows[0], **{field: value}), *rows[1:]])
+    data = dag.parse(rows[0]["stdout"])
+    for field, value in (("pid", 9), ("trial", "old"), ("cpu", 0), ("math", 0), ("provider", live["plan"]["host"]),
+                         ("length", 8), ("operation", "memcmp-heap"), ("checksum", 9), ("iterations", 11),
+                         ("elapsed_ns", 0), ("elapsed_ns", 1.5), ("elapsed_ns", True)):
+        with pytest.raises(ValueError, match="steady-state sample"):
+            replay([dict(rows[0], stdout=json.dumps(dict(data, **{field: value}))), *rows[1:]])
+    log = root / "0.jsonl"
+    original = dag.parse(log.read_bytes())
+    for change in (dict(runtime_mode="strict"), dict(pid=77)):
+        log.write_text(json.dumps(dict(original, **change)) + "\n")
+        with pytest.raises(ValueError, match="runtime log"):
+            replay([dict(rows[0], log_sha256=dag.digest(log)), *rows[1:]])
+
+
+def test_steady_state_pairs_before_aggregation_and_preserves_worst_hardened_batch():
+    from check_membrane_access import paired_overhead
+
+    plan = dict(iterations=10, samples=3, operations=["memcpy-heap"], lengths=[0],
+                budgets={"strict": 20, "hardened": 200}, max_cv_pct=15)
+    data = {("memcpy-heap", 0, "host"): [100, 110, 120],
+            ("memcpy-heap", 0, "strict"): [307, 315, 310],
+            ("memcpy-heap", 0, "hardened"): [1999, 1999, 2001]}
+    cases = paired_overhead(data, plan)
+    assert cases["strict/memcpy-heap/0"]["paired_overhead_ns"] == 20.5
+    assert cases["strict/memcpy-heap/0"]["failures"] == ["paired overhead"]
+    assert cases["hardened/memcpy-heap/0"]["failures"] == ["maximum batch mean"]
+    data["memcpy-heap", 0, "strict"] = [20, 20, 190]
+    assert paired_overhead(data, plan)["strict/memcpy-heap/0"]["failures"] == ["excess variance"]
+    for bad in (dict(iterations=0), dict(samples=2), dict(samples=True)):
+        with pytest.raises(ValueError, match="at least three"):
+            paired_overhead(data, dict(plan, **bad))
+    data["memcpy-heap", 0, "host"].pop()
+    with pytest.raises(ValueError, match="incomplete steady-state"):
+        paired_overhead(data, plan)
+
+
+def test_steady_state_needs_a_pinned_candidate_and_existing_rch_caller(tmp_path, monkeypatch):
+    candidate = tmp_path / "candidate.so"
+    candidate.write_bytes(b"parser control")
+    args = (candidate, "1" * 40, {}, "2" * 32)
+    for key in ("E2E_EXPECTED_LIBRARY_SHA256", "FLC_CLAIM_RECON_STEADY_FIXTURES", "FRANKENLIBC_LIB",
+                "FRANKENLIBC_TEST_LIBRARY", "FRANKENLIBC_E2E_LIB_PATH", "FRANKENLIBC_SMOKE_LIB_PATH"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("FLC_GENTOO_RELEASE_LIBRARY", str(candidate))
+    assert claims.steady_replay(*args)["status"] == "incomplete"
+    monkeypatch.setenv("FLC_CLAIM_RECON_STEADY_FIXTURES", str(tmp_path))
+    missing = claims.steady_replay(*args)
+    assert missing["status"] == "blocked" and "missing or indirect fixture build" in missing["reason"]
+    assert list(tmp_path.iterdir()) == [candidate]
+    monkeypatch.setenv("E2E_EXPECTED_LIBRARY_SHA256", "0" * 64)
+    assert "conflicting steady-state pin" in claims.steady_replay(*args)["reason"]
+
+
+def test_steady_state_inventory_cannot_shrink_from_one_missing_row(tmp_path, monkeypatch):
+    root = tmp_path / "tests/conformance"
+    root.mkdir(parents=True)
+    shutil.copy2(dag.ROOT / claims.STEADY_POLICY, root)
+    monkeypatch.setattr(claims, "REPO_ROOT", tmp_path)
+    rows = [dict(symbol=name, perf_class="strict_hotpath")
+            for name in ("strlen", "memcmp", "strcmp", "memcpy", "memmove")]
+    support = tmp_path / "support_matrix.json"
+    latency = root / "symbol_latency_baseline.v1.json"
+    for path in (support, latency):
+        path.write_text(json.dumps(dict(symbols=rows)))
+    assert claims.steady_requirements()["uncovered"] == ["memmove"]
+    for path in (support, latency):
+        for invalid in [rows[:-1], rows + rows[-1:], rows[:-1] + [dict(rows[-1], perf_class="coldpath")]]:
+            path.write_text(json.dumps(dict(symbols=invalid)))
+            with pytest.raises(ValueError, match="steady-state"):
+                claims.steady_requirements()
+        path.write_text(json.dumps(dict(symbols=rows)))
+
+
 def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):
     # Exercise report handoff only. The real gate above still blocks a full release.
     output = tmp_path / "report.json"
@@ -1963,7 +2108,21 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
         read()
     isa = isa_parser_inputs(tmp_path / "isa", candidate, commit, run_id, monkeypatch)
     checks["interposition_and_startup"]["baseline_isa"] = isa
+    with pytest.raises(ValueError, match="missing or stale steady-state"):
+        read()
+    steady = steady_parser_inputs(tmp_path / "steady", candidate, commit, run_id)
+    checks["steady_state"] = steady
+    monkeypatch.setattr(claims, "steady_plan", lambda directory: steady["plan"])
     assert read() == []
+    for key, value in (("measured_build", False), ("run_id", "4" * 32), ("load_factor", 1.5),
+                       ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),
+                       ("build_trace", "7" * 32), ("plan", {}), ("observations", {})):
+        with pytest.raises(ValueError, match="steady-state"):
+            read(full_claim=dict(full, checks=dict(checks, steady_state=dict(steady, **{key: value}))))
+    steady["plan"]["uncovered"] = ["memcpy"]
+    with pytest.raises(ValueError, match="incomplete or changed steady-state"):
+        read()
+    steady["plan"]["uncovered"] = []
     provider = tmp_path / "isa/qemu64/strict/fixture_malloc_stress/provider.tsv"
     original = provider.read_bytes()
     provider.write_bytes(b"strict\twrong.so\n")

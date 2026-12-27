@@ -21,8 +21,10 @@ FLC_GENTOO_RELEASE_LIBRARY to the interposer and FLC_CLAIM_RECON_ROUTING_FIXTURE
 to the directory containing the RCH build of fixture_routing_influence.
 With that explicit library, FLC_CLAIM_RECON_STARTUP=1 also runs the paired
 startup gates in private directories. Set FLC_CLAIM_RECON_ISA_FIXTURES to
-the existing RCH fixture directory for the baseline CPU replay. These
-checks never build libraries or missing callers.
+the existing RCH fixture directory for the baseline CPU replay. Set
+FLC_CLAIM_RECON_STEADY_FIXTURES to the build directory produced by
+scripts/rch_build_preflight.sh --fixture-binary fixture_membrane_access DIR
+to measure warmed calls. These checks never build libraries or missing callers.
 Exit codes: 0 = accepted, 1 = blocked, 2 = missing critical snapshot input.
 """
 
@@ -1798,7 +1800,7 @@ INDEPENDENT_GOALS = {
     "portage_controls": (118, 119), "package_tests": (120, 123, 124),
     "comparison_sensitivity": (135, 136), "runtime_modes": (137, 138),
 }
-FULL_CHECKS = ("replacement", "release_builds", "bindings", "proofs", "theorem_scope", "gentoo",
+FULL_CHECKS = ("replacement", "release_builds", "bindings", "proofs", "theorem_scope", "gentoo", "steady_state",
                *INDEPENDENT_GOALS)
 
 
@@ -1850,6 +1852,191 @@ def independent_goals(commit):
                              replay_command=f"bash scripts/check_closure_gate.sh --admit {key}")
         results[name] = rows
     return results
+
+
+STEADY_POLICY = "tests/conformance/perf_budget_policy.json"
+
+
+def steady_requirements():
+    """Derive coverage from the tracked symbol inventory, independently of captured rows."""
+    import check_membrane_access as bench
+    import check_provenance_dag as dag
+
+    matrix = REPO_ROOT / "support_matrix.json"
+    policy = REPO_ROOT / STEADY_POLICY
+    baseline = REPO_ROOT / "tests/conformance/symbol_latency_baseline.v1.json"
+    rows = dag.parse(matrix.read_bytes())["symbols"]
+    classes = {row["symbol"]: row.get("perf_class") for row in rows}
+    dag.require(len(classes) == len(rows) and all(classes.get(s) == "strict_hotpath" for s in bench.STEADY_SYMBOLS),
+                "duplicate symbols or missing steady-state hot paths")
+    hot = {s: c for s, c in classes.items() if c in ("strict_hotpath", "hardened_hotpath")}
+    inventory = dag.parse(baseline.read_bytes())["symbols"]
+    captured = {row["symbol"]: row["perf_class"] for row in inventory}
+    dag.require(len(captured) == len(inventory) and captured.keys() == classes.keys()
+                and hot == {s: c for s, c in captured.items() if c in ("strict_hotpath", "hardened_hotpath")},
+                "steady-state support matrix and latency inventory disagree")
+    required = sorted(hot)
+    rules = dag.parse(policy.read_bytes())
+    budgets = {mode: rules["budgets"]["strict_hotpath"][mode + "_mode_ns"] for mode in ("strict", "hardened")}
+    guard = rules["variance_guardrails"]
+    dag.require(budgets == {"strict": 20, "hardened": 200} and guard["max_repeat_runs"] == 10
+                and guard["max_coefficient_of_variation_pct"] == 15 and guard["load_guard"]["enabled"] is True
+                and guard["load_guard"]["max_load_factor"] == 0.85, "unexpected steady-state budget policy")
+    return dict(required=required, uncovered=sorted(set(required) - set(bench.STEADY_SYMBOLS)),
+                operations=[f"{symbol}-{kind}" for symbol in bench.STEADY_SYMBOLS for kind in ("stack", "heap")],
+                lengths=list(bench.SHORT_LENGTHS), iterations=200_000, warmups=2, samples=guard["max_repeat_runs"],
+                budgets=budgets, max_cv_pct=guard["max_coefficient_of_variation_pct"],
+                max_load_factor=guard["load_guard"]["max_load_factor"], policy_sha256=dag.digest(policy),
+                matrix_sha256=dag.digest(matrix), inventory_sha256=dag.digest(baseline),
+                runner_sha256=dag.digest(Path(bench.__file__)))
+
+
+def steady_plan(fixtures):
+    import check_provenance_dag as dag
+    import ws8_build
+    from startup_workload import host_libc
+
+    name = "fixture_membrane_access"
+    source, command = ws8_build.runtime_fixtures(fixtures)[name]
+    probe, _, build = ws8_build.prepare_fixture(fixtures, source, name, command, reuse_only=True)
+    host = host_libc().resolve(strict=True)
+    return dict(steady_requirements(), probe=str(probe), caller=build, host=str(host),
+                host_sha256=dag.digest(host), cpu=min(os.sched_getaffinity(0)))
+
+
+def steady_evidence(directory, plan, library, run_id):
+    """Replay the ordered raw batches, including warmups and the launcher's PID for each log."""
+    import check_membrane_access as bench
+    import check_provenance_dag as dag
+    import ws8_build
+
+    raw = (directory / "samples.jsonl").read_bytes()
+    lines = raw.splitlines()
+    expected = list(bench.steady_trials(plan))
+    dag.require(len(lines) == len(expected), f"steady-state expected {len(expected)} trials, got {len(lines)}")
+    samples = defaultdict(list)
+    logs = set()
+    for number, (index, operation, length, arm) in enumerate(expected):
+        trial = f"{run_id}-{number}"
+        row = dag.parse(lines[number])
+        cmd = bench.steady_command(plan, library, operation, length, arm)
+        pid = row["pid"]
+        dag.require(row["trial"] == trial and row["command"] == cmd and row["arm"] == arm
+                    and type(row["round"]) is int and row["round"] == index
+                    and type(pid) is int and 0 < pid < 2**31 and type(row["exit_code"]) is int
+                    and row["exit_code"] == 0 and row["stderr"] == "", f"steady-state launch mismatch {trial}")
+        data = dag.parse(row["stdout"])
+        count = plan["iterations"]
+        checksum = count
+        if operation.startswith("strlen-"):
+            checksum = length * count
+        elif operation.startswith("memcmp-"):
+            checksum = count // 2 if length else 0
+        provider = Path(plan["host"]) if arm == "host" else library
+        dag.require(data["trial"] == trial and data["operation"] == operation
+                    and all(type(data[k]) is int for k in ("length", "iterations", "checksum", "elapsed_ns",
+                                                           "cpu", "pid", "math"))
+                    and data["length"] == length and data["iterations"] == count and data["checksum"] == checksum
+                    and data["elapsed_ns"] > 0 and data["cpu"] == plan["cpu"] and data["pid"] == pid
+                    and data["math"] == int(arm != "host") and Path(data["provider"]).samefile(provider),
+                    f"steady-state sample mismatch {trial} {arm}/{operation}/{length}")
+        if arm == "host":
+            dag.require(row["log_sha256"] is None, f"unexpected host log {trial}")
+        else:
+            log = directory / f"{number}.jsonl"
+            logs.add(log.name)
+            dag.require(ws8_build.matches_digest(row["log_sha256"], dag.digest(log)),
+                        f"steady-state log changed {trial}")
+            account = ws8_build.fixture_runtime_accounting(log, arm, pid)
+            dag.require(not any(account[k] for k in ("healing_attempts", "repair_decisions", "policy_denials",
+                                                     "abi_denials")), f"steady-state repair or denial {trial}")
+        if index >= 0:
+            samples[operation, length, arm].append(data["elapsed_ns"])
+    dag.require({p.name for p in directory.glob("*.jsonl")} == logs | {"samples.jsonl"},
+                "unexpected steady-state logs")
+    cases = bench.paired_overhead(samples, plan)
+    failures = [f"{key} {', '.join(case['failures'])}" for key, case in cases.items() if case["failures"]]
+    return dict(trials=len(lines), mode_logs=len(logs), raw_sha256=hashlib.sha256(raw).hexdigest(),
+                cases=cases, failures=failures)
+
+
+def steady_replay(candidate, commit, builds, run_id):
+    import check_membrane_access as bench
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+    from subsystem_advancement import INPUT_ERRORS
+
+    result = dict(status="incomplete", measured_build=False, run_id=run_id, source_commit=commit,
+                  plan=steady_requirements())
+    pin = os.environ.get("FLC_GENTOO_RELEASE_LIBRARY")
+    directory = os.environ.get("FLC_CLAIM_RECON_STEADY_FIXTURES")
+    if not pin or not directory:
+        return dict(result, reason="steady-state calls need FLC_GENTOO_RELEASE_LIBRARY and FLC_CLAIM_RECON_STEADY_FIXTURES")
+    try:
+        dag.require(re.fullmatch("[0-9a-f]{32}", run_id), "invalid steady-state run ID")
+        library = candidate.resolve(strict=True)
+        sha = dag.digest(library)
+        dag.require(Path(pin).resolve(strict=True) == library and not re.search(r"[:\s]", str(library))
+                    and matches_digest(os.environ.get("E2E_EXPECTED_LIBRARY_SHA256", sha), sha),
+                    "conflicting steady-state pin")
+        for key in ("FRANKENLIBC_LIB", "FRANKENLIBC_TEST_LIBRARY", "FRANKENLIBC_E2E_LIB_PATH",
+                    "FRANKENLIBC_SMOKE_LIB_PATH"):
+            if os.environ.get(key):
+                dag.require(library.samefile(os.environ[key]), f"conflicting steady-state pin {key}")
+        fixtures = Path(directory).resolve(strict=True)
+        plan = steady_plan(fixtures)
+        dag.require(not library.samefile(plan["host"]), "steady-state candidate is the host")
+        result.update(candidate=str(library), lib_sha256=sha, fixtures=str(fixtures), plan=plan)
+        measured = builds.get("runs", {}).get("interpose-x86_64", {})
+        if measured.get("status") == "passed":
+            dag.require(commit and measured["source_commit"] == commit and measured["artifact"] == str(candidate)
+                        and matches_digest(measured["artifact_sha256"], sha),
+                        "steady-state candidate differs from measured interposer")
+            result.update(measured_build=True, build_trace=measured["trace_id"])
+        result["load_factor"] = os.getloadavg()[0] / len(os.sched_getaffinity(0))
+        dag.require(result["load_factor"] <= plan["max_load_factor"], "steady-state host overloaded")
+        base = REPO_ROOT / "target/conformance"
+        base.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix="steady-claim-", dir=base))
+        result.update(directory=repo_relative(root), evidence_path=repo_relative(root / "samples.jsonl"))
+        bench.collect_steady(root, plan, library, run_id)
+        observations = result["observations"] = steady_evidence(root, plan, library, run_id)
+        dag.require(plan == steady_plan(fixtures) and matches_digest(dag.digest(library), sha),
+                    "steady-state inputs changed during measurement")
+        reasons = [] if result["measured_build"] else ["diagnostic only, missing current measured interposer"]
+        if plan["uncovered"]:
+            reasons.append(f"{len(plan['uncovered'])} hot paths outside this caller, first {plan['uncovered'][0]}")
+        failures = observations["failures"]
+        if failures:
+            cases = observations["cases"]
+            first = next(case for case in cases.values() if case["failures"])
+            reasons.append(f"{len(failures)} of {len(cases)} comparisons failed, first {failures[0]} "
+                           f"(paired {first['paired_overhead_ns']:.3f} ns vs {first['budget_ns']} ns, "
+                           f"max batch {first['max_batch_mean_ns']:.3f} ns, "
+                           f"CV {first['cv_pct']:.2f}% vs {plan['max_cv_pct']}%)")
+        status = "incomplete" if reasons else "passed"
+        if failures and result["measured_build"]:
+            status = "failed"
+        return dict(result, status=status, reason=". ".join(reasons))
+    except INPUT_ERRORS as exc:
+        return dict(result, status="blocked", reason=f"{type(exc).__name__} {exc}")
+
+
+def verify_steady_handoff(live, run_id, commit, library, interpose):
+    import check_provenance_dag as dag
+    from ws8_build import matches_digest
+
+    dag.require(live.get("status") == "passed" and live.get("measured_build") is True
+                and live["run_id"] == run_id and live["source_commit"] == commit
+                and live["candidate"] == str(library) and matches_digest(live["lib_sha256"], interpose["artifact_sha256"])
+                and live["build_trace"] == interpose["trace_id"], "missing or stale steady-state replay")
+    plan = steady_plan(Path(live["fixtures"]))
+    dag.require(not plan["uncovered"] and json.dumps(plan, sort_keys=True) == json.dumps(live["plan"], sort_keys=True)
+                and type(live["load_factor"]) is float and 0 <= live["load_factor"] <= plan["max_load_factor"],
+                "incomplete or changed steady-state plan")
+    actual = steady_evidence(REPO_ROOT / live["directory"], plan, library, run_id)
+    dag.require(not actual["failures"] and json.dumps(actual, sort_keys=True) == json.dumps(live["observations"], sort_keys=True),
+                "steady-state handoff differs from trial evidence")
 
 
 STARTUP_GATES = {
@@ -2475,7 +2662,7 @@ def scoped_report(report, scope, matrix, replacement):
             result = read()
         except phase4.INPUT_ERRORS as exc:
             result = dict(status="blocked", reason=f"{type(exc).__name__} {exc}")
-        source = repo_relative(path)
+        source = result.get("evidence_path", repo_relative(path))
         checks[name] = dict(result, evidence_path=source, replay_command=command)
         if result["status"] != "passed":
             findings.append(dict(category="full_claim", field=name, source=source, severity="error",
@@ -2523,6 +2710,16 @@ def scoped_report(report, scope, matrix, replacement):
           shlex.join(["python3", "scripts/gentoo/release_gate.py", "--level", "all",
                       "--data-dir", str(data), "--library", str(candidate)]),
           lambda: campaign_check(data, candidate))
+    steady_command = shlex.join(["env", f"FLC_GENTOO_RELEASE_LIBRARY={candidate}"])
+    if fixtures := os.environ.get("FLC_CLAIM_RECON_STEADY_FIXTURES"):
+        steady_command += " " + shlex.quote(f"FLC_CLAIM_RECON_STEADY_FIXTURES={fixtures}")
+    else:
+        steady_command = ('dir="$(mktemp -d)" && bash scripts/rch_build_preflight.sh '
+                          '--fixture-binary fixture_membrane_access "$dir" && '
+                          + steady_command + ' FLC_CLAIM_RECON_STEADY_FIXTURES="$dir/build"')
+    check("steady_state", REPO_ROOT / STEADY_POLICY,
+          steady_command + " bash scripts/check_claim_reconciliation.sh --scope full",
+          lambda: steady_replay(candidate, commit, checks["release_builds"], run_id))
     try:
         independent = independent_goals(commit)
     except phase4.INPUT_ERRORS as exc:
@@ -2632,6 +2829,7 @@ def read_full_claim(output, run_id, candidate, commit, exit_code):
                 "routing handoff differs from trial evidence")
     verify_startup_handoff(checks["interposition_and_startup"].get("startup", {}), run_id, commit, library, interpose)
     verify_isa_handoff(checks["interposition_and_startup"].get("baseline_isa", {}), run_id, commit, library, interpose)
+    verify_steady_handoff(checks["steady_state"], run_id, commit, library, interpose)
     return []
 
 
@@ -2677,6 +2875,26 @@ def scoped_markdown(report):
                 lines += [result["reason"], ""]
             lines += [f"Evidence in `{result['evidence_path']}`", "",
                       "```bash", result["replay_command"], "```", ""]
+            if name == "steady_state" and "plan" in result:
+                plan = result["plan"]
+                lines += [f"The inventory requires {len(plan['required'])} hot paths. "
+                          f"The short-call fixture excludes {len(plan['uncovered'])}.", ""]
+                if observed := result.get("observations"):
+                    lines += [f"Ran {observed['trials']} processes and verified {observed['mode_logs']} mode logs. "
+                              "Each value measures a batch of warmed calls in nanoseconds per call. "
+                              "Paired overhead uses the median of within-round differences. "
+                              "These measurements do not establish single-call tail latency.", "",
+                              "| Mode / operation / bytes | Pairs | Host | Candidate | Overhead | Budget | Max batch | CV % | Result |",
+                              "|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+                    for key, case in observed["cases"].items():
+                        values = ("host_ns", "candidate_ns", "paired_overhead_ns", "budget_ns", "max_batch_mean_ns", "cv_pct")
+                        verdict = ", ".join(case["failures"]) or "pass"
+                        lines.append(f"| {key} | {case['pairs']} | " + " | ".join(f"{case[k]:.3f}" for k in values)
+                                     + f" | {verdict} |")
+                    lines.append("")
+                if plan["uncovered"]:
+                    lines += ["### Hot paths outside the short-call fixture", "",
+                              ", ".join(f"`{s}`" for s in plan["uncovered"]), ""]
             if isa := result.get("baseline_isa", {}).get("observations"):
                 lines += ["### Baseline x86-64", "",
                           f"Decoded {isa['decoded_instructions']:,} instructions. "

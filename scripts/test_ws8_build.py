@@ -739,7 +739,7 @@ class SmokeLibrary(unittest.TestCase):
         builds.mkdir()
         variants = ws8_build.runtime_fixtures(self.root)
         self.assertEqual(set(variants), {
-            "fixture_rlimit_as_first",
+            "fixture_rlimit_as_first", "fixture_membrane_access",
             "fixture_runtime_ready_arm", "fixture_cxx_ctors", "fixture_observe_feedback",
             "fixture_pcc_double_free", "fixture_liveness", "fixture_routing_influence",
             "fixture_killswitch", "fixture_killswitch_nonpie",
@@ -754,9 +754,9 @@ class SmokeLibrary(unittest.TestCase):
                     self.assertIn("-Wl,-init,probe_elf_init", command)
                     self.assertIn("-no-pie" if name.endswith("_nonpie") else "-pie", command)
                 if name in ("fixture_runtime_ready_arm", "fixture_pcc_double_free", "fixture_liveness",
-                            "fixture_rlimit_as_first"):
+                            "fixture_rlimit_as_first", "fixture_membrane_access"):
                     self.assertIn("-fno-builtin", command)
-                if name in ("fixture_runtime_ready_arm", "fixture_rlimit_as_first"):
+                if name in ("fixture_runtime_ready_arm", "fixture_rlimit_as_first", "fixture_membrane_access"):
                     dest = self.root / "tests/integration"
                     dest.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, dest)

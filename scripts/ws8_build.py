@@ -1466,6 +1466,9 @@ def runtime_fixtures(directory):
     """Keep generated probes in their run directory, including both ELF startup layouts."""
     startup = ["-O2", "-pthread", "-Wl,-init,probe_elf_init"]
     variants = {
+        "fixture_membrane_access": (
+            ROOT / "tests/integration/fixture_membrane_access.c",
+            ["-std=c11", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror"], ["-ldl"]),
         "fixture_rlimit_as_first": (
             ROOT / "tests/integration/fixture_rlimit_as_first.c",
             ["-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror"], []),

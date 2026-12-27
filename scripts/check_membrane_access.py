@@ -94,6 +94,95 @@ def paired_latency(samples, cases, count):
     return rows
 
 
+SHORT_LENGTHS = (0, 1, 7, 15, 31, 63)
+STEADY_SYMBOLS = ("strlen", "memcmp", "strcmp", "memcpy")
+
+
+def steady_trials(plan):
+    """Keep a host observation adjacent to both candidate arms in every round."""
+    arms = ("host", "strict", "hardened")
+    for index in range(-plan["warmups"], plan["samples"]):
+        offset = index % len(arms)
+        for operation in plan["operations"]:
+            for length in plan["lengths"]:
+                for arm in arms[offset:] + arms[:offset]:
+                    yield index, operation, length, arm
+
+
+def steady_command(plan, library, operation, length, arm):
+    return [plan["probe"], "host" if arm == "host" else str(library),
+            "benchmark", operation, str(length), str(plan["iterations"])]
+
+
+def collect_steady(directory, plan, library, run_id):
+    """Run only valid, warmed C calls. The caller clocks the loop, excluding startup and logging."""
+    allowed = os.sched_getaffinity(0)
+    if plan["cpu"] not in allowed:
+        raise ValueError("steady-state CPU unavailable")
+    try:
+        os.sched_setaffinity(0, {plan["cpu"]})
+        with (directory / "samples.jsonl").open("x") as stream:
+            for number, (index, operation, length, arm) in enumerate(steady_trials(plan)):
+                trial = f"{run_id}-{number}"
+                command = steady_command(plan, library, operation, length, arm)
+                env = dict(LC_ALL="C", FLC_STEADY_TRIAL=trial)
+                log = directory / f"{number}.jsonl"
+                if arm != "host":
+                    env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=arm,
+                               FRANKENLIBC_RUNTIME_MATH="on", FRANKENLIBC_LOG=str(log))
+                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        stdout, stderr = child.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.communicate()
+                        raise
+                row = dict(trial=trial, round=index, arm=arm, command=command, pid=child.pid,
+                           exit_code=child.returncode, stdout=stdout.decode(), stderr=stderr.decode(),
+                           log_sha256=sha256(log) if log.is_file() else None)
+                stream.write(json.dumps(row) + "\n")
+                if child.returncode or stderr:
+                    raise ValueError(f"{trial} {arm}/{operation}/{length} exited {child.returncode}: {stderr[:256]!r}")
+    finally:
+        os.sched_setaffinity(0, allowed)
+
+
+def paired_overhead(samples, plan):
+    """Pair before taking the median. Batch averages cannot establish a single-call p99."""
+    results = {}
+    iterations = plan["iterations"]
+    if type(iterations) is not int or iterations <= 0 or type(plan["samples"]) is not int or plan["samples"] < 3:
+        raise ValueError("steady-state comparisons need positive iterations and at least three measured rounds")
+    for op in plan["operations"]:
+        for length in plan["lengths"]:
+            def times(arm):
+                values = samples.get((op, length, arm), ())
+                if len(values) != plan["samples"] or any(type(v) is not int or v <= 0 for v in values):
+                    raise ValueError(f"incomplete steady-state samples for {arm}/{op}/{length}")
+                return values
+
+            host = times("host")
+            for mode in ("strict", "hardened"):
+                candidate = times(mode)
+                paired = sorted(x - y for x, y in zip(candidate, host, strict=True))
+                median = statistics.median(paired[1:-1])
+                budget = plan["budgets"][mode]
+                cv = max(100 * statistics.stdev(v) / statistics.mean(v) for v in (host, candidate))
+                reasons = []
+                if median > iterations * budget:
+                    reasons.append("paired overhead")
+                if mode == "hardened" and max(candidate) > iterations * 200:
+                    reasons.append("maximum batch mean")
+                if cv > plan["max_cv_pct"]:
+                    reasons.append("excess variance")
+                results[f"{mode}/{op}/{length}"] = dict(
+                    pairs=len(paired), host_ns=statistics.median(host) / iterations,
+                    candidate_ns=statistics.median(candidate) / iterations,
+                    paired_overhead_ns=median / iterations, budget_ns=budget,
+                    max_batch_mean_ns=max(candidate) / iterations, cv_pct=cv, failures=reasons)
+    return results
+
+
 def measured_pair(args):
     if args.standalone:
         return verify_standalone_codegen_pair(args.library, args.incumbent, args.compare_codegen,
@@ -193,7 +282,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     corpus = output / "sort100k.txt"
     corpus.write_text("".join(f"{rng.uniform(-1e6, 1e6):.17g}\n" for _ in range(100_000)))
     operations = ("strlen-stack", "strlen-heap", "memcmp-stack", "memcmp-heap")
-    lengths = (0, 1, 7, 15, 31, 63)
+    lengths = SHORT_LENGTHS
     workloads = [("sort100k-lexical", 100_000, [sort, str(corpus)]),
                  ("sort100k-numeric", 100_000, [sort, "-g", str(corpus)])]
     scope = "short-call batch means and 100k sort"
@@ -975,6 +1064,7 @@ def main() -> int:
     env.pop("LD_DEBUG", None)
     env.pop("LD_DEBUG_OUTPUT", None)
     env.pop("FRANKENLIBC_LOG", None)
+    env.pop("FLC_STEADY_TRIAL", None)
     env.pop("FRANKENLIBC_INTEGRITY_BOUNDS_CHILD", None)
     if args.multithread_sort_gate:
         return multithread_sort_gate(args, library, output, env)
