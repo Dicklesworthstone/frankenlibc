@@ -618,6 +618,7 @@ def classify_operation(snippet: str, key: str) -> str:
         f'env::set_var("{key}"',
         f'env::remove_var("{key}"',
         f'export {key}=',
+        f'env.{key}.value=',  # Cargo --config passes this to benchmark processes.
         f'{key}=',
         f'.env("{key}"',
         f"-e \"{key}=",

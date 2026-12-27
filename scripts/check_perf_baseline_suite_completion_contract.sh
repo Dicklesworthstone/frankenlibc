@@ -382,7 +382,12 @@ else:
 gate_features = {
     "baseline_validation": "source_checker" in source_artifacts and not errors,
     "criterion_regression_gate": "cargo bench" in texts.get("perf_gate", ""),
-    "rch_wrapped_gate": "rch exec -- env" in texts.get("benchmark_gate", ""),
+    "rch_wrapped_gate": (
+        'rch exec --require-remote --worker "$worker" --base "$revision"' in texts.get("benchmark_gate", "")
+        and '--clean-overlay --no-overlay --source-content-receipt -- "$@"' in texts.get("benchmark_gate", "")
+        and "rch_build_preflight.sh" in texts.get("perf_gate", "")
+        and 'run_remote_bench "$worker"' in texts.get("perf_gate", "")
+    ),
     "load_guard": "should_skip_overloaded" in texts.get("perf_gate", ""),
     "injection_support": "FRANKENLIBC_PERF_INJECT_RESULTS" in texts.get("perf_gate", ""),
     "structured_event_log": "EVENT_LOG_PATH" in texts.get("perf_gate", "") and "benchmark_result" in texts.get("perf_gate", ""),

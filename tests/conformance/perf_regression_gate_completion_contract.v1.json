@@ -75,7 +75,9 @@
         "path": "scripts/check_benchmark_gate.sh",
         "required_text": [
           "running criterion regression gate via rch",
-          "rch exec -- env",
+          "rch exec --require-remote --worker \"$worker\" --base \"$revision\"",
+          "--clean-overlay --no-overlay --source-content-receipt -- \"$@\"",
+          "RCH_REQUIRE_REMOTE=1",
           "FRANKENLIBC_PERF_MAX_REGRESSION_PCT",
           "FRANKENLIBC_PERF_EVENT_LOG",
           "bash scripts/perf_gate.sh"

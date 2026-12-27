@@ -141,7 +141,9 @@
         "FRANKENLIBC_PERF_REPORT"
       ],
       "benchmark_gate_wrapper": [
-        "rch exec -- env",
+        "rch exec --require-remote --worker \"$worker\" --base \"$revision\"",
+        "--clean-overlay --no-overlay --source-content-receipt -- \"$@\"",
+        "RCH_REQUIRE_REMOTE=1",
         "bash scripts/perf_gate.sh",
         "FRANKENLIBC_PERF_EVENT_LOG"
       ],

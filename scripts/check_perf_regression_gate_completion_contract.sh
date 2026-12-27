@@ -244,7 +244,12 @@ def validate_gate_features(texts: dict[str, str], required: dict[str, Any]) -> d
         "structured_report": "REPORT_PATH" in perf_gate and "write_report" in perf_gate,
         "injected_regression_replay": "FRANKENLIBC_PERF_INJECT_RESULTS" in perf_gate and "--scenario regression" in scenario,
         "auto_throttle_replay": "emit_throttle_event" in perf_gate and "--scenario overloaded" in scenario,
-        "rch_wrapper": "rch exec -- env" in wrapper and "bash scripts/perf_gate.sh" in wrapper,
+        "rch_wrapper": (
+            'rch exec --require-remote --worker "$worker" --base "$revision"' in wrapper
+            and '--clean-overlay --no-overlay --source-content-receipt -- "$@"' in wrapper
+            and "bash scripts/perf_gate.sh" in wrapper
+            and "rch_build_preflight.sh" in perf_gate and 'run_remote_bench "$worker"' in perf_gate
+        ),
         "ci_extended_gate": "scripts/check_perf_regression_gate.sh" in ci,
     }
     for feature in as_string_list(required.get("required_gate_features"), "required_gate_features"):

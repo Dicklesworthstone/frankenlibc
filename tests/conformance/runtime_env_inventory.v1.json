@@ -162,11 +162,11 @@
           "snippet": "if std::env::var(\"FRANKENLIBC_BENCH_PIN\").ok().as_deref() != Some(\"1\") {"
         },
         {
-          "line": 65,
+          "line": 100,
           "operation": "write",
           "path": "scripts/perf_gate.sh",
           "scope": "scripts",
-          "snippet": "local -a mode_env_args=(FRANKENLIBC_BENCH_PIN=1)"
+          "snippet": "--config 'env.FRANKENLIBC_BENCH_PIN.value=\"1\"' --config env.FRANKENLIBC_BENCH_PIN.force=true \\"
         }
       ],
       "env_key": "FRANKENLIBC_BENCH_PIN",
@@ -954,21 +954,21 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 241,
-          "operation": "reference",
+          "line": 238,
+          "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "--config \"env.FRANKENLIBC_E2E_LIB_PATH.value=\\\"$abi_pin\\\"\" \\"
         },
         {
-          "line": 242,
+          "line": 239,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "--config env.FRANKENLIBC_E2E_LIB_PATH.relative=true \\"
         },
         {
-          "line": 243,
+          "line": 240,
           "operation": "reference",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -1079,8 +1079,8 @@
         "safety_impact": "low"
       },
       "read_count": 3,
-      "reference_count": 15,
-      "write_count": 4
+      "reference_count": 14,
+      "write_count": 5
     },
     {
       "access_count": 38,
@@ -1413,21 +1413,21 @@
           "snippet": "require(\"FRANKENLIBC_EXTENDED_GATES\" in ci_script, \"ci.sh must keep extended gate switch\")"
         },
         {
-          "line": 62,
+          "line": 59,
           "operation": "read",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "if [[ \"$rc\" == 0 && \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 258,
+          "line": 255,
           "operation": "read",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "if [[ \"${FRANKENLIBC_EXTENDED_GATES:-0}\" == \"1\" ]]; then"
         },
         {
-          "line": 763,
+          "line": 760,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
@@ -3204,7 +3204,7 @@
       "write_count": 12
     },
     {
-      "access_count": 723,
+      "access_count": 721,
       "accesses": [
         {
           "line": 196,
@@ -5053,6 +5053,13 @@
           "path": "crates/frankenlibc-harness/tests/mode_contract_lock_test.rs",
           "scope": "harness",
           "snippet": "Some(\"FRANKENLIBC_MODE\")"
+        },
+        {
+          "line": 572,
+          "operation": "reference",
+          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
+          "scope": "harness",
+          "snippet": "for key in [\"FRANKENLIBC_MODE\", \"FRANKENLIBC_ERRNO_BENCH_MODE\"] {"
         },
         {
           "line": 353,
@@ -7505,32 +7512,11 @@
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 71,
+          "line": 101,
           "operation": "write",
           "path": "scripts/perf_gate.sh",
           "scope": "scripts",
-          "snippet": "mode_env_args+=(FRANKENLIBC_MODE=\"${mode}\")"
-        },
-        {
-          "line": 533,
-          "operation": "reference",
-          "path": "scripts/perf_gate.sh",
-          "scope": "scripts",
-          "snippet": "out_rt=\"$(capture_bench_lines \"${mode}\" \"runtime_math_bench\" \"RUNTIME_MATH_BENCH\" \"FRANKENLIBC_MODE\")\""
-        },
-        {
-          "line": 534,
-          "operation": "reference",
-          "path": "scripts/perf_gate.sh",
-          "scope": "scripts",
-          "snippet": "out_mem=\"$(capture_bench_lines \"${mode}\" \"membrane_bench\" \"MEMBRANE_BENCH\" \"FRANKENLIBC_MODE\")\""
-        },
-        {
-          "line": 538,
-          "operation": "reference",
-          "path": "scripts/perf_gate.sh",
-          "scope": "scripts",
-          "snippet": "out_kernels=\"$(capture_bench_lines \"${mode}\" \"runtime_math_kernels_bench\" \"RUNTIME_MATH_KERNEL_BENCH\" \"FRANKENLIBC_MODE\")\""
+          "snippet": "--config \"env.FRANKENLIBC_MODE.value=\\\"$mode\\\"\" --config env.FRANKENLIBC_MODE.force=true \\"
         },
         {
           "line": 762,
@@ -8287,7 +8273,7 @@
         "safety_impact": "high"
       },
       "read_count": 66,
-      "reference_count": 238,
+      "reference_count": 236,
       "write_count": 424
     },
     {
@@ -9220,31 +9206,17 @@
       "write_count": 17
     },
     {
-      "access_count": 6,
+      "access_count": 4,
       "accesses": [
         {
-          "line": 553,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION\", \"0\")"
-        },
-        {
-          "line": 580,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": "logged.contains(\"FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION=0\"),"
-        },
-        {
-          "line": 17,
+          "line": 30,
           "operation": "read",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
           "snippet": "ALLOW_TARGET_VIOLATION=\"${FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION:-1}\""
         },
         {
-          "line": 74,
+          "line": 90,
           "operation": "write",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
@@ -9280,34 +9252,27 @@
       },
       "read_count": 2,
       "reference_count": 0,
-      "write_count": 4
+      "write_count": 2
     },
     {
-      "access_count": 5,
+      "access_count": 4,
       "accesses": [
         {
-          "line": 555,
+          "line": 547,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
           "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE\", \"1\")"
+          "snippet": ".env(\"FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE\", kernels)"
         },
         {
-          "line": 588,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": "logged.contains(\"FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE=1\"),"
-        },
-        {
-          "line": 19,
+          "line": 32,
           "operation": "read",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
           "snippet": "ENABLE_KERNEL_SUITE=\"${FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE:-0}\""
         },
         {
-          "line": 76,
+          "line": 92,
           "operation": "write",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
@@ -9336,7 +9301,7 @@
       },
       "read_count": 2,
       "reference_count": 0,
-      "write_count": 3
+      "write_count": 2
     },
     {
       "access_count": 2,
@@ -9373,31 +9338,17 @@
       "write_count": 1
     },
     {
-      "access_count": 5,
+      "access_count": 3,
       "accesses": [
         {
-          "line": 552,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_PERF_MAX_REGRESSION_PCT\", \"17\")"
-        },
-        {
-          "line": 576,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": "logged.contains(\"FRANKENLIBC_PERF_MAX_REGRESSION_PCT=17\"),"
-        },
-        {
-          "line": 16,
+          "line": 29,
           "operation": "read",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
           "snippet": "MAX_REGRESSION_PCT=\"${FRANKENLIBC_PERF_MAX_REGRESSION_PCT:-20}\""
         },
         {
-          "line": 73,
+          "line": 89,
           "operation": "write",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
@@ -9425,34 +9376,20 @@
       },
       "read_count": 2,
       "reference_count": 0,
-      "write_count": 3
+      "write_count": 1
     },
     {
-      "access_count": 7,
+      "access_count": 5,
       "accesses": [
         {
-          "line": 554,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": ".env(\"FRANKENLIBC_PERF_SKIP_OVERLOADED\", \"0\")"
-        },
-        {
-          "line": 584,
-          "operation": "write",
-          "path": "crates/frankenlibc-harness/tests/perf_regression_gate_test.rs",
-          "scope": "harness",
-          "snippet": "logged.contains(\"FRANKENLIBC_PERF_SKIP_OVERLOADED=0\"),"
-        },
-        {
-          "line": 18,
+          "line": 31,
           "operation": "read",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
           "snippet": "SKIP_OVERLOADED=\"${FRANKENLIBC_PERF_SKIP_OVERLOADED:-1}\""
         },
         {
-          "line": 75,
+          "line": 91,
           "operation": "write",
           "path": "scripts/check_benchmark_gate.sh",
           "scope": "scripts",
@@ -9495,7 +9432,7 @@
       },
       "read_count": 2,
       "reference_count": 0,
-      "write_count": 5
+      "write_count": 3
     },
     {
       "access_count": 3,
@@ -11053,7 +10990,7 @@
       "access_count": 25,
       "accesses": [
         {
-          "line": 110,
+          "line": 264,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
           "scope": "harness",
@@ -11502,21 +11439,21 @@
           "snippet": "\"FRANKENLIBC_TEST_LIBRARY\","
         },
         {
-          "line": 123,
+          "line": 277,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
           "scope": "harness",
           "snippet": "#[ignore = \"requires FRANKENLIBC_TEST_LIBRARY, Perl and a native interposer\"]"
         },
         {
-          "line": 125,
+          "line": 279,
           "operation": "read",
           "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
           "scope": "harness",
           "snippet": "let library = fs::canonicalize(std::env::var(\"FRANKENLIBC_TEST_LIBRARY\")?)?;"
         },
         {
-          "line": 157,
+          "line": 311,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/ci_perf_gate_wiring_test.rs",
           "scope": "harness",
@@ -12237,35 +12174,35 @@
           "snippet": "output=$(FRANKENLIBC_TEST_LIBRARY=\"$LIB_PATH\" \"$SCRIPT_DIR/check_observe_feedback_e2e.sh\" --strict-probe 2>&1)"
         },
         {
-          "line": 59,
+          "line": 56,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "env -u PYTEST_ADDOPTS -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 80,
+          "line": 77,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "env -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY=\"$library\" \\"
         },
         {
-          "line": 231,
+          "line": 228,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "healing_inputs=\"$(FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" \\"
         },
         {
-          "line": 550,
+          "line": 547,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",
           "snippet": "export FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\""
         },
         {
-          "line": 707,
+          "line": 704,
           "operation": "write",
           "path": "scripts/ci.sh",
           "scope": "scripts",

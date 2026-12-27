@@ -7,14 +7,11 @@ CI_EIK_LOG="${FRANKENLIBC_EIK_CI_LOG:-$ROOT/target/conformance/evidence_integrit
 CI_EIK_TRACE_ID="${FRANKENLIBC_EIK_TRACE_ID:-ci-eik-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 
 run_benchmark_gate() {
-    if [[ "${FRANKENLIBC_FORCE_LOCAL_BENCHMARK_GATE:-0}" == "1" ]] || ! command -v rch >/dev/null 2>&1; then
-        echo "WARN: rch unavailable; running local benchmark gate fallback"
-        scripts/check_perf_baseline.sh
-        scripts/check_symbol_latency_baseline.sh
-        scripts/perf_gate.sh
-        return 0
+    # Both paths evaluate policy locally. Use the same entry point so a
+    # failed baseline always invalidates a previous run's report.
+    if [[ "${FRANKENLIBC_FORCE_LOCAL_BENCHMARK_GATE:-0}" == "1" ]]; then
+        echo "Running baseline validation locally. Benchmark builds still require RCH."
     fi
-
     scripts/check_benchmark_gate.sh
 }
 

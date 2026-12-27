@@ -58,7 +58,7 @@
           "snippet": "| `FRANKENLIBC_BENCH_PIN` | `0` | Benchmark-only CPU pinning control |"
         },
         {
-          "line": 4121,
+          "line": 4160,
           "path": "README.md",
           "snippet": "- **Pinning**: `FRANKENLIBC_BENCH_PIN=1` sets the `taskset` mask to pin benches to specific CPUs, avoiding cross-CPU jitter."
         }
@@ -179,7 +179,7 @@
       "mention_count": 1,
       "mentions": [
         {
-          "line": 3596,
+          "line": 3635,
           "path": "README.md",
           "snippet": "With `FRANKENLIBC_DISTRIBUTION_LOADER` set, `scripts/check_distribution_packaging_contract.sh` runs the same programs in addition to its linked C probe. It queries the isolated dpkg database for the installed version and ownership of both binaries and all eight library aliases. The WS8 `--real-workloads` suite uses that installation for its linked programs, including the C++ fixtures, and independently checks a second extraction against the build hashes."
         }
@@ -227,7 +227,7 @@
           "snippet": "| `FRANKENLIBC_E2E_SEED` | `42` | Deterministic seed for E2E workflows |"
         },
         {
-          "line": 3755,
+          "line": 3794,
           "path": "README.md",
           "snippet": "1. **Fixed RNG seeds** for any randomized path that goes through tests. `FRANKENLIBC_E2E_SEED=42` is the default."
         }
@@ -274,7 +274,7 @@
           "snippet": "| `FRANKENLIBC_EXTENDED_GATES` | `0` | Enables heavier CI / perf / snapshot gates |"
         },
         {
-          "line": 2692,
+          "line": 2731,
           "path": "README.md",
           "snippet": "On x86-64, the caller tests resolve both return types for the 32 versioned `fromfp` functions. Full CI with `FRANKENLIBC_EXTENDED_GATES=1` also runs `scripts/check_fromfp_versions.sh PATH_TO_LIBRARY`. This compiles the C caller through RCH and requires host libm with `GLIBC_2.43`. A separate process without preloading records the reference values. The test compares those bytes against strict and hardened output, including all 16 bytes of every binary128 result. The caller-only replay skips C compilation."
         }
@@ -345,12 +345,12 @@
           "snippet": "`getaddrinfo`, `getnameinfo`, `gethostbyname{,2}{,_r}` and `gethostbyaddr{,_r}` all use this one engine, so they agree within a process. `FRANKENLIBC_RESOLV_CONF`, `FRANKENLIBC_NSSWITCH_CONF` and `FRANKENLIBC_HOSTS_PATH` redirect the configuration files, for tests."
         },
         {
-          "line": 3451,
+          "line": 3490,
           "path": "README.md",
           "snippet": "- `files`: scan `/etc/hosts` (or `FRANKENLIBC_HOSTS_PATH`), matching"
         },
         {
-          "line": 3473,
+          "line": 3512,
           "path": "README.md",
           "snippet": "- **`/etc/hosts` and `/etc/nsswitch.conf` caching**: configuration reloads when file metadata (`len`, `mtime`, `ino`) changes; `FRANKENLIBC_HOSTS_PATH`, `FRANKENLIBC_NSSWITCH_CONF`, and `FRANKENLIBC_RESOLV_CONF` override paths for isolated tests."
         }
@@ -437,32 +437,32 @@
           "snippet": "| `FRANKENLIBC_LOG_FILE` | unset | Tooling alias path exported into `FRANKENLIBC_LOG` |"
         },
         {
-          "line": 1804,
+          "line": 1826,
           "path": "README.md",
           "snippet": "FRANKENLIBC_LOG=/tmp/franken.jsonl \\"
         },
         {
-          "line": 2610,
+          "line": 2649,
           "path": "README.md",
           "snippet": "| `tracing` | Optional diagnostics behind the `runtime-tracing` cargo feature (off by default; unrelated to `FRANKENLIBC_LOG`) |"
         },
         {
-          "line": 2649,
+          "line": 2688,
           "path": "README.md",
           "snippet": "You have a production Linux fleet and want to experiment with safety or observability on glibc-linked binaries without rebuilding them. Build `libfrankenlibc_abi.so`, start with `FRANKENLIBC_MODE=strict` on non-critical workloads, and treat the current artifact as pre-production. `FRANKENLIBC_LOG` records heals, denials, and an exit summary; allowed calls and paths that bypass the kernel are not logged (`runtime_policy.rs`)."
         },
         {
-          "line": 2746,
+          "line": 2785,
           "path": "README.md",
           "snippet": "- **Auditable where instrumented.** Heal and deny outcomes can be written to `FRANKENLIBC_LOG`, and process-exit summaries expose aggregate counters. Fast-path decisions are not all emitted as individual records."
         },
         {
-          "line": 2800,
+          "line": 2839,
           "path": "README.md",
           "snippet": "Most of the `FRANKENLIBC_*` vars exist for *gates*, not runtime behavior. The runtime-relevant knobs are essentially just `FRANKENLIBC_MODE` and `FRANKENLIBC_LOG`. The rest configure Gentoo hooks, perf budget enforcement, closure gates, E2E test harnesses, and packaging flows. They are listed in [Configuration](#configuration) above for completeness."
         },
         {
-          "line": 4249,
+          "line": 4288,
           "path": "README.md",
           "snippet": "3. **`FRANKENLIBC_LOG` JSONL stream** supports `tail -f` or `jq` for bounded repair, denial and diagnostic records. Check [runtime log accounting](#runtime-log-accounting) before interpreting totals or a quiet file."
         }
@@ -483,7 +483,7 @@
           "snippet": "| `FRANKENLIBC_LOG_DIR` | `/var/log/frankenlibc/portage` | Gentoo hook directory root for generated logs |"
         },
         {
-          "line": 2733,
+          "line": 2772,
           "path": "README.md",
           "snippet": "- `FRANKENLIBC_LOG_DIR` (default `/var/log/frankenlibc/portage`) collects structured per-build evidence"
         }
@@ -615,42 +615,42 @@
           "snippet": "| `FRANKENLIBC_MODE` | `strict` | Process-wide immutable mode selection |"
         },
         {
-          "line": 1805,
+          "line": 1827,
           "path": "README.md",
           "snippet": "FRANKENLIBC_MODE=hardened \\"
         },
         {
-          "line": 2016,
+          "line": 2038,
           "path": "README.md",
           "snippet": "- Hardened interpose: `FRANKENLIBC_MODE=hardened LD_PRELOAD=\u2026 <program>`"
         },
         {
-          "line": 2307,
+          "line": 2329,
           "path": "README.md",
           "snippet": "`FRANKENLIBC_MODE` parsing accepts: `hardened`, `repair`, `tsm`, `full` \u2192 `HARDENED`. Anything else (including unset, malformed, or unrecognized) \u2192 `STRICT`. The conservative default is intentional: a misconfigured environment never silently grants more authority to the membrane."
         },
         {
-          "line": 2649,
+          "line": 2688,
           "path": "README.md",
           "snippet": "You have a production Linux fleet and want to experiment with safety or observability on glibc-linked binaries without rebuilding them. Build `libfrankenlibc_abi.so`, start with `FRANKENLIBC_MODE=strict` on non-critical workloads, and treat the current artifact as pre-production. `FRANKENLIBC_LOG` records heals, denials, and an exit summary; allowed calls and paths that bypass the kernel are not logged (`runtime_policy.rs`)."
         },
         {
-          "line": 2800,
+          "line": 2839,
           "path": "README.md",
           "snippet": "Most of the `FRANKENLIBC_*` vars exist for *gates*, not runtime behavior. The runtime-relevant knobs are essentially just `FRANKENLIBC_MODE` and `FRANKENLIBC_LOG`. The rest configure Gentoo hooks, perf budget enforcement, closure gates, E2E test harnesses, and packaging flows. They are listed in [Configuration](#configuration) above for completeness."
         },
         {
-          "line": 3388,
+          "line": 3427,
           "path": "README.md",
           "snippet": "When the very first membrane call lands, it discovers `state == UNRESOLVED`. It CAS's `UNRESOLVED \u2192 RESOLVING`, reads `FRANKENLIBC_MODE` from the environment, parses it, and CAS's to the terminal state. *During* that window, any reentrant call (e.g., from `getenv` itself, which might be needed for the mode lookup) sees `RESOLVING` and returns a safe passthrough decision. The terminal state, once reached, is read with a single `Relaxed` atomic load: invisible cost on the steady-state hot path."
         },
         {
-          "line": 3949,
+          "line": 3988,
           "path": "README.md",
           "snippet": "c. Mode resolution: read FRANKENLIBC_MODE."
         },
         {
-          "line": 3952,
+          "line": 3991,
           "path": "README.md",
           "snippet": "- getenv(\"FRANKENLIBC_MODE\") \u2014 this itself may need the"
         }
@@ -688,7 +688,7 @@
           "snippet": "`getaddrinfo`, `getnameinfo`, `gethostbyname{,2}{,_r}` and `gethostbyaddr{,_r}` all use this one engine, so they agree within a process. `FRANKENLIBC_RESOLV_CONF`, `FRANKENLIBC_NSSWITCH_CONF` and `FRANKENLIBC_HOSTS_PATH` redirect the configuration files, for tests."
         },
         {
-          "line": 3473,
+          "line": 3512,
           "path": "README.md",
           "snippet": "- **`/etc/hosts` and `/etc/nsswitch.conf` caching**: configuration reloads when file metadata (`len`, `mtime`, `ino`) changes; `FRANKENLIBC_HOSTS_PATH`, `FRANKENLIBC_NSSWITCH_CONF`, and `FRANKENLIBC_RESOLV_CONF` override paths for isolated tests."
         }
@@ -753,7 +753,7 @@
           "snippet": "| `FRANKENLIBC_PACKAGE_BLOCKLIST` | `sys-libs/glibc sys-apps/shadow` | Blocks `LD_PRELOAD` injection for sensitive Gentoo packages |"
         },
         {
-          "line": 2731,
+          "line": 2770,
           "path": "README.md",
           "snippet": "- `FRANKENLIBC_PACKAGE_BLOCKLIST` (default `sys-libs/glibc sys-apps/shadow`) prevents preload during sensitive package builds where the host libc itself is being rebuilt"
         }
@@ -807,7 +807,7 @@
           "snippet": "`scripts/check_perf_baseline.sh` and `scripts/check_perf_regression_gate.sh` enforce a budget against rolling baselines. `FRANKENLIBC_PERF_MAX_REGRESSION_PCT` (default 15%) sets the allowed regression headroom. Overloaded hosts are detected and skipped via `FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85) to keep perf evidence trustworthy."
         },
         {
-          "line": 4126,
+          "line": 4165,
           "path": "README.md",
           "snippet": "- **Skip on overloaded host**: `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` causes the gate to abstain if `loadavg/cpus > FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85). This keeps the evidence trustworthy \u2014 a perf run on a busy host generates noise, not signal."
         }
@@ -828,12 +828,12 @@
           "snippet": "`scripts/check_perf_baseline.sh` and `scripts/check_perf_regression_gate.sh` enforce a budget against rolling baselines. `FRANKENLIBC_PERF_MAX_REGRESSION_PCT` (default 15%) sets the allowed regression headroom. Overloaded hosts are detected and skipped via `FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85) to keep perf evidence trustworthy."
         },
         {
-          "line": 3272,
+          "line": 3311,
           "path": "README.md",
           "snippet": "**Perf budget enforcement.** `scripts/check_perf_regression_gate.sh` compares the current run against rolling baselines stored in `scripts/perf_baseline.json` (with the schema spec at `tests/conformance/perf_baseline_spec.json`). `FRANKENLIBC_PERF_MAX_REGRESSION_PCT=15` is the default budget. Overloaded hosts (load average > 0.85 \u00d7 CPU count) get skipped via `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` to keep the evidence trustworthy."
         },
         {
-          "line": 4125,
+          "line": 4164,
           "path": "README.md",
           "snippet": "- **Comparison vs baseline**: `scripts/check_perf_regression_gate.sh` compares the run against `scripts/perf_baseline.json`. A regression beyond `FRANKENLIBC_PERF_MAX_REGRESSION_PCT` (default 15%) fails the gate."
         }
@@ -849,12 +849,12 @@
           "snippet": "| `FRANKENLIBC_PERF_SKIP_OVERLOADED` | `1` | Skips perf gate on overloaded hosts |"
         },
         {
-          "line": 3272,
+          "line": 3311,
           "path": "README.md",
           "snippet": "**Perf budget enforcement.** `scripts/check_perf_regression_gate.sh` compares the current run against rolling baselines stored in `scripts/perf_baseline.json` (with the schema spec at `tests/conformance/perf_baseline_spec.json`). `FRANKENLIBC_PERF_MAX_REGRESSION_PCT=15` is the default budget. Overloaded hosts (load average > 0.85 \u00d7 CPU count) get skipped via `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` to keep the evidence trustworthy."
         },
         {
-          "line": 4126,
+          "line": 4165,
           "path": "README.md",
           "snippet": "- **Skip on overloaded host**: `FRANKENLIBC_PERF_SKIP_OVERLOADED=1` causes the gate to abstain if `loadavg/cpus > FRANKENLIBC_PERF_MAX_LOAD_FACTOR` (default 0.85). This keeps the evidence trustworthy \u2014 a perf run on a busy host generates noise, not signal."
         }
@@ -897,7 +897,7 @@
           "snippet": "| `FRANKENLIBC_PHASE_ALLOWLIST` | `src_test pkg_test` | Limits which Gentoo phases activate FrankenLibC |"
         },
         {
-          "line": 2730,
+          "line": 2769,
           "path": "README.md",
           "snippet": "- `FRANKENLIBC_PHASE_ALLOWLIST` (default `src_test pkg_test`) limits which ebuild phases get the preload"
         }
@@ -929,7 +929,7 @@
           "snippet": "| `FRANKENLIBC_PORTAGE_ENABLE` | `1` | Global kill-switch for Gentoo Portage hooks |"
         },
         {
-          "line": 2729,
+          "line": 2768,
           "path": "README.md",
           "snippet": "- `FRANKENLIBC_PORTAGE_ENABLE` (default `1`) is the kill switch"
         }
@@ -950,7 +950,7 @@
           "snippet": "| `FRANKENLIBC_PORTAGE_LOG` | `/tmp/frankenlibc-portage-hooks.log` | Gentoo hook decision log path |"
         },
         {
-          "line": 2734,
+          "line": 2773,
           "path": "README.md",
           "snippet": "- `FRANKENLIBC_PORTAGE_LOG` records hook decisions for debugging"
         }
@@ -1010,7 +1010,7 @@
           "snippet": "`getaddrinfo`, `getnameinfo`, `gethostbyname{,2}{,_r}` and `gethostbyaddr{,_r}` all use this one engine, so they agree within a process. `FRANKENLIBC_RESOLV_CONF`, `FRANKENLIBC_NSSWITCH_CONF` and `FRANKENLIBC_HOSTS_PATH` redirect the configuration files, for tests."
         },
         {
-          "line": 3473,
+          "line": 3512,
           "path": "README.md",
           "snippet": "- **`/etc/hosts` and `/etc/nsswitch.conf` caching**: configuration reloads when file metadata (`len`, `mtime`, `ino`) changes; `FRANKENLIBC_HOSTS_PATH`, `FRANKENLIBC_NSSWITCH_CONF`, and `FRANKENLIBC_RESOLV_CONF` override paths for isolated tests."
         }
@@ -1101,7 +1101,7 @@
           "snippet": "| `FRANKENLIBC_SKIP_STATIC` | `1` | Skips preload during static-libs Gentoo builds |"
         },
         {
-          "line": 2732,
+          "line": 2771,
           "path": "README.md",
           "snippet": "- `FRANKENLIBC_SKIP_STATIC` (default `1`) skips preload when static-only libs are being built"
         }
@@ -1159,12 +1159,12 @@
           "snippet": "| `FRANKENLIBC_STARTUP_PHASE0` | `0` | Startup path gate for the phase-0 `__libc_start_main` flow |"
         },
         {
-          "line": 3392,
+          "line": 3431,
           "path": "README.md",
           "snippet": "`FRANKENLIBC_STARTUP_PHASE0` env var and the corresponding atomic flag let the membrane recognize when it's still in `__libc_start_main`'s validation envelope and apply different validation policy (essentially: pass through trivial calls, only validate suspicious ones). This avoids a \"membrane wants to instrument printf to log its decision, but printf needs the allocator, which the membrane is currently validating\" recursion."
         },
         {
-          "line": 3946,
+          "line": 3985,
           "path": "README.md",
           "snippet": "a. Check FRANKENLIBC_STARTUP_PHASE0 atomic flag \u2192 false initially."
         }
@@ -1190,12 +1190,12 @@
           "snippet": "Run `FRANKENLIBC_TEST_LIBRARY=\"$PWD/target/release/libfrankenlibc_abi.so\" python3 -m pytest -q scripts/test_provenance_dag.py -k test_real_errno_probe` on Linux LP64 with glibc exposing the C23 symbols. Separate processes check glibc and both interposer modes with `errno` set to 0 and 7777. The probe checks direct errors and unchanged `errno` for `posix_fadvise`, `posix_fallocate`, their 64-bit variants and `posix_madvise`. It verifies that `POSIX_MADV_DONTNEED` preserves private memory. For reads, writes and seeks it checks guarded buffers, file contents, size and the kernel cursor, including short vectored reads, positioned I/O and append mode. Use `-k stdio` for 32 stream APIs. Each process makes 220 calls with files and nonblocking pipes to check binary transfers, pushback, EOF and error recovery, large offsets, flushed bytes and descriptor ownership after a failed close."
         },
         {
-          "line": 3992,
+          "line": 4031,
           "path": "README.md",
           "snippet": "- **XDR tests** \u2014 `xdr_abi_test` covers native round trips. On GNU/Linux, run the `unistd_abi_test` binary with filters `nis_xdr::known_records_cross_decode_encode_and_free` and `nis_xdr::ypall_borrows_binary_fields_and_honors_early_stop` to compare all 31 NIS codecs with versioned `libnsl.so.1` symbols. Set `FRANKENLIBC_TEST_LIBRARY` to the release shared object on the test machine to check its exports directly. Missing exports and symbols inherited from dependencies fail the test. Without that variable the tests use the linked Rust implementation. Run the full `nis_xdr` filter in a debug build for allocation failures and retries."
         },
         {
-          "line": 4096,
+          "line": 4135,
           "path": "README.md",
           "snippet": "Run `scripts/check_setjmp_native.sh` to test the shared library. The script uses the library pinned by CI or requests a measured interpose build through RCH. Set `FRANKENLIBC_TEST_LIBRARY` to an absolute path to test an existing build. Each C caller must reject a run with the preload omitted before its strict and hardened results count."
         }

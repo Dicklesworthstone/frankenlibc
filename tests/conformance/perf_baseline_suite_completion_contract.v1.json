@@ -73,7 +73,9 @@
         "required_text": [
           "validating perf baseline contract",
           "running criterion regression gate via rch",
-          "rch exec -- env",
+          "rch exec --require-remote --worker \"$worker\" --base \"$revision\"",
+          "--clean-overlay --no-overlay --source-content-receipt -- \"$@\"",
+          "RCH_REQUIRE_REMOTE=1",
           "FRANKENLIBC_PERF_EVENT_LOG",
           "FRANKENLIBC_PERF_REPORT"
         ]

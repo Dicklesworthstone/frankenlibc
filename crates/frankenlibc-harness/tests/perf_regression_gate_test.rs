@@ -114,15 +114,6 @@ fn temp_dir(label: &str) -> PathBuf {
     path
 }
 
-#[cfg(unix)]
-fn set_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut perms = fs::metadata(path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("set permissions");
-}
-
 #[test]
 fn policy_exists_and_valid() {
     let policy = load_policy();
@@ -526,83 +517,66 @@ fn full_gate_script_passes() {
 }
 
 #[test]
-fn benchmark_gate_wrapper_invokes_rch_with_expected_contract() {
+fn benchmark_gate_wrapper_invokes_rch_with_expected_contract() -> std::io::Result<()> {
     let root = workspace_root();
     let temp = temp_dir("benchmark-gate-wrapper");
-    let fake_bin = temp.join("bin");
-    let rch_log = temp.join("rch.log");
-    fs::create_dir_all(&fake_bin).expect("create fake bin");
-
-    let fake_rch = fake_bin.join("rch");
+    let probe = temp.join("dispatch.sh");
+    // Record the actual dispatch arguments and fail at the command boundary.
     fs::write(
-        &fake_rch,
-        r#"#!/usr/bin/env bash
-printf '%s\n' "$@" >"${RCH_LOG}"
+        &probe,
+        r#"source scripts/perf_gate.sh
+rch() {
+    printf '%s\n' "$RCH_REQUIRE_REMOTE" "$CARGO_TARGET_DIR" "$@"
+    return 91
+}
+BENCH_DIR="$1"
+dispatch_mode "$2" selected "$3"
 "#,
-    )
-    .expect("write fake rch");
-    #[cfg(unix)]
-    set_executable(&fake_rch);
+    )?;
 
-    let output = std::process::Command::new("bash")
-        .arg(root.join("scripts/check_benchmark_gate.sh"))
-        .current_dir(&root)
-        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
-        .env("RCH_LOG", &rch_log)
-        .env("FRANKENLIBC_PERF_MAX_REGRESSION_PCT", "17")
-        .env("FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION", "0")
-        .env("FRANKENLIBC_PERF_SKIP_OVERLOADED", "0")
-        .env("FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE", "1")
-        .env(
-            "FRANKENLIBC_PERF_REPORT",
-            "target/conformance/perf_gate.wrapper.report.json",
-        )
-        .env(
-            "FRANKENLIBC_PERF_EVENT_LOG",
-            "target/conformance/perf_gate.wrapper.log.jsonl",
-        )
-        .output()
-        .expect("run benchmark gate wrapper");
-
-    assert!(
-        output.status.success(),
-        "check_benchmark_gate.sh should pass with fake rch\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let logged = fs::read_to_string(&rch_log).expect("read fake rch log");
-    assert!(logged.contains("exec"), "rch wrapper should call exec");
-    assert!(
-        logged.contains("FRANKENLIBC_PERF_MAX_REGRESSION_PCT=17"),
-        "rch call should forward max regression override"
-    );
-    assert!(
-        logged.contains("FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION=0"),
-        "rch call should forward target-violation policy"
-    );
-    assert!(
-        logged.contains("FRANKENLIBC_PERF_SKIP_OVERLOADED=0"),
-        "rch call should forward overload policy"
-    );
-    assert!(
-        logged.contains("FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE=1"),
-        "rch call should forward kernel-suite toggle"
-    );
-    assert!(
-        logged.contains("FRANKENLIBC_PERF_USE_RCH_BENCH=0"),
-        "rch wrapper should avoid nested rch benchmark dispatch by default"
-    );
-    assert!(
-        logged.contains("FRANKENLIBC_PERF_REPORT=target/conformance/perf_gate.wrapper.report.json"),
-        "rch call should forward perf report path"
-    );
-    assert!(
-        logged
-            .contains("FRANKENLIBC_PERF_EVENT_LOG=target/conformance/perf_gate.wrapper.log.jsonl"),
-        "rch call should forward perf event log path"
-    );
-    assert!(
-        logged.contains("scripts/perf_gate.sh"),
-        "rch call should route through scripts/perf_gate.sh"
-    );
+    let revision = "a".repeat(40);
+    for (mode, kernels) in [("strict", "0"), ("hardened", "1")] {
+        let output = std::process::Command::new("bash")
+            .arg(&probe)
+            .arg(&temp)
+            .arg(mode)
+            .arg(&revision)
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE", kernels)
+            .output()?;
+        assert_eq!(output.status.code(), Some(91), "{output:?}");
+        let logged = fs::read_to_string(temp.join(format!("{mode}.log")))?;
+        let args: Vec<_> = logged.lines().collect();
+        assert_eq!(args[0], "1");
+        assert_eq!(Path::new(args[1]), temp.join("cargo-target"));
+        assert_eq!(
+            &args[2..15],
+            [
+                "exec",
+                "--require-remote",
+                "--worker",
+                "selected",
+                "--base",
+                revision.as_str(),
+                "--clean-overlay",
+                "--no-overlay",
+                "--source-content-receipt",
+                "--",
+                "cargo",
+                "bench",
+                "--locked"
+            ]
+        );
+        for key in ["FRANKENLIBC_MODE", "FRANKENLIBC_ERRNO_BENCH_MODE"] {
+            assert!(args.contains(&format!("env.{key}.value=\"{mode}\"").as_str()));
+            assert!(args.contains(&format!("env.{key}.force=true").as_str()));
+        }
+        for target in ["runtime_math_bench", "membrane_bench", "errno_bench"] {
+            assert!(args.contains(&target));
+        }
+        assert_eq!(args.contains(&"runtime_math_kernels_bench"), kernels == "1");
+    }
+    Ok(())
 }

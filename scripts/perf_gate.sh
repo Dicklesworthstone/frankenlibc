@@ -17,7 +17,9 @@ ALLOW_TARGET_VIOLATION="${FRANKENLIBC_PERF_ALLOW_TARGET_VIOLATION:-1}"
 SKIP_OVERLOADED="${FRANKENLIBC_PERF_SKIP_OVERLOADED:-1}"
 MAX_LOAD_FACTOR="${FRANKENLIBC_PERF_MAX_LOAD_FACTOR:-0.85}"
 ENABLE_KERNEL_SUITE="${FRANKENLIBC_PERF_ENABLE_KERNEL_SUITE:-0}"
-USE_RCH_BENCH="${FRANKENLIBC_PERF_USE_RCH_BENCH:-0}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/check_benchmark_gate.sh
+source "$ROOT/scripts/check_benchmark_gate.sh"
 FORCE_LOAD1="${FRANKENLIBC_PERF_FORCE_LOAD1:-}"
 FORCE_CPUS="${FRANKENLIBC_PERF_FORCE_CPUS:-}"
 FORCE_TOP_PROCESSES="${FRANKENLIBC_PERF_FORCE_TOP_PROCESSES:-}"
@@ -38,6 +40,129 @@ HOST_CPUS=""
 HOST_THRESHOLD=""
 LOAD_SOURCE="system"
 TOP_PROCESSES=""
+BENCH_DIR=""
+BENCH_WORKER=""
+BENCH_COMMIT=""
+BENCH_EXECUTION="none"
+
+# Collect a whole mode at once. A failed process may have printed a full
+# set of metrics before exiting. Keep its log, never score its prefix.
+capture_bench_lines() {
+    local log="$1" rc
+    shift
+    if "$@" >"$log" 2>&1; then
+        return 0
+    else
+        rc=$?
+        echo "perf_gate: benchmark command failed (exit $rc), see $log" >&2
+        tail -n 12 "$log" >&2
+        return "$rc"
+    fi
+}
+
+collect_mode() {
+    local mode="$1" admission worker revision dirty
+    admission="$BENCH_DIR/$mode.preflight.json"
+    # Pin the second dispatch to the same worker, but recheck its capacity.
+    if ! RCH_WORKER="${BENCH_WORKER:-${RCH_WORKER:-}}" "$ROOT/scripts/rch_build_preflight.sh" x86_64 >"$admission"; then
+        echo "perf_gate: $mode capacity preflight failed, see $admission" >&2
+        jq -c '{status,reason,trace_id}' "$admission" >&2
+        return 2
+    fi
+    worker="$(jq -er 'select(.status=="pass") | .worker_id | strings | select(length>0)' "$admission")" || return 2
+    revision="$(jq -er '.source_commit | strings | select(test("^[0-9a-f]{40}$"))' "$admission")" || return 2
+    # --no-overlay benchmarks committed inputs only. Never attribute a clean
+    # build to a modified local checkout.
+    dirty="$(git -C "$ROOT" --no-optional-locks status --porcelain --untracked-files=normal -- \
+        Cargo.toml Cargo.lock rust-toolchain.toml .cargo build.rs crates)" || return 2
+    if [[ -n "$dirty" || "$revision" != "$(git -C "$ROOT" rev-parse HEAD)" ]]; then
+        echo "perf_gate: benchmark inputs differ from the admitted commit" >&2
+        return 2
+    fi
+    if [[ -n "$BENCH_WORKER" && ( "$worker" != "$BENCH_WORKER" || "$revision" != "$BENCH_COMMIT" ) ]]; then
+        echo "perf_gate: worker or source revision changed between modes" >&2
+        return 2
+    fi
+    BENCH_WORKER="$worker"
+    BENCH_COMMIT="$revision"
+    echo "perf_gate: collecting $mode on $worker ($BENCH_DIR)"
+    dispatch_mode "$mode" "$worker" "$revision"
+}
+
+dispatch_mode() {
+    local mode="$1" worker="$2" revision="$3"
+    local -a benches=(--bench runtime_math_bench --bench membrane_bench --bench errno_bench)
+    if [[ "$ENABLE_KERNEL_SUITE" == 1 ]]; then
+        benches+=(--bench runtime_math_kernels_bench)
+    fi
+    capture_bench_lines "$BENCH_DIR/$mode.log" run_remote_bench "$worker" "$revision" "$BENCH_DIR/cargo-target" \
+        cargo bench --locked -j 1 -p frankenlibc-bench "${benches[@]}" \
+        --config 'env.FRANKENLIBC_BENCH_PIN.value="1"' --config env.FRANKENLIBC_BENCH_PIN.force=true \
+        --config "env.FRANKENLIBC_MODE.value=\"$mode\"" --config env.FRANKENLIBC_MODE.force=true \
+        --config "env.FRANKENLIBC_ERRNO_BENCH_MODE.value=\"$mode\"" --config env.FRANKENLIBC_ERRNO_BENCH_MODE.force=true
+}
+
+read_bench_metrics() {
+    python3 -B - "$1" "$2" "$BASELINE_FILE" <<'PY'
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+directory, kernels, baseline = sys.argv[1:]
+prefixes = {"RUNTIME_MATH_BENCH": "runtime_math", "MEMBRANE_BENCH": "membrane",
+            "ERRNO_BENCH": "errno", "RUNTIME_MATH_KERNEL_BENCH": "kernels"}
+required = json.loads(Path(baseline).read_bytes())["baseline_p50_ns_op"]
+# This optional suite records observations without baseline thresholds.
+# Reject truncated runs even when the first kernel printed a valid row.
+kernel_names = {
+    "runtime_math_decide_resample_free", "runtime_math_decide_cadence_inclusive",
+    "risk_upper_bound_ppm", "bandit_select_profile", "barrier_admissible",
+    "pareto_recommend_profile", "design_choose_plan", "approachability_observe",
+    "approachability_summary", "sos_barrier_provenance_eval",
+    "sos_barrier_quarantine_eval", "sos_barrier_size_class_eval_with_lookup",
+    "sos_barrier_fragmentation_eval",
+}
+metrics = {suite: {} for suite in prefixes.values()}
+for mode in ("strict", "hardened"):
+    for line in (Path(directory) / f"{mode}.log").read_text(errors="replace").splitlines():
+        prefix, _, rest = line.partition(" ")
+        if prefix not in prefixes:
+            continue
+        fields = {}
+        for token in rest.split():
+            key, eq, value = token.partition("=")
+            if not eq or key in fields:
+                sys.exit(f"perf_gate: ambiguous {mode} metric: {line}")
+            fields[key] = value
+        name, median = fields.get("bench"), fields.get("p50_ns_op", "")
+        suite = metrics[prefixes[prefix]].setdefault(mode, {})
+        if (not name or name in suite or fields.get("mode") != mode
+                or not re.fullmatch(r"[1-9][0-9]*", fields.get("samples", ""))
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", median)
+                or not math.isfinite(float(median)) or float(median) <= 0):
+            sys.exit(f"perf_gate: invalid or duplicate {mode} metric: {line}")
+        suite[name] = float(median)
+    for label in ("runtime_math", "membrane", "errno"):
+        missing = required[label][mode].keys() - metrics[label].get(mode, {}).keys()
+        if missing:
+            sys.exit(f"perf_gate: missing {mode} {label} metrics: {sorted(missing)}")
+    if kernels == "1":
+        missing = kernel_names - metrics["kernels"].get(mode, {}).keys()
+        if missing:
+            sys.exit(f"perf_gate: missing {mode} kernel metrics: {sorted(missing)}")
+print(json.dumps(metrics))
+PY
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --require-live ]]; then
+    echo "usage: perf_gate.sh [--require-live]" >&2
+    exit 2
+fi
+require_live="${1:-}"
 
 if [[ ! -f "${BASELINE_FILE}" ]]; then
     echo "perf_gate: missing baseline file: ${BASELINE_FILE}" >&2
@@ -56,35 +181,6 @@ fi
 
 mkdir -p "$(dirname "${EVENT_LOG_PATH}")" "$(dirname "${REPORT_PATH}")"
 : >"${EVENT_LOG_PATH}"
-
-capture_bench_lines() {
-    local mode="$1"
-    local bench_name="$2"
-    local output_prefix="$3"
-    local mode_env="$4"
-    local -a mode_env_args=(FRANKENLIBC_BENCH_PIN=1)
-    local -a cmd
-
-    if [[ "${mode_env}" == "FRANKENLIBC_ERRNO_BENCH_MODE" ]]; then
-        mode_env_args+=(FRANKENLIBC_ERRNO_BENCH_MODE="${mode}")
-    else
-        mode_env_args+=(FRANKENLIBC_MODE="${mode}")
-    fi
-
-    cmd=(env "${mode_env_args[@]}" cargo bench -p frankenlibc-bench --bench "${bench_name}")
-
-    if [[ "${USE_RCH_BENCH}" == "1" ]]; then
-        if ! command -v rch >/dev/null 2>&1; then
-            echo "perf_gate: rch is required when FRANKENLIBC_PERF_USE_RCH_BENCH=1" >&2
-            exit 2
-        fi
-        cmd=(rch exec -- "${cmd[@]}")
-        "${cmd[@]}" 2>&1 | rg "^${output_prefix} " || true
-        return 0
-    fi
-
-    "${cmd[@]}" 2>/dev/null | rg "^${output_prefix} " || true
-}
 
 capture_top_processes() {
     if [[ -n "${FORCE_TOP_PROCESSES}" ]]; then
@@ -138,24 +234,10 @@ should_skip_overloaded() {
     return 1
 }
 
-extract_p50() {
-    local prefix="$1" mode="$2" bench="$3"
-    awk -v prefix="$prefix" -v mode="$mode" -v bench="$bench" '
-    $1==prefix {
-      have_mode=0; have_bench=0; p50="";
-      for (i=2; i<=NF; i++) {
-        if ($i=="mode="mode) have_mode=1;
-        if ($i=="bench="bench) have_bench=1;
-        if ($i ~ /^p50_ns_op=/) { split($i,a,"="); p50=a[2]; }
-      }
-      if (have_mode && have_bench && p50!="") { print p50; exit 0; }
-    }'
-}
-
-inject_metric() {
+read_metric() {
     local mode="$1" suite="$2" bench="$3"
-    jq -r --arg mode "${mode}" --arg suite "${suite}" --arg bench "${bench}" \
-        '.[$suite][$mode][$bench] // empty' "${INJECT_RESULTS_FILE}"
+    jq -er --arg mode "${mode}" --arg suite "${suite}" --arg bench "${bench}" \
+        '.[$suite][$mode][$bench] | numbers | select(isfinite and . > 0)' "${METRICS_FILE}"
 }
 
 resolve_threshold_pct() {
@@ -318,7 +400,7 @@ write_report() {
     python3 - "${EVENT_LOG_PATH}" "${REPORT_PATH}" "${TRACE_ID}" "${status}" \
         "${HOST_STATE}" "${THROTTLE_ACTION}" "${HOST_LOAD1}" "${HOST_CPUS}" \
         "${HOST_THRESHOLD}" "${MAX_LOAD_FACTOR}" "${LOAD_SOURCE}" "${COMMIT_WINDOW}" \
-        "${BEAD_ID}" <<'PY'
+        "${BEAD_ID}" "$BENCH_EXECUTION" "$BENCH_WORKER" "$BENCH_COMMIT" "$BENCH_DIR" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -337,7 +419,11 @@ from pathlib import Path
     load_source,
     commit_window,
     bead_id,
-) = sys.argv[1:14]
+    execution,
+    worker,
+    revision,
+    directory,
+) = sys.argv[1:]
 
 event_log = Path(event_log_path)
 rows = []
@@ -377,6 +463,10 @@ report = {
     "bead": bead_id,
     "trace_id": trace_id,
     "status": status,
+    "execution": execution,
+    "worker_id": worker or None,
+    "source_commit": revision or None,
+    "run_directory": directory or None,
     "commit_window": commit_window,
     "host_state": host_state,
     "throttle_action": throttle_action,
@@ -485,7 +575,7 @@ check_metric() {
 
 run_mode() {
     local mode="$1"
-    local out_rt out_mem out_errno out_kernels rt_decide rt_observe rt_decide_observe
+    local rt_decide rt_observe rt_decide_observe
     local errno_location_fastpath errno_set_then_read_roundtrip
     local mem_stage_null_check mem_stage_tls_cache_hit mem_stage_bloom_hit
     local mem_stage_arena_lookup mem_stage_fingerprint_verify mem_stage_canary_verify
@@ -505,70 +595,21 @@ run_mode() {
     echo ""
     echo "=== perf_gate: mode=${mode} ==="
 
-    if should_skip_overloaded; then
-        return 0
-    fi
-
-    if [[ -n "${INJECT_RESULTS_FILE}" ]]; then
-        rt_decide="$(inject_metric "${mode}" "runtime_math" "decide")"
-        rt_observe="$(inject_metric "${mode}" "runtime_math" "observe_fast")"
-        rt_decide_observe="$(inject_metric "${mode}" "runtime_math" "decide_observe")"
-        mem_stage_null_check="$(inject_metric "${mode}" "membrane" "stage_null_check")"
-        mem_stage_tls_cache_hit="$(inject_metric "${mode}" "membrane" "stage_tls_cache_hit")"
-        mem_stage_bloom_hit="$(inject_metric "${mode}" "membrane" "stage_bloom_hit")"
-        mem_stage_arena_lookup="$(inject_metric "${mode}" "membrane" "stage_arena_lookup")"
-        mem_stage_fingerprint_verify="$(inject_metric "${mode}" "membrane" "stage_fingerprint_verify")"
-        mem_stage_canary_verify="$(inject_metric "${mode}" "membrane" "stage_canary_verify")"
-        mem_stage_bounds_check="$(inject_metric "${mode}" "membrane" "stage_bounds_check")"
-        mem_validate_null="$(inject_metric "${mode}" "membrane" "validate_null")"
-        mem_validate_foreign="$(inject_metric "${mode}" "membrane" "validate_foreign")"
-        mem_validate_known="$(inject_metric "${mode}" "membrane" "validate_known")"
-        errno_location_fastpath="$(inject_metric "${mode}" "errno" "errno_location_fastpath")"
-        errno_set_then_read_roundtrip="$(inject_metric "${mode}" "errno" "errno_set_then_read_roundtrip")"
-        out_rt=""
-        out_mem=""
-        out_errno=""
-        out_kernels=""
-    else
-        out_rt="$(capture_bench_lines "${mode}" "runtime_math_bench" "RUNTIME_MATH_BENCH" "FRANKENLIBC_MODE")"
-        out_mem="$(capture_bench_lines "${mode}" "membrane_bench" "MEMBRANE_BENCH" "FRANKENLIBC_MODE")"
-        out_errno="$(capture_bench_lines "${mode}" "errno_bench" "ERRNO_BENCH" "FRANKENLIBC_ERRNO_BENCH_MODE")"
-
-        if [[ "${ENABLE_KERNEL_SUITE}" == "1" ]]; then
-            out_kernels="$(capture_bench_lines "${mode}" "runtime_math_kernels_bench" "RUNTIME_MATH_KERNEL_BENCH" "FRANKENLIBC_MODE")"
-        else
-            out_kernels=""
-        fi
-
-        if [[ -z "${out_rt}" ]]; then
-            echo "perf_gate: failed to collect RUNTIME_MATH_BENCH lines for mode=${mode}" >&2
-            exit 2
-        fi
-        if [[ -z "${out_mem}" ]]; then
-            echo "perf_gate: failed to collect MEMBRANE_BENCH lines for mode=${mode}" >&2
-            exit 2
-        fi
-        if [[ -z "${out_errno}" ]]; then
-            echo "perf_gate: failed to collect ERRNO_BENCH lines for mode=${mode}" >&2
-            exit 2
-        fi
-
-        rt_decide="$(printf "%s\n" "${out_rt}" | extract_p50 "RUNTIME_MATH_BENCH" "${mode}" "decide")"
-        rt_observe="$(printf "%s\n" "${out_rt}" | extract_p50 "RUNTIME_MATH_BENCH" "${mode}" "observe_fast")"
-        rt_decide_observe="$(printf "%s\n" "${out_rt}" | extract_p50 "RUNTIME_MATH_BENCH" "${mode}" "decide_observe")"
-        mem_stage_null_check="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_null_check")"
-        mem_stage_tls_cache_hit="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_tls_cache_hit")"
-        mem_stage_bloom_hit="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_bloom_hit")"
-        mem_stage_arena_lookup="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_arena_lookup")"
-        mem_stage_fingerprint_verify="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_fingerprint_verify")"
-        mem_stage_canary_verify="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_canary_verify")"
-        mem_stage_bounds_check="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "stage_bounds_check")"
-        mem_validate_null="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "validate_null")"
-        mem_validate_foreign="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "validate_foreign")"
-        mem_validate_known="$(printf "%s\n" "${out_mem}" | extract_p50 "MEMBRANE_BENCH" "${mode}" "validate_known")"
-        errno_location_fastpath="$(printf "%s\n" "${out_errno}" | extract_p50 "ERRNO_BENCH" "${mode}" "errno_location_fastpath")"
-        errno_set_then_read_roundtrip="$(printf "%s\n" "${out_errno}" | extract_p50 "ERRNO_BENCH" "${mode}" "errno_set_then_read_roundtrip")"
-    fi
+    rt_decide="$(read_metric "${mode}" "runtime_math" "decide")"
+    rt_observe="$(read_metric "${mode}" "runtime_math" "observe_fast")"
+    rt_decide_observe="$(read_metric "${mode}" "runtime_math" "decide_observe")"
+    mem_stage_null_check="$(read_metric "${mode}" "membrane" "stage_null_check")"
+    mem_stage_tls_cache_hit="$(read_metric "${mode}" "membrane" "stage_tls_cache_hit")"
+    mem_stage_bloom_hit="$(read_metric "${mode}" "membrane" "stage_bloom_hit")"
+    mem_stage_arena_lookup="$(read_metric "${mode}" "membrane" "stage_arena_lookup")"
+    mem_stage_fingerprint_verify="$(read_metric "${mode}" "membrane" "stage_fingerprint_verify")"
+    mem_stage_canary_verify="$(read_metric "${mode}" "membrane" "stage_canary_verify")"
+    mem_stage_bounds_check="$(read_metric "${mode}" "membrane" "stage_bounds_check")"
+    mem_validate_null="$(read_metric "${mode}" "membrane" "validate_null")"
+    mem_validate_foreign="$(read_metric "${mode}" "membrane" "validate_foreign")"
+    mem_validate_known="$(read_metric "${mode}" "membrane" "validate_known")"
+    errno_location_fastpath="$(read_metric "${mode}" "errno" "errno_location_fastpath")"
+    errno_set_then_read_roundtrip="$(read_metric "${mode}" "errno" "errno_set_then_read_roundtrip")"
 
     if [[ -z "${rt_decide}" || -z "${rt_observe}" || -z "${rt_decide_observe}" \
         || -z "${mem_stage_null_check}" || -z "${mem_stage_tls_cache_hit}" \
@@ -578,12 +619,7 @@ run_mode() {
         || -z "${mem_validate_foreign}" || -z "${mem_validate_known}" \
         || -z "${errno_location_fastpath}" || -z "${errno_set_then_read_roundtrip}" ]]; then
         echo "perf_gate: missing metric values for mode=${mode}" >&2
-        echo "--- runtime_math lines ---" >&2
-        printf "%s\n" "${out_rt}" >&2
-        echo "--- membrane lines ---" >&2
-        printf "%s\n" "${out_mem}" >&2
-        echo "--- errno lines ---" >&2
-        printf "%s\n" "${out_errno}" >&2
+        write_report "invalid_metrics"
         exit 2
     fi
 
@@ -689,14 +725,6 @@ run_mode() {
         return 2
     fi
 
-    if [[ "${ENABLE_KERNEL_SUITE}" == "1" && -z "${INJECT_RESULTS_FILE}" ]]; then
-        if [[ -z "${out_kernels}" ]]; then
-            echo "perf_gate: kernel suite enabled but no RUNTIME_MATH_KERNEL_BENCH lines collected for mode=${mode}" >&2
-            return 1
-        fi
-        echo "perf_gate: kernel suite collected (mode=${mode}) lines=$(printf "%s\n" "${out_kernels}" | wc -l | tr -d ' ')"
-    fi
-
     return 0
 }
 
@@ -708,17 +736,47 @@ echo "max_regression_pct=${MAX_REGRESSION_PCT}"
 echo "allow_target_violation=${ALLOW_TARGET_VIOLATION}"
 echo "skip_overloaded=${SKIP_OVERLOADED} max_load_factor=${MAX_LOAD_FACTOR}"
 echo "enable_kernel_suite=${ENABLE_KERNEL_SUITE}"
-echo "use_rch_bench=${USE_RCH_BENCH}"
 echo "inject_results=${INJECT_RESULTS_FILE:-<none>}"
 echo "attribution_policy=${ATTRIBUTION_POLICY_FILE}"
 echo "event_log=${EVENT_LOG_PATH}"
 echo "report=${REPORT_PATH}"
 echo "commit_window=${COMMIT_WINDOW}"
 
+if [[ -n "$require_live" && -n "$INJECT_RESULTS_FILE" ]]; then
+    echo "perf_gate: live benchmarks cannot use injected metrics" >&2
+    write_report "invalid_inputs"
+    exit 2
+fi
+
 if should_skip_overloaded; then
     emit_throttle_event
     write_report "auto_throttled"
+    if [[ -n "$require_live" ]]; then exit 2; fi
     exit 0
+fi
+
+if [[ -n "$INJECT_RESULTS_FILE" ]]; then
+    BENCH_EXECUTION="injected"
+    METRICS_FILE="$INJECT_RESULTS_FILE"
+else
+    mkdir -p "$ROOT/target/conformance"
+    BENCH_DIR="$(mktemp -d "$ROOT/target/conformance/criterion-XXXXXXXX")"
+    METRICS_FILE="$BENCH_DIR/metrics.json"
+    write_report "pending"
+    for mode in strict hardened; do
+        if collect_mode "$mode"; then
+            continue
+        else
+            rc=$?
+            write_report "collection_failed"
+            exit "$rc"
+        fi
+    done
+    if ! read_bench_metrics "$BENCH_DIR" "$ENABLE_KERNEL_SUITE" >"$METRICS_FILE"; then
+        write_report "invalid_metrics"
+        exit 2
+    fi
+    BENCH_EXECUTION="rch"
 fi
 
 overall_rc=0
@@ -748,6 +806,12 @@ fi
 case "${overall_rc}" in
     0)
         write_report "pass"
+        if [[ -n "$require_live" ]] && ! jq -e '
+            .execution == "rch" and .summary.benchmark_events == 30 and .status == "pass"
+        ' "$REPORT_PATH" >/dev/null; then
+            write_report "incomplete"
+            exit 2
+        fi
         echo ""
         echo "perf_gate: PASS"
         ;;
