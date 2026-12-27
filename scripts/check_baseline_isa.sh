@@ -345,8 +345,12 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(sys.argv[8]).parent))
+from ws8_build import fixture_observation
+
 spec = json.loads(Path(sys.argv[4]).read_text())
-expected = {(f["id"], mode) for f in spec["fixtures"] for mode in ("strict", "hardened")}
+fixtures = {f["id"]: f for f in spec["fixtures"]}
+expected = {(name, mode) for name in fixtures for mode in ("strict", "hardened")}
 stress = "fixture_malloc_stress"
 
 def digest(path):
@@ -367,7 +371,7 @@ def outcomes(path, runner):
     out = {}
     for f in report["fixtures"]:
         name, mode = f["name"], f["mode"]
-        if (name, mode) in out or f["exit_code"] != 0 or f["pass"] is not True:
+        if (name, mode) not in expected or (name, mode) in out or f["exit_code"] != 0 or f["pass"] is not True:
             raise SystemExit(f"{path}: duplicate or failed fixture {name} {mode}")
         if (f["binary_sha256"] != records[name]["executable_sha256"]
                 or f["binary_sha256"] != digest(run_dir / "bin" / name)
@@ -380,6 +384,13 @@ def outcomes(path, runner):
             raise SystemExit(f"{path}: stdout changed for {name} {mode}")
         if hashlib.sha256(stderr).hexdigest() != f["stderr_sha256"]:
             raise SystemExit(f"{path}: stderr changed for {name} {mode}")
+        if (digest(case_dir / "runtime.jsonl") != f["runtime_sha256"]
+                or digest(case_dir / "pid.txt") != f["pid_sha256"]):
+            raise SystemExit(f"{path}: runtime evidence changed for {name} {mode}")
+        try:
+            fixture_observation(case_dir, fixtures[name], mode, sys.argv[5])
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"{path}: {name} {mode}: {exc}") from exc
         out[(name, mode)] = (f["exit_code"], stdout, stderr)
     if out.keys() != expected or report["total"] != len(expected):
         raise SystemExit(f"{path}: fixture set differs from spec: {sorted(out.keys() ^ expected)}")

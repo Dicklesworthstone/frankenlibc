@@ -975,14 +975,14 @@
           "snippet": "--config env.FRANKENLIBC_E2E_LIB_PATH.force=true \\"
         },
         {
-          "line": 2295,
+          "line": 2310,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 1755,
+          "line": 1770,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -2084,7 +2084,7 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 2295,
+          "line": 2310,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -2154,7 +2154,7 @@
           "snippet": "library = Path(os.environ[\"FRANKENLIBC_LIB\"])"
         },
         {
-          "line": 1754,
+          "line": 1769,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -2353,7 +2353,7 @@
       "write_count": 9
     },
     {
-      "access_count": 62,
+      "access_count": 63,
       "accesses": [
         {
           "line": 280,
@@ -2489,14 +2489,14 @@
           "snippet": "\"FRANKENLIBC_LOG must contain structured quarantine_depth_transition JSONL record; got:\\n{log_text}\""
         },
         {
-          "line": 37,
+          "line": 41,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_LOG=\"${runtime_log}\" \\"
         },
         {
-          "line": 533,
+          "line": 518,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
@@ -2538,21 +2538,21 @@
           "snippet": "env.pop(\"FRANKENLIBC_LOG\", None)"
         },
         {
-          "line": 163,
+          "line": 165,
           "operation": "write",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_LOG=${runtime_log}\", \"LD_PRELOAD=${preload}\","
         },
         {
-          "line": 173,
+          "line": 175,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "keys = (\"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\", \"LD_PRELOAD\", \"FRANKENLIBC_TEST_LIBRARY\","
         },
         {
-          "line": 275,
+          "line": 280,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
@@ -2573,7 +2573,7 @@
           "snippet": "\"FRANKENLIBC_LOG\": str(heal_log_deny),"
         },
         {
-          "line": 2309,
+          "line": 2324,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -2706,6 +2706,13 @@
           "snippet": "if k not in (\"LD_PRELOAD\", \"LD_AUDIT\", \"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\")}"
         },
         {
+          "line": 1763,
+          "operation": "write",
+          "path": "scripts/ws8_build.py",
+          "scope": "scripts",
+          "snippet": "result = run_cmd(args, env=dict(settings, LD_PRELOAD=str(library), FRANKENLIBC_LOG=str(runtime_log)), timeout=60)"
+        },
+        {
           "line": 1914,
           "operation": "reference",
           "path": "tests/cve_arena/libarchive_qualification.py",
@@ -2804,7 +2811,7 @@
       },
       "read_count": 9,
       "reference_count": 36,
-      "write_count": 18
+      "write_count": 19
     },
     {
       "access_count": 15,
@@ -5104,21 +5111,21 @@
           "snippet": "(mode, \"FRANKENLIBC_MODE=strict\", \"fixture_mode_mismatch\"),"
         },
         {
-          "line": 146,
+          "line": 152,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
           "scope": "harness",
           "snippet": "\"\\n# env FRANKENLIBC_MODE=\\\"${mode}\\\" LD_PRELOAD=\\\"${LIB_PATH}\\\" \\\"${bin}\\\"\\n\","
         },
         {
-          "line": 235,
+          "line": 241,
           "operation": "write",
           "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
           "scope": "harness",
           "snippet": ".env(\"FRANKENLIBC_MODE\", \"strict\")"
         },
         {
-          "line": 241,
+          "line": 247,
           "operation": "reference",
           "path": "crates/frankenlibc-harness/tests/runtime_mode_evidence_logging_coverage_test.rs",
           "scope": "harness",
@@ -5405,14 +5412,14 @@
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" bash -lc \"${cmd}\""
         },
         {
-          "line": 37,
+          "line": 41,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
           "snippet": "env FRANKENLIBC_MODE=\"${mode}\" FRANKENLIBC_LOG=\"${runtime_log}\" \\"
         },
         {
-          "line": 532,
+          "line": 517,
           "operation": "write",
           "path": "scripts/c_fixture_suite.sh",
           "scope": "scripts",
@@ -6609,49 +6616,49 @@
           "snippet": "require(\"FRANKENLIBC_MODE=${mode}\" in words, \"fixture_mode_mismatch\", \"wrong mode assignment\")"
         },
         {
-          "line": 162,
+          "line": 164,
           "operation": "write",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
-          "snippet": "require(words == [\"timeout\", \"${TIMEOUT_SECONDS}\", \"env\", \"FRANKENLIBC_MODE=${mode}\","
+          "snippet": "\"fixture\", \"${case_dir}/pid.txt\", \"env\", \"FRANKENLIBC_MODE=${mode}\","
         },
         {
-          "line": 173,
+          "line": 175,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "keys = (\"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\", \"LD_PRELOAD\", \"FRANKENLIBC_TEST_LIBRARY\","
         },
         {
-          "line": 237,
+          "line": 239,
           "operation": "write",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "env = dict(PATH=\"/usr/bin:/bin\", TZ=\"Pacific/Auckland\", FRANKENLIBC_MODE=inherited,"
         },
         {
-          "line": 267,
+          "line": 272,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "row.update(pid=child[\"pid\"], observed_mode=observed.get(\"FRANKENLIBC_MODE\"),"
         },
         {
-          "line": 307,
+          "line": 312,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "require(policy.get(\"env_key\") == \"FRANKENLIBC_MODE\", \"policy_env_key\", \"coverage policy must target FRANKENLIBC_MODE\")"
         },
         {
-          "line": 330,
+          "line": 335,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "require(row.get(\"sets_frankenlibc_mode\") is True, \"mode_env_not_set\", f\"{campaign_id}: FRANKENLIBC_MODE must be set before subprocess launch\", campaign_id=campaign_id)"
         },
         {
-          "line": 337,
+          "line": 342,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
@@ -7232,7 +7239,7 @@
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 2309,
+          "line": 2324,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -7813,28 +7820,28 @@
           "snippet": "if FRANKENLIBC_MODE=hardened FRANKENLIBC_RECVMSG_CHILD=\"$selection\" \\"
         },
         {
-          "line": 1328,
+          "line": 1408,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_MODE=mode))"
         },
         {
-          "line": 1662,
+          "line": 1742,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "settings = dict(FRANKENLIBC_TEST_LIBRARY=str(library), FRANKENLIBC_MODE=mode)"
         },
         {
-          "line": 2582,
+          "line": 2663,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 2786,
+          "line": 2867,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
@@ -11144,7 +11151,7 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 2296,
+          "line": 2311,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -11158,7 +11165,7 @@
           "snippet": "path_text = os.environ.get(\"FRANKENLIBC_ABI_LIB\") or os.environ.get(\"FRANKENLIBC_SMOKE_LIB_PATH\")"
         },
         {
-          "line": 1755,
+          "line": 1770,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -11999,14 +12006,14 @@
           "snippet": "-z ${FRANKENLIBC_TEST_LIBRARY:-} || -z ${E2E_EXPECTED_LIBRARY_SHA256:-} ]]; then"
         },
         {
-          "line": 173,
+          "line": 175,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
           "snippet": "keys = (\"FRANKENLIBC_MODE\", \"FRANKENLIBC_LOG\", \"LD_PRELOAD\", \"FRANKENLIBC_TEST_LIBRARY\","
         },
         {
-          "line": 279,
+          "line": 284,
           "operation": "reference",
           "path": "scripts/check_runtime_mode_evidence_logging_coverage.sh",
           "scope": "scripts",
@@ -12279,28 +12286,28 @@
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library"
         },
         {
-          "line": 2295,
+          "line": 2310,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 2401,
+          "line": 2416,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
         },
         {
-          "line": 2402,
+          "line": 2417,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library,"
         },
         {
-          "line": 2546,
+          "line": 2561,
           "operation": "write",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -12391,21 +12398,21 @@
           "snippet": "env.update(FRANKENLIBC_TEST_LIBRARY=str(tmp_path / \"no.so\"), E2E_EXPECTED_LIBRARY_SHA256=\"f\" * 64)"
         },
         {
-          "line": 1755,
+          "line": 1770,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 2577,
+          "line": 2686,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
           "snippet": "monkeypatch.setenv(\"FRANKENLIBC_TEST_LIBRARY\", \"\")"
         },
         {
-          "line": 2580,
+          "line": 2689,
           "operation": "reference",
           "path": "scripts/test_provenance_dag.py",
           "scope": "scripts",
@@ -12524,21 +12531,21 @@
           "snippet": "keys = [\"FRANKENLIBC_SMOKE_LIB_PATH\", \"FRANKENLIBC_TEST_LIBRARY\"]"
         },
         {
-          "line": 1317,
+          "line": 1397,
           "operation": "reference",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "wrong = run(\"no-preload\", {\"FRANKENLIBC_TEST_LIBRARY\": str(library)})"
         },
         {
-          "line": 1327,
+          "line": 1407,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",
           "snippet": "result = run(mode, dict(LD_PRELOAD=str(library), FRANKENLIBC_TEST_LIBRARY=str(library),"
         },
         {
-          "line": 1662,
+          "line": 1742,
           "operation": "write",
           "path": "scripts/ws8_build.py",
           "scope": "scripts",

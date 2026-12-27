@@ -159,7 +159,9 @@ def check_dispatch(text):
     require("FRANKENLIBC_MODE=${mode}" in words, "fixture_mode_mismatch", "wrong mode assignment")
     require("LD_PRELOAD=${preload}" in words, "fixture_preload_mismatch", "wrong preload assignment")
     require("${RUNNER_ARGV[@]}" in words, "fixture_runner_missing", "fixture runner dropped")
-    require(words == ["timeout", "${TIMEOUT_SECONDS}", "env", "FRANKENLIBC_MODE=${mode}",
+    require(words == ["timeout", "${TIMEOUT_SECONDS}", "/bin/sh", "-c",
+                      r'printf "%s\n" "$$" > "$1" || exit 125; shift; exec "$@"',
+                      "fixture", "${case_dir}/pid.txt", "env", "FRANKENLIBC_MODE=${mode}",
                       "FRANKENLIBC_LOG=${runtime_log}", "LD_PRELOAD=${preload}",
                       "${fixture_env[@]}", "${RUNNER_ARGV[@]}", "${bin}",
                       ">", "${case_dir}/stdout.txt", "2>", "${case_dir}/stderr.txt"],
@@ -177,7 +179,7 @@ mapped = {line.split()[-1] for line in open("/proc/self/maps") if "/" in line}
 # when the runner has already exec'd the child. Exclude env assignments.
 with open(f"/proc/{os.getppid()}/cmdline", "rb") as stream:
     args = os.fsdecode(stream.read()).rstrip("\0").split("\0")
-index = 3
+index = args.index("env") + 1
 while index < len(args) and args[index].startswith(("FRANKENLIBC_", "LD_PRELOAD=")):
     index += 1
 print(json.dumps(dict(pid=os.getpid(), argv=sys.orig_argv, launch_argv=args[index:],
@@ -263,6 +265,9 @@ def probe_launches():
                     verify(False, "fixture_child_missing")
                 verify(isinstance(child, dict) and type(child.get("pid")) is int and child["pid"] > 0
                        and isinstance(child.get("env"), dict), "fixture_child_missing")
+                pid = case / "pid.txt"
+                verify(pid.is_file() and pid.read_bytes() == f"{child['pid']}\n".encode(),
+                       "fixture_pid_mismatch")
                 observed = child["env"]
                 row.update(pid=child["pid"], observed_mode=observed.get("FRANKENLIBC_MODE"),
                            argv=child.get("launch_argv"), child_argv=child.get("argv"),
@@ -300,7 +305,7 @@ for rel in inputs:
     require((root / rel).is_file(), "input_artifact_missing", f"input artifact missing: {rel}", artifact=rel)
 for rel in ("docs/architecture_investigation_todo.md", "tests/conformance/architecture_todo_reconciliation.v1.json",
             "tests/conformance/runtime_env_inventory.v1.json", "scripts/gentoo/log_parser.py",
-            "scripts/gentoo/log_validator.py"):
+            "scripts/gentoo/log_validator.py", "scripts/gentoo/log_stats.py", "scripts/ws8_build.py"):
     require(rel in inputs, "input_artifact_missing", f"missing validation input: {rel}", artifact=rel)
 
 policy = contract.get("coverage_policy", {})
@@ -339,8 +344,8 @@ for idx, row in enumerate(rows):
     source_checks = row.get("source_checks")
     require(isinstance(source_checks, list) and source_checks, "source_checks_missing", f"{campaign_id}: source_checks must be non-empty", campaign_id=campaign_id)
     if campaign_id == "c_fixture_suite":
-        require(len(source_checks) == 1 and source_checks[0].get("path") == LAUNCHER,
-                "fixture_dispatch", "fixture evidence must bind to the production suite")
+        require([check.get("path") for check in source_checks] == [LAUNCHER, "scripts/ws8_build.py"],
+                "fixture_dispatch", "fixture evidence must bind to the production suite and runtime validation")
     for check_idx, check in enumerate(source_checks):
         rel = as_non_empty_string(check.get("path"), f"{prefix}.source_checks[{check_idx}].path")
         path = root / rel
@@ -367,7 +372,7 @@ negative_signatures = {
 }
 for signature in ["startup_evidence_missing", "ambient_tz_dependency", "source_token_missing",
                   "fixture_mode_missing", "fixture_mode_mismatch", "fixture_preload_mismatch",
-                  "fixture_runner_missing", "fixture_child_missing", "fixture_provider_mismatch",
+                  "fixture_runner_missing", "fixture_child_missing", "fixture_pid_mismatch", "fixture_provider_mismatch",
                   "fixture_log_mismatch"]:
     require(signature in negative_signatures, "negative_test_missing", f"missing negative test declaration for {signature}", expected_signature=signature)
 

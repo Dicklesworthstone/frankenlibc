@@ -33,7 +33,11 @@ launch_fixture() {
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
     preload="${LIB_PATH}:${BIN_DIR}/${name}_fork_signal_injector.so"
   fi
-  timeout "${TIMEOUT_SECONDS}" \
+  # Record the launch PID independently of the library. Both execs keep
+  # that PID and the recorder runs outside the fixture's LD_PRELOAD.
+  # The child shell must expand $$ and its own positional arguments.
+  # shellcheck disable=SC2016
+  timeout "${TIMEOUT_SECONDS}" /bin/sh -c 'printf "%s\n" "$$" > "$1" || exit 125; shift; exec "$@"' fixture "${case_dir}/pid.txt" \
     env FRANKENLIBC_MODE="${mode}" FRANKENLIBC_LOG="${runtime_log}" \
       LD_PRELOAD="${preload}" "${fixture_env[@]}" "${RUNNER_ARGV[@]}" "${bin}" \
     > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
@@ -150,6 +154,7 @@ mapfile -t matched_sources <<< "$source_list"
 
 # Fail if an input changes between compilation and the final observation.
 sha256sum "${SPEC}" "${LIB_PATH}" "${BASH_SOURCE[0]}" "${matched_sources[@]}" \
+  "${ROOT}"/scripts/gentoo/log_{parser,validator,stats}.py \
   "${ROOT}/scripts/ws8_build.py" "${FIXTURE_DIR}/allocator_provider.h" >> "${RUN_DIR}/inputs.sha256"
 
 for src in "${matched_sources[@]}"; do
@@ -269,7 +274,7 @@ validate_runtime_log() {
   local fixture_name="$2"
   local mode="$3"
 
-  python3 - "${ROOT}" "${log_path}" "${fixture_name}" "${mode}" "${SPEC}" <<'PY'
+  python3 -B - "${ROOT}" "${log_path}" "${fixture_name}" "${mode}" "${SPEC}" "${LIB_PATH}" <<'PY'
 import json
 import pathlib
 import re
@@ -280,48 +285,26 @@ log_path = pathlib.Path(sys.argv[2])
 fixture_name = sys.argv[3]
 mode = sys.argv[4]
 spec = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
-for fixture in spec["fixtures"]:
-    if fixture["id"] != fixture_name:
-        continue
-    expected = fixture.get("mode_expectations", {}).get(mode, {})
-    stdout = log_path.with_name("stdout.txt").read_bytes()
-    if "expected_stdout" in expected and stdout != expected["expected_stdout"].encode():
-        raise SystemExit(f"{fixture_name} {mode} stdout mismatch: "
-                         f"expected {expected['expected_stdout']!r}, got {stdout!r}")
-    marker = expected.get("expected_stdout_contains")
-    if marker and marker.encode() not in stdout:
-        raise SystemExit(f"{fixture_name} {mode} stdout missing {marker!r}")
-    count = re.search(rb"^" + re.escape(fixture_name.encode()) + rb": PASS \((\d+) tests\)", stdout, re.M)
-    if count and int(count[1]) != fixture["tests"]:
-        raise SystemExit(f"{fixture_name} {mode} reported {int(count[1])} tests, "
-                         f"spec declares {fixture['tests']}")
-    break
-sys.path.insert(0, str(root / "scripts/gentoo"))
+sys.path.insert(0, str(root / "scripts"))
+from ws8_build import fixture_observation, fixture_runtime_entries
+from gentoo.log_parser import local_counters
+from gentoo.log_stats import RuntimeAccounting
 
-from log_parser import LogParser, local_counters  # noqa: E402
-from log_stats import RuntimeAccounting  # noqa: E402
-from log_validator import LogValidator  # noqa: E402
-
-entries = list(LogParser(strict=True).parse_file(log_path))
-if not entries:
-    raise SystemExit("runtime log is empty")
-issues = LogValidator().validate(entries, expected_mode=mode)
-if issues:
-    rendered = "; ".join(f"line {issue.line}: {issue.message}" for issue in issues)
-    raise SystemExit(f"runtime log validation failed: {rendered}")
-if not any(entry.event == "exit_summary" for entry in entries):
-    raise SystemExit("runtime log is missing exit_summary")
+fixture = next((row for row in spec["fixtures"] if row["id"] == fixture_name), None)
+try:
+    if fixture is not None and fixture_name != "fixture_hardened_first_heal":
+        print(json.dumps(fixture_observation(log_path.parent, fixture, mode, sys.argv[6])))
+        sys.exit(0)
+    if fixture_name in ("fixture_malloc", "fixture_malloc_stress"):
+        raise ValueError("missing allocator fixture spec")
+    entries = fixture_runtime_entries(log_path, mode)
+except (OSError, ValueError) as exc:
+    raise SystemExit(f"{fixture_name} {mode} {exc}") from exc
 if fixture_name == "fixture_hardened_first_heal":
     before_path = pathlib.Path(f"{log_path}.pre_fork")
     if not before_path.is_file():
         raise SystemExit("runtime log fork probe is missing the pre-fork inode")
-    before_entries = list(LogParser(strict=True).parse_file(before_path))
-    before_issues = LogValidator().validate(before_entries, expected_mode=mode)
-    if before_issues:
-        rendered = "; ".join(
-            f"line {issue.line}: {issue.message}" for issue in before_issues
-        )
-        raise SystemExit(f"pre-fork runtime log validation failed: {rendered}")
+    before_entries = fixture_runtime_entries(before_path, mode)
     child_pids = {entry.pid for entry in entries if entry.pid is not None}
     parent_pids = {entry.pid for entry in before_entries if entry.pid is not None}
     if len(child_pids) != 1 or len(parent_pids) != 1:
@@ -329,6 +312,8 @@ if fixture_name == "fixture_hardened_first_heal":
             f"fork probe expected one child pid and one parent pid; "
             f"child={sorted(child_pids)} parent={sorted(parent_pids)}"
         )
+    if log_path.with_name("pid.txt").read_bytes() != f"{next(iter(parent_pids))}\n".encode():
+        raise SystemExit("fork parent differs from fixture launch pid")
     if not child_pids.isdisjoint(parent_pids):
         raise SystemExit(
             "fork child kept the parent's inherited runtime-log descriptor "
@@ -574,6 +559,7 @@ run_fixture() {
   local case_dir="${RUN_DIR}/${mode}/${name}"
   local runtime_log="${case_dir}/runtime.jsonl"
   mkdir -p "${case_dir}"
+  : > "${case_dir}/pid.txt"
   : > "${runtime_log}"
   : > "${case_dir}/runtime_log_validation.txt"
 
@@ -586,11 +572,6 @@ run_fixture() {
   local rc=$?
   set -e
 
-  if [[ "${rc}" -eq 0 && ( "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ) ]] &&
-      ! cmp -s "${case_dir}/provider.tsv" <(printf '%s\t%s\n' "${mode}" "${LIB_PATH}"); then
-    echo "Missing or mismatched allocator binding for ${mode} ${LIB_PATH}" >> "${case_dir}/runtime_log_validation.txt"
-    rc=86
-  fi
   if [[ "${rc}" -eq 0 ]]; then
     set +e
     validate_runtime_log "${runtime_log}" "${name}" "${mode}" \
@@ -622,7 +603,7 @@ run_fixture() {
     passes=$((passes + 1))
     echo "[PASS] mode=${mode} ${name}"
     emit_trace "info" "fixture_result" "${mode}" "${name}" "fixture_exit_code" "pass" 0 "${elapsed_ns}" "${refs_json}"
-  elif [[ "${rc}" -eq 124 || "${rc}" -eq 125 ]]; then
+  elif [[ "${rc}" -eq 124 ]]; then
     fails=$((fails + 1))
     echo "[FAIL] mode=${mode} ${name} (timeout ${TIMEOUT_SECONDS}s)"
     emit_trace "error" "fixture_result" "${mode}" "${name}" "timeout" "fail" "${rc}" "${elapsed_ns}" "${refs_json}"
@@ -711,6 +692,7 @@ for mode in ['strict', 'hardened']:
             'stdout_sha256': digest(name_dir / 'stdout.txt'),
             'stderr_sha256': digest(name_dir / 'stderr.txt'),
             'runtime_sha256': digest(name_dir / 'runtime.jsonl'),
+            'pid_sha256': digest(name_dir / 'pid.txt'),
             'exit_code': rc,
             'pass': rc == 0,
             'stdout': (name_dir / 'stdout.txt').read_text(errors='replace').strip()[:500],
@@ -761,12 +743,16 @@ for pattern in (
     "strict/fixture_*/stdout.txt",
     "strict/fixture_*/stderr.txt",
     "strict/fixture_*/exit_code",
+    "strict/fixture_*/pid.txt",
+    "strict/fixture_*/provider.tsv",
     "strict/fixture_*/runtime.jsonl",
     "strict/fixture_*/runtime.jsonl.pre_fork",
     "strict/fixture_*/runtime_log_validation.txt",
     "hardened/fixture_*/stdout.txt",
     "hardened/fixture_*/stderr.txt",
     "hardened/fixture_*/exit_code",
+    "hardened/fixture_*/pid.txt",
+    "hardened/fixture_*/provider.tsv",
     "hardened/fixture_*/runtime.jsonl",
     "hardened/fixture_*/runtime.jsonl.pre_fork",
     "hardened/fixture_*/runtime_log_validation.txt",

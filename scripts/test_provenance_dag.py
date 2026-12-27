@@ -1651,12 +1651,15 @@ def test_startup_one_ns_over_budget_fails_despite_equal_printed_ppm(tmp_path):
 
 def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
     """Parser controls only. None of the temporary caller bytes are run."""
+    from gentoo.log_parser import COUNTER_FIELDS
     import startup_workload as startup
     import ws8_build
 
     fixtures = root / "callers"
     monkeypatch.setenv("FLC_CLAIM_RECON_ISA_FIXTURES", str(fixtures))
-    for row in dag.parse((dag.ROOT / claims.ISA_SPEC).read_bytes())["fixtures"]:
+    spec = dag.parse((dag.ROOT / claims.ISA_SPEC).read_bytes())["fixtures"]
+    counts = {row["id"]: row["tests"] for row in spec}
+    for row in spec:
         source = dag.ROOT / row["source"]
         ((name, command),) = ws8_build.fixture_commands(source, row)
         entry = fixtures / name
@@ -1711,6 +1714,7 @@ def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
     sha = dag.digest(candidate)
     lines = [f"lib={candidate}", f"sha256={sha}", f"artifacts={work}", "decoded_instructions=100",
              "functions_with_extensions=1 unlisted=0", "math_abi_exports=1268 non_math_abi_math_calls=0"]
+    pid = 100
     for cpu in ("native", "Nehalem", "qemu64"):
         folder = root / cpu
         (folder / "bin").mkdir(parents=True)
@@ -1722,13 +1726,24 @@ def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
             for mode in ("strict", "hardened"):
                 directory = folder / mode / name
                 directory.mkdir(parents=True)
-                stdout = b"fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n" \
-                    if name == "fixture_malloc_stress" else name.encode()
+                stdout = f"{name}: PASS ({counts[name]} tests)\n".encode()
+                if name == "fixture_malloc_stress":
+                    stdout = b"fixture_malloc_stress: PASS (3 tests) checksum=7534576072275484270\n"
+                if name == "fixture_cxx_runtime":
+                    stdout = b"ok: case\n" * counts[name] + b"fixture_cxx_runtime: PASS\n"
+                if name in ("fixture_malloc", "fixture_malloc_stress"):
+                    (directory / "provider.tsv").write_text(f"{mode}\t{candidate}\n")
                 (directory / "stdout.txt").write_bytes(stdout)
                 (directory / "stderr.txt").write_bytes(b"")
-                (directory / "runtime.jsonl").write_bytes(b"")
+                pid += 1
+                (directory / "pid.txt").write_text(f"{pid}\n")
+                zeros = dict.fromkeys(COUNTER_FIELDS, 0)
+                summary = dict(zeros, schema_version="1.0", event="exit_summary", pid=pid, runtime_mode=mode,
+                               seq=1, counter_scope="image", counter_parent_pid=0, counter_baseline=zeros)
+                (directory / "runtime.jsonl").write_text(json.dumps(summary) + "\n")
                 (directory / "exit_code").write_text("0\n")
                 cases.append(dict(name=name, mode=mode, source_sha256=record["source_sha256"],
+                                  pid_sha256=dag.digest(directory / "pid.txt"),
                                   binary_sha256=record["executable_sha256"], stdout_sha256=dag.digest(directory / "stdout.txt"),
                                   stderr_sha256=dag.digest(directory / "stderr.txt"), runtime_sha256=dag.digest(directory / "runtime.jsonl"),
                                   exit_code=0, **{"pass": True}))
@@ -1814,13 +1829,101 @@ def test_isa_rechecks_captured_guest_and_fixture_files(tmp_path, monkeypatch):
     reject(results, json.dumps(dict(original, fixtures=cases[:-1] + [cases[0]])).encode(), "duplicate")
     # Even consistent local hashes cannot certify divergence from native.
     output = root / "qemu64/strict/fixture_malloc/stdout.txt"
-    output.write_bytes(b"changed")
+    output.write_bytes(b"changed\n" + output.read_bytes())
     next(r for r in cases if r["mode"] == "strict" and r["name"] == "fixture_malloc")["stdout_sha256"] = dag.digest(output)
     results.write_text(json.dumps(original))
     with pytest.raises(ValueError, match="runner exit"):
         claims.isa_evidence(*args, 0)
     log.write_text(log.read_text().replace("check_baseline_isa: PASS", "check_baseline_isa: FAILED (1)"))
     assert claims.isa_evidence(*args, 1)["failures"] == ["qemu64/strict/fixture_malloc differs from native"]
+
+
+def test_isa_rechecks_runtime_and_provider_even_with_matching_hashes(tmp_path, monkeypatch):
+    candidate = tmp_path / "library"
+    candidate.write_bytes(b"parser control")
+    root = tmp_path / "isa"
+    run_id = "1" * 32
+    live = isa_parser_inputs(root, candidate, "2" * 40, run_id, monkeypatch)
+    results = root / "Nehalem/results.json"
+    report = dag.parse(results.read_bytes())
+    args = results, report["runner"], live["plan"], candidate, dag.digest(candidate), run_id
+    case = results.parent / "hardened/fixture_malloc"
+    row = next(r for r in report["fixtures"] if r["mode"] == "hardened" and r["name"] == "fixture_malloc")
+    runtime = case / "runtime.jsonl"
+    summary = dag.parse(runtime.read_bytes())
+
+    def replace(name, data, field=None):
+        path = case / name
+        path.write_bytes(data)
+        if field:
+            row[field] = dag.digest(path)
+        results.write_text(json.dumps(report))
+
+    def lines(*records):
+        return b"".join(json.dumps(record).encode() + b"\n" for record in records)
+
+    diagnostic = dict(schema_version="1.0", timestamp="1970-01-01T00:00:00Z", pid=summary["pid"],
+                      event="runtime_math_upgrade_to_safe_variant", seq=1, runtime_mode="hardened")
+    end = dict(summary, seq=2, runtime_log_written_records=1)
+    replace("runtime.jsonl", lines(diagnostic, end), "runtime_sha256")
+    suite, _ = claims.isa_fixture_evidence(*args)
+    assert len(suite["observations"]) == suite["cases"]
+    assert suite["observations"]["hardened/fixture_malloc"]["runtime_records"] == 2
+    for data, reason in (
+        (b"", "empty"),
+        (b"{", "invalid JSON"),
+        (lines(diagnostic), "missing exit_summary"),
+        (lines(summary, summary), "duplicate_summary"),
+        (lines(dict(summary, pid=summary["pid"] + 1)), "unexpected_pid"),
+        (lines(dict(summary, runtime_mode="strict")), "runtime mode mismatch"),
+        (lines(dict(diagnostic, runtime_mode=None), end), "runtime mode mismatch"),
+        (lines(dict(diagnostic, runtime_mode="strict"), end), "runtime mode mismatch"),
+        (lines(end), "sequence_gap"),
+        (lines(dict(summary, runtime_log_written_records=1)), "written_count_mismatch"),
+        (lines(dict(summary, runtime_log_dropped_records=1)), "runtime_log_dropped_records"),
+        (lines(dict(summary, denials=1)), "denials_mismatch"),
+    ):
+        replace("runtime.jsonl", data, "runtime_sha256")
+        with pytest.raises(ValueError, match=reason):
+            claims.isa_fixture_evidence(*args)
+    replace("runtime.jsonl", lines(summary), "runtime_sha256")
+    for name, field, data, reason in (
+        ("pid.txt", "pid_sha256", b"0\n", "invalid fixture launch pid"),
+        ("pid.txt", "pid_sha256", b"42\n", "unexpected_pid"),
+        ("provider.tsv", None, f"strict\t{candidate}\n".encode(), "allocator provider"),
+        ("provider.tsv", None, b"hardened\thost\n", "allocator provider"),
+        ("stdout.txt", "stdout_sha256", b"", "missing or duplicate fixture verdict"),
+        ("stdout.txt", "stdout_sha256", b"fixture_malloc: PASS (6 tests)\n" * 2, "duplicate fixture verdict"),
+        ("stdout.txt", "stdout_sha256", b"fixture_malloc: PASS (6 tests)\nerror\n", "invalid final"),
+        ("stdout.txt", "stdout_sha256", b"fixture_malloc: PASS (1 tests)\n", "spec declares"),
+    ):
+        original = (case / name).read_bytes()
+        replace(name, data, field)
+        with pytest.raises(ValueError, match=reason):
+            claims.isa_fixture_evidence(*args)
+        replace(name, original, field)
+    # A real failing run still reports the other cases and the first diagnostic.
+    replace("runtime.jsonl", lines(dict(summary, runtime_mode="strict")), "runtime_sha256")
+    row.update(exit_code=86, **{"pass": False})
+    report.update(passes=report["total"] - 1, fails=1)
+    replace("exit_code", b"86\n")
+    suite, _ = claims.isa_fixture_evidence(*args)
+    assert len(suite["observations"]) == suite["cases"] - 1
+    assert len(suite["failures"]) == 1 and "runtime mode mismatch" in suite["failures"][0]
+
+
+def test_fixture_accounting_uses_launched_pid_and_final_verdict():
+    import ws8_build
+
+    result = ws8_build.run_cmd([sys.executable, "-c", "import os; print(os.getpid())"])
+    assert result["exit_code"] == 0 and result["pid"] == int(result["stdout"])
+    fixture = dict(id="fixture_cxx_runtime", tests=2)
+    stdout = b"ok: first\nok: second\nfixture_cxx_runtime: PASS\n"
+    assert ws8_build.fixture_verdict(stdout, fixture, "strict") == 2
+    with pytest.raises(ValueError, match="spec declares"):
+        ws8_build.fixture_verdict(stdout.split(b"\n", 1)[1], fixture, "strict")
+    with pytest.raises(ValueError, match="missing C\\+\\+ fixture verdict"):
+        ws8_build.fixture_verdict(stdout + b"more\n", fixture, "strict")
 
 
 def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monkeypatch):
@@ -1861,6 +1964,12 @@ def test_full_consumer_requires_its_own_run_and_unchanged_builds(tmp_path, monke
     isa = isa_parser_inputs(tmp_path / "isa", candidate, commit, run_id, monkeypatch)
     checks["interposition_and_startup"]["baseline_isa"] = isa
     assert read() == []
+    provider = tmp_path / "isa/qemu64/strict/fixture_malloc_stress/provider.tsv"
+    original = provider.read_bytes()
+    provider.write_bytes(b"strict\twrong.so\n")
+    with pytest.raises(ValueError, match="allocator provider mismatch"):
+        read()
+    provider.write_bytes(original)
     for key, value in (("status", "incomplete"), ("measured_build", False), ("run_id", "4" * 32),
                        ("source_commit", "5" * 40), ("candidate", "elsewhere"), ("lib_sha256", "6" * 64),
                        ("build_trace", "7" * 32), ("command", []), ("cpus", ["Nehalem"]), ("exit_code", False),

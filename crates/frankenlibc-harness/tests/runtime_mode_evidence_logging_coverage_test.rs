@@ -101,6 +101,11 @@ fn runtime_mode_coverage_rejects_broken_launchers() -> TestResult {
         (timeout, "  return 0\n  timeout ", "fixture_child_missing"),
         (
             timeout,
+            "  timeout() { command timeout \"$@\" && echo 0 > \"${case_dir}/pid.txt\"; }\n  timeout ",
+            "fixture_pid_mismatch",
+        ),
+        (
+            timeout,
             "  mode=strict\n  timeout ",
             "fixture_mode_mismatch",
         ),
@@ -132,6 +137,7 @@ fn runtime_mode_coverage_rejects_broken_launchers() -> TestResult {
             "tests",
             "docs",
             "scripts/check_runtime_mode_evidence_logging_coverage.sh",
+            "scripts/ws8_build.py",
             "scripts/check_standalone_link_run_smoke.sh",
             "scripts/ld_preload_smoke.sh",
             "scripts/e2e_suite.sh",

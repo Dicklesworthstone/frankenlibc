@@ -13,7 +13,9 @@
     "crates/frankenlibc-harness/src/shadow_run.rs",
     "scripts/check_standalone_link_run_smoke.sh",
     "scripts/c_fixture_suite.sh",
+    "scripts/ws8_build.py",
     "scripts/gentoo/log_parser.py",
+    "scripts/gentoo/log_stats.py",
     "scripts/gentoo/log_validator.py",
     "scripts/e2e_suite.sh",
     "scripts/ld_preload_smoke.sh"
@@ -144,11 +146,11 @@
     {
       "campaign_id": "c_fixture_suite",
       "launch_surface": "scripts/c_fixture_suite.sh strict/hardened LD_PRELOAD fixture binaries",
-      "subprocess_launcher": "run_fixture -> launch_fixture -> timeout env -> optional runner -> child",
+      "subprocess_launcher": "run_fixture -> launch_fixture -> timeout -> PID recorder -> exec env -> optional runner -> child",
       "sets_frankenlibc_mode": true,
       "logs_startup_mode": true,
       "startup_evidence_event": "fixture_result declares the mode, child reports its own environment, runtime.jsonl belongs to the full fixture suite",
-      "mismatch_behavior": "reject child mode, argv, runner, log or mapped provider mismatch",
+      "mismatch_behavior": "reject child PID, mode, argv, runner, log or mapped provider mismatch",
       "evidence_trace_id_template": "{bead_id}::{run_id}::{seq}",
       "ambient_env_controls": {
         "tz_dependency": false,
@@ -160,10 +162,22 @@
           "tokens": [
             "launch_fixture() {",
             "validate_runtime_log \"${runtime_log}\" \"${name}\" \"${mode}\"",
-            "LogValidator().validate(entries, expected_mode=mode)",
-            "LogValidator().validate(before_entries, expected_mode=mode)",
+            "fixture_observation(log_path.parent, fixture, mode, sys.argv[6])",
+            "entries = fixture_runtime_entries(log_path, mode)",
+            "before_entries = fixture_runtime_entries(before_path, mode)",
             "\"mode\":\"%s\"",
             "trace_id=\"${BEAD_ID}::${RUN_ID}::$(printf '%03d' \"${TRACE_SEQ}\")\""
+          ]
+        },
+        {
+          "path": "scripts/ws8_build.py",
+          "tokens": [
+            "fixture_runtime_accounting(case / \"runtime.jsonl\", mode, int(pid_bytes))",
+            "fixture_runtime_accounting(runtime_log, mode, result[\"pid\"])",
+            "entries = fixture_runtime_entries(path, mode)",
+            "LogValidator().validate(entries, expected_mode=mode)",
+            "report = accounting.report([pid])",
+            "if not report[\"complete\"]:"
           ]
         }
       ]
@@ -259,6 +273,11 @@
       "id": "missing_child",
       "mutation": "Return success before running the child.",
       "expected_failure_signature": "fixture_child_missing"
+    },
+    {
+      "id": "wrong_fixture_pid",
+      "mutation": "Replace the recorded launch PID after the real child exits.",
+      "expected_failure_signature": "fixture_pid_mismatch"
     },
     {
       "id": "wrong_fixture_provider",

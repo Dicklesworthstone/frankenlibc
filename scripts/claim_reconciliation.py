@@ -2134,7 +2134,9 @@ def isa_requirements(fixtures):
         dag.require(name == row["id"] and name not in callers, f"invalid baseline ISA fixture {name}")
         _, _, callers[name] = ws8_build.prepare_fixture(fixtures, source, name, command, reuse_only=True)
     dag.require("fixture_malloc_stress" in callers, "missing baseline ISA stress fixture")
-    files = (ISA_GATE, ISA_SPEC, "scripts/c_fixture_suite.sh", "scripts/startup_workload.py", "support_matrix.json")
+    files = (ISA_GATE, ISA_SPEC, "scripts/c_fixture_suite.sh", "scripts/startup_workload.py", "support_matrix.json",
+             "scripts/ws8_build.py", "scripts/gentoo/log_parser.py", "scripts/gentoo/log_validator.py",
+             "scripts/gentoo/log_stats.py")
     return dict(qemu=qemu, qemu_sha256=dag.digest(Path(qemu)), callers=callers,
                 files={p: dag.digest(REPO_ROOT / p) for p in files})
 
@@ -2177,20 +2179,22 @@ def isa_program_evidence(work, library, plan, run_id):
 
 def isa_fixture_evidence(path, runner, plan, library, sha, run_id):
     import check_provenance_dag as dag
-    from ws8_build import matches_digest
+    from ws8_build import fixture_observation, matches_digest
 
     root = path.parent
     report = dag.parse(path.read_bytes())
     builds = root / "builds.json"
     callers = plan["callers"]
-    expected = {(name, mode) for name in callers for mode in ("strict", "hardened")}
+    fixtures = {f["id"]: f for f in dag.parse((REPO_ROOT / ISA_SPEC).read_bytes())["fixtures"]}
+    dag.require(callers.keys() == fixtures.keys(), "baseline ISA caller set differs from spec")
+    expected = {(name, mode) for name in fixtures for mode in ("strict", "hardened")}
     dag.require(path.name == "results.json" and dag.parse(builds.read_bytes()) == callers,
                 "baseline ISA fixture builds changed")
     startup_fields(report, dict(claim_run=run_id, run_id=root.name, lib_path=str(library), lib_sha256=sha,
                                 runner=runner, runner_sha256=plan["files"]["scripts/c_fixture_suite.sh"],
                                 spec_sha256=plan["files"][ISA_SPEC], fixture_builds_sha256=dag.digest(builds),
                                 total=len(expected)), "baseline ISA fixture suite")
-    failures, outcomes = [], {}
+    failures, outcomes, observations = [], {}, {}
     for row in report["fixtures"]:
         name, mode = row["name"], row["mode"]
         key = f"{mode}/{name}"
@@ -2203,8 +2207,18 @@ def isa_fixture_evidence(path, runner, plan, library, sha, run_id):
         streams = {stream: dag.digest(case / f"{stream}.txt") for stream in ("stdout", "stderr")}
         startup_fields(row, dict(exit_code=code, source_sha256=callers[name]["source_sha256"],
                                  binary_sha256=binary, runtime_sha256=dag.digest(case / "runtime.jsonl"),
+                                 pid_sha256=dag.digest(case / "pid.txt"),
                                  stdout_sha256=streams["stdout"], stderr_sha256=streams["stderr"],
                                  **{"pass": code == 0}), f"baseline ISA {key}")
+        # A rehashed log or a valid summary from another process must not
+        # suffice. Keep the actual cause when the runner returned 86.
+        try:
+            observations[key] = fixture_observation(case, fixtures[name], mode, library)
+        except (OSError, ValueError) as exc:
+            dag.require(code != 0, f"baseline ISA {key} {exc}")
+            failures.append(f"{key} exit {code} ({exc})")
+            outcomes[key] = streams
+            continue
         if code:
             failures.append(f"{key} exit {code}")
         elif name == "fixture_malloc_stress":
@@ -2214,7 +2228,8 @@ def isa_fixture_evidence(path, runner, plan, library, sha, run_id):
         outcomes[key] = streams
     dag.require(not expected, f"missing baseline ISA fixtures {sorted(expected)}")
     startup_fields(report, dict(passes=len(outcomes) - len(failures), fails=len(failures)), "baseline ISA totals")
-    return dict(path=repo_relative(path), sha256=dag.digest(path), cases=len(outcomes), failures=failures), outcomes
+    return dict(path=repo_relative(path), sha256=dag.digest(path), cases=len(outcomes),
+                observations=observations, failures=failures), outcomes
 
 
 def isa_evidence(root, library, sha, plan, run_id, exit_code):

@@ -1250,6 +1250,86 @@ def fixture_commands(source, spec):
         ]
 
 
+def fixture_runtime_entries(path, mode):
+    """Read the actual sink records, including mode on diagnostics as well as summaries."""
+    from gentoo.log_parser import LogParser, ParseError
+    from gentoo.log_validator import LogValidator
+
+    if mode not in ("strict", "hardened"):
+        raise ValueError(f"unknown fixture mode: {mode}")
+    try:
+        entries = list(LogParser(strict=True).parse_file(path))
+    except ParseError as exc:
+        raise ValueError(f"invalid runtime log: {exc}") from exc
+    if not entries:
+        raise ValueError("runtime log is empty")
+    issues = LogValidator().validate(entries, expected_mode=mode)
+    if issues:
+        first = issues[0]
+        raise ValueError(f"runtime log validation failed ({len(issues)} issues), "
+                         f"line {first.line}: {first.message}")
+    if not any(entry.event == "exit_summary" for entry in entries):
+        raise ValueError("runtime log is missing exit_summary")
+    return entries
+
+
+def fixture_runtime_accounting(path, mode, pid):
+    """Reconcile a single-process trace against a PID supplied by the launcher."""
+    from gentoo.log_stats import RuntimeAccounting
+
+    entries = fixture_runtime_entries(path, mode)
+    accounting = RuntimeAccounting()
+    for entry in entries:
+        accounting.record(entry)
+    report = accounting.report([pid])
+    if not report["complete"]:
+        reasons = report["issues"] + report["processes"][pid]["issues"]
+        raise ValueError(f"incomplete runtime log for pid {pid}: {', '.join(reasons)}")
+
+    return dict(pid=pid, runtime_records=len(entries), **report["exact"])
+
+
+def fixture_verdict(stdout, fixture, mode):
+    name = fixture["id"]
+    expected = fixture.get("mode_expectations", {}).get(mode, {})
+    if "expected_stdout" in expected and stdout != expected["expected_stdout"].encode():
+        raise ValueError("stdout mismatch")
+    marker = expected.get("expected_stdout_contains")
+    if marker and marker.encode() not in stdout:
+        raise ValueError(f"stdout missing {marker!r}")
+    # Every current spec caller reports its count, except the C++ driver
+    # which prints one success line per check before the final verdict.
+    prefix = name.encode() + b": PASS"
+    lines = stdout.splitlines()
+    if sum(line.startswith(name.encode() + b": ") for line in lines) != 1:
+        raise ValueError("missing or duplicate fixture verdict")
+    if name == "fixture_cxx_runtime":
+        count = sum(line.startswith(b"ok: ") for line in lines)
+        if lines[-1] != prefix:
+            raise ValueError("missing C++ fixture verdict")
+    else:
+        verdict = re.match(re.escape(prefix) + rb" \(([1-9]\d*) tests\)(?: |$)", lines[-1])
+        if not verdict:
+            raise ValueError("invalid final fixture verdict")
+        count = int(verdict[1])
+    if type(fixture["tests"]) is not int or count <= 0 or count != fixture["tests"]:
+        raise ValueError(f"reported {count} tests, spec declares {fixture['tests']}")
+    return count
+
+
+def fixture_observation(case, fixture, mode, library):
+    """Recheck the same process, provider and output at launch and at handoff."""
+    pid_bytes = (case / "pid.txt").read_bytes()
+    if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", pid_bytes) or int(pid_bytes) >= 2**31:
+        raise ValueError("invalid fixture launch pid")
+    observation = fixture_runtime_accounting(case / "runtime.jsonl", mode, int(pid_bytes))
+    if fixture["id"] in ("fixture_malloc", "fixture_malloc_stress"):
+        if (case / "provider.tsv").read_bytes() != os.fsencode(f"{mode}\t{library}\n"):
+            raise ValueError("allocator provider mismatch")
+    observation["tests_passed"] = fixture_verdict((case / "stdout.txt").read_bytes(), fixture, mode)
+    return observation
+
+
 def printf_route_rows(data):
     """Validate the typed probe independently, including both size-zero calls."""
     formats = (("HELLO", "none", b"HELLO"), ("L%%L", "none", b"L%L"),
@@ -1679,7 +1759,8 @@ def run_contract_fixture(name, mode, execution):
         raise ValueError(f"{name} missing-preload control exited {negative['exit_code']}: {negative['stderr']}")
     if not matches_digest(sha, digest(library)):
         raise ValueError(f"interposer changed while staging {name}")
-    result = run_cmd(args, env={**settings, "LD_PRELOAD": str(library)}, timeout=60)
+    runtime_log = directory / "runtime.jsonl"
+    result = run_cmd(args, env=dict(settings, LD_PRELOAD=str(library), FRANKENLIBC_LOG=str(runtime_log)), timeout=60)
     execution["process_exit_code"] = result["exit_code"]
     if not matches_digest(execution["executable_sha256"], digest(binary)):
         raise ValueError(f"fixture changed while running {name}")
@@ -1687,7 +1768,10 @@ def run_contract_fixture(name, mode, execution):
         raise ValueError(f"interposer changed while running {name}")
     if result["exit_code"] != 0:
         raise ValueError(f"{name} {mode} exited {result['exit_code']}: {result['stderr']}")
-    if allocator and provider.read_text() != f"{mode}\t{library}\n":
+    execution.update(pid=result["pid"], runtime_log=str(runtime_log))
+    execution["runtime_sha256"] = digest(runtime_log)
+    execution["runtime"] = fixture_runtime_accounting(runtime_log, mode, result["pid"])
+    if allocator and provider.read_bytes() != os.fsencode(f"{mode}\t{library}\n"):
         raise ValueError(f"{name} {mode} allocator provider mismatch")
     if name == "fixture_iconv_flags":
         if result["stdout"] != host["stdout"]:
@@ -1695,11 +1779,8 @@ def run_contract_fixture(name, mode, execution):
         execution["host_output_matched"] = True
     else:
         spec = worker_record((ROOT / "tests/conformance/c_fixture_spec.json").read_bytes(), "fixture_spec")
-        (count,) = [row["tests"] for row in spec["fixtures"] if row["id"] == name]
-        passed = re.findall(rf"^{name}: PASS \((\d+) tests\)", result["stdout"], re.M)
-        if count <= 0 or passed != [str(count)]:
-            raise ValueError(f"{name} {mode} expected {count} tests, got {result['stdout']!r}")
-        execution["tests_passed"] = count
+        (fixture,) = [row for row in spec["fixtures"] if row["id"] == name]
+        execution["tests_passed"] = fixture_verdict(result["stdout"].encode(), fixture, mode)
     print(f"{name} {mode} passed with {library} sha256={sha}")
 
 
@@ -1964,7 +2045,7 @@ def run_program(program, arguments, *, cwd=None, env=None, timeout=30):
     try:
         proc = subprocess.Popen([program, *arguments], cwd=cwd or ROOT, env=cmd_env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
-        result["executed"] = True
+        result.update(executed=True, pid=proc.pid)
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
