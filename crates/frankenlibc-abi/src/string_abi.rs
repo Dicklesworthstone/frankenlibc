@@ -9585,7 +9585,59 @@ unsafe extern "C" fn strrchr_validating(s: *const c_char, c: c_int) -> *mut c_ch
     result
 }
 
-/// FUSED exact strstr for an UNTRACKED NUL-terminated haystack (2 <= needle_len <=
+/// Find the leftmost two-byte match without restarting the first-byte scan
+/// at every occurrence of a common prefix. Both scans stop at NUL.
+///
+/// # Safety
+/// `haystack` must be a readable C string and both needle bytes must be nonzero.
+unsafe fn strstr_pair(haystack: *const c_char, first: u8, second: u8) -> *mut c_char {
+    let mut cursor = haystack;
+    loop {
+        // SAFETY: cursor is at or before the terminator of the original string.
+        let (skip, found, _) = unsafe { scan_c_string_for_byte(cursor, first, None) };
+        if !found {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: first is nonzero, so the byte after it is readable, possibly NUL.
+        let candidate = unsafe { cursor.add(skip) };
+        // SAFETY: the scan starts on that readable byte and stops at NUL.
+        let (gap, found, _) = unsafe { scan_c_string_for_byte(candidate.add(1), second, None) };
+        if !found {
+            return std::ptr::null_mut();
+        }
+        // No earlier start can match: the second byte would have been seen
+        // sooner. The byte immediately before this hit is the only candidate.
+        // SAFETY: the second scan found a nonzero byte at candidate + gap + 1.
+        let start = unsafe { candidate.add(gap) };
+        // SAFETY: start lies between the first and second scan hits.
+        if gap == 0 || unsafe { *start.cast::<u8>() } == first {
+            return start.cast_mut();
+        }
+        // Both bytes occur but are not adjacent. Avoid paying for two scans
+        // per candidate in a dense run: slide through one scanner vector's
+        // worth of pairs before trying to skip again. Start at the second
+        // hit itself so overlapping equal-byte pairs remain eligible.
+        // SAFETY: the hit is a nonzero byte of the haystack.
+        cursor = unsafe { start.add(1) };
+        let mut previous = second;
+        for _ in 0..32 {
+            // SAFETY: previous is nonzero, so its successor is readable.
+            let next = unsafe { cursor.add(1) };
+            // SAFETY: next is at or before the terminator.
+            let byte = unsafe { *next.cast::<u8>() };
+            if byte == 0 {
+                return std::ptr::null_mut();
+            }
+            if previous == first && byte == second {
+                return cursor.cast_mut();
+            }
+            previous = byte;
+            cursor = next;
+        }
+    }
+}
+
+/// FUSED exact strstr for an UNTRACKED NUL-terminated haystack (3 <= needle_len <=
 /// 256): find the first occurrence of `needle[0]` via the page-safe, NUL-AWARE
 /// `scan_c_string_for_byte` (ONE pass — no separate per-chunk NUL scan, unlike
 /// `substr_fused`), verify the rest of the needle there, and advance. This is
@@ -9739,12 +9791,9 @@ pub unsafe extern "C" fn strstr(haystack: *const c_char, needle: *const c_char) 
         return unsafe { raw_strstr(haystack, needle) };
     }
 
-    // Strict-mode fast path (DEFAULT deployed): byte-identical to the strict full
-    // body's RETURN — scan needle + haystack (with the same ungated
-    // `known_remaining` bounds), then core Two-Way `memmem`. Skips stage_context +
-    // decide + observe + stage-trace (and `record_truncation`, a telemetry side
-    // effect skipped on every strict fast path this session — return value unchanged).
-    // Measured ~3.6x vs the full path (the bookkeeping here was ~60ns).
+    // Strict mode scans up to NUL. Short needles can stop at the first
+    // match without prescanning the haystack. Hardened bounds and repair
+    // decisions remain in strstr_validating below.
     if runtime_policy::strict_passthrough_active() {
         if haystack.is_null() {
             return std::ptr::null_mut();
@@ -9772,14 +9821,18 @@ pub unsafe extern "C" fn strstr(haystack: *const c_char, needle: *const c_char) 
                 } else {
                     std::ptr::null_mut()
                 }
+            } else if needle_len == 2 {
+                // SAFETY: the needle scan found two nonzero bytes. The caller
+                // supplies a readable NUL-terminated haystack in strict mode.
+                let bytes = needle.cast::<u8>();
+                strstr_pair(haystack, *bytes, *bytes.add(1))
             } else if hay_bound.is_none() && needle_len <= 256 {
                 // Untracked haystack (no bound to preserve): FUSED first-byte scan +
                 // verify (NUL-aware, single pass — no per-chunk NUL prescan), returns
                 // at the first match (glibc's shape).
                 strstr_fused_firstbyte(haystack, needle.cast::<u8>(), needle_len)
             } else {
-                // Tracked buffer (keep the bound → preserves unterminated-buffer bounding)
-                // or a very long needle: full pre-scan + Two-Way memmem.
+                // Long needle: full pre-scan + Two-Way memmem.
                 let (hay_len, _) = scan_c_string(haystack, hay_bound);
                 if hay_len >= needle_len {
                     let hs = std::slice::from_raw_parts(haystack.cast::<u8>(), hay_len);
@@ -18094,6 +18147,65 @@ pub fn strlen_gate_old_for_bench() -> bool {
 #[inline(never)]
 pub fn strlen_gate_new_for_bench() -> bool {
     runtime_policy::bootstrap_passthrough_active() || runtime_policy::strict_passthrough_active()
+}
+
+#[cfg(test)]
+mod strstr_pair_tests {
+    use super::*;
+
+    #[test]
+    fn dense_misses_preserve_matches_across_scan_restarts() {
+        let mut storage = [0u8; 320];
+        for len in 4..=256 {
+            for (i, byte) in storage[..len].iter_mut().enumerate() {
+                *byte = if i % 2 == 0 { b'a' } else { b'x' };
+            }
+            storage[len - 3..=len].copy_from_slice(b"xaa\0");
+            let ptr = storage.as_ptr().cast::<c_char>();
+            // SAFETY: the initialized prefix ends in NUL at len.
+            let found = unsafe { strstr_pair(ptr, b'a', b'a') };
+            assert_eq!(found.cast_const(), ptr.wrapping_add(len - 2), "len={len}");
+            storage[len - 1] = 0;
+            let ptr = storage.as_ptr().cast::<c_char>();
+            // SAFETY: the prefix is now terminated one byte earlier.
+            assert!(
+                unsafe { strstr_pair(ptr, b'a', b'a') }.is_null(),
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn pair_matches_first_window_for_all_short_inputs() {
+        let alphabet = [b'a', b'B', 0xff];
+        let mut storage = [0xffu8; 128];
+        for len in 0..=7 {
+            for mut word in 0..3usize.pow(len as u32) {
+                let offset = 32 + word % 32;
+                let input = &mut storage[offset..];
+                for byte in &mut input[..len] {
+                    *byte = alphabet[word % 3];
+                    word /= 3;
+                }
+                input[len] = 0;
+                for first in alphabet {
+                    for second in alphabet {
+                        let expected = input[..len].windows(2).position(|w| w == [first, second]);
+                        let ptr = input.as_ptr().cast::<c_char>();
+                        // SAFETY: a terminator follows len nonzero bytes, and
+                        // both search bytes come from the nonzero alphabet.
+                        let actual = unsafe { strstr_pair(ptr, first, second) };
+                        assert_eq!(
+                            actual.cast_const(),
+                            expected.map_or(std::ptr::null(), |i| ptr.wrapping_add(i)),
+                            "input={:?} pair={first},{second}",
+                            &input[..len]
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
