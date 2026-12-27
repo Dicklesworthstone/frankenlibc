@@ -665,6 +665,7 @@ mod tests {
             host_observation: None,
             runtime_mode: None,
             printf: None,
+            iconv_lifetime: None,
         })
     }
     use crate::fixtures::FixtureSet;

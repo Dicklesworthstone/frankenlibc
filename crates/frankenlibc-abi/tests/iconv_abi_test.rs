@@ -66,6 +66,29 @@ fn iconv_open_utf8_to_utf16le() {
     assert_eq!(unsafe { iconv_close(cd) }, 0);
 }
 
+#[cfg(feature = "conformance-testing")]
+#[test]
+fn iconv_release_witness_tracks_only_the_original_descriptor() {
+    use frankenlibc_abi::iconv_abi::watch_descriptor_release;
+
+    assert!(watch_descriptor_release(ICONV_ERROR).is_none());
+    // SAFETY: the encoding names are live, NUL-terminated strings.
+    let open = || unsafe { iconv_open(c"UTF-16LE".as_ptr(), c"UTF-8".as_ptr()) };
+    let first = open();
+    let before = watch_descriptor_release(first as usize).expect("registered first descriptor");
+    let after = watch_descriptor_release(first as usize).expect("still registered");
+    assert!(!before());
+    // SAFETY: first is registered and exclusively owned by this test.
+    assert_eq!(unsafe { iconv_close(first) }, 0);
+
+    let second = open();
+    let second_released = watch_descriptor_release(second as usize).expect("registered second");
+    assert!(after(), "an address may be reused by the second open");
+    // SAFETY: second is a distinct successful open, closed once here.
+    assert_eq!(unsafe { iconv_close(second) }, 0);
+    assert!(second_released());
+}
+
 #[test]
 fn iconv_open_utf8_to_latin1() {
     let cd = unsafe { iconv_open(c_str(b"ISO-8859-1\0"), c_str(b"UTF-8\0")) };

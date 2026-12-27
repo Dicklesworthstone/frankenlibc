@@ -144,6 +144,15 @@ pub(crate) fn is_owned_handle(ptr: *mut c_void) -> bool {
     !ptr.is_null() && lookup_handle(ptr).is_some()
 }
 
+/// Observe the registered descriptor without keeping it alive across close.
+/// A later open can reuse the shim address, so follow the original allocation.
+#[cfg(feature = "conformance-testing")]
+#[must_use]
+pub fn watch_descriptor_release(address: usize) -> Option<impl FnOnce() -> bool> {
+    let descriptor = Arc::downgrade(lock_handles().get(&address)?);
+    Some(move || descriptor.strong_count() == 0)
+}
+
 /// Mark the handle's step as having skipped illegal input.
 ///
 /// SAFETY: `ptr` is a live handle from `register_handle`.

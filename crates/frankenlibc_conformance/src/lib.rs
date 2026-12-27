@@ -473,6 +473,16 @@ pub struct ErrorObservation {
     pub errno_after: Option<i32>,
 }
 
+/// Lifetime of a successful fixture iconv_open. The original address remains
+/// in ErrorObservation, captured before either provider closes its handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconvLifetime {
+    pub registered: bool,
+    pub close_return: i32,
+    pub released: bool,
+    pub host_close_return: Option<i32>,
+}
+
 /// The wire shape preserves the original output fields for fixture consumers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservedExecution {
@@ -485,6 +495,8 @@ pub struct ObservedExecution {
     pub host_observation: Option<Box<HostObservation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printf: Option<Box<PrintfObservation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iconv_lifetime: Option<IconvLifetime>,
 }
 
 /// Process policy is independent of fixture semantics. A modeled result may
@@ -1022,7 +1034,15 @@ pub fn execute_observed_fixture_case(
     let _scope = CaptureScope::enter();
     let mut host_observation = None;
     let mut printf = None;
-    let run = execute_with_reference(function, inputs, mode, &mut host_observation, &mut printf)?;
+    let mut iconv_lifetime = None;
+    let run = execute_with_reference(
+        function,
+        inputs,
+        mode,
+        &mut host_observation,
+        &mut printf,
+        &mut iconv_lifetime,
+    )?;
     runtime_mode.after = frankenlibc_abi::conformance_testing::published_mode().map(str::to_owned);
     let observation = match ERROR_CAPTURE.get() {
         Capture::Recorded(value) => Some(value),
@@ -1037,6 +1057,7 @@ pub fn execute_observed_fixture_case(
         observation,
         host_observation,
         printf,
+        iconv_lifetime,
     })
 }
 
@@ -1127,7 +1148,7 @@ pub fn execute_fixture_case(
     inputs: &serde_json::Value,
     mode: &str,
 ) -> Result<DifferentialExecution, String> {
-    execute_with_reference(function, inputs, mode, &mut None, &mut None)
+    execute_with_reference(function, inputs, mode, &mut None, &mut None, &mut None)
 }
 
 fn execute_with_reference(
@@ -1136,6 +1157,7 @@ fn execute_with_reference(
     mode: &str,
     host_observation: &mut Option<Box<HostObservation>>,
     printf: &mut Option<Box<PrintfObservation>>,
+    iconv_lifetime: &mut Option<IconvLifetime>,
 ) -> Result<DifferentialExecution, String> {
     // pthread keys are process-wide.  The TLS-key fixture arms reset and then
     // exercise that shared table, so they must not overlap another such arm.
@@ -1719,7 +1741,7 @@ fn execute_with_reference(
         "strtok" => execute_strtok_case(inputs, mode),
         "strtok_r" => execute_strtok_r_case(inputs, mode),
         // iconv lifecycle
-        "iconv_open" => execute_iconv_open_case(inputs, mode),
+        "iconv_open" => execute_iconv_open_case(inputs, mode, iconv_lifetime),
         "iconv_close" => execute_iconv_close_case(inputs, mode),
         "__pthread_cleanup_routine"
         | "__pthread_get_minstack"
@@ -17633,6 +17655,7 @@ fn execute_dlinfo_case(
 fn execute_iconv_open_case(
     inputs: &serde_json::Value,
     mode: &str,
+    lifetime: &mut Option<IconvLifetime>,
 ) -> Result<DifferentialExecution, String> {
     ensure_supported_mode(mode)?;
     let tocode = parse_string(inputs, "tocode")?;
@@ -17647,16 +17670,24 @@ fn execute_iconv_open_case(
     let opened = cd as usize != usize::MAX;
     observe_abi_return(cd as i64, !opened, Some(0));
     let impl_output = if opened {
+        let released = frankenlibc_abi::iconv_abi::watch_descriptor_release(cd as usize);
         // SAFETY: only close descriptors returned by this ABI.
-        if unsafe { frankenlibc_abi::iconv_abi::iconv_close(cd) } != 0 {
+        let close_return = unsafe { frankenlibc_abi::iconv_abi::iconv_close(cd) };
+        if close_return != 0 {
             return Err("failed to close fixture iconv descriptor".into());
         }
+        *lifetime = Some(IconvLifetime {
+            registered: released.is_some(),
+            close_return,
+            released: released.is_some_and(|check| check()),
+            host_close_return: None,
+        });
         String::from("VALID_DESCRIPTOR")
     } else {
         String::from("INVALID")
     };
 
-    // Host
+    // SAFETY: both encoding names are live NUL-terminated strings.
     let host_cd = unsafe { libc::iconv_open(to_cstr.as_ptr(), from_cstr.as_ptr()) };
     let host_valid = host_cd as isize != -1;
     let host_output = if host_valid {
@@ -17665,8 +17696,10 @@ fn execute_iconv_open_case(
         String::from("INVALID")
     };
     if host_valid {
-        unsafe {
-            libc::iconv_close(host_cd);
+        // SAFETY: this successful host open is closed exactly once by its provider.
+        let rc = unsafe { libc::iconv_close(host_cd) };
+        if let Some(observed) = lifetime {
+            observed.host_close_return = Some(rc);
         }
     }
     let host_parity = host_output == impl_output;

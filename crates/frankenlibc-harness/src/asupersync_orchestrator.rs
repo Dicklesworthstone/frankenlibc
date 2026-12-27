@@ -211,6 +211,75 @@ impl Trial {
     }
 }
 
+/// Matching raw addresses across processes cannot establish lifetime. Require
+/// independent open and close evidence even when both trials look identical.
+fn valid_iconv_lifetime(obs: &frankenlibc_fixture_exec::ObservedExecution) -> bool {
+    use frankenlibc_fixture_exec::{ErrorChannel, ErrorProvider, IconvLifetime};
+
+    let Some(open) = obs.observation else {
+        return false;
+    };
+    if open.provider != ErrorProvider::FrankenlibcAbi
+        || open.thread_id.is_none_or(|id| id <= 0)
+        || open.errno_before != Some(0)
+        || open.errno_after.is_none()
+    {
+        return false;
+    }
+    match (obs.run.impl_output.as_str(), open.return_value) {
+        ("INVALID", Some(-1)) => {
+            open.channel == ErrorChannel::Errno && obs.iconv_lifetime.is_none()
+        }
+        ("VALID_DESCRIPTOR", Some(handle)) if handle != 0 && handle != -1 => {
+            open.channel == ErrorChannel::Unspecified
+                && obs.iconv_lifetime
+                    == Some(IconvLifetime {
+                        registered: true,
+                        close_return: 0,
+                        released: true,
+                        host_close_return: Some(0),
+                    })
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn shadow_rejects_missing_or_inconsistent_iconv_lifetimes() -> Result<(), String> {
+    let execute = |from: &str| {
+        execute_observed_fixture_case(
+            "iconv_open",
+            &json!({"fromcode": from, "tocode": "UTF-16LE"}),
+            "strict",
+        )
+    };
+    let open = execute("UTF-8")?;
+    assert!(valid_iconv_lifetime(&open));
+    for (field, change) in [
+        ("/observation/thread_id", json!(null)),
+        ("/observation/errno_after", json!(null)),
+        ("/observation/return_value", json!(null)),
+        ("/observation/return_value", json!(-1)),
+        ("/observation/return_value", json!(0)),
+        ("/iconv_lifetime", json!(null)),
+        ("/iconv_lifetime/registered", json!(false)),
+        ("/iconv_lifetime/released", json!(false)),
+        ("/iconv_lifetime/close_return", json!(-1)),
+        ("/iconv_lifetime/host_close_return", json!(null)),
+        ("/iconv_lifetime/host_close_return", json!(-1)),
+    ] {
+        let mut wire = json!(open);
+        *wire.pointer_mut(field).ok_or("missing witness field")? = change;
+        let invalid = serde_json::from_value(wire).map_err(|e| e.to_string())?;
+        assert!(!valid_iconv_lifetime(&invalid), "{field}");
+    }
+    let mut failed = execute("NONEXISTENT-ENCODING")?;
+    assert!(valid_iconv_lifetime(&failed));
+    failed.iconv_lifetime = open.iconv_lifetime;
+    assert!(!valid_iconv_lifetime(&failed));
+    Ok(())
+}
+
 fn shadow_trial(
     sets: &[FixtureSet],
     isolated: bool,
@@ -220,10 +289,14 @@ fn shadow_trial(
 ) -> Result<Trial, String> {
     let route = if isolated { "isolated" } else { "direct" };
     let mut semantics = Vec::new();
+    let mut invalid_lifetime = None;
     let start = Instant::now();
     let run = run_with_executor(SHADOW_CAMPAIGN, sets, route, |case, mode| {
         let result = execute(case, mode);
         if let CaseExecution::Completed(obs) = &result {
+            if case.function == "iconv_open" && !valid_iconv_lifetime(obs) {
+                invalid_lifetime = Some(case.name.clone());
+            }
             let mut raw = obs.clone();
             raw.runtime_mode = None;
             if let Some(error) = &mut raw.observation {
@@ -241,6 +314,9 @@ fn shadow_trial(
     validate_suite_evidence(&rows, &run.suite, isolated)?;
     if rows.len() != semantics.len() || rows.is_empty() {
         return Err("incomplete shadow execution".into());
+    }
+    if let Some(name) = invalid_lifetime {
+        return Err(format!("invalid iconv_open lifetime for {name}"));
     }
     let mut streams = std::collections::BTreeMap::new();
     for row in &rows {

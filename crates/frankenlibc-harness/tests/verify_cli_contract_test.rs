@@ -395,11 +395,12 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
         let mut streams = BTreeMap::new();
         let mut indices = Vec::new();
         let mut denials = 0;
+        let mut opened = 0;
         require(
             rows.len() == json_array(trial, "semantics")?.len(),
             "missing raw results",
         )?;
-        for row in rows {
+        for (offset, row) in rows.iter().enumerate() {
             let index = controls
                 .iter()
                 .position(|r| r["trace_id"] == row["trace_id"])
@@ -435,12 +436,37 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
                     "missing hardened denial",
                 )?;
             }
+            if row["symbol"] == "iconv_open" {
+                let raw = &trial["semantics"][offset];
+                let handle = &raw["observation"]["return_value"];
+                require(
+                    *handle == row["errno_check"]["observation"]["return_value"],
+                    "lost raw iconv handle",
+                )?;
+                let life = &raw["iconv_lifetime"];
+                if row["actual"] == "VALID_DESCRIPTOR" {
+                    opened += 1;
+                    require(
+                        handle.is_i64()
+                            && *handle != -1
+                            && *handle != 0
+                            && life["registered"] == true
+                            && life["close_return"] == 0
+                            && life["released"] == true
+                            && life["host_close_return"] == 0,
+                        "missing descriptor registration or release",
+                    )?;
+                } else {
+                    require(*handle == -1 && life.is_null(), "closed a failed open")?;
+                }
+            }
         }
         require(
             indices.is_sorted_by(|a, b| a < b),
             "reordered or duplicate dispatch",
         )?;
         require(rows.len() != 99 || denials == 2, "lost a hardened denial")?;
+        require(rows.len() != 99 || opened == 2, "lost a successful open")?;
         if !isolated {
             let matches = |j: usize| {
                 rows[j]["passed"] == true
