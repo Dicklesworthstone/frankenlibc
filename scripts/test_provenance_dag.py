@@ -833,6 +833,14 @@ def test_duplicate_roadmap_owner():
     assert len(findings) == 1 and "Duplicate" in findings[0]["message"]
 
 
+STEADY_BUFFERS = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memset", "memmove")
+STEADY_SINGLE = (
+    "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
+    "tolower", "toupper", "btowc", "wctob", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc",
+    "__errno_location", "__h_errno_location",
+)
+
+
 def test_scope_does_not_promote_consistent_documents(tmp_path):
     gate = dag.ROOT / "scripts/check_claim_reconciliation.sh"
     env = dict(os.environ, FLC_GENTOO_RELEASE_DATA=str(tmp_path / "no campaign"),
@@ -875,8 +883,10 @@ def test_scope_does_not_promote_consistent_documents(tmp_path):
         required = {r["symbol"] for r in dag.parse((dag.ROOT / "support_matrix.json").read_bytes())["symbols"]
                     if r.get("perf_class") in ("strict_hotpath", "hardened_hotpath")}
         assert set(steady["plan"]["required"]) == required
-        assert set(steady["plan"]["uncovered"]) == required - {"strlen", "memcmp", "memcpy", "strcmp"}
-        assert len(steady["plan"]["operations"]) == 8 and steady["plan"]["lengths"] == [0, 1, 7, 15, 31, 63]
+        assert set(steady["plan"]["uncovered"]) == required - set(STEADY_BUFFERS + STEADY_SINGLE)
+        buffers = {f"{s}-{kind}" for s in STEADY_BUFFERS for kind in ("stack", "heap")}
+        assert sorted(steady["plan"]["operations"]) == sorted(buffers | set(STEADY_SINGLE))
+        assert steady["plan"]["lengths"] == [0, 1, 7, 15, 31, 63]
         assert all(symbol in text for symbol in steady["plan"]["uncovered"])
         startup = checks["interposition_and_startup"]["startup"]
         assert startup["status"] == "incomplete" and "FLC_CLAIM_RECON_STARTUP=1" in startup["reason"]
@@ -2012,6 +2022,56 @@ def test_steady_state_rejects_bad_trials_even_when_the_aggregates_match(tmp_path
             replay([dict(rows[0], log_sha256=dag.digest(log)), *rows[1:]])
 
 
+def test_steady_state_scalar_domain_and_timed_tail():
+    from check_membrane_access import steady_trials
+
+    plan = claims.steady_requirements()
+    trials = list(steady_trials(plan))
+    assert len(trials) == 12 * 3 * (len(STEADY_BUFFERS) * 2 * 6 + len(STEADY_SINGLE))
+    assert {n for _, op, n, _ in trials if op in STEADY_SINGLE} == {0}
+    for symbol in ("btowc", "wctob"):
+        values, checksum = claims.steady_scalar_reference(symbol, 385)
+        assert values == [-1, *range(128)] + [-1] * 128
+        assert checksum == 2 * sum(range(128)) + 129 * 0xFFFFFFFF
+    classes, checksum = claims.steady_scalar_reference("__ctype_b_loc", 259)
+    assert checksum == 259 and classes[:128] == [0] * 128
+    assert classes[128:129] == [2] and classes[128 + 9] == 0x2003
+    assert classes[128 + 65] == 0xD508 and classes[128 + 255] == 0
+    for symbol in ("tolower", "toupper"):
+        values, checksum = claims.steady_scalar_reference(f"__ctype_{symbol}_loc", 11)
+        assert values[:128] == [*range(128, 255), -1] and checksum == 11
+        assert values[128 + 65] == values[128 + 97] == (97 if symbol == "tolower" else 65)
+
+
+@pytest.mark.parametrize("operation", ("isalpha", "__ctype_tolower_loc", "__h_errno_location"))
+def test_steady_state_requires_the_full_scalar_vector_even_when_checksum_matches(tmp_path, operation):
+    candidate = tmp_path / "candidate.so"
+    candidate.write_bytes(b"parser control")
+    root = tmp_path / "raw"
+    live = steady_parser_inputs(root, candidate, "1" * 40, "2" * 32)
+    plan = dict(live["plan"], operations=[operation], required=[operation])
+    raw = root / "samples.jsonl"
+    rows = [dag.parse(line) for line in raw.read_bytes().splitlines()]
+    values, checksum = claims.steady_scalar_reference(operation, 10)
+    for row in rows:
+        row["command"][3:5] = [operation, "0"]
+        row["stdout"] = json.dumps(dict(dag.parse(row["stdout"]), operation=operation, length=0,
+                                        checksum=checksum, values=values))
+    original = dag.parse(rows[0]["stdout"])
+
+    def replay(**changes):
+        rows[0]["stdout"] = json.dumps(dict(original, **changes))
+        raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return claims.steady_evidence(root, plan, candidate, live["run_id"])
+
+    assert set(replay()["cases"]) == {f"{arm}/{operation}/0" for arm in ("strict", "hardened")}
+    for bad in (None, values[1:], [False, *values[1:]], [*values[:-1], values[-1] + 1]):
+        with pytest.raises(ValueError, match=f"steady-state values .* hardened/{operation}"):
+            replay(values=bad)
+    with pytest.raises(ValueError, match="steady-state sample"):
+        replay(checksum=checksum + 1)
+
+
 def test_steady_state_pairs_before_aggregation_and_preserves_worst_hardened_batch():
     from check_membrane_access import paired_overhead
 
@@ -2057,12 +2117,12 @@ def test_steady_state_inventory_cannot_shrink_from_one_missing_row(tmp_path, mon
     shutil.copy2(dag.ROOT / claims.STEADY_POLICY, root)
     monkeypatch.setattr(claims, "REPO_ROOT", tmp_path)
     rows = [dict(symbol=name, perf_class="strict_hotpath")
-            for name in ("strlen", "memcmp", "strcmp", "memcpy", "memmove")]
+            for name in STEADY_BUFFERS + STEADY_SINGLE + ("memchr",)]
     support = tmp_path / "support_matrix.json"
     latency = root / "symbol_latency_baseline.v1.json"
     for path in (support, latency):
         path.write_text(json.dumps(dict(symbols=rows)))
-    assert claims.steady_requirements()["uncovered"] == ["memmove"]
+    assert claims.steady_requirements()["uncovered"] == ["memchr"]
     for path in (support, latency):
         for invalid in [rows[:-1], rows + rows[-1:], rows[:-1] + [dict(rows[-1], perf_class="coldpath")]]:
             path.write_text(json.dumps(dict(symbols=invalid)))

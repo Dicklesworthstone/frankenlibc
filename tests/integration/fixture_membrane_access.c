@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
 /* Each invocation is a fresh LD_PRELOAD process. No access to a test hook is
  * required, and provider rejection happens before any fault injection. Build
@@ -72,6 +73,120 @@ static void print_json_string(const char *text) {
     putchar('"');
 }
 
+static int report_benchmark(const char *library, int host, const char *operation,
+                            unsigned long n, unsigned long iterations, int64_t elapsed,
+                            uint64_t checksum, const int *values, size_t count) {
+    if (elapsed <= 0) return 1;
+    printf("{\"operation\":\"%s\",\"length\":%lu,\"iterations\":%lu,"
+           "\"elapsed_ns\":%lld,\"checksum\":%llu,\"provider\":",
+           operation, n, iterations, (long long)elapsed, (unsigned long long)checksum);
+    print_json_string(library);
+    if (values) {
+        printf(",\"values\":[");
+        for (size_t i = 0; i < count; ++i) printf("%s%d", i ? "," : "", values[i]);
+        putchar(']');
+    }
+    /* Bind claim samples to their launch and CPU outside the timed interval.
+     * The runtime's own exit summary supplies the mode for the same PID. */
+    const char *trial = getenv("FLC_STEADY_TRIAL");
+    if (trial) {
+        int math = 0;
+        if (!host) {
+            int (*enabled)(void) = required_symbol("__frankenlibc_is_runtime_math_enabled", library);
+            math = enabled();
+        }
+        printf(",\"pid\":%ld,\"cpu\":%d,\"math\":%d,\"trial\":", (long)getpid(), sched_getcpu(), math);
+        print_json_string(trial);
+    }
+    printf(",\"glibc_version\":\"%s\"}\n", gnu_get_libc_version());
+    return 0;
+}
+
+/* Preserve the entire C-locale result vector for independent replay. Only
+ * the exported operation and its checksum belong inside the timed loop. */
+static int benchmark_scalar(const char *library, int host, const char *operation,
+                            unsigned long iterations) {
+    static const char *const byte_ops[] = {
+        "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct",
+        "isspace", "isupper", "isxdigit", "tolower", "toupper"
+    };
+    int (*byte_fn)(int) = NULL;
+    for (size_t j = 0; j < sizeof byte_ops / sizeof *byte_ops; ++j)
+        if (!strcmp(operation, byte_ops[j])) byte_fn = required_symbol(operation, library);
+    wint_t (*widen)(int) = NULL;
+    int (*narrow)(wint_t) = NULL;
+    const unsigned short **(*classes)(void) = NULL;
+    const int32_t **(*mapping)(void) = NULL;
+    int *(*slot)(void) = NULL;
+    const void *address = NULL;
+    int values[384];
+    size_t count = 257;
+    if (byte_fn) {
+        for (int c = -1; c <= 255; ++c) values[c + 1] = byte_fn(c);
+    } else if (!strcmp(operation, "btowc")) {
+        widen = required_symbol(operation, library);
+        for (int c = -1; c <= 255; ++c) {
+            wint_t value = widen(c);
+            values[c + 1] = value == WEOF ? -1 : (int)value;
+        }
+    } else if (!strcmp(operation, "wctob")) {
+        narrow = required_symbol(operation, library);
+        values[0] = narrow(WEOF);
+        for (int c = 0; c <= 255; ++c) values[c + 1] = narrow((wint_t)c);
+    } else if (!strcmp(operation, "__ctype_b_loc")) {
+        classes = required_symbol(operation, library);
+        const unsigned short **p = classes();
+        if (!p || !*p) return 1;
+        address = p;
+        count = 384;
+        for (int c = -128; c <= 255; ++c) values[c + 128] = (*p)[c];
+    } else if (!strcmp(operation, "__ctype_tolower_loc") || !strcmp(operation, "__ctype_toupper_loc")) {
+        mapping = required_symbol(operation, library);
+        const int32_t **p = mapping();
+        if (!p || !*p) return 1;
+        address = p;
+        count = 384;
+        for (int c = -128; c <= 255; ++c) values[c + 128] = (*p)[c];
+    } else if (!strcmp(operation, "__errno_location") || !strcmp(operation, "__h_errno_location")) {
+        int *(*err)(void) = required_symbol("__errno_location", library);
+        int *(*herr)(void) = required_symbol("__h_errno_location", library);
+        slot = !strcmp(operation, "__errno_location") ? err : herr;
+        int *a = err(), *b = herr();
+        if (!a || !b || a == b) return 1;
+        int old_a = *a, old_b = *b;
+        *a = 117;
+        *b = 239;
+        if (err() != a || herr() != b) return 1;
+        values[0] = *a;
+        values[1] = *b;
+        *a = old_a;
+        *b = old_b;
+        count = 2;
+        address = slot == err ? a : b;
+    } else return 2;
+
+    uint64_t checksum = 0;
+    struct timespec start, finish;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) return 2;
+    if (byte_fn) {
+        for (unsigned long i = 0; i < iterations; ++i) checksum += (uint32_t)byte_fn(i & 255);
+    } else if (widen) {
+        for (unsigned long i = 0; i < iterations; ++i) checksum += (uint32_t)widen(i & 255);
+    } else if (narrow) {
+        for (unsigned long i = 0; i < iterations; ++i) checksum += (uint32_t)narrow(i & 255);
+    } else if (classes) {
+        for (unsigned long i = 0; i < iterations; ++i) checksum += classes() == address;
+    } else if (mapping) {
+        for (unsigned long i = 0; i < iterations; ++i) checksum += mapping() == address;
+    } else {
+        for (unsigned long i = 0; i < iterations; ++i) checksum += slot() == address;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &finish)) return 2;
+    int64_t elapsed = (int64_t)(finish.tv_sec - start.tv_sec) * 1000000000 +
+                      finish.tv_nsec - start.tv_nsec;
+    return report_benchmark(library, host, operation, 0, iterations, elapsed, checksum, values, count);
+}
+
 /* Valid warmed calls only. Fault probes below remain fresh/cold processes.
  * Every length is reported separately; a mixed-length average cannot hide a
  * short-call budget miss. Both heap allocation and operations use one provider. */
@@ -89,7 +204,9 @@ static int benchmark(const char *library, const char *operation,
     int compare = strcmp(operation, "memcmp-stack") == 0 || strcmp(operation, "memcmp-heap") == 0;
     int strings = strcmp(operation, "strcmp-stack") == 0 || strcmp(operation, "strcmp-heap") == 0;
     int copy = strcmp(operation, "memcpy-stack") == 0 || strcmp(operation, "memcpy-heap") == 0;
-    if (!(length || compare || strings || copy)) return 2;
+    int bounded = strcmp(operation, "strnlen-stack") == 0 || strcmp(operation, "strnlen-heap") == 0;
+    int move = strcmp(operation, "memmove-stack") == 0 || strcmp(operation, "memmove-heap") == 0;
+    int fill = strcmp(operation, "memset-stack") == 0 || strcmp(operation, "memset-heap") == 0;
     int heap = strstr(operation, "-heap") != NULL;
     int host = strcmp(library, "host") == 0;
     Dl_info info;
@@ -101,6 +218,8 @@ static int benchmark(const char *library, const char *operation,
         }
         library = info.dli_fname;
     }
+    if (!(length || compare || strings || copy || bounded || move || fill))
+        return n ? 2 : benchmark_scalar(library, host, operation, iterations);
     bind_symbols(library);
     int (*compare_strings)(const char *, const char *) = NULL;
     if (strings) compare_strings = required_symbol("strcmp", library);
@@ -114,9 +233,16 @@ static int benchmark(const char *library, const char *operation,
     if ((compare || strings) && n) right[n - 1] = 0x36;
     /* Resolve dispatch and warm validation before the timed interval. */
     if (length) (void)string_length((const char *)left);
+    else if (bounded) {
+        /* Require the bound to stop the scan even without a terminator. */
+        left[n] = 0x35;
+        (void)bounded_length((const char *)left, n);
+    }
     else if (strings) (void)compare_strings((const char *)left, (const char *)right);
-    else if (copy) {
-        (void)copy_bytes(right, left, n);
+    else if (copy || move || fill) {
+        if (fill) (void)fill_bytes(right, 0x35, n);
+        else if (move) (void)move_bytes(right, left, n);
+        else (void)copy_bytes(right, left, n);
         store_pattern(right, CAPACITY, 0x67);
     } else (void)compare_bytes(left, right, n);
     struct timespec start, finish;
@@ -126,6 +252,15 @@ static int benchmark(const char *library, const char *operation,
     if (length) {
         for (unsigned long i = 0; i < iterations; ++i)
             checksum += string_length((const char *)left);
+    } else if (bounded) {
+        for (unsigned long i = 0; i < iterations; ++i)
+            checksum += bounded_length((const char *)left, n);
+    } else if (fill) {
+        for (unsigned long i = 0; i < iterations; ++i)
+            checksum += fill_bytes(right, 0x35, n) == right;
+    } else if (move) {
+        for (unsigned long i = 0; i < iterations; ++i)
+            checksum += move_bytes(right, left, n) == right;
     } else if (copy) {
         for (unsigned long i = 0; i < iterations; ++i)
             checksum += copy_bytes(right, left, n) == right;
@@ -145,33 +280,17 @@ static int benchmark(const char *library, const char *operation,
     if (clock_gettime(CLOCK_MONOTONIC, &finish)) { perror("clock_gettime"); return 2; }
     int64_t elapsed = (int64_t)(finish.tv_sec - start.tv_sec) * 1000000000 +
                       finish.tv_nsec - start.tv_nsec;
-    uint64_t expected = length ? (uint64_t)n * iterations : (n ? iterations / 2 : 0);
-    if (copy || strings) expected = iterations;
-    int bytes_ok = !copy || (matches(right, n, 0x35) && matches(right + n, CAPACITY - n, 0x67) &&
-                             matches(left, n, 0x35) && left[n] == 0);
+    uint64_t expected = compare ? (n ? iterations / 2 : 0) : iterations;
+    if (length || bounded) expected = (uint64_t)n * iterations;
+    int bytes_ok = !(copy || move || fill) ||
+                   (matches(right, n, 0x35) && matches(right + n, CAPACITY - n, 0x67) &&
+                    matches(left, n, 0x35) && left[n] == 0);
     if (heap) { release_bytes(left); release_bytes(right); }
     if (checksum != expected || mismatches || !bytes_ok || elapsed <= 0) {
         fprintf(stderr, "benchmark result mismatch or nonpositive clock interval\n");
         return 1;
     }
-    printf("{\"operation\":\"%s\",\"length\":%lu,\"iterations\":%lu,"
-           "\"elapsed_ns\":%lld,\"checksum\":%llu,\"provider\":",
-           operation, n, iterations, (long long)elapsed, (unsigned long long)checksum);
-    print_json_string(library);
-    /* Bind claim samples to their launch and CPU outside the timed interval.
-     * The runtime's own exit summary supplies the mode for the same PID. */
-    const char *trial = getenv("FLC_STEADY_TRIAL");
-    if (trial) {
-        int math = 0;
-        if (!host) {
-            int (*enabled)(void) = required_symbol("__frankenlibc_is_runtime_math_enabled", library);
-            math = enabled();
-        }
-        printf(",\"pid\":%ld,\"cpu\":%d,\"math\":%d,\"trial\":", (long)getpid(), sched_getcpu(), math);
-        print_json_string(trial);
-    }
-    printf(",\"glibc_version\":\"%s\"}\n", gnu_get_libc_version());
-    return 0;
+    return report_benchmark(library, host, operation, n, iterations, elapsed, checksum, NULL, 0);
 }
 
 int main(int argc, char **argv) {

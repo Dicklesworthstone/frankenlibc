@@ -95,7 +95,17 @@ def paired_latency(samples, cases, count):
 
 
 SHORT_LENGTHS = (0, 1, 7, 15, 31, 63)
-STEADY_SYMBOLS = ("strlen", "memcmp", "strcmp", "memcpy")
+STEADY_MEMORY = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memmove", "memset")
+STEADY_SCALARS = (
+    "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
+    "tolower", "toupper", "btowc", "wctob", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc",
+    "__errno_location", "__h_errno_location",
+)
+
+
+def steady_lengths(plan, operation):
+    # Scalar calls have no buffer. Run them once per arm and round.
+    return (0,) if operation in STEADY_SCALARS else plan["lengths"]
 
 
 def steady_trials(plan):
@@ -104,7 +114,7 @@ def steady_trials(plan):
     for index in range(-plan["warmups"], plan["samples"]):
         offset = index % len(arms)
         for operation in plan["operations"]:
-            for length in plan["lengths"]:
+            for length in steady_lengths(plan, operation):
                 for arm in arms[offset:] + arms[:offset]:
                     yield index, operation, length, arm
 
@@ -154,7 +164,7 @@ def paired_overhead(samples, plan):
     if type(iterations) is not int or iterations <= 0 or type(plan["samples"]) is not int or plan["samples"] < 3:
         raise ValueError("steady-state comparisons need positive iterations and at least three measured rounds")
     for op in plan["operations"]:
-        for length in plan["lengths"]:
+        for length in steady_lengths(plan, op):
             def times(arm):
                 values = samples.get((op, length, arm), ())
                 if len(values) != plan["samples"] or any(type(v) is not int or v <= 0 for v in values):

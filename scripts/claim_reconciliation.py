@@ -1867,7 +1867,9 @@ def steady_requirements():
     baseline = REPO_ROOT / "tests/conformance/symbol_latency_baseline.v1.json"
     rows = dag.parse(matrix.read_bytes())["symbols"]
     classes = {row["symbol"]: row.get("perf_class") for row in rows}
-    dag.require(len(classes) == len(rows) and all(classes.get(s) == "strict_hotpath" for s in bench.STEADY_SYMBOLS),
+    symbols = bench.STEADY_MEMORY + bench.STEADY_SCALARS
+    dag.require(len(classes) == len(rows) and len(set(symbols)) == len(symbols)
+                and all(classes.get(s) == "strict_hotpath" for s in symbols),
                 "duplicate symbols or missing steady-state hot paths")
     hot = {s: c for s, c in classes.items() if c in ("strict_hotpath", "hardened_hotpath")}
     inventory = dag.parse(baseline.read_bytes())["symbols"]
@@ -1882,8 +1884,9 @@ def steady_requirements():
     dag.require(budgets == {"strict": 20, "hardened": 200} and guard["max_repeat_runs"] == 10
                 and guard["max_coefficient_of_variation_pct"] == 15 and guard["load_guard"]["enabled"] is True
                 and guard["load_guard"]["max_load_factor"] == 0.85, "unexpected steady-state budget policy")
-    return dict(required=required, uncovered=sorted(set(required) - set(bench.STEADY_SYMBOLS)),
-                operations=[f"{symbol}-{kind}" for symbol in bench.STEADY_SYMBOLS for kind in ("stack", "heap")],
+    buffers = [f"{symbol}-{kind}" for symbol in bench.STEADY_MEMORY for kind in ("stack", "heap")]
+    return dict(required=required, uncovered=sorted(set(required) - set(symbols)),
+                operations=buffers + list(bench.STEADY_SCALARS),
                 lengths=list(bench.SHORT_LENGTHS), iterations=200_000, warmups=2, samples=guard["max_repeat_runs"],
                 budgets=budgets, max_cv_pct=guard["max_coefficient_of_variation_pct"],
                 max_load_factor=guard["load_guard"]["max_load_factor"], policy_sha256=dag.digest(policy),
@@ -1904,6 +1907,42 @@ def steady_plan(fixtures):
                 host_sha256=dag.digest(host), cpu=min(os.sched_getaffinity(0)))
 
 
+def steady_scalar_reference(operation, iterations):
+    """Derive GNU C-locale results independently of both loaded libraries."""
+    import socket
+
+    if operation in ("__errno_location", "__h_errno_location"):
+        return [117, 239], iterations
+
+    def value(c):
+        byte = bytes([c & 255])
+        if operation in ("btowc", "wctob"):
+            return c if c < 128 else -1
+        if operation in ("tolower", "__ctype_tolower_loc"):
+            return -1 if c == -1 else byte.lower()[0]
+        if operation in ("toupper", "__ctype_toupper_loc"):
+            return -1 if c == -1 else byte.upper()[0]
+        # GNU stores the twelve classification bits in network byte order.
+        graph = 33 <= c <= 126
+        tests = dict(isupper=byte.isupper(), islower=byte.islower(), isalpha=byte.isalpha(),
+                     isdigit=byte.isdigit(), isxdigit=byte in b"0123456789ABCDEFabcdef",
+                     isspace=byte.isspace(), isprint=32 <= c <= 126, isgraph=graph,
+                     isblank=c in (9, 32), iscntrl=0 <= c < 32 or c == 127,
+                     ispunct=graph and not byte.isalnum(), isalnum=byte.isalnum())
+        if operation != "__ctype_b_loc" and operation not in tests:
+            raise ValueError(f"unknown steady-state scalar {operation}")
+        return socket.htons(sum(1 << bit for bit, (name, matches) in enumerate(tests.items())
+                                if matches and operation in (name, "__ctype_b_loc")))
+
+    if operation.startswith("__ctype_"):
+        return [value(c) for c in range(-128, 256)], iterations
+    values = [value(c) for c in range(-1, 256)]
+    # The timed loop cycles through unsigned bytes only, casting WEOF/EOF to uint32_t.
+    cycle = [v & 0xFFFFFFFF for v in values[1:]]
+    rounds, tail = divmod(iterations, 256)
+    return values, rounds * sum(cycle) + sum(cycle[:tail])
+
+
 def steady_evidence(directory, plan, library, run_id):
     """Replay the ordered raw batches, including warmups and the launcher's PID for each log."""
     import check_membrane_access as bench
@@ -1914,6 +1953,8 @@ def steady_evidence(directory, plan, library, run_id):
     lines = raw.splitlines()
     expected = list(bench.steady_trials(plan))
     dag.require(len(lines) == len(expected), f"steady-state expected {len(expected)} trials, got {len(lines)}")
+    count = plan["iterations"]
+    scalars = {op: steady_scalar_reference(op, count) for op in plan["operations"] if op in bench.STEADY_SCALARS}
     samples = defaultdict(list)
     logs = set()
     for number, (index, operation, length, arm) in enumerate(expected):
@@ -1926,9 +1967,17 @@ def steady_evidence(directory, plan, library, run_id):
                     and type(pid) is int and 0 < pid < 2**31 and type(row["exit_code"]) is int
                     and row["exit_code"] == 0 and row["stderr"] == "", f"steady-state launch mismatch {trial}")
         data = dag.parse(row["stdout"])
-        count = plan["iterations"]
         checksum = count
-        if operation.startswith("strlen-"):
+        if operation in scalars:
+            values, checksum = scalars[operation]
+            actual = data.get("values")
+            label = f"steady-state values {trial} {arm}/{operation}"
+            dag.require(isinstance(actual, list) and len(actual) == len(values), f"{label} missing or wrong length")
+            for position, (got, want) in enumerate(zip(actual, values, strict=True)):
+                if type(got) is not int or got != want:
+                    first = {257: -1, 384: -128}.get(len(values), 0)
+                    raise ValueError(f"{label} index {first + position} expected {want}, got {got!r}")
+        elif operation.startswith(("strlen-", "strnlen-")):
             checksum = length * count
         elif operation.startswith("memcmp-"):
             checksum = count // 2 if length else 0
@@ -2882,6 +2931,8 @@ def scoped_markdown(report):
                 if observed := result.get("observations"):
                     lines += [f"Ran {observed['trials']} processes and verified {observed['mode_logs']} mode logs. "
                               "Each value measures a batch of warmed calls in nanoseconds per call. "
+                              "Stack and heap lengths are in bytes. Scalar calls use length zero. "
+                              "The caller checks the C locale and single-thread error slots. "
                               "Paired overhead uses the median of within-round differences. "
                               "These measurements do not establish single-call tail latency.", "",
                               "| Mode / operation / bytes | Pairs | Host | Candidate | Overhead | Budget | Max batch | CV % | Result |",
