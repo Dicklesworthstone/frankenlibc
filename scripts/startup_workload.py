@@ -447,6 +447,118 @@ def host_libc():
     raise ValueError("no loaded host libc.so.6 for startup comparison")
 
 
+def profile_mappings(events, program, library, preload):
+    """Check executable mappings in the same exec image as the interpreter."""
+    images = {}
+    matches = []
+    for line in events.splitlines():
+        if match := re.search(r"PERF_RECORD_COMM exec: .*:(\d+)/\d+$", line):
+            pid = int(match[1])
+            images[pid] = set()
+        elif match := re.search(r"PERF_RECORD_MMAP2? (\d+)/\d+: .*: r-x[ps] (/.+)$", line):
+            pid = int(match[1])
+            if pid not in images:
+                continue
+            image = images[pid]
+            image.add(match[2])
+            if match[2] == program:
+                matches.append((pid, image))
+    if not matches or any((library in image) != preload for _, image in matches):
+        raise ValueError("missing interpreter or wrong preload in perf mappings")
+    return [pid for pid, _ in matches]
+
+
+def python_profile(directory, library, timeout, frequency, *argv):
+    """Keep perf and loader diagnostics out of the three paired timing rounds."""
+    modes = ("baseline", "strict", "hardened")
+    timeout, frequency = int(timeout), int(frequency)
+    if timeout <= 0 or frequency < 0:
+        raise ValueError("invalid Python profile settings")
+    program = shutil.which(argv[0])
+    if not program:
+        raise ValueError(f"missing executable {argv[0]}")
+    command = [os.path.abspath(program), *argv[1:]]
+    executable = str(Path(program).resolve(strict=True))
+    library = str(Path(library).resolve(strict=True))
+    digest = file_digest(library, plugin=True)
+    original = file_digest(command[0])
+    host = host_libc()
+    rows = {mode: {"samples_ns": [], "errors": []} for mode in modes}
+    report = dict(library=library, library_sha256=digest, executable=executable,
+                  executable_sha256=original, command_sha256=latency_command(command), modes=rows,
+                  timing="median of three rotating rounds including timeout and env, excluding perf")
+    clean = os.environ.copy()
+    for key in ("LD_PRELOAD", "LD_AUDIT", "LD_DEBUG", "LD_DEBUG_OUTPUT", "FRANKENLIBC_MODE"):
+        clean.pop(key, None)
+    # Keep timeout on the host. Its process group also bounds descendants of
+    # the workload. Inject LD_PRELOAD only after the wrapper starts.
+    limit = ["timeout", "--kill-after=1", "--", str(timeout)]
+    launches = {"baseline": [], **{m: [f"LD_PRELOAD={library}", f"FRANKENLIBC_MODE={m}"]
+                                  for m in ("strict", "hardened")}}
+    expected = None
+    for mode, row in rows.items():
+        env = launches[mode]
+        data = directory / f"{mode}.perf.data"
+        flags = ["-F", str(frequency)] if frequency else []
+        record = ["perf", "record", *flags, "-g", "-o", str(data), "--", "env", *env, *command]
+        result = subprocess.run([*limit, *record], env=clean, capture_output=True, timeout=timeout + 5)
+        (directory / f"{mode}.record.stderr").write_bytes(result.stderr)
+        row.update(profile_exit=result.returncode, stdout_sha256=hashlib.sha256(result.stdout).hexdigest())
+        if mode == "baseline":
+            expected = result.stdout
+        try:
+            if result.returncode:
+                raise ValueError(f"perf record exited {result.returncode}")
+            if result.stdout != expected:
+                raise ValueError("workload stdout differs from baseline")
+            trace = subprocess.run(["perf", "script", "--show-mmap-events", "--show-task-events",
+                                    "-F", "comm,pid", "-i", str(data)], env=clean, capture_output=True,
+                                   timeout=max(timeout, 10))
+            if trace.returncode:
+                raise ValueError(f"perf script failed with exit {trace.returncode}")
+            row["mapped_pids"] = profile_mappings(trace.stdout.decode(errors="replace"),
+                                                   executable, library, mode != "baseline")
+            probe = subprocess.run([*limit, "env", "LD_DEBUG=bindings", *env, *command],
+                                   env=clean, capture_output=True, timeout=timeout + 5)
+            if probe.returncode or probe.stdout != expected:
+                raise ValueError("loader probe failed or changed workload stdout")
+            row["bindings"] = allocation_bindings(probe.stderr, command[0], "python3",
+                                                  host if mode == "baseline" else library)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            row["errors"].append(str(exc))
+
+    # Each arm runs once at every position. Retain the raw nanoseconds so
+    # consumers can distinguish elapsed workload time from profiler startup.
+    for index in range(len(modes)):
+        if any(row["errors"] for row in rows.values()):
+            break
+        for mode in modes[index:] + modes[:index]:
+            timed = [*limit, "env", *launches[mode], *command]
+            start = time.perf_counter_ns()
+            try:
+                result = subprocess.run(timed, env=clean, capture_output=True, timeout=timeout + 5)
+            except subprocess.TimeoutExpired:
+                rows[mode]["errors"].append("workload timed out")
+                break
+            elapsed = time.perf_counter_ns() - start
+            if result.returncode or result.stdout != expected or result.stderr or elapsed <= 0:
+                rows[mode]["errors"].append(
+                    f"invalid timing round {index + 1}, exit {result.returncode}, "
+                    f"stdout matched {result.stdout == expected}, stderr bytes {len(result.stderr)}")
+                break
+            rows[mode]["samples_ns"].append(elapsed)
+    if file_digest(library, plugin=True) != digest or file_digest(command[0]) != original:
+        raise ValueError("Python profiling inputs changed during execution")
+    report["ok"] = all(not row["errors"] and len(row["samples_ns"]) == 3 for row in rows.values())
+    for mode, row in rows.items():
+        row["median_ns"] = sorted(row["samples_ns"])[1] if report["ok"] else None
+        for reason in row["errors"]:
+            print(f"{mode}: {reason}", file=sys.stderr)
+    with (directory / "workload.json").open("x") as stream:
+        json.dump(report, stream, indent=2)
+    return report
+
+
 def rlimit_symbols(imports, functions):
     """FORTIFY may redirect the fixture's stdio calls to checked exports."""
     required = {"malloc", "free", "setrlimit", "mmap"}
@@ -890,6 +1002,10 @@ if __name__ == "__main__":
         action, filename, *args = sys.argv[1:]
         if action == "baseline-isa" and len(args) >= 5:
             baseline_isa_programs(Path(filename), *args)
+        elif action == "python-profile" and len(args) >= 4:
+            result = python_profile(Path(filename), *args)
+            for mode, row in result["modes"].items():
+                print(mode, row["profile_exit"], row["median_ns"] or 0)
         elif action == "latency":
             raise SystemExit(latency_gate(filename, args))
         elif action == "record" and args:
@@ -910,7 +1026,8 @@ if __name__ == "__main__":
                 for field in (str(len(argv)), mode, label, program, *argv):
                     sys.stdout.buffer.write(field.encode() + b"\0")
         else:
-            raise ValueError("expected record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME, "
+            raise ValueError("expected python-profile DIR LIB TIMEOUT FREQUENCY COMMAND..., "
+                             "record FILE COMMAND..., verify FILE SHA256, plan RUN_DIR HOSTNAME, "
                              "replay RUN_DIR HOSTNAME CASE..., rlimit, latency GATE [--out-dir DIR] "
                              "or baseline-isa DIR QEMU LIB SHA256 TIMEOUT CPU...")
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:

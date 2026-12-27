@@ -10,6 +10,7 @@
 # Outputs deterministic top-N hot-symbol lists for regression detection.
 # Artifact: target/perf/python3_preload_profile/<trace-id>/
 set -euo pipefail
+unset LD_PRELOAD LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT FRANKENLIBC_MODE
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_ROOT="${ROOT}/target/perf/python3_preload_profile"
@@ -24,19 +25,6 @@ WORKLOAD_SCRIPT='print("done")'
 # Human-readable workload description. Summary generation below JSON-encodes
 # every string field before embedding it in the heredoc.
 WORKLOAD_DESC="python3 -c '${WORKLOAD_SCRIPT}'"
-
-LIB_CANDIDATES=(
-  "${FRANKENLIBC_LIB:-}"
-  "${ROOT}/target/release/libfrankenlibc_abi.so"
-  "${CARGO_TARGET_DIR:-/data/tmp/cargo-target}/release/libfrankenlibc_abi.so"
-)
-
-find_lib() {
-  for c in "${LIB_CANDIDATES[@]}"; do
-    [[ -n "$c" && -f "$c" ]] && { echo "$c"; return 0; }
-  done
-  return 1
-}
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -61,22 +49,25 @@ require_positive_integer "PERF_FREQ" "${PERF_FREQ}"
 require_positive_integer "TIMEOUT_SEC" "${TIMEOUT_SEC}"
 
 command -v python3 >/dev/null 2>&1 || die "python3 not found"
+LIB_PATH="$("$ROOT/scripts/rch_build_preflight.sh" --smoke-library --fixtures)"
 command -v perf >/dev/null 2>&1 || die "perf not found"
 
-LIB_PATH="$(find_lib)" || die "libfrankenlibc_abi.so not found; build with: RCH_ENV_ALLOWLIST=CARGO_TARGET_DIR rch exec -- cargo build -p frankenlibc-abi --release"
-
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_ROOT}"
+mkdir "${OUT_DIR}"
 RUN_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 GIT_COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo "unknown")"
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
 declare -A PROFILE_RESULTS
+profile_ok=true
 
 capture_profile() {
-  local label="$1"
-  local ld_preload="${2:-}"
-  local mode_env="${3:-}"
+  local label="$1" exit_code="$2" median_ns="$3" signal_name
+  local elapsed_ms=null
+  if (( median_ns > 0 )); then
+    elapsed_ms="$(awk -v ns="$median_ns" 'BEGIN {printf "%.6f", ns / 1000000}')"
+  fi
   local perf_data="${OUT_DIR}/${label}.perf.data"
   local symbols_txt="${OUT_DIR}/${label}.symbols.txt"
   local strace_txt="${OUT_DIR}/${label}.strace.txt"
@@ -84,31 +75,7 @@ capture_profile() {
 
   log "Profiling: ${label}"
 
-  local env_cmd=()
-  [[ -n "${ld_preload}" ]] && env_cmd+=(LD_PRELOAD="${ld_preload}")
-  [[ -n "${mode_env}" ]] && env_cmd+=(FRANKENLIBC_MODE="${mode_env}")
-
-  local start_ns end_ns elapsed_ms exit_code=0 signal_name=""
-
-  start_ns=$(date +%s%N)
-
-  if [[ -z "${ld_preload}" ]]; then
-    if timeout "${TIMEOUT_SEC}" perf record -F "${PERF_FREQ}" -g -o "${perf_data}" -- python3 -c "${WORKLOAD_SCRIPT}" >/dev/null 2>&1; then
-      exit_code=0
-    else
-      exit_code=$?
-    fi
-  else
-    if timeout "${TIMEOUT_SEC}" perf record -F "${PERF_FREQ}" -g -o "${perf_data}" -- env "${env_cmd[@]}" python3 -c "${WORKLOAD_SCRIPT}" >/dev/null 2>&1; then
-      exit_code=0
-    else
-      exit_code=$?
-    fi
-  fi
-
-  end_ns=$(date +%s%N)
-  elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
-
+  if (( exit_code != 0 || median_ns == 0 )); then profile_ok=false; fi
   case $exit_code in
     0)   signal_name="success" ;;
     124) signal_name="timeout" ;;
@@ -121,28 +88,30 @@ capture_profile() {
   echo "exit_code=${exit_code}" >> "${timing_txt}"
   echo "signal=${signal_name}" >> "${timing_txt}"
 
-  log "  Exit: ${signal_name} (${exit_code}) in ${elapsed_ms}ms"
+  log "  Capture exit: ${signal_name} (${exit_code})"
 
   if [[ -f "${perf_data}" ]] && [[ -s "${perf_data}" ]]; then
-    perf report -i "${perf_data}" --stdio --no-children -n --percent-limit 0.01 2>/dev/null \
-      | grep -E '^\s+[0-9]+\.[0-9]+%' \
-      | head -n "${TOP_N}" \
-      | awk '{pct=$1; $1=""; sym=$0; gsub(/^[[:space:]]+/, "", sym); print pct, sym}' \
-      > "${symbols_txt}" || true
+    if ! perf report -i "${perf_data}" --stdio --no-children -n --percent-limit 0.01 \
+      2>"${symbols_txt}.stderr" | awk -v limit="$TOP_N" \
+        '/^[[:space:]]*[0-9]+\.[0-9]+%/ && ++n <= limit {print $0}' > "${symbols_txt}"; then
+      profile_ok=false
+    fi
+    if [[ ! -s "$symbols_txt" ]]; then profile_ok=false; fi
     local sym_count
     sym_count="$(wc -l < "${symbols_txt}")"
     log "  Captured ${sym_count} symbols via perf"
   else
+    profile_ok=false
     echo "# No perf data (${signal_name})" > "${symbols_txt}"
   fi
 
-  if [[ -n "${ld_preload}" ]] && [[ "${exit_code}" -ne 0 ]]; then
+  if [[ "$label" != baseline && "$exit_code" -ne 0 ]] && command -v strace >/dev/null; then
     log "  Running strace for syscall breakdown..."
     timeout "${TIMEOUT_SEC}" strace -c -o "${strace_txt}" \
-      env "${env_cmd[@]}" python3 -c "${WORKLOAD_SCRIPT}" 2>/dev/null || true
+      env LD_PRELOAD="$LIB_PATH" FRANKENLIBC_MODE="$label" python3 -c "${WORKLOAD_SCRIPT}" 2>/dev/null || true
     if [[ -s "${strace_txt}" ]]; then
       local top_syscall
-      top_syscall="$(tail -n +3 "${strace_txt}" | head -5 | awk '{print $NF, $1"%"}' | head -1)"
+      top_syscall="$(awk 'NR == 3 {print $NF, $1"%"}' "${strace_txt}")"
       log "  Top syscall: ${top_syscall}"
     fi
   fi
@@ -157,9 +126,11 @@ log "Library: ${LIB_PATH}"
 log "Output: ${OUT_DIR}"
 log "Timeout: ${TIMEOUT_SEC}s"
 
-capture_profile "baseline" "" ""
-capture_profile "strict" "${LIB_PATH}" "strict"
-capture_profile "hardened" "${LIB_PATH}" "hardened"
+python3 -B "$ROOT/scripts/startup_workload.py" python-profile "$OUT_DIR" "$LIB_PATH" \
+    "$TIMEOUT_SEC" "$PERF_FREQ" python3 -c "$WORKLOAD_SCRIPT" > "$OUT_DIR/workload.tsv"
+while read -r mode status median_ns; do
+  capture_profile "$mode" "$status" "$median_ns"
+done < "$OUT_DIR/workload.tsv"
 
 baseline_ms="${PROFILE_RESULTS[baseline_elapsed_ms]}"
 strict_ms="${PROFILE_RESULTS[strict_elapsed_ms]}"
@@ -167,15 +138,23 @@ hardened_ms="${PROFILE_RESULTS[hardened_elapsed_ms]}"
 
 strict_ratio="N/A"
 hardened_ratio="N/A"
-if [[ "${baseline_ms}" -gt 0 ]]; then
-  strict_ratio="$(echo "scale=1; ${strict_ms} / ${baseline_ms}" | bc 2>/dev/null || echo "N/A")"
-  hardened_ratio="$(echo "scale=1; ${hardened_ms} / ${baseline_ms}" | bc 2>/dev/null || echo "N/A")"
+if [[ "$profile_ok" == true ]]; then
+  ratios="$(python3 - "$OUT_DIR/workload.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    rows = json.load(stream)["modes"]
+print(*(round(rows[m]["median_ns"] / rows["baseline"]["median_ns"], 2) for m in ("strict", "hardened")))
+PY
+)"
+  read -r strict_ratio hardened_ratio <<< "$ratios"
 fi
 
 extract_ranking() {
   local txt="$1"
   if [[ -f "$txt" ]] && [[ -s "$txt" ]]; then
-    awk '{print NR": "$0}' "$txt" | head -n "${TOP_N}"
+    awk -v limit="$TOP_N" 'NR <= limit {print NR": "$0}' "$txt"
   else
     echo "# No data"
   fi
@@ -184,7 +163,7 @@ extract_ranking() {
 extract_strace_top() {
   local txt="$1"
   if [[ -f "$txt" ]] && [[ -s "$txt" ]]; then
-    tail -n +3 "$txt" | head -10
+    awk 'NR >= 3 && NR <= 12' "$txt"
   else
     echo "# No strace data"
   fi
@@ -203,6 +182,8 @@ STRICT_RATIO_JSON="$(json_string "${strict_ratio}")"
 HARDENED_RATIO_JSON="$(json_string "${hardened_ratio}")"
 cat > "${SUMMARY_JSON}" <<EOF
 {
+  "ok": ${profile_ok},
+  "workload_evidence": "workload.json",
   "meta": {
     "trace_id": ${TRACE_ID_JSON},
     "generated_at": ${RUN_TS_JSON},
@@ -248,6 +229,7 @@ cat > "${SUMMARY_JSON}" <<EOF
 EOF
 
 log "Summary written to: ${SUMMARY_JSON}"
+[[ "$profile_ok" == true ]] || die "Incomplete Python profile. See workload.json and capture logs."
 
 echo ""
 echo "=== Performance Summary ==="
@@ -278,4 +260,4 @@ fi
 echo ""
 
 log "Done. Artifacts in: ${OUT_DIR}"
-log "Key finding: Preload modes show ${strict_ratio}x/${hardened_ratio}x slowdown vs baseline"
+log "Startup relative to baseline: ${strict_ratio}x strict, ${hardened_ratio}x hardened"

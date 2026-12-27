@@ -425,6 +425,34 @@ class SmokeLibrary(unittest.TestCase):
         return subprocess.run(["bash", self.scripts / script, *args], cwd=self.root, env={**self.env, **env},
                               check=False, capture_output=True, text=True, timeout=30)
 
+    def test_python_profilers_reject_wrong_providers_before_capture(self):
+        host = str(startup_workload.host_libc())
+        for script in ("profile_python3_preload.sh", "python3_preload_profile.sh"):
+            shutil.copy2(ROOT / "scripts" / script, self.scripts)
+            for pins, reason in (
+                ({"FRANKENLIBC_LIB": host}, "missing runtime exports"),
+                ({"FRANKENLIBC_LIB": host, "FRANKENLIBC_TEST_LIBRARY": sys.executable}, "conflicting"),
+                ({"FRANKENLIBC_LIB": str(self.root / "missing.so")}, "missing.so"),
+                ({"FRANKENLIBC_LIB": host, "E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "SHA-256 mismatch"),
+            ):
+                with self.subTest(script=script, reason=reason):
+                    result = self.invoke(script, **pins)
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertIn(reason, result.stderr)
+                    self.assertFalse((self.root / "target").exists())
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured profile build requires a Git checkout")
+    def test_python_profiler_refuses_ambient_release(self):
+        self.assert_blocked_build("profile_python3_preload.sh")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured profile build requires a Git checkout")
+    def test_python_syscall_profiler_refuses_ambient_release(self):
+        self.assert_blocked_build("python3_preload_profile.sh")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured recovery requires a Git checkout")
+    def test_disk_recovery_stops_before_tests_and_benchmarks(self):
+        self.assert_blocked_build("cc-blackthrush-resume-verify.sh", run_glob="stdio-recovery-*")
+
     def test_primary_suites_reject_wrong_providers_before_workloads(self):
         # A loader can ignore a missing preload and run a successful host command.
         # Place a cached artifact beside the runners so fallback is observable.
@@ -968,6 +996,24 @@ class SmokeLibrary(unittest.TestCase):
 
 
 class StartupWorkload(unittest.TestCase):
+    def test_profile_requires_library_mapping_in_each_interpreter_image(self):
+        executable = "/usr/bin/python3.14"
+        library = "/build/libfrankenlibc_abi.so"
+        launch = "python3 492 PERF_RECORD_COMM exec: python3:492/492\n"
+        mapping = "python3 492 PERF_RECORD_MMAP2 492/492: [0x422000(0x386000) @ 0x22000]: r-xp "
+        host = launch + mapping + executable + "\n"
+        candidate = mapping + library + "\n"
+        check = startup_workload.profile_mappings
+        self.assertEqual(check(host, executable, library, False), [492])
+        self.assertEqual(check(host + candidate, executable, library, True), [492])
+        with self.assertRaisesRegex(ValueError, "wrong preload"):
+            check(host + candidate, executable, library, False)
+        for invalid in ("", host, launch + candidate, host + launch + candidate,
+                        host + candidate.replace("492", "115"), host + candidate + host,
+                        host + candidate.replace("r-xp", "r--p"), host + candidate.replace(".so", ".so.old")):
+            with self.subTest(events=invalid), self.assertRaisesRegex(ValueError, "wrong preload"):
+                check(invalid, executable, library, True)
+
     def test_limit_probe_requires_each_imported_stdio_variant(self):
         names = ("fprintf", "dprintf")
         for imports in (set(names), {"__fprintf_chk", "__dprintf_chk"},

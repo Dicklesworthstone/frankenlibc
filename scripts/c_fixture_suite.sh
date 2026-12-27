@@ -22,7 +22,12 @@ launch_fixture() {
   if [[ "${name}" == fixture_malloc || "${name}" == fixture_malloc_stress ]]; then
     fixture_env=("FRANKENLIBC_ALLOCATOR_PROVIDER=${LIB_PATH}"
                  "FRANKENLIBC_ALLOCATOR_RECORD=${case_dir}/provider.tsv")
-  elif [[ "${name}" =~ ^fixture_(stdio|stdio_printf|math|ctype|socket|io|string|nss|startup|pthread|pthread_mutex_adversarial)$ ]]; then
+  elif [[ "$name" == fixture_stdio || "$name" == fixture_stdio_printf ||
+          "$name" == fixture_math || "$name" == fixture_ctype ||
+          "$name" == fixture_socket || "$name" == fixture_io ||
+          "$name" == fixture_string || "$name" == fixture_nss ||
+          "$name" == fixture_startup || "$name" == fixture_pthread ||
+          "$name" == fixture_pthread_mutex_adversarial ]]; then
     fixture_env=("FRANKENLIBC_TEST_LIBRARY=${LIB_PATH}")
   fi
   if [[ "${name}" == "fixture_hardened_first_heal" ]]; then
@@ -52,7 +57,7 @@ BUILD_DIR="${RUN_DIR}/builds"
 REUSE_ONLY=0
 if (( $# )); then
   if [[ $# != 2 || ( "$1" != --build-dir && "$1" != --reuse-dir ) || -z "$2" ]]; then
-    echo "usage: $0 [--build-dir DIR | --reuse-dir DIR]" >&2
+    echo "usage: $0 [--build-dir DIR or --reuse-dir DIR]" >&2
     exit 2
   fi
   BUILD_DIR="$2"
