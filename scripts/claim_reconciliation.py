@@ -1895,6 +1895,7 @@ def steady_requirements():
 
 
 def steady_plan(fixtures):
+    import check_membrane_access as bench
     import check_provenance_dag as dag
     import ws8_build
     from startup_workload import host_libc
@@ -1904,7 +1905,7 @@ def steady_plan(fixtures):
     probe, _, build = ws8_build.prepare_fixture(fixtures, source, name, command, reuse_only=True)
     host = host_libc().resolve(strict=True)
     return dict(steady_requirements(), probe=str(probe), caller=build, host=str(host),
-                host_sha256=dag.digest(host), cpu=min(os.sched_getaffinity(0)))
+                host_sha256=dag.digest(host), cpus=bench.steady_cpus())
 
 
 def steady_scalar_reference(operation, iterations):
@@ -1943,6 +1944,63 @@ def steady_scalar_reference(operation, iterations):
     return values, rounds * sum(cycle) + sum(cycle[:tail])
 
 
+def steady_byte_reference(symbol, n):
+    """Two call results, then the source and destination including all untouched bytes."""
+    pattern = b"ad" * 32
+    body = pattern[:n - 1] + b"B" if n else b""
+    src = body + b"\0" + pattern[n + 1:]
+    written = b""
+    if symbol in ("argz_count", "argz_next"):
+        if n > 1:
+            src = src[:n // 2] + b"\0" + src[n // 2 + 1:]
+        entries = src[:n + 1].split(b"\0")[:-1]
+        results = [len(entries)] * 2 if symbol == "argz_count" else [0, len(entries[0]) + 1 if n > 1 else -1]
+    elif symbol in ("memchr", "strchr", "index", "strpbrk", "strcasestr"):
+        results = [body.find(b"B"), -1]
+    elif symbol == "strchrnul":
+        results = [src.index(b"B") if n else 0, n]
+    elif symbol in ("memrchr", "strrchr", "rindex"):
+        results = [body.rfind(b"a"), -1]
+    elif symbol in ("memmem", "strstr"):
+        results = [body.find(body[-2:] or b"B"), -1]
+    elif symbol in ("strspn", "strcspn"):
+        results = [len(body.rstrip(b"B")), n]
+    elif symbol in ("bcmp", "strncmp", "strcoll", "strcasecmp", "strncasecmp"):
+        other = body[:-1] + b"C" if n else b""
+        if symbol in ("strcasecmp", "strncasecmp"):
+            other = other.swapcase()
+        written = other + b"\0"
+        results = [int(n > 0), 0] if symbol == "bcmp" else ([-1, 1] if n else [0, 0])
+    elif symbol in ("mempcpy", "memccpy", "strncpy", "stpncpy", "bcopy"):
+        written = body
+        end = -1 if symbol == "memccpy" and not n else n
+        results = [0 if symbol == "strncpy" else end] * 2
+    elif symbol in ("strcpy", "stpcpy", "strcat", "strncat", "strxfrm"):
+        written = body + b"\0"
+        results = [n if symbol in ("stpcpy", "strxfrm") else 0] * 2
+    elif symbol in ("bzero", "explicit_bzero"):
+        written = bytes(n)
+    elif symbol == "swab":
+        written = b"".join(bytes((b, a)) for a, b in zip(body[::2], body[1::2]))
+    else:
+        raise ValueError(f"unknown steady-state byte operation {symbol}")
+    dst = written.ljust(64, b"g")
+    if symbol in ("bcopy", "bzero", "explicit_bzero", "swab"):
+        results = [dst[0]] * 2
+    return [*results, *src, *dst]
+
+
+class SteadyLogError(ValueError):
+    """Keep complete diagnostic observations without admitting an invalid run."""
+
+    def __init__(self, observations):
+        self.observations = observations
+        errors = observations["rejected_logs"]
+        first = errors[0]
+        super().__init__(f"{len(errors)} rejected runtime logs, first {first['trial']} "
+                         f"{first['case']}: {first['reason']}")
+
+
 def steady_evidence(directory, plan, library, run_id):
     """Replay the ordered raw batches, including warmups and the launcher's PID for each log."""
     import check_membrane_access as bench
@@ -1955,8 +2013,11 @@ def steady_evidence(directory, plan, library, run_id):
     dag.require(len(lines) == len(expected), f"steady-state expected {len(expected)} trials, got {len(lines)}")
     count = plan["iterations"]
     scalars = {op: steady_scalar_reference(op, count) for op in plan["operations"] if op in bench.STEADY_SCALARS}
+    buffers = {(symbol, n): steady_byte_reference(symbol, n)
+               for symbol in bench.STEADY_BYTE_VECTORS for n in plan["lengths"]}
     samples = defaultdict(list)
     logs = set()
+    rejected = []
     for number, (index, operation, length, arm) in enumerate(expected):
         trial = f"{run_id}-{number}"
         row = dag.parse(lines[number])
@@ -1968,13 +2029,19 @@ def steady_evidence(directory, plan, library, run_id):
                     and row["exit_code"] == 0 and row["stderr"] == "", f"steady-state launch mismatch {trial}")
         data = dag.parse(row["stdout"])
         checksum = count
+        values = buffers.get((operation.partition("-")[0], length))
         if operation in scalars:
             values, checksum = scalars[operation]
+        if values is not None:
             actual = data.get("values")
             label = f"steady-state values {trial} {arm}/{operation}"
             dag.require(isinstance(actual, list) and len(actual) == len(values), f"{label} missing or wrong length")
             for position, (got, want) in enumerate(zip(actual, values, strict=True)):
                 if type(got) is not int or got != want:
+                    if len(values) == 130:
+                        section, offset = (("return", position) if position < 2 else
+                                           ("source", position - 2) if position < 66 else ("destination", position - 66))
+                        raise ValueError(f"{label} length {length} {section}[{offset}] expected {want}, got {got!r}")
                     first = {257: -1, 384: -128}.get(len(values), 0)
                     raise ValueError(f"{label} index {first + position} expected {want}, got {got!r}")
         elif operation.startswith(("strlen-", "strnlen-")):
@@ -1986,7 +2053,8 @@ def steady_evidence(directory, plan, library, run_id):
                     and all(type(data[k]) is int for k in ("length", "iterations", "checksum", "elapsed_ns",
                                                            "cpu", "pid", "math"))
                     and data["length"] == length and data["iterations"] == count and data["checksum"] == checksum
-                    and data["elapsed_ns"] > 0 and data["cpu"] == plan["cpu"] and data["pid"] == pid
+                    and data["elapsed_ns"] > 0 and data["cpu"] == bench.steady_cpu(plan, operation, length)
+                    and data["pid"] == pid
                     and data["math"] == int(arm != "host") and Path(data["provider"]).samefile(provider),
                     f"steady-state sample mismatch {trial} {arm}/{operation}/{length}")
         if arm == "host":
@@ -1996,17 +2064,27 @@ def steady_evidence(directory, plan, library, run_id):
             logs.add(log.name)
             dag.require(ws8_build.matches_digest(row["log_sha256"], dag.digest(log)),
                         f"steady-state log changed {trial}")
-            account = ws8_build.fixture_runtime_accounting(log, arm, pid)
-            dag.require(not any(account[k] for k in ("healing_attempts", "repair_decisions", "policy_denials",
-                                                     "abi_denials")), f"steady-state repair or denial {trial}")
+            try:
+                account = ws8_build.fixture_runtime_accounting(log, arm, pid)
+                dag.require(not any(account[k] for k in ("healing_attempts", "repair_decisions", "policy_denials",
+                                                         "abi_denials")), f"steady-state repair or denial {trial}")
+            except ValueError as exc:
+                # The launch and byte results are still attributable. Keep
+                # checking other processes, but invalidate even a bad warmup.
+                rejected.append(dict(trial=trial, case=f"{arm}/{operation}/{length}", reason=str(exc)))
         if index >= 0:
             samples[operation, length, arm].append(data["elapsed_ns"])
     dag.require({p.name for p in directory.glob("*.jsonl")} == logs | {"samples.jsonl"},
                 "unexpected steady-state logs")
     cases = bench.paired_overhead(samples, plan)
+    for key in {entry["case"] for entry in rejected}:
+        cases[key]["failures"].append("rejected runtime log")
     failures = [f"{key} {', '.join(case['failures'])}" for key, case in cases.items() if case["failures"]]
-    return dict(trials=len(lines), mode_logs=len(logs), raw_sha256=hashlib.sha256(raw).hexdigest(),
-                cases=cases, failures=failures)
+    observations = dict(trials=len(lines), mode_logs=len(logs) - len(rejected), rejected_logs=rejected,
+                        raw_sha256=hashlib.sha256(raw).hexdigest(), cases=cases, failures=failures)
+    if rejected:
+        raise SteadyLogError(observations)
+    return observations
 
 
 def steady_replay(candidate, commit, builds, run_id):
@@ -2049,12 +2127,20 @@ def steady_replay(candidate, commit, builds, run_id):
         root = Path(tempfile.mkdtemp(prefix="steady-claim-", dir=base))
         result.update(directory=repo_relative(root), evidence_path=repo_relative(root / "samples.jsonl"))
         bench.collect_steady(root, plan, library, run_id)
-        observations = result["observations"] = steady_evidence(root, plan, library, run_id)
+        log_error = None
+        try:
+            observations = steady_evidence(root, plan, library, run_id)
+        except SteadyLogError as exc:
+            observations = exc.observations
+            log_error = str(exc)
         dag.require(plan == steady_plan(fixtures) and matches_digest(dag.digest(library), sha),
                     "steady-state inputs changed during measurement")
+        result["observations"] = observations
         reasons = [] if result["measured_build"] else ["diagnostic only, missing current measured interposer"]
         if plan["uncovered"]:
             reasons.append(f"{len(plan['uncovered'])} hot paths outside this caller, first {plan['uncovered'][0]}")
+        if log_error:
+            reasons.append(log_error)
         failures = observations["failures"]
         if failures:
             cases = observations["cases"]
@@ -2066,6 +2152,8 @@ def steady_replay(candidate, commit, builds, run_id):
         status = "incomplete" if reasons else "passed"
         if failures and result["measured_build"]:
             status = "failed"
+        if log_error:
+            status = "blocked"
         return dict(result, status=status, reason=". ".join(reasons))
     except INPUT_ERRORS as exc:
         return dict(result, status="blocked", reason=f"{type(exc).__name__} {exc}")
@@ -2929,10 +3017,23 @@ def scoped_markdown(report):
                 lines += [f"The inventory requires {len(plan['required'])} hot paths. "
                           f"The short-call fixture excludes {len(plan['uncovered'])}.", ""]
                 if observed := result.get("observations"):
+                    if rejected := observed.get("rejected_logs"):
+                        lines += [f"Rejected {len(rejected)} runtime logs. Affected comparisons are diagnostic only.",
+                                  "", "| Case | Rejected logs | First trial | First error |", "|---|---:|---|---|"]
+                        grouped = defaultdict(list)
+                        for item in rejected:
+                            grouped[item["case"]].append(item)
+                        for key, items in grouped.items():
+                            reason = items[0]["reason"].replace("|", "&#124;").replace("\n", " ")
+                            lines.append(f"| {key} | {len(items)} | {items[0]['trial']} | {reason} |")
+                        lines.append("")
                     lines += [f"Ran {observed['trials']} processes and verified {observed['mode_logs']} mode logs. "
+                              f"Each input used the same CPU across arms and rounds from {plan['cpus']}. "
                               "Each value measures a batch of warmed calls in nanoseconds per call. "
                               "Stack and heap lengths are in bytes. Scalar calls use length zero. "
                               "The caller checks the C locale and single-thread error slots. "
+                              "Byte-vector cases retain both return observations and both 64-byte buffers. "
+                              "Concatenation resets the destination to empty on each timed call. "
                               "Paired overhead uses the median of within-round differences. "
                               "These measurements do not establish single-call tail latency.", "",
                               "| Mode / operation / bytes | Pairs | Host | Candidate | Overhead | Budget | Max batch | CV % | Result |",

@@ -833,7 +833,14 @@ def test_duplicate_roadmap_owner():
     assert len(findings) == 1 and "Duplicate" in findings[0]["message"]
 
 
-STEADY_BUFFERS = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memset", "memmove")
+STEADY_BUFFERS = (
+    "strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memset", "memmove",
+    "memchr", "memrchr", "memmem", "index", "rindex", "strchr", "strchrnul", "strrchr",
+    "strpbrk", "strstr", "strcasestr", "strspn", "strcspn", "argz_count", "argz_next",
+    "bcmp", "strncmp", "strcasecmp", "strncasecmp", "strcoll", "mempcpy", "memccpy",
+    "strcpy", "stpcpy", "strncpy", "stpncpy", "strcat", "strncat", "strxfrm",
+    "bcopy", "bzero", "explicit_bzero", "swab",
+)
 STEADY_SINGLE = (
     "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
     "tolower", "toupper", "btowc", "wctob", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc",
@@ -1954,7 +1961,7 @@ def steady_parser_inputs(root, candidate, commit, run_id):
     root.mkdir()
     host = root / "libc.so.6"
     host.write_bytes(b"host parser input")
-    plan = dict(host=str(host), probe="fixture", cpu=1, lengths=[7], operations=["strcmp-stack"],
+    plan = dict(host=str(host), probe="fixture", cpus=[1], lengths=[7], operations=["strcmp-stack"],
                 warmups=1, samples=3, iterations=10, required=["strcmp"], uncovered=[],
                 budgets={"strict": 20, "hardened": 200}, max_cv_pct=15, max_load_factor=0.85)
     order = [("hardened", "host", "strict"), ("host", "strict", "hardened"),
@@ -2022,6 +2029,32 @@ def test_steady_state_rejects_bad_trials_even_when_the_aggregates_match(tmp_path
             replay([dict(rows[0], log_sha256=dag.digest(log)), *rows[1:]])
 
 
+def test_steady_state_reports_all_bad_logs_without_admitting_the_run(tmp_path):
+    candidate = tmp_path / "candidate.so"
+    candidate.write_bytes(b"parser control")
+    root = tmp_path / "raw"
+    live = steady_parser_inputs(root, candidate, "1" * 40, "2" * 32)
+    raw = root / "samples.jsonl"
+    rows = [dag.parse(line) for line in raw.read_bytes().splitlines()]
+    # One damaged warmup and two bad samples, with fresh digests. Both arms
+    # must be disqualified even though every timing is still within budget.
+    for number in (0, 4, 7):
+        log = root / f"{number}.jsonl"
+        summary = dag.parse(log.read_bytes())
+        summary.pop("runtime_mode")
+        log.write_text(json.dumps(summary) + "\n")
+        rows[number]["log_sha256"] = dag.digest(log)
+    raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(claims.SteadyLogError, match="3 rejected runtime logs") as error:
+        claims.steady_evidence(root, live["plan"], candidate, live["run_id"])
+    observations = error.value.observations
+    assert observations["mode_logs"] == 5 and observations["trials"] == 12
+    assert [r["trial"] for r in observations["rejected_logs"]] == [rows[i]["trial"] for i in (0, 4, 7)]
+    assert len(observations["failures"]) == 2
+    for result in observations["cases"].values():
+        assert result["failures"] == ["rejected runtime log"]
+
+
 def test_steady_state_scalar_domain_and_timed_tail():
     from check_membrane_access import steady_trials
 
@@ -2072,6 +2105,98 @@ def test_steady_state_requires_the_full_scalar_vector_even_when_checksum_matches
         replay(checksum=checksum + 1)
 
 
+def test_steady_state_pins_entire_cases_and_retains_failed_child(tmp_path):
+    import check_membrane_access as bench
+
+    plan = dict(operations=["strlen-heap", "isalpha", "strchr-heap", "strchr-stack"],
+                lengths=[0, 1, 7, 15, 31, 63], cpus=[3, 5], samples=3, warmups=2,
+                probe="/usr/bin/false", iterations=1)
+    for _, op, length, _ in bench.steady_trials(plan):
+        cpu = 5 if op.startswith("strchr-") and length in (1, 15, 63) else 3
+        assert bench.steady_cpu(plan, op, length) == cpu
+        assert bench.steady_cpu(dict(plan, cpus=[7]), op, length) == 7
+    before = os.sched_getaffinity(0)
+    cpus = bench.steady_cpus()
+    assert 1 <= len(cpus) <= 2 and set(cpus) <= before
+    with pytest.raises(ValueError, match="CPU unavailable"):
+        bench.collect_steady(tmp_path, dict(plan, cpus=[]), tmp_path / "absent", "bad")
+    assert not (tmp_path / "samples.jsonl").exists()
+    # Exercise cancellation using real failing host processes in the first
+    # round. No candidate library or preload is needed for either first arm.
+    with pytest.raises(ValueError, match="host/.* exited 1"):
+        bench.collect_steady(tmp_path, dict(plan, cpus=cpus, warmups=0), tmp_path / "absent", "failure")
+    rows = [dag.parse(line) for line in (tmp_path / "samples.jsonl").read_bytes().splitlines()]
+    assert 1 <= len(rows) <= len(cpus) and os.sched_getaffinity(0) == before
+    assert all(r["exit_code"] == 1 and r["arm"] == "host" for r in rows)
+
+
+def test_steady_state_byte_results_at_empty_short_and_full_capacity():
+    ref = claims.steady_byte_reference
+    for symbol in ("strchr", "memchr", "index", "strpbrk", "strcasestr", "strstr", "memmem"):
+        assert ref(symbol, 0)[:2] == [-1, -1]
+        assert ref(symbol, 1)[:2] == [0, -1]
+    assert ref("strchrnul", 0)[:2] == [0, 0]
+    assert ref("strchrnul", 63)[:2] == [62, 63]
+    for symbol in ("memrchr", "strrchr", "rindex"):
+        assert ref(symbol, 7)[:2] == [4, -1]
+    for symbol in ("strspn", "strcspn"):
+        assert ref(symbol, 7)[:2] == [6, 7]
+    for symbol in ("strstr", "memmem"):
+        assert ref(symbol, 7)[:2] == [5, -1]
+    assert ref("argz_next", 0)[:2] == [0, -1]
+    assert ref("argz_next", 7)[:2] == [0, 4]
+    assert ref("argz_count", 7)[:2] == [2, 2]
+    assert ref("bcmp", 7)[:2] == [1, 0]
+    for symbol in ("strncmp", "strncasecmp", "strcasecmp", "strcoll"):
+        assert ref(symbol, 0)[:2] == [0, 0]
+        assert ref(symbol, 7)[:2] == [-1, 1]
+    for symbol in ("bzero", "explicit_bzero"):
+        assert bytes(ref(symbol, 63)[66:]) == bytes(63) + b"g"
+    assert bytes(ref("swab", 7)[66:]) == b"dadada" + b"g" * 58
+    for symbol in ("strcat", "strncat", "strcpy", "stpcpy", "strxfrm"):
+        assert bytes(ref(symbol, 7)[66:]) == b"adadadB\0" + b"g" * 56
+    for symbol in ("mempcpy", "memccpy", "strncpy", "stpncpy", "bcopy"):
+        assert bytes(ref(symbol, 7)[66:]) == b"adadadB" + b"g" * 57
+    assert ref("memccpy", 0)[:2] == [-1, -1]
+    assert ref("mempcpy", 0)[:2] == [0, 0]
+    assert ref("stpncpy", 63)[:2] == [63, 63]
+    with pytest.raises(ValueError, match="unknown steady-state byte operation"):
+        ref("unknown", 1)
+
+
+def test_steady_state_rejects_bad_offsets_and_buffer_bytes_with_correct_timing(tmp_path):
+    candidate = tmp_path / "candidate.so"
+    candidate.write_bytes(b"parser control")
+    root = tmp_path / "raw"
+    live = steady_parser_inputs(root, candidate, "1" * 40, "2" * 32)
+    plan = dict(live["plan"], operations=["stpcpy-heap"], required=["stpcpy"], cpus=[1, 2])
+    raw = root / "samples.jsonl"
+    rows = [dag.parse(line) for line in raw.read_bytes().splitlines()]
+    values = [7, 7, *b"adadadB\0", *(b"ad" * 28), *b"adadadB\0", *(b"g" * 56)]
+    for row in rows:
+        row["command"][3] = "stpcpy-heap"
+        row["stdout"] = json.dumps(dict(dag.parse(row["stdout"]), operation="stpcpy-heap", values=values))
+    original = dag.parse(rows[0]["stdout"])
+
+    def replay(vector):
+        rows[0]["stdout"] = json.dumps(dict(original, values=vector))
+        raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return claims.steady_evidence(root, plan, candidate, live["run_id"])
+
+    assert replay(values)["cases"]["strict/stpcpy-heap/7"]["pairs"] == 3
+    for slot, section in ((0, "return"), (1, "return"), (2, "source"), (65, "source"),
+                          (66, "destination"), (73, "destination"), (129, "destination")):
+        damaged = values.copy()
+        damaged[slot] ^= 1
+        with pytest.raises(ValueError, match=f"hardened/stpcpy-heap length 7 {section}"):
+            replay(damaged)
+    with pytest.raises(ValueError, match="wrong length"):
+        replay(values[:-1])
+    original["cpu"] = 2
+    with pytest.raises(ValueError, match="steady-state sample"):
+        replay(values)
+
+
 def test_steady_state_pairs_before_aggregation_and_preserves_worst_hardened_batch():
     from check_membrane_access import paired_overhead
 
@@ -2117,12 +2242,12 @@ def test_steady_state_inventory_cannot_shrink_from_one_missing_row(tmp_path, mon
     shutil.copy2(dag.ROOT / claims.STEADY_POLICY, root)
     monkeypatch.setattr(claims, "REPO_ROOT", tmp_path)
     rows = [dict(symbol=name, perf_class="strict_hotpath")
-            for name in STEADY_BUFFERS + STEADY_SINGLE + ("memchr",)]
+            for name in STEADY_BUFFERS + STEADY_SINGLE + ("malloc",)]
     support = tmp_path / "support_matrix.json"
     latency = root / "symbol_latency_baseline.v1.json"
     for path in (support, latency):
         path.write_text(json.dumps(dict(symbols=rows)))
-    assert claims.steady_requirements()["uncovered"] == ["memchr"]
+    assert claims.steady_requirements()["uncovered"] == ["malloc"]
     for path in (support, latency):
         for invalid in [rows[:-1], rows + rows[-1:], rows[:-1] + [dict(rows[-1], perf_class="coldpath")]]:
             path.write_text(json.dumps(dict(symbols=invalid)))

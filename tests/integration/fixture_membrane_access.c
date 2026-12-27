@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <argz.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <gnu/libc-version.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -187,6 +189,103 @@ static int benchmark_scalar(const char *library, int host, const char *operation
     return report_benchmark(library, host, operation, 0, iterations, elapsed, checksum, values, count);
 }
 
+static int position(const char *base, const void *result) {
+    if (!result) return -1;
+    uintptr_t offset = (uintptr_t)result - (uintptr_t)base;
+    return offset < CAPACITY ? (int)offset : -2;
+}
+
+static int order(int result) {
+    return (result > 0) - (result < 0);
+}
+
+/* Preserve both return values and both full buffers. Replay verifies them
+ * independently, including tails, rather than trusting a producer verdict. */
+static int benchmark_bytes(const char *library, int host, const char *operation,
+                           unsigned long n, unsigned long iterations, char *src, char *dst) {
+    const char *suffix = strchr(operation, '-');
+    if (!suffix || (strcmp(suffix, "-stack") && strcmp(suffix, "-heap"))) return 2;
+    for (size_t j = 0; j < CAPACITY; ++j) src[j] = j & 1 ? 'd' : 'a';
+    if (n) src[n - 1] = 'B';
+    src[n] = 0;
+    if (!strncmp(operation, "argz_", 5) && n > 1) src[n / 2] = 0;
+
+    char initial[CAPACITY];
+    store_pattern((unsigned char *)initial, CAPACITY, 'g');
+    int fold = !strncmp(operation, "strcasecmp-", 11) || !strncmp(operation, "strncasecmp-", 12);
+    if (fold || !strncmp(operation, "strncmp-", 8) || !strncmp(operation, "strcoll-", 8) ||
+        !strncmp(operation, "bcmp-", 5)) {
+        for (size_t j = 0; j < n; ++j) initial[j] = fold ? (j & 1 ? 'D' : 'A') : src[j];
+        if (n) initial[n - 1] = fold ? 'c' : 'C';
+        initial[n] = 0;
+    }
+    const char *needle = n < 2 ? "B" : (n & 1 ? "dB" : "aB");
+    const size_t needle_size = n < 2 ? 1 : 2;
+    int values[2 + 2 * CAPACITY];
+    uint64_t checksum = 0;
+    struct timespec start, finish;
+    /* Select once, before timing. Use the actual header prototype and a
+     * volatile function pointer so the optimizer cannot hoist pure calls.
+     * Warm both variants, then restore the destination before measuring. */
+#define BATCH(symbol, expression)                                                         \
+    if (!strcmp(operation, #symbol "-stack") || !strcmp(operation, #symbol "-heap")) {    \
+        __typeof__(&symbol) volatile fn = required_symbol(#symbol, library);              \
+        for (unsigned long i = 0; i < 2; ++i) {                                         \
+            for (size_t j = 0; j < CAPACITY; ++j) dst[j] = initial[j];                  \
+            values[i] = (expression);                                                    \
+        }                                                                                \
+        for (size_t j = 0; j < CAPACITY; ++j) dst[j] = initial[j];                      \
+        if (clock_gettime(CLOCK_MONOTONIC, &start)) return 2;                            \
+        for (unsigned long i = 0; i < iterations; ++i)                                  \
+            checksum += (expression) == values[i & 1];                                  \
+        if (clock_gettime(CLOCK_MONOTONIC, &finish)) return 2;                           \
+    } else
+
+    BATCH(memchr, position(src, fn(src, i & 1 ? 'Z' : 'B', n)))
+    BATCH(memrchr, position(src, fn(src, i & 1 ? 'Z' : 'a', n)))
+    BATCH(memmem, position(src, fn(src, n, i & 1 ? "ZZ" : needle, needle_size)))
+    BATCH(strchr, position(src, fn(src, i & 1 ? 'Z' : 'B')))
+    BATCH(index, position(src, fn(src, i & 1 ? 'Z' : 'B')))
+    BATCH(strchrnul, position(src, fn(src, i & 1 ? 'Z' : 'B')))
+    BATCH(strrchr, position(src, fn(src, i & 1 ? 'Z' : 'a')))
+    BATCH(rindex, position(src, fn(src, i & 1 ? 'Z' : 'a')))
+    BATCH(strpbrk, position(src, fn(src, i & 1 ? "YZ" : "BZ")))
+    BATCH(strstr, position(src, fn(src, i & 1 ? "ZZ" : needle)))
+    BATCH(strcasestr, position(src, fn(src, i & 1 ? "z" : "b")))
+    BATCH(strspn, (int)fn(src, i & 1 ? "adB" : "ad"))
+    BATCH(strcspn, (int)fn(src, i & 1 ? "Z" : "B"))
+    BATCH(argz_count, (int)fn(src, n + 1))
+    BATCH(argz_next, position(src, fn(src, n + 1, i & 1 ? src : NULL)))
+    BATCH(bcmp, fn(src, i & 1 ? src : dst, n) != 0)
+    BATCH(strncmp, order(i & 1 ? fn(dst, src, n) : fn(src, dst, n)))
+    BATCH(strcasecmp, order(i & 1 ? fn(dst, src) : fn(src, dst)))
+    BATCH(strncasecmp, order(i & 1 ? fn(dst, src, n) : fn(src, dst, n)))
+    BATCH(strcoll, order(i & 1 ? fn(dst, src) : fn(src, dst)))
+    BATCH(mempcpy, position(dst, fn(dst, src, n)))
+    BATCH(memccpy, position(dst, fn(dst, src, 'B', n)))
+    BATCH(strcpy, position(dst, fn(dst, src)))
+    BATCH(stpcpy, position(dst, fn(dst, src)))
+    BATCH(strncpy, position(dst, fn(dst, src, n)))
+    BATCH(stpncpy, position(dst, fn(dst, src, n)))
+    BATCH(strcat, (dst[0] = 0, position(dst, fn(dst, src))))
+    BATCH(strncat, (dst[0] = 0, position(dst, fn(dst, src, n))))
+    BATCH(strxfrm, (int)fn(dst, src, CAPACITY))
+    BATCH(bcopy, (fn(src, dst, n), dst[0]))
+    BATCH(bzero, (fn(dst, n), dst[0]))
+    BATCH(explicit_bzero, (fn(dst, n), dst[0]))
+    BATCH(swab, (fn(src, dst, (ssize_t)n), dst[0]))
+    return 2;
+#undef BATCH
+    for (size_t j = 0; j < CAPACITY; ++j) {
+        values[2 + j] = (unsigned char)src[j];
+        values[2 + CAPACITY + j] = (unsigned char)dst[j];
+    }
+    int64_t elapsed = (int64_t)(finish.tv_sec - start.tv_sec) * 1000000000 +
+                      finish.tv_nsec - start.tv_nsec;
+    return report_benchmark(library, host, operation, n, iterations, elapsed, checksum,
+                            values, sizeof values / sizeof *values);
+}
+
 /* Valid warmed calls only. Fault probes below remain fresh/cold processes.
  * Every length is reported separately; a mixed-length average cannot hide a
  * short-call budget miss. Both heap allocation and operations use one provider. */
@@ -218,7 +317,7 @@ static int benchmark(const char *library, const char *operation,
         }
         library = info.dli_fname;
     }
-    if (!(length || compare || strings || copy || bounded || move || fill))
+    if (!strchr(operation, '-'))
         return n ? 2 : benchmark_scalar(library, host, operation, iterations);
     bind_symbols(library);
     int (*compare_strings)(const char *, const char *) = NULL;
@@ -227,6 +326,11 @@ static int benchmark(const char *library, const char *operation,
     unsigned char *left = heap ? allocate_bytes(CAPACITY) : stack_left;
     unsigned char *right = heap ? allocate_bytes(CAPACITY) : stack_right;
     if (!left || !right) { perror("benchmark malloc"); return 2; }
+    if (!(length || compare || strings || copy || bounded || move || fill)) {
+        int rc = benchmark_bytes(library, host, operation, n, iterations, (char *)left, (char *)right);
+        if (heap) { release_bytes(left); release_bytes(right); }
+        return rc;
+    }
     store_pattern(left, CAPACITY, 0x35);
     store_pattern(right, CAPACITY, 0x35);
     left[n] = right[n] = 0;
@@ -298,7 +402,7 @@ int main(int argc, char **argv) {
         return benchmark(argv[1], argv[3], argv[4], argv[5]);
     if (argc != 4) {
         fprintf(stderr, "usage: %s LIBRARY OPERATION valid|header|canary|end|quarantine\n", argv[0]);
-        fprintf(stderr, "       %s LIBRARY|host benchmark {strlen,memcmp,memcpy,strcmp}-{stack,heap} LENGTH ITERATIONS\n", argv[0]);
+        fprintf(stderr, "       %s LIBRARY|host benchmark OPERATION LENGTH ITERATIONS\n", argv[0]);
         return 2;
     }
     const char *library = argv[1], *operation = argv[2], *fault = argv[3];

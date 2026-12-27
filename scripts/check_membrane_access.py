@@ -13,6 +13,7 @@ counted as a pass. The gate never uses a reference libc for invalid accesses.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import hashlib
 import json
@@ -25,6 +26,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from audit_abi_exports import linkage_changes, read_library
@@ -95,7 +97,13 @@ def paired_latency(samples, cases, count):
 
 
 SHORT_LENGTHS = (0, 1, 7, 15, 31, 63)
-STEADY_MEMORY = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memmove", "memset")
+STEADY_BYTE_VECTORS = (
+    "argz_count", "argz_next", "bcmp", "bcopy", "bzero", "explicit_bzero", "index", "memccpy",
+    "memchr", "memmem", "mempcpy", "memrchr", "rindex", "stpcpy", "stpncpy", "strcasecmp",
+    "strcasestr", "strcat", "strchr", "strchrnul", "strcoll", "strcpy", "strcspn", "strncasecmp",
+    "strncat", "strncmp", "strncpy", "strpbrk", "strrchr", "strspn", "strstr", "strxfrm", "swab",
+)
+STEADY_MEMORY = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memmove", "memset") + STEADY_BYTE_VECTORS
 STEADY_SCALARS = (
     "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
     "tolower", "toupper", "btowc", "wctob", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc",
@@ -124,15 +132,51 @@ def steady_command(plan, library, operation, length, arm):
             "benchmark", operation, str(length), str(plan["iterations"])]
 
 
+def steady_cpus():
+    """Use a second core only with a sufficiently large affinity mask and known topology."""
+    allowed = sorted(os.sched_getaffinity(0))
+    first = allowed[0]
+    if len(allowed) >= 4:
+        try:
+            topology = Path(f"/sys/devices/system/cpu/cpu{first}/topology/thread_siblings")
+            siblings = int(topology.read_text().strip().replace(",", ""), 16)
+            for other in allowed[1:]:
+                if siblings & (1 << first) and not siblings & (1 << other):
+                    return [first, other]
+        except (OSError, ValueError):
+            pass
+    return [first]
+
+
+def steady_cpu(plan, operation, length):
+    # Keep every warmup, sample and host/candidate triple for a case on the
+    # same CPU. The original memory and scalar operations stay on CPU zero
+    # of the allowed set. Split new cases by length, never by arm or round.
+    cpus = plan["cpus"]
+    if len(cpus) == 2 and operation.partition("-")[0] in STEADY_BYTE_VECTORS:
+        return cpus[plan["lengths"].index(length) % 2]
+    return cpus[0]
+
+
 def collect_steady(directory, plan, library, run_id):
     """Run only valid, warmed C calls. The caller clocks the loop, excluding startup and logging."""
-    allowed = os.sched_getaffinity(0)
-    if plan["cpu"] not in allowed:
+    cpus = plan["cpus"]
+    if cpus != steady_cpus():
         raise ValueError("steady-state CPU unavailable")
-    try:
-        os.sched_setaffinity(0, {plan["cpu"]})
-        with (directory / "samples.jsonl").open("x") as stream:
-            for number, (index, operation, length, arm) in enumerate(steady_trials(plan)):
+    trials = list(steady_trials(plan))
+    rows = [None] * len(trials)
+    stop = threading.Event()
+
+    def collect(cpu):
+        # Linux affinity is per thread. Each child inherits the launching
+        # thread's mask and its reported CPU is checked again on replay.
+        try:
+            os.sched_setaffinity(0, {cpu})
+            for number, (index, operation, length, arm) in enumerate(trials):
+                if stop.is_set():
+                    return
+                if steady_cpu(plan, operation, length) != cpu:
+                    continue
                 trial = f"{run_id}-{number}"
                 command = steady_command(plan, library, operation, length, arm)
                 env = dict(LC_ALL="C", FLC_STEADY_TRIAL=trial)
@@ -150,11 +194,21 @@ def collect_steady(directory, plan, library, run_id):
                 row = dict(trial=trial, round=index, arm=arm, command=command, pid=child.pid,
                            exit_code=child.returncode, stdout=stdout.decode(), stderr=stderr.decode(),
                            log_sha256=sha256(log) if log.is_file() else None)
-                stream.write(json.dumps(row) + "\n")
+                rows[number] = json.dumps(row) + "\n"
                 if child.returncode or stderr:
                     raise ValueError(f"{trial} {arm}/{operation}/{length} exited {child.returncode}: {stderr[:256]!r}")
-    finally:
-        os.sched_setaffinity(0, allowed)
+        except Exception:
+            stop.set()
+            raise
+
+    # Only the parent writes the evidence file. Preserve partial evidence
+    # on failure and order completed rows by trial ID, not completion time.
+    with (directory / "samples.jsonl").open("x") as stream:
+        try:
+            with ThreadPoolExecutor(max_workers=len(cpus)) as pool:
+                list(pool.map(collect, cpus))
+        finally:
+            stream.writelines(row for row in rows if row is not None)
 
 
 def paired_overhead(samples, plan):
