@@ -1225,19 +1225,52 @@ def solver_result_matches(query, detail, record):
             and detail["solver_result"] == record["solver_result"] == summary)
 
 
-def solver_observation(record, detail, execution):
-    """Keep the solver's counters separate from production model checking."""
-    smt = detail["smt2_artifact"]
-    result = dict(
-        smt, trace_id=record["trace_id"], solver_invocation=[execution["solver_path"], smt["path"]],
+def query_observation(smt, execution):
+    """Keep the replay command relative to the reviewed checkout."""
+    return dict(
+        smt, solver_invocation=[execution["solver_path"], smt["path"]],
         solver_sha256=execution["solver_sha256"],
         verifier_sha256=execution["verifier_sha256"], verifier_version=execution["verifier_version"],
+    )
+
+
+def solver_observation(record, detail, execution):
+    """Keep the solver's counters separate from production model checking."""
+    result = dict(
+        query_observation(detail["smt2_artifact"], execution), trace_id=record["trace_id"],
         assertion_count=detail["assertion_count"], status=detail["status"],
     )
     if record["obligation_id"] == "PO-09":
         # Only independent production Loom execution can supply measured counts.
         result["measured_schedules"] = None
     return result
+
+
+def sublemma_observations(obligations, execution, execution_sha):
+    """Project replayed queries onto deferred parents without granting a discharge."""
+    details = {row["obligation_id"]: row for row in execution["sublemmas"]}
+    # The verifier reports the stdio query separately from the mode lemma.
+    # Follow the reviewed artifact list without adding to the lemma's assertion count.
+    artifacts = [row["smt2_artifact"] for row in details.values()]
+    artifacts.append(execution["stdio_tables_smt"])
+    queries = {(q["path"], q["sha256"]): query_observation(q, execution) for q in artifacts}
+    results = {}
+    for parent in obligations:
+        lemma = parent.get("partial_sublemma")
+        if not lemma:
+            continue
+        key = parent["id"]
+        detail = details[lemma["id"]]
+        if (parent["status"] != "deferred" or detail["parent_obligation_id"] != key
+                or detail["scope_class"] != lemma["scope_class"]):
+            raise ValueError(f"{key} sublemma parent or scope mismatch")
+        results[key] = dict(
+            id=lemma["id"], scope_class=lemma["scope_class"], families=lemma["families"],
+            method=detail["method"], status=detail["status"], assertion_count=detail["assertion_count"],
+            execution_sha256=execution_sha,
+            queries=[queries[a["path"], a["sha256"]] for a in lemma["artifacts"]],
+        )
+    return results
 
 
 def replay_proofs():
@@ -1319,6 +1352,7 @@ def proof_check(commit):
     blocked = False
     verified = {}
     observations = {}
+    sublemmas = {}
     challenges = defaultdict(list)
     seen = set()
     try:
@@ -1336,6 +1370,7 @@ def proof_check(commit):
             solver = list(map(dag.parse, stream))
         execution_sha = hashlib.sha256(raw).hexdigest()
         verify_proof_replay(execution, execution_sha, events, solver, replay_proofs(), commit)
+        sublemmas = sublemma_observations(binder["obligations"], execution, execution_sha)
         for row in solver:
             key = row["obligation_id"]
             if key == "STDIO-TABLES":
@@ -1379,8 +1414,11 @@ def proof_check(commit):
     status = "incomplete" if reasons else "passed"
     if errors:
         status = "blocked" if blocked else "failed"
+    if errors or missing or unchallenged:
+        observations = {}
+        sublemmas = {}
     return dict(result, status=status, reason=". ".join(errors + reasons),
-                source_commit=commit, observations={} if errors or missing or unchallenged else observations,
+                source_commit=commit, observations=observations, sublemmas=sublemmas,
                 observed=verified, challenges=challenges, missing_executions=missing, log=repo_relative(log))
 
 

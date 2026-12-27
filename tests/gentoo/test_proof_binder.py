@@ -444,6 +444,43 @@ class TestSourceCoverage(unittest.TestCase):
         self.assertEqual(by_id["architecture.admissibility"]["relation"], "narrower")
         self.assertEqual(by_id["plan.rewrites"]["relation"], "narrower")
 
+    def test_unmapped_probes_reach_the_named_membrane_tests(self) -> None:
+        coverage = source_binder.source_coverage(self.binder, REPO_ROOT)
+        modules = {
+            "transition-entropy": "schrodinger_bridge",
+            "topological-shift": "persistence",
+            "rough-signature": "rough_path",
+        }
+        for row in coverage["requirements"]:
+            if row["mapped_ids"]:
+                continue
+            with self.subTest(source_id=row["source_id"]):
+                probe, = row["next_probes"]
+                self.assertIn("rch exec --require-remote -- cargo test -p frankenlibc-membrane --lib ", probe)
+                path = probe.split()[-1]
+                target = row["source_id"].split(".")[1]
+                if target in modules:
+                    self.assertEqual(path, modules[target] + "::")
+                else:
+                    self.assertTrue(path.startswith("runtime_math::"))
+                module = REPO_ROOT / "crates/frankenlibc-membrane/src" / path.removesuffix("::").replace("::", "/")
+                self.assertIn("#[test]", module.with_suffix(".rs").read_text())
+                self.assertEqual(row["observed_status"], "no_mapping")
+
+    def test_nested_heading_cannot_hide_a_new_requirement(self) -> None:
+        for doc, heading in source_binder.SECTIONS.values():
+            with self.subTest(document=doc):
+                level = heading.split()[0]
+                text = (REPO_ROOT / doc).read_text().split(heading + "\n", 1)[1].split("\n#", 1)[0]
+                section = heading + "\n" + text
+                extra = "\n99. Additional theorem\n- Every route must satisfy a new property.\n"
+                reviewed = source_binder.source_statements(section, heading)
+                sibling = section + f"\n{level} Other section" + extra
+                self.assertEqual(source_binder.source_statements(sibling, heading), reviewed)
+                nested = section + f"\n{level}# More targets" + extra
+                rows = source_binder.source_statements(nested, heading)
+                self.assertEqual(rows[-1]["title"], "Additional theorem")
+
     def test_reorder_both_documents_then_change_one_qualifier(self) -> None:
         original = source_binder.source_coverage(self.binder, REPO_ROOT)
         self.binder["obligations"].reverse()

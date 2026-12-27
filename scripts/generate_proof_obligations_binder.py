@@ -122,7 +122,7 @@ TARGETS = (
            "declared transport metric and overshoot budget", "joint information transport and overshoot risk bounds",
            "8bc20e119d3bb787d533ae1b6aaccdbd11d7e699acd7bd3cfc1eb5485801cc45",
            "cf2c2707f410f07e9271031f9e93d2de9090bd44bb4c8f40c9ab3d1440f3e378",
-           probe_module="wasserstein_drift"),
+           probe_module="schrodinger_bridge"),
     Target("sos", ("PO-15",), "runtime policy", "every synthesized polynomial certificate",
            "specified invariant and stability predicates", "soundness for stability as well as invariance",
            "074c14e0e679ca899ae3c0dcbce5b260c87730dbab01f0729aebf96b19915078",
@@ -137,12 +137,12 @@ TARGETS = (
            "declared anomaly classes and miss rates", "persistent-homology detection and miss-rate guarantee",
            "1c6b23d0311d65d1097794c9233f7b26237d47df10efafb94af2da49088976c0",
            "9ce1a93a20210dbb9d5fff8dd8dcde18b13622ad68077d471af61f5331f42b88",
-           probe_module="nerve_complex"),
+           probe_module="persistence"),
     Target("rough-signature", (), "runtime policy", "all production trace embeddings",
            "bounded perturbations of controller inputs", "trace signature stability bound",
            "76c656017d239abdc6851732cd0095989fa806f6787222b279f8cc82266e37e7",
            "10090c234a8fc027c44841db5c8784829a9bbc3b487a9c8a86c2ba65e9eac988",
-           probe_module="ito_quadratic_variation"),
+           probe_module="rough_path"),
     Target("tropical-latency", ("PO-17",), "performance", "all pipeline compositions",
            "valid component latency envelopes", "conservative end-to-end composition proof",
            "cd096f9e10d95f2566b28b5aa4f659d0dafd048776ed5f7e989e0b2daefd05d0",
@@ -154,43 +154,43 @@ TARGETS = (
     Target("conformal", (), "risk", "all runtime decision sets",
            "declared confidence levels", "coverage and risk-control bounds",
            architecture="f53d9c69a0211312e339c88a622e58ee2502891b90de2ac634c8567b389ebf8f",
-           probe_module="conformal"),
+           probe_module="runtime_math::conformal"),
     Target("obstruction", (), "metadata", "all declared global inconsistency classes",
            "specified obstruction signatures", "signature detection completeness",
            architecture="acaa24afaa20ffbe5c4f4993755e429a421b5b683302c2a35e86219212eb4463",
-           probe_module="obstruction_detector"),
+           probe_module="runtime_math::obstruction_detector"),
     Target("normal-form", (), "dispatch", "equivalent policy, parser and dispatch compositions",
            "declared equivalence laws", "canonical reduction uniqueness",
            architecture="f3a3daa3377eae106cf7f66530df8ef2cc204934c95dda22468dda338752c364",
-           probe_module="grobner_normalizer"),
+           probe_module="runtime_math::grobner_normalizer"),
     Target("contention-tails", (), "concurrency", "all declared contention workloads",
            "certified spectral risk budgets", "noncommutative concentration bound",
            architecture="5f47a63126c88f21eca77a0a4c0eea18a0d2a230d3ff063fff34e5684066e2e7",
-           probe_module="matrix_concentration"),
+           probe_module="runtime_math::matrix_concentration"),
     Target("arithmetic-compatibility", (), "ABI", "layout, symbol and time-width transitions",
            "declared compatibility invariants", "invariant preservation for every transition",
            architecture="9fcacc9285a43fd4945f02aa502dff08bc31c1e256fcdc113e559c13591d23dd",
-           probe_module="ktheory"),
+           probe_module="runtime_math::ktheory"),
     Target("serre", (), "metadata", "all declared invariant classes under filtration lift",
            "declared filtration", "certified spectral convergence or explicit obstruction",
            architecture="e3099869e8ad7895a4b128f5b14d08a0478620b15c27ca5246943ffa7c3ba9e8",
-           probe_module="serre_spectral"),
+           probe_module="runtime_math::serre_spectral"),
     Target("descent", (), "metadata", "all local runtime and compatibility witnesses",
            "declared coverage axioms", "coherent gluing to global contracts",
            architecture="473a5c4292bb38d39872a8fa0c395a1d26d4739053c947ba3c6e7125403da3af",
-           probe_module="higher_topos"),
+           probe_module="runtime_math::higher_topos"),
     Target("families-index", (), "ABI", "all release-critical compatibility bundles",
            "required index constraints", "index nullity or localized obstruction report",
            architecture="765aae9048865f165715f39b210b6a836d4f8777ee3fcab975f5fa9a63938b21",
-           probe_module="ktheory"),
+           probe_module="runtime_math::ktheory"),
     Target("localization", (), "metadata", "all fixed-point reductions",
            "declared reduction bounds", "bidirectional equivalence to full obligations",
            architecture="4b1f24aefdc636ea5c2648bf3e7082618c6684940102bb08acd092b61b32b225",
-           probe_module="localization_chooser"),
+           probe_module="runtime_math::localization_chooser"),
     Target("clifford", (), "optimization", "every architecture-specific kernel realization",
            "certified regime partitions", "partition-wise equivalence to reference kernels",
            architecture="781d2a3f7354334c25db6eb8b3817f8fe6609c762ae7ddeeedb2df06923a9a4a",
-           probe_module="clifford"),
+           probe_module="runtime_math::clifford"),
 )
 
 
@@ -200,14 +200,19 @@ def source_statements(text: str, heading: str) -> list[dict]:
     starts = [i for i, line in enumerate(lines) if line.strip() == heading]
     if len(starts) != 1:
         raise ValueError(f"expected one {heading} heading, found {len(starts)}")
+    level = len(heading.split()[0])
     found = []
     title = None
     for line_no, line in enumerate(lines[starts[0] + 1:], starts[0] + 2):
         line = " ".join(line.split())
         if not line:
             continue
-        if line.startswith("#"):
-            break
+        # A subsection still belongs to this review. Only a sibling or
+        # ancestor heading ends the list of requirements.
+        if title is None and (marker := re.match(r"^(#{1,6})(?: |$)", line)):
+            if len(marker[1]) <= level:
+                break
+            continue
         if title is None:
             item = re.fullmatch(r"(\d+)\. (.+)", line)
             if not item:
@@ -255,6 +260,7 @@ def source_coverage(data: dict, root: Path, execution: dict | None = None) -> di
     binder = reviewed_binder(data)
     execution = execution or {}
     observations = execution.get("observations", {})
+    sublemmas = execution.get("sublemmas", {})
     records = []
     mapped = set()
     for doc, (filename, heading) in SECTIONS.items():
@@ -290,6 +296,7 @@ def source_coverage(data: dict, root: Path, execution: dict | None = None) -> di
                     target_bead=ob.get("target_bead"), gates=ob["gates"],
                     proof_class=ob.get("mechanized_proof", {}).get("method"),
                     observation=observations.get(oid),
+                    partial_sublemma=sublemmas.get(oid),
                 )
             if any(ob["status"] == "deferred" for ob in dependencies):
                 status = "deferred"
@@ -304,13 +311,17 @@ def source_coverage(data: dict, root: Path, execution: dict | None = None) -> di
                 probes.append("bash scripts/check_loom_mutation_kills.sh")
             if target.probe_module:
                 probes.append("rch exec --require-remote -- cargo test -p frankenlibc-membrane "
-                              f"--lib runtime_math::{target.probe_module}::")
+                              f"--lib {target.probe_module}::")
             issue = "bd-reality-202609-lx578q." + ("70" if dependencies else "114")
             if not (probes and all(probes) and target.lane and required and target.domain and target.assumptions):
                 raise ValueError(f"{source_id} missing owner, scope, proof class or resumption probe")
             observed = [observations[key] for key in target.mapped_ids if key in observations]
+            partial_queries = [query for key in target.mapped_ids if key in sublemmas
+                               for query in sublemmas[key]["queries"]]
             if observed:
                 observed_status = "scoped_proof"
+            elif partial_queries:
+                observed_status = "partial_sublemma"
             elif not dependencies:
                 observed_status = "no_mapping"
             elif status == "deferred":
@@ -325,7 +336,7 @@ def source_coverage(data: dict, root: Path, execution: dict | None = None) -> di
                 mapped_ids=list(target.mapped_ids), relation=relation, proof_scope=evidence,
                 required_proof_class=required, status=status, owner=target.lane, issue=issue,
                 residual=None if status == "proved" else required, next_probes=probes,
-                solver_invocations=[run["solver_invocation"] for run in observed],
+                solver_invocations=[run["solver_invocation"] for run in observed + partial_queries],
                 observed_status=observed_status,
                 source_commit=execution.get("source_commit"),
             ))

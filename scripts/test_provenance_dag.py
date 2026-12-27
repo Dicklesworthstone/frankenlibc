@@ -1115,6 +1115,58 @@ def proof_runs():
     return claims.replay_proofs(), claims.replay_proofs()
 
 
+def test_replayed_sublemmas_remain_separate_from_parent_proofs(proof_runs, tmp_path, monkeypatch):
+    import generate_proof_obligations_binder as source_binder
+
+    saved, replay = proof_runs
+    binder = source_binder.load_json(source_binder.COMMITTED_PATH)
+    paths = {"tests/conformance/proof_binder_validation.v1.json",
+             "tests/conformance/proof_obligations_binder.v1.json"}
+    for row in binder["obligations"]:
+        for field in ("mechanized_proof", "partial_sublemma"):
+            paths.update(a["path"] for a in row.get(field, {}).get("artifacts", []))
+    for path in paths:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(dag.ROOT / path, tmp_path / path)
+
+    logs = tmp_path / "target/conformance"
+    logs.mkdir(parents=True)
+    raw = (json.dumps(saved["execution"], indent=2, sort_keys=True) + "\n").encode()
+    (logs / "proof_obligations_execution.report.json").write_bytes(raw)
+    (logs / "proof_obligations_execution.log.jsonl").write_bytes(jsonl(saved["events"]))
+    (logs / "mechanized_solver_proofs.log.jsonl").write_bytes(jsonl(saved["solver"]))
+    monkeypatch.setattr(claims, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(claims, "replay_proofs", lambda: replay)
+    commit = saved["solver"][0]["source_commit"]
+    checked = claims.proof_check(commit)
+    assert checked["status"] == "incomplete", checked["reason"]
+    assert len(checked["observations"]) == 7
+    coverage = source_binder.source_coverage(binder, dag.ROOT, checked)
+    assert len(coverage["unresolved_ids"]) == 50
+    partial = [r for r in coverage["requirements"] if r["observed_status"] == "partial_sublemma"]
+    assert len(partial) == 6
+    reviewed = {r["id"]: r["partial_sublemma"] for r in binder["obligations"] if "partial_sublemma" in r}
+    for row in partial:
+        parent, = row["mapped_ids"]
+        assert row["status"] == "deferred" and row["residual"]
+        scope = row["proof_scope"][parent]
+        assert scope["observation"] is None
+        lemma = scope["partial_sublemma"]
+        assert lemma["id"] == reviewed[parent]["id"]
+        assert lemma["scope_class"] == "narrow_algebraic_sublemma"
+        assert lemma["status"] == "proved" and lemma["assertion_count"] == {"PO-01": 6, "PO-02": 8, "PO-03": 2}[parent]
+        assert lemma["execution_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert [(q["path"], q["sha256"]) for q in lemma["queries"]] == [
+            (a["path"], a["sha256"]) for a in reviewed[parent]["artifacts"]]
+        assert row["solver_invocations"] == [[saved["execution"]["solver_path"], q["path"]] for q in lemma["queries"]]
+        assert all(q["check_sat_count"] > 0 and q["solver_exit_code"] == 0 for q in lemma["queries"])
+
+    stale = claims.proof_check("stale")
+    assert stale["status"] == "failed"
+    assert not stale["observations"] and not stale["sublemmas"]
+    assert not any(r["solver_invocations"] for r in source_binder.source_coverage(binder, dag.ROOT, stale)["requirements"])
+
+
 def test_counterexample_requires_a_new_satisfiable_check():
     verifier = runpy.run_path(str(dag.ROOT / "docs/proofs/mechanized/verify_core_proofs.py"))
     indices = verifier["counterexample_indices"]
@@ -1182,6 +1234,8 @@ def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs
     ("digest", "query_sha256"), ("clean_digest", "clean_query_sha256"),
     ("indices", "unsat_to_sat_indices"),
     ("solver_binary", "solver_sha256"),
+    ("partial_parent", "parent_obligation_id"), ("partial_hash", "smt2_artifact.sha256"),
+    ("partial_count", "assertion_count"), ("missing_partial", "sublemmas missing"),
 ])
 def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reason):
     original, replay = proof_runs
@@ -1213,6 +1267,14 @@ def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reas
         events[-2]["counterexample"] = {}
     elif change == "stdio":
         solver = [row for row in solver if row["obligation_id"] != "STDIO-TABLES"]
+    elif change == "partial_parent":
+        execution["sublemmas"][0]["parent_obligation_id"] = "PO-09"
+    elif change == "partial_hash":
+        execution["sublemmas"][0]["smt2_artifact"]["sha256"] = "0" * 64
+    elif change == "partial_count":
+        execution["sublemmas"][0]["assertion_count"] = 0
+    elif change == "missing_partial":
+        execution["sublemmas"].pop()
     elif change == "summary":
         execution["total_assertions"] = 0
     elif change == "event":
