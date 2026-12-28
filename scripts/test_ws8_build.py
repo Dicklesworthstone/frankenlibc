@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from collections import Counter
 from contextlib import closing, redirect_stderr
@@ -205,6 +206,41 @@ class ReleasePreflight(unittest.TestCase):
     def reason(self, now=200):
         return release_workers(self.daemon, self.db, now, set(), self.reports)[0]["reason"]
 
+    def test_standalone_loader_needs_target_on_the_pinned_nightly(self):
+        channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        source = f"{channel}-x86_64-unknown-linux-gnu:rust-src"
+        target = f"{channel}-x86_64-unknown-linux-gnu:rust-std-aarch64-unknown-linux-gnu"
+        arm = ws8_build.standalone_rust_components("aarch64")
+        native = ws8_build.standalone_rust_components("x86_64")
+        self.assertEqual(arm, [source, target])
+        self.assertEqual(native, [source])
+        self.sample(200, 32768)
+        self.reports[0]["capabilities"]["rustup_components"] = [
+            source, target.replace(channel, "nightly-other"), target.removesuffix("gnu") + "musl",
+        ]
+        self.daemon["workers"].append(dict(self.worker, id="idle", pressure_disk_free_ratio=0.15))
+        self.db.execute("INSERT INTO telemetry_snapshots VALUES (NULL, 'idle', 200, 16384)")
+        self.reports.append({"id": "idle", "capabilities": {"rustup_components": [source, target]}})
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports, required_components=arm)
+        self.assertEqual(rows[0]["reason"], "missing_standalone_rust_components")
+        self.assertEqual(rows[0]["missing_rust_components"], [target])
+        self.assertEqual(select_release_worker(rows)["worker_id"], "idle")
+        pinned = release_workers(self.daemon, self.db, 200, {"builder"}, self.reports, required_components=arm)
+        self.assertIsNone(select_release_worker(pinned))
+        rows = release_workers(self.daemon, self.db, 200, set(), self.reports, required_components=native)
+        self.assertEqual(select_release_worker(rows)["worker_id"], "builder")
+
+    def test_standalone_requires_positive_component_evidence(self):
+        self.sample(200, 32768)
+        required = ws8_build.standalone_rust_components("x86_64")
+        for value in (None, [], required[0], {required[0]: True}, [None, {}]):
+            with self.subTest(value=value):
+                self.reports[0]["capabilities"]["rustup_components"] = value
+                rows = release_workers(self.daemon, self.db, 200, set(), self.reports, required_components=required)
+                self.assertIsNone(select_release_worker(rows))
+                self.assertEqual(rows[0]["missing_rust_components"], required)
+                self.assertEqual(self.reason(), "eligible")
+
     def test_worker_cpu_reservations_include_other_dispatchers(self):
         self.sample(200, 32768)
         cpu = {"capacity_slots": 10, "reserved_slots": 9}
@@ -325,7 +361,8 @@ class ReleasePreflight(unittest.TestCase):
         self.assertEqual(self.reason(), "eligible")
 
     def test_preflight_rejects_trailing_or_empty_arguments(self):
-        for args in (["x86_64", "--build-interpose"], [""], ["--self-test", "x86_64"]):
+        for args in (["x86_64", "--build-interpose"], [""], ["--self-test", "x86_64"],
+                     ["--standalone"], ["--standalone", ""], ["--standalone", "aarch64", "extra"]):
             with self.subTest(args=args):
                 result = subprocess.run(["bash", str(ROOT / RUSTC_WRAPPER), *args],
                                         text=True, capture_output=True, timeout=20)
@@ -2504,6 +2541,7 @@ class StandalonePair(unittest.TestCase):
                 self.assertEqual(preflight["status"], "blocked")
                 self.assertIsNone(preflight["worker_id"])
                 self.assertEqual(preflight["target"], "aarch64-unknown-linux-gnu")
+                self.assertNotIn("required_rust_components", preflight)
                 report = worker_record((out / "aarch64_crosscompile.report.json").read_bytes(), "arm_report")
                 self.assertEqual((report["status"], report["link_mode"]), ("blocked", mode))
                 self.assertFalse((out / report["run_id"]).exists())

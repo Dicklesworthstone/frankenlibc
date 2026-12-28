@@ -222,13 +222,18 @@ if [[ $# == 1 && "$1" == --self-test ]]; then
     cd scripts || exit 2
     exec python3 -B -m unittest -v test_ws8_build.ReleasePreflight
 fi
+standalone=false
+if [[ $# == 2 && "$1" == --standalone ]]; then
+    standalone=true
+    shift
+fi
 arch="${1-x86_64}"
 if [[ $# -gt 1 || ( "$arch" != x86_64 && "$arch" != aarch64 ) ]]; then
-    echo "usage: $0 [x86_64|aarch64|--self-test]" >&2
+    echo "usage: $0 [x86_64|aarch64|--standalone ARCH|--self-test]" >&2
     exit 2
 fi
 commit="$(git rev-parse HEAD)"
-python3 -B - "$arch" "$commit" <<'PY'
+python3 -B - "$arch" "$commit" "$standalone" <<'PY'
 import json
 import secrets
 import sys
@@ -236,7 +241,7 @@ import sys
 sys.path.insert(0, "scripts")
 from ws8_build import release_preflight
 
-result = release_preflight(sys.argv[1], secrets.token_hex(16), sys.argv[2])
+result = release_preflight(sys.argv[1], secrets.token_hex(16), sys.argv[2], standalone=sys.argv[3] == "true")
 print(json.dumps(result, sort_keys=True))
 sys.exit(0 if result["status"] == "pass" else 2)
 PY

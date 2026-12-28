@@ -341,6 +341,8 @@ def build_standalone(arch) -> dict[str, Any]:
         return {"status": "blocked", "reason": "invalid_build_trace"}
     units = int(sys.argv[10])
     library_command, loader_command = ws8_build.standalone_commands(arch, units)
+    if arch == "aarch64" and shutil.which("aarch64-linux-gnu-gcc") is None:
+        return {"status": "blocked", "reason": "missing_aarch64_linker"}
     # Never issue a receipt for a cached output of some previous job. Use the
     # same freestanding std/panic configuration as the standalone artifact gate.
     base = pathlib.Path(os.environ.get("RCH_TARGET_BASE") or "/data/tmp")

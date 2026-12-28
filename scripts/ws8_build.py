@@ -136,7 +136,22 @@ def build_cpu_headroom(capabilities):
     return max(0, capacity - reserved)
 
 
-def release_workers(daemon, db, now, requested, reports):
+def standalone_rust_components(arch):
+    """The library rebuilds std from source. The cross loader uses rustup's target std."""
+    # Only the dispatcher needs to read the pin. Workers also import this module.
+    try:
+        import tomllib
+    except ModuleNotFoundError as exc:
+        raise ValueError("standalone preflight requires Python 3.11 or newer") from exc
+    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    toolchain = f"{channel}-x86_64-unknown-linux-gnu"
+    required = [f"{toolchain}:rust-src"]
+    if arch == "aarch64":
+        required.append(f"{toolchain}:rust-std-{ARM_TARGET}")
+    return required
+
+
+def release_workers(daemon, db, now, requested, reports, *, required_components=()):
     """Use RCH's absolute memory sample. Its pressure percentage includes swap and dirty pages."""
     if daemon["admission"]["admission_closed"] is not False:
         raise ValueError("rch_admission_closed")
@@ -183,6 +198,10 @@ def release_workers(daemon, db, now, requested, reports):
             capacity_error = None
         except ValueError as exc:
             capacity_error = str(exc)
+        components = report.get("rustup_components") if isinstance(report, dict) else None
+        if not isinstance(components, list):
+            components = []
+        missing = [item for item in required_components if item not in components]
         if worker["status"] != "healthy" or worker.get("circuit_state") != "closed":
             reason = "unhealthy"
         elif type(used) is not int or type(slots) is not int or used < 0 or slots < 0:
@@ -207,11 +226,16 @@ def release_workers(daemon, db, now, requested, reports):
             reason = "insufficient_unreserved_build_disk"
         elif cpu_slots == 0:
             reason = "worker_cpu_reserved"
+        elif missing:
+            reason = "missing_standalone_rust_components"
         else:
             reason = "eligible"
-        rows.append({"worker_id": name, "reason": reason, "available_mib": ram,
-                     "build_disk_headroom_bytes": headroom, "build_cpu_available_slots": cpu_slots,
-                     "disk_free_gib": disk, "disk_free_ratio": ratio, "sample_time": stamp})
+        row = {"worker_id": name, "reason": reason, "available_mib": ram,
+               "build_disk_headroom_bytes": headroom, "build_cpu_available_slots": cpu_slots,
+               "disk_free_gib": disk, "disk_free_ratio": ratio, "sample_time": stamp}
+        if required_components:
+            row["missing_rust_components"] = missing
+        rows.append(row)
     return rows
 
 
@@ -254,7 +278,7 @@ def worker_available_kib():
     return available
 
 
-def release_preflight(arch, trace, commit):
+def release_preflight(arch, trace, commit, *, standalone=False):
     """Choose one eligible worker before transferring sources. RCH still owns final admission."""
     row = {"trace_id": trace, "bead_id": "bd-reality-202609-lx578q.88", "source_commit": commit,
            "profile": "release", "target": f"{arch}-unknown-linux-gnu", "worker_id": None,
@@ -262,6 +286,9 @@ def release_preflight(arch, trace, commit):
            "min_available_mib": MIN_RAM_MIB, "min_build_disk_gib": MIN_DISK_GIB,
            "min_build_disk_ratio": MIN_DISK_RATIO}
     try:
+        required = standalone_rust_components(arch) if standalone else []
+        if standalone:
+            row.update(standalone=True, required_rust_components=required)
         status = json.loads(subprocess.check_output(
             ["rch", "--json", "status", "--workers"], timeout=15, text=True))
         if status["success"] is not True:
@@ -278,7 +305,7 @@ def release_preflight(arch, trace, commit):
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             rows = release_workers(status["data"]["daemon"], db, int(time.time()),
                                    {name.strip() for name in requested.split(",") if name.strip()},
-                                   capabilities["data"]["workers"])
+                                   capabilities["data"]["workers"], required_components=required)
         # A healthy worker is insufficient if we cannot receive its outputs.
         # Retain both observations even when neither side has enough space.
         space = run_program("sbh", ["check", "--need", "20G"])
@@ -2069,7 +2096,7 @@ def build_release_pair(directory, identity, arch, trace_id, *, units=1):
     transfer = ROOT / relative
     if transfer.exists() or transfer.is_symlink():
         raise ValueError(f"transfer directory in use: {transfer}")
-    capacity = release_preflight(arch, trace_id, identity["source_commit"])
+    capacity = release_preflight(arch, trace_id, identity["source_commit"], standalone=True)
     if capacity["status"] != "pass":
         if capacity["reason"] == "dispatcher_disk_check_failed":
             capacity["execution"] = capacity.pop("dispatcher_disk")
