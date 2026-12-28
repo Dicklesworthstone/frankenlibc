@@ -65,6 +65,11 @@ test_release_callers() {
             echo "--- versioned integer and C23 fromfp callers ---"
             scripts/check_fromfp_versions.sh "$library" || rc=$?
             if [[ "$rc" == 0 ]]; then
+                echo "--- glibc differential with strict and hardened symbol bindings ---"
+                env -u LD_PRELOAD -u LD_AUDIT FRANKENLIBC_TEST_LIBRARY="$library" \
+                    E2E_EXPECTED_LIBRARY_SHA256="$sha" scripts/check_differential_glibc.sh || rc=$?
+            fi
+            if [[ "$rc" == 0 ]]; then
                 echo "--- C and C++ fixture imports and baseline x86-64 execution ---"
                 scripts/check_c_fixture_suite.sh --build-dir "$reports/fixtures" || rc=$?
             fi

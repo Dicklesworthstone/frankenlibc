@@ -1016,7 +1016,7 @@ def differential_outputs(baseline, candidate, labels):
 
 def differential_glibc(directory, library):
     """Build once on RCH, then observe the same caller with and without interposition."""
-    from ws8_build import digest, fixture_runtime_accounting, remote_caller
+    from ws8_build import digest, fixture_runtime_accounting, matches_digest, remote_caller
 
     source = directory / "differential_test.c"
     binary = directory / "caller/probe"
@@ -1026,7 +1026,7 @@ def differential_glibc(directory, library):
     try:
         report["library_sha256"] = digest(library)
         expected = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256")
-        if expected and expected != report["library_sha256"]:
+        if expected and not matches_digest(expected, report["library_sha256"]):
             raise ValueError("changed library pin")
         labels = re.findall(rb'^    printf\("([a-zA-Z0-9_]+): ', source.read_bytes(), re.M)
         if len(labels) != 44:
@@ -1086,7 +1086,7 @@ def differential_glibc(directory, library):
         for mode, counts in comparisons.items():
             if counts["divergent_lines"]:
                 raise ValueError(output_difference(outputs["baseline"], outputs[mode], mode))
-        if any(digest(path) != sha for path, sha in hashes.items()):
+        if any(not matches_digest(digest(path), sha) for path, sha in hashes.items()):
             raise ValueError("differential caller or provider changed")
         report["status"] = "PASS"
     except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:

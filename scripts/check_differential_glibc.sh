@@ -9,7 +9,8 @@ unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT FRANKENLIBC_M
 LIB="$("$ROOT/scripts/rch_build_preflight.sh" --smoke-library --fixtures)"
 OUT_DIR="${ROOT}/target/conformance/differential"
 mkdir -p "$OUT_DIR"
-RUN_DIR="$(mktemp -d "$OUT_DIR/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_DIR="$(mktemp -d "$OUT_DIR/$stamp-XXXXXXXX")"
 echo "Differential run: $RUN_DIR"
 
 # -----------------------------------------------------------------------
