@@ -1,11 +1,13 @@
 //! Offline shadow scheduling. Vertices are dispatch positions, including mode.
 //! A conflict is a whole observed subsequence, never its pairwise expansion.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const MAX_CASES: usize = 4096;
 const MAX_CONFLICTS: usize = 65_536;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+const CASE_SCRATCH_BYTES: usize = 1024 * 1024;
 const BUDGET: Duration = Duration::from_millis(100);
 
 // Shared across the entire offline campaign. Charge each case dispatched
@@ -129,8 +131,115 @@ fn verify(
     check_time(start)
 }
 
-/// One pass over canonical conflicts, choosing the most frequent member of
-/// each uncovered conflict. On ties isolate the later case. No search/retries.
+/// Close a gap between the cover and matching when every conflict is a pair
+/// and the graph is bipartite. An odd cycle leaves the greedy witnesses intact.
+fn tighten_pair_cover(
+    edges: &[Vec<usize>],
+    degree: &[usize],
+    chosen: &mut [bool],
+    disjoint: &mut Vec<usize>,
+    start: Instant,
+) -> Result<(), &'static str> {
+    let n = degree.len();
+    let mut neighbors: Vec<_> = degree.iter().map(|&d| Vec::with_capacity(d)).collect();
+    for pair in edges {
+        check_time(start)?;
+        neighbors[pair[0]].push(pair[1]);
+        neighbors[pair[1]].push(pair[0]);
+    }
+    let mut left = vec![None; n];
+    let mut queue = VecDeque::with_capacity(n);
+    for root in 0..n {
+        if left[root].is_some() {
+            continue;
+        }
+        left[root] = Some(false);
+        queue.push_back(root);
+        while let Some(v) = queue.pop_front() {
+            check_time(start)?;
+            for &w in &neighbors[v] {
+                if left[w].is_none() {
+                    left[w] = left[v].map(|side| !side);
+                    queue.push_back(w);
+                } else if left[w] == left[v] {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Start from the existing disjoint pairs. Each augmenting path grows the
+    // matching by one. Iterative traversal also bounds stack use on long paths.
+    let mut mate = vec![None; n];
+    for &i in disjoint.iter() {
+        let pair = &edges[i];
+        mate[pair[0]] = Some(pair[1]);
+        mate[pair[1]] = Some(pair[0]);
+    }
+    // Search from one free left vertex at a time. A failed search reaches
+    // only matched right vertices and their mates. No later augmenting path
+    // can leave that set, so keep its marks for the cover. On success clear
+    // just this search's marks, even when there are many unrelated components.
+    let mut parent = vec![None; n];
+    let mut touched = Vec::with_capacity(n);
+    'augment: for root in 0..n {
+        if left[root] != Some(true) || mate[root].is_some() {
+            continue;
+        }
+        queue.clear();
+        touched.clear();
+        queue.push_back(root);
+        while let Some(v) = queue.pop_front() {
+            check_time(start)?;
+            for &w in &neighbors[v] {
+                if parent[w].is_some() || mate[v] == Some(w) {
+                    continue;
+                }
+                parent[w] = Some(v);
+                touched.push(w);
+                if let Some(next) = mate[w] {
+                    queue.push_back(next);
+                } else {
+                    let mut right = Some(w);
+                    while let Some(r) = right {
+                        let l = parent[r].ok_or("missing alternating path")?;
+                        right = mate[l];
+                        mate[l] = Some(r);
+                        mate[r] = Some(l);
+                    }
+                    for &r in &touched {
+                        parent[r] = None;
+                    }
+                    continue 'augment;
+                }
+            }
+        }
+    }
+
+    // Kőnig's theorem: unreachable left and reachable right vertices cover
+    // every edge. A matched left vertex is reachable exactly when its mate is.
+    for v in 0..n {
+        chosen[v] = if left[v] == Some(true) {
+            mate[v].is_some_and(|r| parent[r].is_none())
+        } else {
+            parent[v].is_some()
+        };
+    }
+    disjoint.clear();
+    for (i, pair) in edges.iter().enumerate() {
+        check_time(start)?;
+        if mate[pair[0]] == Some(pair[1]) {
+            disjoint.push(i);
+        }
+    }
+    if chosen.iter().filter(|&&v| v).count() != disjoint.len() {
+        return Err("unmatched cover bounds");
+    }
+    check_time(start)
+}
+
+/// Seed both bounds in one pass. Keep higher-order conflicts intact and
+/// skip matching work when the two witnesses already certify a minimum.
 /// A caller receiving Err must retain the fully isolated result.
 pub fn schedule(modes: &[&str], edges: &[Vec<usize>]) -> Result<Schedule, &'static str> {
     schedule_from(modes, edges, Instant::now(), MAX_BYTES)
@@ -149,9 +258,9 @@ fn schedule_from(
         return Err("unknown mode");
     }
     // Include the supplied graph's retained capacities. Reserve 1 MiB for
-    // scratch and output: three case tables, three partitions, one matching
-    // of at most n/2 edges, and their vector headers, all bounded by MAX_CASES.
-    let mut bytes = std::mem::size_of_val(edges) + std::mem::size_of_val(modes) + 1024 * 1024;
+    // case tables, adjacency headers, queue, partitions and witnesses (at
+    // most 4096 vertices). Charge the two neighbor entries per pair separately.
+    let mut bytes = size_of_val(edges) + size_of_val(modes) + CASE_SCRATCH_BYTES;
     if bytes > max_bytes {
         return Err("graph memory");
     }
@@ -195,6 +304,14 @@ fn schedule_from(
                 .ok_or("empty conflict")?;
             chosen[pick] = true;
         }
+    }
+    if chosen.iter().filter(|&&v| v).count() > plan.disjoint.len()
+        && edges.iter().all(|edge| edge.len() == 2)
+    {
+        if edges.len() * 2 * size_of::<usize>() > max_bytes - bytes {
+            return Err("graph memory");
+        }
+        tighten_pair_cover(edges, &degree, &mut chosen, &mut plan.disjoint, start)?;
     }
     for (v, &mode) in modes.iter().enumerate() {
         if chosen[v] {
@@ -315,6 +432,109 @@ mod tests {
         let plan = schedule(&["hardened"; 3], &edges).unwrap();
         assert_eq!(plan.disjoint.len(), 1);
         assert_eq!(plan.singletons.len(), 2);
+    }
+
+    #[test]
+    fn a_path_needs_two_isolated_cases() {
+        // The frequency tie picks case 1 first. Both 0 and 3 are still
+        // needed by the greedy pass, even though together they suffice.
+        let edges = [vec![0, 1], vec![0, 2], vec![1, 3], vec![3, 4]];
+        let plan = schedule(&["strict"; 5], &edges).unwrap();
+        assert_eq!(plan.singletons, [0, 3]);
+        assert_eq!(plan.shared[0], [1, 2, 4]);
+        assert_eq!(plan.disjoint.len(), 2);
+    }
+
+    #[test]
+    fn alternating_path_can_span_the_entire_graph() {
+        // First match 0-1, 2-3, ... leaving the two endpoints unmatched.
+        // A perfect matching requires reversing every one of those choices.
+        let n = MAX_CASES;
+        let mut edges: Vec<_> = (0..n - 2).map(|v| vec![v, v + 1]).collect();
+        edges.insert(1, vec![0, n - 1]);
+        let plan = schedule(&["strict"; MAX_CASES], &edges).unwrap();
+        assert_eq!(plan.singletons.len(), n / 2);
+        assert_eq!(plan.disjoint.len(), n / 2);
+        assert_eq!(plan.disjoint[0], 1);
+        assert_eq!(plan.disjoint.last(), Some(&(edges.len() - 1)));
+    }
+
+    #[test]
+    fn independent_paths_can_each_need_an_augmentation() {
+        let mut edges = Vec::new();
+        for i in (0..MAX_CASES).step_by(4) {
+            edges.extend([vec![i, i + 1], vec![i, i + 3], vec![i + 1, i + 2]]);
+        }
+        let plan = schedule(&["strict"; MAX_CASES], &edges).unwrap();
+        assert_eq!(plan.singletons.len(), MAX_CASES / 2);
+        assert_eq!(plan.disjoint.len(), MAX_CASES / 2);
+    }
+
+    #[test]
+    fn disconnected_pairs_keep_mode_order_and_original_witness_indices() {
+        let modes = ["strict", "hardened"].repeat(4);
+        let edges = [
+            vec![0, 2],
+            vec![0, 6],
+            vec![1, 3],
+            vec![1, 7],
+            vec![2, 4],
+            vec![3, 5],
+        ];
+        let plan = schedule(&modes, &edges).unwrap();
+        assert_eq!(plan.disjoint, [1, 3, 4, 5]);
+        assert_eq!(plan.singletons, [2, 3, 6, 7]);
+        assert_eq!(plan.shared, [vec![0, 4], vec![1, 5]]);
+        assert_eq!(plan, schedule(&modes, &edges).unwrap());
+    }
+
+    #[test]
+    fn adjacency_must_fit_the_remaining_memory_budget() {
+        let modes = ["strict"; 4];
+        let edges = [vec![0, 1], vec![0, 3], vec![1, 2]];
+        let entries = edges.iter().map(Vec::capacity).sum::<usize>() + edges.len() * 2;
+        let bytes = size_of_val(&edges)
+            + size_of_val(&modes)
+            + CASE_SCRATCH_BYTES
+            + entries * size_of::<usize>();
+        assert_eq!(
+            schedule_from(&modes, &edges, Instant::now(), bytes - 1),
+            Err("graph memory")
+        );
+        let plan = schedule_from(&modes, &edges, Instant::now(), bytes).unwrap();
+        assert_eq!(plan.disjoint, [1, 2]);
+    }
+
+    #[test]
+    fn all_three_by_three_pair_graphs_match_exhaustive_search() {
+        let mut pairs = Vec::new();
+        for a in 0..6 {
+            for b in a + 1..6 {
+                if a % 2 != b % 2 {
+                    pairs.push(vec![a, b]);
+                }
+            }
+        }
+        for mask in 0..(1 << pairs.len()) {
+            let edges: Vec<_> = pairs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, pair)| pair.clone())
+                .collect();
+            let minimum = (0u32..64)
+                .filter(|bits| {
+                    edges
+                        .iter()
+                        .all(|edge| edge.iter().any(|&v| bits & (1 << v) != 0))
+                })
+                .map(u32::count_ones)
+                .min()
+                .unwrap() as usize;
+            let plan = schedule(&["hardened"; 6], &edges).unwrap();
+            assert_eq!(plan.singletons.len(), minimum, "{edges:?}");
+            assert_eq!(plan.disjoint.len(), minimum, "{edges:?}");
+        }
     }
 
     #[test]
