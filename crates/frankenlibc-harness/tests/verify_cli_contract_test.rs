@@ -425,6 +425,16 @@ fn cli_shadow_matches_fresh_children_or_reports_raw_handle_differences() -> Test
                     }),
                 format!("invalid dispatch for {}", row["trace_id"]),
             )?;
+            if row["symbol"] == "iconv" || row["symbol"] == "iconv_open" {
+                let observation = &row["errno_check"]["observation"];
+                require(
+                    pid != 0
+                        && observation["thread_id"] == pid
+                        && observation["provider"] == "frankenlibc_abi"
+                        && trial["semantics"][offset]["observation"]["thread_id"] == 0,
+                    "iconv evidence must come from the dispatching child before normalization",
+                )?;
+            }
             if row["symbol"] == "iconv" && json_string(row, "case_name")?.ends_with("_denied") {
                 denials += 1;
                 let check = &row["errno_check"];
@@ -725,6 +735,32 @@ fn cli_suite_evidence_survives_isolation_and_rejects_mutations() -> TestResult {
             ));
         }
         projections.push(projection);
+        // A matching checkpoint/event pair must still agree with the independent
+        // verification row, even when both copies drop a nullable field.
+        for (index, field, change) in [
+            (0, "case", Some(Value::from("other_case"))),
+            (0, "spec_section", Some(Value::from("other_section"))),
+            (1, "expected_errno", Some(Value::from(22))),
+            (2, "host_output", Some(Value::from("other_output"))),
+            (2, "diff", Some(Value::from("other_diff"))),
+            (2, "first_failing_field", None),
+        ] {
+            let mut altered = suite.clone();
+            let item = &mut altered.results[0];
+            let data = &mut item.result.checkpoints[index].data;
+            if let Some(value) = change {
+                data[field] = value;
+            } else {
+                data.as_object_mut()
+                    .ok_or("missing execution data")?
+                    .remove(field);
+            }
+            item.events[index + 1].details = data.clone();
+            assert!(
+                validate_suite_evidence(&rows, &altered, isolated).is_err(),
+                "{field}"
+            );
+        }
         for change in [
             "drop",
             "duplicate",
@@ -732,6 +768,9 @@ fn cli_suite_evidence_survives_isolation_and_rejects_mutations() -> TestResult {
             "checkpoint",
             "category",
             "cause",
+            "counts",
+            "skipped",
+            "message",
         ] {
             let mut altered = suite.clone();
             let item = &mut altered.results[0];
@@ -746,6 +785,12 @@ fn cli_suite_evidence_survives_isolation_and_rejects_mutations() -> TestResult {
                 "cause" => {
                     altered.results[2].result.checkpoints[2].data["cause"] = "timeout".into()
                 }
+                "counts" => {
+                    altered.passed -= 1;
+                    altered.failed += 1;
+                }
+                "skipped" => altered.skipped = 1,
+                "message" => item.result.message = Some("unrelated result".into()),
                 _ => unreachable!(),
             }
             assert!(

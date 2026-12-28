@@ -211,6 +211,20 @@ impl Trial {
     }
 }
 
+/// Both iconv adapters run synchronously on the Linux CLI child's main thread.
+/// Check the witness before normalizing run-local IDs for shadow comparisons.
+fn valid_iconv_child(obs: &frankenlibc_fixture_exec::ObservedExecution) -> bool {
+    let (Some(process), Some(call)) = (obs.runtime_mode.as_deref(), obs.observation) else {
+        return false;
+    };
+    process.pid != 0
+        && call.thread_id.and_then(|id| u32::try_from(id).ok()) == Some(process.pid)
+        && call.provider == frankenlibc_fixture_exec::ErrorProvider::FrankenlibcAbi
+        && call.errno_before == Some(0)
+        && call.errno_after.is_some()
+        && call.return_value.is_some()
+}
+
 /// Matching raw addresses across processes cannot establish lifetime. Require
 /// independent open and close evidence even when both trials look identical.
 fn valid_iconv_lifetime(obs: &frankenlibc_fixture_exec::ObservedExecution) -> bool {
@@ -255,6 +269,18 @@ fn shadow_rejects_missing_or_inconsistent_iconv_lifetimes() -> Result<(), String
     };
     let open = execute("UTF-8")?;
     assert!(valid_iconv_lifetime(&open));
+    // Rust tests may run on a secondary thread. Model a child with known IDs
+    // using the real operation's captured return value and errno.
+    let mut child = open.clone();
+    child.runtime_mode.as_mut().ok_or("missing process")?.pid = 17;
+    for tid in [Some(17), Some(18), Some(0), Some(-1), None] {
+        child.observation.as_mut().ok_or("missing open")?.thread_id = tid;
+        assert_eq!(valid_iconv_child(&child), tid == Some(17));
+    }
+    let call = child.observation.as_mut().ok_or("missing open")?;
+    call.thread_id = Some(17);
+    call.provider = frankenlibc_fixture_exec::ErrorProvider::RustCore;
+    assert!(!valid_iconv_child(&child));
     for (field, change) in [
         ("/observation/thread_id", json!(null)),
         ("/observation/errno_after", json!(null)),
@@ -289,13 +315,15 @@ fn shadow_trial(
 ) -> Result<Trial, String> {
     let route = if isolated { "isolated" } else { "direct" };
     let mut semantics = Vec::new();
-    let mut invalid_lifetime = None;
+    let mut invalid_iconv = None;
     let start = Instant::now();
     let run = run_with_executor(SHADOW_CAMPAIGN, sets, route, |case, mode| {
         let result = execute(case, mode);
         if let CaseExecution::Completed(obs) = &result {
-            if case.function == "iconv_open" && !valid_iconv_lifetime(obs) {
-                invalid_lifetime = Some(case.name.clone());
+            if matches!(case.function.as_str(), "iconv" | "iconv_open") && !valid_iconv_child(obs) {
+                invalid_iconv = Some(format!("invalid iconv child observation for {}", case.name));
+            } else if case.function == "iconv_open" && !valid_iconv_lifetime(obs) {
+                invalid_iconv = Some(format!("invalid iconv_open lifetime for {}", case.name));
             }
             let mut raw = obs.clone();
             raw.runtime_mode = None;
@@ -315,8 +343,8 @@ fn shadow_trial(
     if rows.len() != semantics.len() || rows.is_empty() {
         return Err("incomplete shadow execution".into());
     }
-    if let Some(name) = invalid_lifetime {
-        return Err(format!("invalid iconv_open lifetime for {name}"));
+    if let Some(error) = invalid_iconv {
+        return Err(error);
     }
     let mut streams = std::collections::BTreeMap::new();
     for row in &rows {
@@ -617,13 +645,19 @@ pub fn validate_suite_evidence(
     if rows.len() != suite.results.len() || rows.len() != suite.total {
         return Err(format!("{route} suite lost or duplicated a case"));
     }
+    let passed = rows.iter().filter(|row| row.passed).count();
+    if suite.passed != passed || suite.failed != rows.len() - passed || suite.skipped != 0 {
+        return Err(format!("inconsistent {route} suite counts"));
+    }
     for (row, item) in rows.iter().zip(&suite.results) {
         let invalid = |field: &str| format!("{}: inconsistent {route} {field}", row.trace_id);
+        let message = (!row.passed).then(|| row.diff.as_deref().unwrap_or("mismatch"));
         if item.test_id != row.trace_id
             || item.test_name != row.case_name
             || item.category != category_for_family(&row.family)
             || item.expected != row.expected
             || item.result.passed != row.passed
+            || item.result.message.as_deref() != message
             || item.result.duration_ms.is_none()
         {
             return Err(invalid("suite row"));
@@ -631,11 +665,20 @@ pub fn validate_suite_evidence(
         let [meta, inputs, outcome] = item.result.checkpoints.as_slice() else {
             return Err(invalid("checkpoint count"));
         };
+        let Some(case_name) = meta.data["case"].as_str() else {
+            return Err(invalid("missing case name"));
+        };
         if meta.name != "meta"
             || meta.data["trace_id"] != row.trace_id
+            || row.trace_id
+                != format!(
+                    "{}::{}::{}::{}::{case_name}",
+                    row.campaign, row.family, row.symbol, row.mode
+                )
             || meta.data["campaign"] != row.campaign
             || meta.data["family"] != row.family
             || meta.data["function"] != row.symbol
+            || meta.data["spec_section"] != row.spec_section
             || meta.data["mode"] != row.mode
             || meta.data["route"] != route
             || meta.data["category"] != json!(item.category)
@@ -644,15 +687,18 @@ pub fn validate_suite_evidence(
         {
             return Err(invalid("checkpoint identity"));
         }
-        let diagnostic = if row.errno_check.is_some() {
+        let diagnostic = if let Some(check) = row.errno_check {
             if outcome.name != "execution"
+                || inputs.data["expected_errno"] != check.expected
                 || outcome.data["impl_output"] != row.actual
-                || outcome.data["errno_check"] != json!(row.errno_check)
-                || outcome.data["host_parity"] != json!(row.host_parity)
-                || outcome.data["host_observation"] != json!(row.host_observation)
-                || outcome.data["runtime_mode"] != json!(row.runtime_mode)
-                || outcome.data["printf_check"] != json!(row.printf_check)
-                || outcome.data["first_failing_field"] != json!(row.first_failing_field)
+                || outcome.data["errno_check"] != json!(check)
+                || outcome.data.get("host_output") != Some(&json!(row.host_output))
+                || outcome.data.get("host_parity") != Some(&json!(row.host_parity))
+                || outcome.data.get("host_observation") != Some(&json!(row.host_observation))
+                || outcome.data.get("runtime_mode") != Some(&json!(row.runtime_mode))
+                || outcome.data.get("printf_check") != Some(&json!(row.printf_check))
+                || outcome.data.get("first_failing_field") != Some(&json!(row.first_failing_field))
+                || outcome.data.get("diff") != Some(&json!(row.diff))
             {
                 return Err(invalid("execution"));
             }
