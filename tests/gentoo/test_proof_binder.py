@@ -770,6 +770,44 @@ class TestParseSourceRef(unittest.TestCase):
 
 
 class TestCLI(unittest.TestCase):
+    def test_scope_reports_cannot_replace_reviewed_inputs(self) -> None:
+        for path in (
+            BINDER_PATH,
+            REPO_ROOT / "tests/conformance/proof_binder_validation.v1.json",
+            REPO_ROOT / "PLAN_TO_PORT_GLIBC_TO_RUST.md",
+            REPO_ROOT / "PROPOSED_ARCHITECTURE.md",
+            REPO_ROOT / "target/conformance/proof_obligations_execution.report.json",
+            REPO_ROOT / "target/conformance/proof_obligations_execution.log.jsonl",
+            REPO_ROOT / "target/conformance/mechanized_solver_proofs.log.jsonl",
+        ):
+            with self.subTest(path=path):
+                for outputs in ((path, None), (None, path)):
+                    with self.assertRaisesRegex(ValueError, "aliases"):
+                        pbv_mod.validate_report_paths(Path("other-binder.json"), *outputs)
+
+    def test_scope_reports_reject_aliases_before_writing_either_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            binder = root / "binder.json"
+            original = BINDER_PATH.read_bytes()
+            binder.write_bytes(original)
+            link = root / "link"
+            link.symlink_to(binder)
+            hardlink = root / "hardlink"
+            hardlink.hardlink_to(binder)
+            fresh = root / "new" / "report.json"
+            for output, log in ((fresh, fresh), (link, fresh), (fresh, hardlink)):
+                with self.subTest(output=output, log=log):
+                    result = subprocess.run(
+                        [sys.executable, str(VALIDATOR_SCRIPT), "--dry-run", "--binder", str(binder),
+                         "--output", str(output), "--source-log", str(log)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertRegex(result.stderr, "aliases|must be distinct")
+                    self.assertFalse(fresh.parent.exists())
+                    self.assertEqual(binder.read_bytes(), original)
+
     def test_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             output = Path(tmpdir) / "report.json"

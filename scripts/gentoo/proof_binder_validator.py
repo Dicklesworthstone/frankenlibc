@@ -640,6 +640,21 @@ def validate_binder(
     return report
 
 
+def validate_report_paths(binder: Path, report: Optional[Path], source_log: Optional[Path]) -> None:
+    """Keep both projections separate from the review and the proof replay they describe."""
+    from ws8_build import validate_outputs
+
+    evidence = REPO_ROOT / "target/conformance"
+    inputs = [
+        binder, DEFAULT_BINDER, REPO_ROOT / "tests/conformance/proof_binder_validation.v1.json",
+        *(REPO_ROOT / filename for filename, _ in source_binder.SECTIONS.values()),
+        evidence / "proof_obligations_execution.report.json",
+        evidence / "proof_obligations_execution.log.jsonl",
+        evidence / "mechanized_solver_proofs.log.jsonl",
+    ]
+    validate_outputs([path for path in (report, source_log) if path is not None], inputs)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Proof binder validator")
     parser.add_argument("--binder", type=Path, default=DEFAULT_BINDER)
@@ -653,6 +668,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-hashes", action="store_true",
                         help="Skip SHA-256 hash computation")
     args = parser.parse_args(argv)
+
+    json_path = args.output
+    if args.format == "json" and json_path is None:
+        json_path = REPO_ROOT / "target/conformance/proof_binder_validation.current.v1.json"
+    try:
+        validate_report_paths(args.binder, json_path, args.source_log)
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
 
     report = validate_binder(
         args.binder, REPO_ROOT,
@@ -671,9 +694,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.format == "terminal":
         print(report.to_markdown())
 
-    if args.format == "json" or args.output:
-        # A scoped decision must never replace the independent proof inventory.
-        json_path = args.output or REPO_ROOT / "target/conformance/proof_binder_validation.current.v1.json"
+    if json_path is not None:
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
         print(f"JSON report written to {json_path}")
