@@ -3438,6 +3438,29 @@ unsafe fn scan_c_string_nul_or_bound_long(ptr: *const c_char, bound: usize) -> (
     (bound, false)
 }
 
+/// An allocation bound is evidence of ownership. Only exhausting it without
+/// finding the required NUL is an adverse outcome for the string policy.
+struct StringInput {
+    len: usize,
+    slice_len: usize,
+    clipped: bool,
+}
+
+/// # Safety
+///
+/// Same readability requirements as `scan_c_string`. A known bound must be
+/// an allocation extent, never just a caller-supplied maximum.
+#[inline]
+unsafe fn scan_string_input(ptr: *const c_char, remaining: Option<usize>) -> StringInput {
+    // SAFETY: the caller supplies the scanner's readability guarantee.
+    let (len, terminated) = unsafe { scan_c_string(ptr, remaining) };
+    StringInput {
+        len,
+        slice_len: len + usize::from(terminated),
+        clipped: !terminated,
+    }
+}
+
 /// SWAR scan for the first byte equal to `target` OR a terminating NUL, within
 /// `bound`. Returns `(index, found_target, hit_limit)`:
 ///   - `found_target == true`  → `index` points at a `target` byte;
@@ -10751,20 +10774,19 @@ unsafe fn strcasecmp_validating(
     };
 
     // SAFETY: bounded scan within known limits.
-    let (result, span) = unsafe {
+    let (result, span, adverse) = unsafe {
         if lhs_bound.is_none() && rhs_bound.is_none() {
             // Common path: one fused SWAR case-compare with early exit, instead of
             // two full length scans plus a separate compare pass.
-            scan_strcasecmp_in::<false>(s1, s2, usize::MAX, ctype)
+            let (r, span) = scan_strcasecmp_in::<false>(s1, s2, usize::MAX, ctype);
+            (r, span, false)
         } else {
             // Repair path: preserve the exact clamped-slice semantics (out-of-bound
             // bytes treated as NUL by the core comparator).
-            let (s1_len, s1_term) = scan_c_string(s1, lhs_bound);
-            let (s2_len, s2_term) = scan_c_string(s2, rhs_bound);
-            let s1_slice_len = if s1_term { s1_len + 1 } else { s1_len };
-            let s2_slice_len = if s2_term { s2_len + 1 } else { s2_len };
-            let s1_slice = std::slice::from_raw_parts(s1.cast::<u8>(), s1_slice_len);
-            let s2_slice = std::slice::from_raw_parts(s2.cast::<u8>(), s2_slice_len);
+            let lhs = scan_string_input(s1, lhs_bound);
+            let rhs = scan_string_input(s2, rhs_bound);
+            let s1_slice = std::slice::from_raw_parts(s1.cast::<u8>(), lhs.slice_len);
+            let s2_slice = std::slice::from_raw_parts(s2.cast::<u8>(), rhs.slice_len);
             let r = match ctype {
                 Some(tables) => frankenlibc_core::string::str::strcasecmp_with_byte_fold(
                     s1_slice,
@@ -10773,7 +10795,7 @@ unsafe fn strcasecmp_validating(
                 ),
                 None => frankenlibc_core::string::str::strcasecmp(s1_slice, s2_slice),
             };
-            (r, s1_len.max(s2_len))
+            (r, lhs.len.max(rhs.len), lhs.clipped || rhs.clipped)
         }
     };
 
@@ -10787,7 +10809,7 @@ unsafe fn strcasecmp_validating(
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        lhs_bound.is_some() || rhs_bound.is_some(),
+        adverse,
     );
     result
 }
@@ -11084,19 +11106,13 @@ unsafe fn strspn_validating(s: *const c_char, accept: *const c_char) -> usize {
     };
 
     // SAFETY: bounded scan.
-    let (result, span) = unsafe {
-        let (s_len, s_terminated) = scan_c_string(s, s_bound);
-        let (accept_len, accept_terminated) = scan_c_string(accept, accept_bound);
-        let s_slice_len = if s_terminated { s_len + 1 } else { s_len };
-        let accept_slice_len = if accept_terminated {
-            accept_len + 1
-        } else {
-            accept_len
-        };
-        let s_slice = std::slice::from_raw_parts(s.cast::<u8>(), s_slice_len);
-        let accept_slice = std::slice::from_raw_parts(accept.cast::<u8>(), accept_slice_len);
+    let (result, span, adverse) = unsafe {
+        let input = scan_string_input(s, s_bound);
+        let set = scan_string_input(accept, accept_bound);
+        let s_slice = std::slice::from_raw_parts(s.cast::<u8>(), input.slice_len);
+        let accept_slice = std::slice::from_raw_parts(accept.cast::<u8>(), set.slice_len);
         let r = frankenlibc_core::string::str::strspn(s_slice, accept_slice);
-        (r, s_len)
+        (r, input.len, input.clipped || set.clipped)
     };
 
     record_string_stage_outcome(
@@ -11109,7 +11125,7 @@ unsafe fn strspn_validating(s: *const c_char, accept: *const c_char) -> usize {
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        s_bound.is_some(),
+        adverse,
     );
     result
 }
@@ -11285,19 +11301,13 @@ unsafe fn strcspn_validating(s: *const c_char, reject: *const c_char) -> usize {
     };
 
     // SAFETY: bounded scan.
-    let (result, span) = unsafe {
-        let (s_len, s_terminated) = scan_c_string(s, s_bound);
-        let (reject_len, reject_terminated) = scan_c_string(reject, reject_bound);
-        let s_slice_len = if s_terminated { s_len + 1 } else { s_len };
-        let reject_slice_len = if reject_terminated {
-            reject_len + 1
-        } else {
-            reject_len
-        };
-        let s_slice = std::slice::from_raw_parts(s.cast::<u8>(), s_slice_len);
-        let reject_slice = std::slice::from_raw_parts(reject.cast::<u8>(), reject_slice_len);
+    let (result, span, adverse) = unsafe {
+        let input = scan_string_input(s, s_bound);
+        let set = scan_string_input(reject, reject_bound);
+        let s_slice = std::slice::from_raw_parts(s.cast::<u8>(), input.slice_len);
+        let reject_slice = std::slice::from_raw_parts(reject.cast::<u8>(), set.slice_len);
         let r = frankenlibc_core::string::str::strcspn(s_slice, reject_slice);
-        (r, s_len)
+        (r, input.len, input.clipped || set.clipped)
     };
 
     record_string_stage_outcome(
@@ -11310,7 +11320,7 @@ unsafe fn strcspn_validating(s: *const c_char, reject: *const c_char) -> usize {
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        s_bound.is_some(),
+        adverse,
     );
     result
 }
@@ -11497,21 +11507,16 @@ unsafe fn strpbrk_validating(s: *const c_char, accept: *const c_char) -> *mut c_
     };
 
     // SAFETY: bounded scan.
-    let (result, span) = unsafe {
-        let (s_len, s_terminated) = scan_c_string(s, s_bound);
-        let (accept_len, accept_terminated) = scan_c_string(accept, accept_bound);
-        let s_slice_len = if s_terminated { s_len + 1 } else { s_len };
-        let accept_slice_len = if accept_terminated {
-            accept_len + 1
-        } else {
-            accept_len
+    let (result, span, adverse) = unsafe {
+        let input = scan_string_input(s, s_bound);
+        let set = scan_string_input(accept, accept_bound);
+        let s_slice = std::slice::from_raw_parts(s.cast::<u8>(), input.slice_len);
+        let accept_slice = std::slice::from_raw_parts(accept.cast::<u8>(), set.slice_len);
+        let result = match frankenlibc_core::string::str::strpbrk(s_slice, accept_slice) {
+            Some(idx) => s.add(idx) as *mut c_char,
+            None => std::ptr::null_mut(),
         };
-        let s_slice = std::slice::from_raw_parts(s.cast::<u8>(), s_slice_len);
-        let accept_slice = std::slice::from_raw_parts(accept.cast::<u8>(), accept_slice_len);
-        match frankenlibc_core::string::str::strpbrk(s_slice, accept_slice) {
-            Some(idx) => (s.add(idx) as *mut c_char, s_len),
-            None => (std::ptr::null_mut(), s_len),
-        }
+        (result, input.len, input.clipped || set.clipped)
     };
 
     record_string_stage_outcome(
@@ -11524,7 +11529,7 @@ unsafe fn strpbrk_validating(s: *const c_char, accept: *const c_char) -> *mut c_
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        s_bound.is_some(),
+        adverse,
     );
     result
 }
@@ -11612,7 +11617,7 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
     // malloc (so pairs with glibc's libc::free). Either way, no
     // cross-allocator free.  bd-zgifl / bd-dqqh1 cluster.
     unsafe {
-        let (s_len, _) = scan_c_string(s, bound);
+        let (s_len, terminated) = scan_c_string(s, bound);
         let alloc_size = s_len + 1;
 
         let dst = crate::malloc_abi::malloc(alloc_size);
@@ -11627,7 +11632,7 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
                 ApiFamily::StringMemory,
                 decision.profile,
                 runtime_policy::scaled_cost(8, s_len),
-                bound.is_some(),
+                true,
             );
             return std::ptr::null_mut();
         }
@@ -11645,7 +11650,7 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
             ApiFamily::StringMemory,
             decision.profile,
             runtime_policy::scaled_cost(8, s_len),
-            bound.is_some(),
+            !terminated,
         );
         dst.cast::<c_char>()
     }
@@ -11655,31 +11660,47 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
 // strndup
 // ---------------------------------------------------------------------------
 
-/// POSIX `strndup` -- duplicates at most `n` bytes of a null-terminated string
+/// Return the copy length and whether a shorter allocation cut off the scan.
+/// Reaching the caller's ceiling is a normal result even without a NUL.
+///
+/// # Safety
+///
+/// `s` must be readable through the first NUL or the smaller of `n` and
+/// the known allocation extent, whichever comes first.
+#[inline]
+unsafe fn scan_strndup_input(
+    s: *const c_char,
+    n: usize,
+    remaining: Option<usize>,
+) -> (usize, bool) {
+    let limit = remaining.map_or(n, |size| size.min(n));
+    // SAFETY: the page-clamped scanner accepts a ceiling even when a short
+    // string ends just before an unreadable page.
+    let (len, terminated) = unsafe { scan_c_string_nul_or_bound(s, limit) };
+    (len, !terminated && limit < n)
+}
+
+/// POSIX `strndup` -- duplicates at most `n` bytes of a string
 /// into malloc'd memory.
 ///
 /// Always null-terminates the result.
 ///
 /// # Safety
 ///
-/// Caller must ensure `s` is a valid null-terminated string.
+/// Caller must ensure `s` is readable through the first NUL or `n` bytes,
+/// whichever comes first.
 /// The returned pointer must be freed with `free`.
 #[cfg_attr(not(debug_assertions), unsafe(no_mangle))]
 pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
-    // Strict-mode fast path (DEFAULT deployed): strict passthrough has `bound ==
-    // Some(n)` (repair false → no known-clamp), byte-identical to the strict body —
-    // scan s bounded by n, malloc(copy_len+1), copy, NUL. Skips the membrane tax.
+    // Strict passthrough needs only the caller's ceiling.
     if runtime_policy::strict_passthrough_active() {
         if s.is_null() {
             return std::ptr::null_mut();
         }
+        // SAFETY: the scan respects n and the first NUL. The allocation has
+        // room for the scanned bytes and a separate terminator.
         return unsafe {
-            // `n` is a ceiling on the READ, not a promise of `n` readable bytes —
-            // `strndup(p, 64)` on a 2-byte string is conforming. `scan_c_string`
-            // would load a whole window under `n` and fault past the terminator
-            // (bounded_scan_guard_page_safety measured SIGSEGV at every n >= 8).
-            let (s_len, _) = scan_c_string_nul_or_bound(s, n);
-            let copy_len = s_len.min(n);
+            let (copy_len, _) = scan_strndup_input(s, n, None);
             let dst = crate::malloc_abi::malloc(copy_len + 1);
             if dst.is_null() {
                 return std::ptr::null_mut();
@@ -11703,12 +11724,13 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
         return std::ptr::null_mut();
     }
 
+    let remaining = known_remaining(s as usize);
     let (mode, decision) = runtime_policy::decide(
         ApiFamily::StringMemory,
         s as usize,
         n,
         false,
-        known_remaining(s as usize).is_none(),
+        remaining.is_none(),
         0,
     );
     if matches!(decision.action, MembraneAction::Deny) {
@@ -11723,26 +11745,12 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
     }
 
     let repair = repair_enabled(mode.heals_enabled(), decision.action);
-    let bound = if repair {
-        known_remaining(s as usize).map(|b| b.min(n))
-    } else {
-        Some(n)
-    };
+    let bound = if repair { remaining } else { None };
 
     // SAFETY: scan string up to n, allocate via libc::malloc (see strdup
     // comment on bd-zgifl for why not raw_alloc), copy.
     unsafe {
-        // A `Some` bound here is `n` itself whenever `repair` is off, and `n` is a
-        // ceiling rather than a readability promise, so the scan must be page
-        // clamped. The repair branch derives its bound from `known_remaining` and
-        // so IS a guarantee, but it is routed the same way: the clamp costs one
-        // compare and picking per-branch would leave the unsound case one edit
-        // away from returning. `None` already means the page-safe unbounded scan.
-        let (s_len, _) = match bound {
-            Some(b) => scan_c_string_nul_or_bound(s, b),
-            None => scan_c_string(s, None),
-        };
-        let copy_len = s_len.min(n);
+        let (copy_len, clipped) = scan_strndup_input(s, n, bound);
         let alloc_size = copy_len + 1;
 
         let dst = crate::malloc_abi::malloc(alloc_size);
@@ -11757,7 +11765,7 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
                 ApiFamily::StringMemory,
                 decision.profile,
                 runtime_policy::scaled_cost(8, copy_len),
-                bound.is_some() && bound != Some(n),
+                true,
             );
             return std::ptr::null_mut();
         }
@@ -11777,7 +11785,7 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
             ApiFamily::StringMemory,
             decision.profile,
             runtime_policy::scaled_cost(8, copy_len),
-            bound.is_some() && bound != Some(n),
+            clipped,
         );
         dst.cast::<c_char>()
     }
@@ -13062,12 +13070,12 @@ pub unsafe extern "C" fn strsep(stringp: *mut *mut c_char, delim: *const c_char)
                 Some(idx) => {
                     // Update *stringp to point past the delimiter.
                     *stringp = s.add(idx + 1);
-                    (s, s_len, s_bound.is_some())
+                    (s, s_len, !s_term)
                 }
                 None => {
                     *stringp = std::ptr::null_mut();
                     // Return the remaining string as the last token.
-                    (s, s_len, s_bound.is_some())
+                    (s, s_len, !s_term)
                 }
             }
         }
@@ -13194,13 +13202,12 @@ pub unsafe extern "C" fn strlcpy(dst: *mut c_char, src: *const c_char, dstsize: 
     }
 
     // SAFETY: bounded scan.
-    let (result, span) = unsafe {
-        let (src_len, src_terminated) = scan_c_string(src, src_bound);
-        let src_slice_len = if src_terminated { src_len + 1 } else { src_len };
-        let src_slice = std::slice::from_raw_parts(src.cast::<u8>(), src_slice_len);
+    let (result, span, adverse) = unsafe {
+        let input = scan_string_input(src, src_bound);
+        let src_slice = std::slice::from_raw_parts(src.cast::<u8>(), input.slice_len);
         let dst_slice = std::slice::from_raw_parts_mut(dst.cast::<u8>(), dst_limit);
         let r = frankenlibc_core::string::str::strlcpy(dst_slice, src_slice);
-        (r, src_len.max(dst_limit))
+        (r, input.len.max(dst_limit), input.clipped || dst_clamped)
     };
 
     record_string_stage_outcome(
@@ -13213,7 +13220,7 @@ pub unsafe extern "C" fn strlcpy(dst: *mut c_char, src: *const c_char, dstsize: 
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        src_bound.is_some() || dst_clamped,
+        adverse,
     );
     result
 }
@@ -13344,13 +13351,12 @@ pub unsafe extern "C" fn strlcat(dst: *mut c_char, src: *const c_char, dstsize: 
     }
 
     // SAFETY: bounded scan.
-    let (result, span) = unsafe {
-        let (src_len, src_terminated) = scan_c_string(src, src_bound);
-        let src_slice_len = if src_terminated { src_len + 1 } else { src_len };
-        let src_slice = std::slice::from_raw_parts(src.cast::<u8>(), src_slice_len);
+    let (result, span, adverse) = unsafe {
+        let input = scan_string_input(src, src_bound);
+        let src_slice = std::slice::from_raw_parts(src.cast::<u8>(), input.slice_len);
         let dst_slice = std::slice::from_raw_parts_mut(dst.cast::<u8>(), dst_limit);
         let r = frankenlibc_core::string::str::strlcat(dst_slice, src_slice);
-        (r, src_len + dst_limit)
+        (r, input.len + dst_limit, input.clipped || dst_clamped)
     };
 
     record_string_stage_outcome(
@@ -13363,7 +13369,7 @@ pub unsafe extern "C" fn strlcat(dst: *mut c_char, src: *const c_char, dstsize: 
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        src_bound.is_some() || dst_clamped,
+        adverse,
     );
     result
 }
@@ -13423,6 +13429,36 @@ pub unsafe extern "C" fn strcoll(s1: *const c_char, s2: *const c_char) -> c_int 
 // strxfrm
 // ---------------------------------------------------------------------------
 
+/// The C/POSIX sort key is the input itself. Use the same scan for the
+/// required length, the copy and the policy outcome.
+///
+/// # Safety
+///
+/// `src` satisfies `scan_string_input`. A non-null `dst` must provide
+/// `limit` writable bytes disjoint from the source.
+#[inline]
+unsafe fn strxfrm_identity(
+    dst: *mut c_char,
+    src: *const c_char,
+    limit: usize,
+    src_bound: Option<usize>,
+) -> StringInput {
+    // SAFETY: the caller provides the source extent or a C string.
+    let input = unsafe { scan_string_input(src, src_bound) };
+    if !dst.is_null() && limit != 0 {
+        let copied = input.len.min(limit);
+        // SAFETY: the scan established the readable prefix. The copy and
+        // optional trailing NUL stay within the disjoint destination.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, copied);
+            if copied < limit {
+                *dst.add(copied) = 0;
+            }
+        }
+    }
+    input
+}
+
 /// POSIX `strxfrm` -- transforms `src` for locale-aware comparison into `dst`.
 ///
 /// In C/POSIX locale, this is a plain copy. Returns the length needed
@@ -13449,32 +13485,12 @@ pub unsafe extern "C" fn strxfrm(dst: *mut c_char, src: *const c_char, n: usize)
         }
         return key.len();
     }
-    // Strict-mode fast path (DEFAULT deployed): strict passthrough has `src_bound ==
-    // None`, byte-identical to the strict body — scan src; if dst null / n==0 return
-    // strlen(src), else core `strxfrm` into `dst[..n]`. Skips the membrane tax.
     if runtime_policy::strict_passthrough_active() {
         if src.is_null() {
             return 0;
         }
-        return unsafe {
-            let (src_len, _src_terminated) = scan_c_string(src, None);
-            if dst.is_null() || n == 0 {
-                src_len
-            } else {
-                // Inline the core strxfrm (C/POSIX-locale identity copy) using the
-                // already-scanned `src_len` — avoids the core's redundant SECOND
-                // `strlen(src)`. Byte-identical: copy min(src_len, n) chars, then
-                // NUL-terminate iff there is room (copy_len < n). Returns src_len.
-                let copy_len = src_len.min(n);
-                if copy_len > 0 {
-                    std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), copy_len);
-                }
-                if copy_len < n {
-                    *dst.cast::<u8>().add(copy_len) = 0;
-                }
-                src_len
-            }
-        };
+        // SAFETY: strict mode relies on the caller's strxfrm contract.
+        return unsafe { strxfrm_identity(dst, src, n, None).len };
     }
 
     let (aligned, recent_page, ordering) = stage_context_two(dst as usize, src as usize);
@@ -13519,19 +13535,23 @@ pub unsafe extern "C" fn strxfrm(dst: *mut c_char, src: *const c_char, n: usize)
         None
     };
 
-    // SAFETY: bounded scan.
-    let (result, span) = unsafe {
-        let (src_len, src_terminated) = scan_c_string(src, src_bound);
-        let src_slice_len = if src_terminated { src_len + 1 } else { src_len };
-        let src_slice = std::slice::from_raw_parts(src.cast::<u8>(), src_slice_len);
-        if dst.is_null() || n == 0 {
-            // Just return strlen(src).
-            (src_len, src_len)
-        } else {
-            let dst_slice = std::slice::from_raw_parts_mut(dst.cast::<u8>(), n);
-            let r = frankenlibc_core::string::str::strxfrm(dst_slice, src_slice, n);
-            (r, src_len.max(n))
-        }
+    let dst_bound = if repair && !dst.is_null() && n != 0 {
+        recheck_write_boundary(dst as usize, n, known_remaining(dst as usize))
+    } else {
+        None
+    };
+    let (limit, clamped) = clamp_destination_size_for_repair(n, dst_bound, repair);
+    if clamped {
+        record_truncation("strxfrm", n, limit, dst as usize);
+    }
+
+    // SAFETY: both extents respect known allocation bounds. Untracked
+    // pointers retain the caller's strxfrm contract.
+    let input = unsafe { strxfrm_identity(dst, src, limit, src_bound) };
+    let span = if dst.is_null() {
+        input.len
+    } else {
+        input.len.max(limit)
     };
 
     record_string_stage_outcome(
@@ -13544,9 +13564,9 @@ pub unsafe extern "C" fn strxfrm(dst: *mut c_char, src: *const c_char, n: usize)
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, span),
-        src_bound.is_some(),
+        input.clipped || clamped,
     );
-    result
+    input.len
 }
 
 // ---------------------------------------------------------------------------
@@ -17577,7 +17597,7 @@ unsafe fn const_set_span(s: *const c_char, set: &[u8], mode: ConstSetScanMode) -
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, result),
-        repair && known_bound.is_some(),
+        repair && known_bound == Some(result),
     );
     result
 }
@@ -17629,7 +17649,7 @@ unsafe fn const_set_pbrk(s: *const c_char, set: &[u8]) -> *mut c_char {
         ApiFamily::StringMemory,
         decision.profile,
         runtime_policy::scaled_cost(7, index),
-        repair && known_bound.is_some(),
+        repair && known_bound == Some(index),
     );
 
     if found {
@@ -18147,6 +18167,99 @@ pub fn strlen_gate_old_for_bench() -> bool {
 #[inline(never)]
 pub fn strlen_gate_new_for_bench() -> bool {
     runtime_policy::bootstrap_passthrough_active() || runtime_policy::strict_passthrough_active()
+}
+
+#[cfg(test)]
+mod string_input_tests {
+    use super::*;
+    use frankenlibc_membrane::runtime_math::risk::ConformalRiskEngine;
+
+    #[test]
+    fn tracked_input_is_clipped_only_when_the_terminator_is_out_of_bounds() {
+        let mut bytes = [b'x'; 514];
+        for len in 0..=512 {
+            bytes[len] = 0;
+            for bound in [len, len + 1, bytes.len()] {
+                // SAFETY: every bound fits in the initialized array.
+                let input = unsafe { scan_string_input(bytes.as_ptr().cast(), Some(bound)) };
+                assert_eq!(input.len, len);
+                assert_eq!(input.slice_len, (len + 1).min(bound));
+                assert_eq!(input.clipped, bound == len);
+            }
+            bytes[len] = b'x';
+        }
+    }
+
+    #[test]
+    fn valid_heap_strings_do_not_escalate_family_risk() {
+        let family = ApiFamily::StringMemory;
+        let healthy = ConformalRiskEngine::default();
+        let clipped = ConformalRiskEngine::default();
+        let bytes = Vec::from(*b"hello\0");
+        for _ in 0..1024 {
+            // SAFETY: both extents are within the same initialized allocation.
+            unsafe {
+                let ptr = bytes.as_ptr().cast();
+                healthy.observe(family, scan_string_input(ptr, Some(bytes.len())).clipped);
+                clipped.observe(
+                    family,
+                    scan_string_input(ptr, Some(bytes.len() - 1)).clipped,
+                );
+            }
+        }
+        let prior = ConformalRiskEngine::default().upper_bound_ppm(family);
+        assert!(healthy.upper_bound_ppm(family) < prior);
+        assert!(clipped.upper_bound_ppm(family) > prior);
+    }
+
+    #[test]
+    fn strndup_respects_both_limits_and_allows_unterminated_prefixes() {
+        let bytes = b"abc\0extra";
+        for n in [0, 1, 2, 3, 4, 5, usize::MAX] {
+            for remaining in [None, Some(0), Some(2), Some(3), Some(4), Some(bytes.len())] {
+                // SAFETY: the string is terminated and all extents fit in bytes.
+                let actual = unsafe { scan_strndup_input(bytes.as_ptr().cast(), n, remaining) };
+                let expected = n.min(3);
+                let available = remaining.unwrap_or(bytes.len());
+                assert_eq!(
+                    actual,
+                    (expected.min(available), available <= 3 && available < n),
+                    "n={n} remaining={remaining:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identity_transform_preserves_required_length_and_destination_tail() {
+        let src = b"abc\0";
+        for extent in 0..=src.len() {
+            let bound = Some(extent);
+            // SAFETY: the extent fits in src and a length query writes nothing.
+            let query =
+                unsafe { strxfrm_identity(std::ptr::null_mut(), src.as_ptr().cast(), 0, bound) };
+            assert_eq!(query.len, extent.min(3));
+            assert_eq!(query.clipped, extent < src.len());
+            for capacity in 0..=5 {
+                let mut dst = [0xffu8; 6];
+                let (limit, clamped) = clamp_destination_size_for_repair(5, Some(capacity), true);
+                assert_eq!((limit, clamped), (capacity, capacity < 5));
+                // SAFETY: buffers are disjoint and both limits fit.
+                let result = unsafe {
+                    strxfrm_identity(dst.as_mut_ptr().cast(), src.as_ptr().cast(), limit, bound)
+                };
+                assert_eq!(result.len, query.len);
+                assert_eq!(result.clipped, query.clipped);
+                let copied = capacity.min(query.len);
+                assert_eq!(dst[..copied], src[..copied]);
+                if capacity > copied {
+                    assert_eq!(dst[copied], 0);
+                }
+                let written = capacity.min(copied + 1);
+                assert!(dst[written..].iter().all(|&b| b == 0xff));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
