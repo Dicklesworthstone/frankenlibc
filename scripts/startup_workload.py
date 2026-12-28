@@ -55,13 +55,19 @@ RUNTIMES = {
 
 def allocation_bindings(trace, executable, runtime, expected, *, required=("malloc", "free")):
     """Require external allocation calls from the workload itself or its runtime DSO."""
+    watched = {"memcmp", "strlen", "memcpy", *required}
+    return program_bindings(trace, executable, dict.fromkeys(watched, expected), runtime=runtime,
+                            optional=watched.difference(required))
+
+
+def program_bindings(trace, executable, providers, *, runtime="caller", optional=()):
+    """Verify each call against its own provider, including split host libc/libm."""
     libraries = {"python3": r"libpython3\.\d+[a-z]*\.so", "perl": r"libperl\.so", "node": r"libnode\.so"}
     program = Path(executable)
-    watched = {"memcmp", "strlen", "memcpy", *required}
     found = {}
     for line in trace.decode(errors="replace").splitlines():
         match = re.search(r"binding file (.*?) \[.*?\] to (.*?) \[.*?\]: normal symbol `([^']+)'", line)
-        if not match or match[3] not in watched:
+        if not match or match[3] not in providers:
             continue
         owner = Path(match[1])
         if owner != program and not (runtime in libraries
@@ -72,11 +78,11 @@ def allocation_bindings(trace, executable, runtime, expected, *, required=("mall
         # external implementation. A self-binding alone proves nothing.
         if runtime in libraries and provider.samefile(program):
             continue
-        if not provider.samefile(expected):
+        if not provider.samefile(providers[match[3]]):
             raise ValueError(f"{runtime} provider mismatch: {line}")
         found[match[3]] = str(provider)
-    if not set(required) <= found.keys():
-        raise ValueError(f"allocation bindings not observed: {runtime} via {expected}")
+    if missing := providers.keys() - found.keys() - set(optional):
+        raise ValueError(f"{runtime} bindings not observed: {sorted(missing)}")
     return found
 
 
@@ -992,6 +998,104 @@ def baseline_isa_programs(directory, qemu, library, checksum, timeout, *cpus):
     if errors:
         raise ValueError(f"{errors} failed ISA program comparisons")
     print(f"PASS: {len(cases)} ISA program cases matched host output and providers")
+
+
+def differential_outputs(baseline, candidate, labels):
+    """Keep row order and line endings significant, including the final newline."""
+    host = baseline.splitlines(keepends=True)
+    if (not labels or len(set(labels)) != len(labels)
+            or [line.partition(b": ")[0] for line in host] != labels
+            or any(b": " not in line or not line.endswith(b"\n") for line in host)):
+        raise ValueError("incomplete or misordered glibc output")
+    actual = candidate.splitlines(keepends=True)
+    matching = sum(left == right for left, right in zip(host, actual))
+    return dict(total_test_lines=len(host), matching_lines=matching,
+                divergent_lines=max(len(host), len(actual)) - matching,
+                parity_pct=round(100 * matching / max(len(host), len(actual)), 2))
+
+
+def differential_glibc(directory, library):
+    """Build once on RCH, then observe the same caller with and without interposition."""
+    from ws8_build import digest, fixture_runtime_accounting, remote_caller
+
+    source = directory / "differential_test.c"
+    binary = directory / "caller/probe"
+    report = dict(schema_version="v1", run_id=directory.name, test_binary=str(binary),
+                  baseline="host glibc", subject="FrankenLibC (LD_PRELOAD)",
+                  library=str(library), status="FAIL")
+    try:
+        report["library_sha256"] = digest(library)
+        expected = os.environ.get("E2E_EXPECTED_LIBRARY_SHA256")
+        if expected and expected != report["library_sha256"]:
+            raise ValueError("changed library pin")
+        labels = re.findall(rb'^    printf\("([a-zA-Z0-9_]+): ', source.read_bytes(), re.M)
+        if len(labels) != 44:
+            raise ValueError("unexpected differential test inventory")
+        command = ["gcc", "-std=c11", "-O0", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
+                   "caller.c", "-lm", "-o", "probe"]
+        report["compilation"] = remote_caller(directory, {"caller.c": source}, command)
+        env = {"LC_ALL": "C", "PATH": os.defpath}
+        linked = subprocess.check_output(["ldd", binary], text=True, env=env, timeout=10)
+        libraries = {parts[0]: Path(parts[2]).resolve(strict=True) for line in linked.splitlines()
+                     if len(parts := line.split()) >= 3 and parts[1] == "=>"}
+        libc, libm = libraries["libc.so.6"], libraries["libm.so.6"]
+        if not libc.samefile(host_libc()) or any(library.samefile(host) for host in (libc, libm)):
+            raise ValueError("expected independent host and candidate libraries")
+        math = {"sqrt", "pow", "sin", "fabs", "ceil", "floor"}
+        symbols = {label.split(b"_")[0].decode("ascii") for label in labels} | {"printf"}
+        host = {s: libm if s in math else libc for s in symbols}
+        hashes = {libc: digest(libc), libm: digest(libm), library: report["library_sha256"],
+                  binary: report["compilation"]["executable_sha256"]}
+        report["sha256"] = {str(path): sha for path, sha in hashes.items()}
+        outputs = {}
+        with (directory / "trace.jsonl").open("x") as trace:
+            for arm in ("baseline", "strict", "hardened"):
+                prefix = directory / f"{arm}.bindings"
+                settings = dict(env, LD_DEBUG="bindings", LD_DEBUG_OUTPUT=str(prefix))
+                providers = host
+                runtime = directory / f"{arm}.runtime.jsonl"
+                if arm != "baseline":
+                    providers = dict.fromkeys(symbols, library)
+                    settings.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=arm, FRANKENLIBC_LOG=str(runtime))
+                with subprocess.Popen([binary], env=settings, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        stdout, stderr = child.communicate(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        raise
+                (directory / f"{arm}.txt").write_bytes(stdout)
+                (directory / f"{arm}.stderr").write_bytes(stderr)
+                report[f"{arm}_exit"] = child.returncode
+                if child.returncode or stderr:
+                    raise ValueError(f"{arm} exited {child.returncode} or emitted diagnostics")
+                loader = Path(f"{prefix}.{child.pid}")
+                bindings = program_bindings(loader.read_bytes(), binary, providers)
+                observation = dict(arm=arm, pid=child.pid, providers=bindings, trace=loader.name,
+                                   stdout_sha256=hashlib.sha256(stdout).hexdigest(), trace_sha256=digest(loader))
+                if arm != "baseline":
+                    observation["runtime"] = fixture_runtime_accounting(runtime, arm, child.pid)
+                print(json.dumps(observation), file=trace)
+                outputs[arm] = stdout
+        comparisons = {mode: differential_outputs(outputs["baseline"], outputs[mode], labels)
+                       for mode in ("strict", "hardened")}
+        report["comparisons"] = comparisons
+        for field in ("total_test_lines", "matching_lines", "divergent_lines"):
+            report[field] = sum(row[field] for row in comparisons.values())
+        report["parity_pct"] = round(100 * report["matching_lines"] /
+                                     (report["matching_lines"] + report["divergent_lines"]), 2)
+        for mode, counts in comparisons.items():
+            if counts["divergent_lines"]:
+                raise ValueError(output_difference(outputs["baseline"], outputs[mode], mode))
+        if any(digest(path) != sha for path, sha in hashes.items()):
+            raise ValueError("differential caller or provider changed")
+        report["status"] = "PASS"
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        report["reason"] = str(error)
+        print(f"FAIL: {error}", file=sys.stderr)
+    with (directory / "report.json").open("x") as stream:
+        json.dump(report, stream, indent=2)
+    print(f"check_differential_glibc: {report['status']}")
+    return int(report["status"] != "PASS")
 
 
 if __name__ == "__main__":

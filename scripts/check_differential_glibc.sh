@@ -1,31 +1,21 @@
 #!/usr/bin/env bash
 # check_differential_glibc.sh — differential test: FrankenLibC vs host glibc (bd-2tq.2)
 #
-# Compiles a C test program that exercises key libc functions, runs it
-# with and without LD_PRELOAD, and compares outputs. Differences indicate
-# behavior divergence from glibc.
+# Compile one caller on RCH and compare its live host and interposed calls.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT FRANKENLIBC_MODE
+LIB="$("$ROOT/scripts/rch_build_preflight.sh" --smoke-library --fixtures)"
 OUT_DIR="${ROOT}/target/conformance/differential"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
-RUN_DIR="${OUT_DIR}/${RUN_ID}"
-LIB="${ROOT}/target/release/libfrankenlibc_abi.so"
-TRACE="${RUN_DIR}/trace.jsonl"
-REPORT="${RUN_DIR}/report.json"
-mkdir -p "${RUN_DIR}"
-: > "${TRACE}"
-
-if [ ! -f "${LIB}" ]; then
-    echo "FAIL: ${LIB} not found. Run: cargo build -p frankenlibc-abi --release" >&2
-    exit 1
-fi
+mkdir -p "$OUT_DIR"
+RUN_DIR="$(mktemp -d "$OUT_DIR/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
+echo "Differential run: $RUN_DIR"
 
 # -----------------------------------------------------------------------
 # Generate the C test program
 # -----------------------------------------------------------------------
 TEST_SRC="${RUN_DIR}/differential_test.c"
-TEST_BIN="${RUN_DIR}/differential_test"
 
 cat > "${TEST_SRC}" << 'CEOF'
 #include <stdio.h>
@@ -33,10 +23,12 @@ cat > "${TEST_SRC}" << 'CEOF'
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
-#include <errno.h>
-#include <locale.h>
-#include <time.h>
-#include <unistd.h>
+
+/* Exercise public functions even when the host headers provide macros. */
+#undef isalpha
+#undef isdigit
+#undef tolower
+#undef toupper
 
 /* Each test prints a deterministic line: "TEST_NAME: result" */
 
@@ -138,9 +130,12 @@ static void test_getenv(void) {
     printf("getenv_NONE: %d\n", getenv("FRANKENLIBC_NONEXISTENT_ZZZ") ? 1 : 0);
 }
 
+static int cmp(const void *a, const void *b) {
+    return *(const int*)a - *(const int*)b;
+}
+
 static void test_qsort(void) {
     int arr[] = {5, 3, 1, 4, 2};
-    int cmp(const void *a, const void *b) { return *(const int*)a - *(const int*)b; }
     qsort(arr, 5, sizeof(int), cmp);
     printf("qsort: %d,%d,%d,%d,%d\n", arr[0], arr[1], arr[2], arr[3], arr[4]);
 }
@@ -163,65 +158,12 @@ int main(void) {
 }
 CEOF
 
-echo "=== Differential test: FrankenLibC vs host glibc (bd-2tq.2) ==="
-echo "run_id: ${RUN_ID}"
+python3 -B - "$ROOT/scripts" "$RUN_DIR" "$LIB" <<'PY'
+import sys
+from pathlib import Path
 
-# Compile
-gcc -O2 -o "${TEST_BIN}" "${TEST_SRC}" -lm -Wall -Wextra 2>&1 || {
-    echo "FAIL: compilation failed" >&2
-    exit 1
-}
+sys.path.insert(0, sys.argv[1])
+from startup_workload import differential_glibc
 
-# Run without LD_PRELOAD (baseline = host glibc)
-"${TEST_BIN}" > "${RUN_DIR}/baseline.txt" 2>&1
-baseline_rc=$?
-
-# Run with LD_PRELOAD (FrankenLibC)
-LD_PRELOAD="${LIB}" "${TEST_BIN}" > "${RUN_DIR}/frankenlibc.txt" 2>&1
-frankenlibc_rc=$?
-
-# Compare
-diff_output=$(diff "${RUN_DIR}/baseline.txt" "${RUN_DIR}/frankenlibc.txt" 2>&1 || true)
-diff_lines=$(echo "${diff_output}" | grep -c "^[<>]" || true)
-
-total_tests=$(wc -l < "${RUN_DIR}/baseline.txt")
-matching=$(comm -12 <(sort "${RUN_DIR}/baseline.txt") <(sort "${RUN_DIR}/frankenlibc.txt") | wc -l)
-
-echo "Baseline exit: ${baseline_rc}"
-echo "FrankenLibC exit: ${frankenlibc_rc}"
-echo "Total test lines: ${total_tests}"
-echo "Matching lines: ${matching}"
-echo "Divergent lines: ${diff_lines}"
-
-if [ "${diff_lines}" -gt 0 ]; then
-    echo "DIFFERENCES:"
-    echo "${diff_output}" | head -20
-fi
-
-# Generate structured trace
-python3 - "${RUN_DIR}" "${RUN_ID}" "${total_tests}" "${matching}" "${diff_lines}" "${baseline_rc}" "${frankenlibc_rc}" << 'PY'
-import json, sys, time
-run_dir, run_id, total, matching, divergent, b_rc, f_rc = sys.argv[1:]
-status = "PASS" if int(divergent) == 0 and b_rc == f_rc else "FAIL"
-report = {
-    "schema_version": "v1",
-    "run_id": run_id,
-    "test_binary": f"{run_dir}/differential_test",
-    "baseline": "host glibc",
-    "subject": "FrankenLibC (LD_PRELOAD)",
-    "total_test_lines": int(total),
-    "matching_lines": int(matching),
-    "divergent_lines": int(divergent),
-    "baseline_exit": int(b_rc),
-    "frankenlibc_exit": int(f_rc),
-    "parity_pct": round(100.0 * int(matching) / max(int(total), 1), 2),
-    "status": status
-}
-with open(f"{run_dir}/report.json", "w") as f:
-    json.dump(report, indent=2, fp=f)
-print(f"Parity: {report['parity_pct']}%")
-print(f"Report: {run_dir}/report.json")
-print(f"check_differential_glibc: {status}")
+sys.exit(differential_glibc(Path(sys.argv[2]), Path(sys.argv[3])))
 PY
-
-echo "=== done ==="

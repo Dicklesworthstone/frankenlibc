@@ -462,6 +462,25 @@ class SmokeLibrary(unittest.TestCase):
         return subprocess.run(["bash", self.scripts / script, *args], cwd=self.root, env={**self.env, **env},
                               check=False, capture_output=True, text=True, timeout=30)
 
+    def test_differential_checks_pins_before_caller_compilation(self):
+        script = "check_differential_glibc.sh"
+        shutil.copy2(ROOT / "scripts" / script, self.scripts)
+        host = str(startup_workload.host_libc())
+        for pins, reason in (
+            ({"FRANKENLIBC_TEST_LIBRARY": host}, "missing runtime exports"),
+            ({"FRANKENLIBC_LIB": host, "E2E_EXPECTED_LIBRARY_SHA256": "0" * 64}, "SHA-256 mismatch"),
+            ({"FRANKENLIBC_E2E_LIB_PATH": host, "FRANKENLIBC_TEST_LIBRARY": sys.executable}, "conflicting"),
+        ):
+            with self.subTest(pins=pins):
+                result = self.invoke(script, **pins)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((self.root / "target").exists())
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "measured smoke build requires a Git checkout")
+    def test_differential_refuses_ambient_release(self):
+        self.assert_blocked_build("check_differential_glibc.sh")
+
     def test_python_profilers_reject_wrong_providers_before_capture(self):
         host = str(startup_workload.host_libc())
         for script in ("profile_python3_preload.sh", "python3_preload_profile.sh"):
@@ -1033,6 +1052,42 @@ class SmokeLibrary(unittest.TestCase):
 
 
 class StartupWorkload(unittest.TestCase):
+    def test_differential_requires_complete_ordered_output(self):
+        labels = [b"strlen_hello", b"pow_2_10"]
+        first, second = b"strlen_hello: 5\n", b"pow_2_10: 1024\n"
+        host = first + second
+        compare = startup_workload.differential_outputs
+        self.assertEqual(compare(host, host, labels), dict(total_test_lines=2, matching_lines=2,
+                                                           divergent_lines=0, parity_pct=100))
+        for invalid in (b"", first, second + first, first * 2, host[:-1], host + second):
+            with self.subTest(output=invalid):
+                with self.assertRaisesRegex(ValueError, "incomplete or misordered"):
+                    compare(invalid, invalid, labels)
+                result = compare(host, invalid, labels)
+                self.assertGreater(result["divergent_lines"], 0)
+                self.assertLess(result["parity_pct"], 100)
+        changed = compare(host, host.replace(b"1024", b"1025"), labels)
+        self.assertEqual((changed["matching_lines"], changed["divergent_lines"]), (1, 1))
+
+    def test_differential_refuses_wrong_or_incomplete_caller_bindings(self):
+        executable = Path(sys.executable)
+        libc = startup_workload.host_libc()
+        libm = next(Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+                    if line.endswith("/libm.so.6"))
+        providers = {"strlen": libc, "sqrt": libm}
+
+        def binding(owner, symbol, provider):
+            return f"binding file {owner} [0] to {provider} [0]: normal symbol `{symbol}'\n".encode()
+
+        string = binding(executable, "strlen", libc)
+        math = binding(executable, "sqrt", libm)
+        check = startup_workload.program_bindings
+        self.assertEqual(check(string + math, executable, providers), {k: str(v.resolve()) for k, v in providers.items()})
+        for invalid in (b"", string, math, math + binding(libm, "strlen", libc),
+                        string + binding(executable, "sqrt", libc), math + binding(executable, "strlen", libm)):
+            with self.subTest(trace=invalid), self.assertRaises(ValueError):
+                check(invalid, executable, providers)
+
     def test_profile_requires_library_mapping_in_each_interpreter_image(self):
         executable = "/usr/bin/python3.14"
         library = "/build/libfrankenlibc_abi.so"
@@ -1651,14 +1706,20 @@ class MeasuredInterpose(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*native_dns_fixture\.py"):
             verify_interpose_build(run, root=source)
 
-    def test_interpose_replay_rejects_local_startup_workload_changes(self):
+    def assert_caller_change_rejected(self, script):
         source, run, _ = self.retained_interpose()
         for name in ("binary_build_manifest.json", "library_build.jsonl"):
             (run / name).write_text(json.dumps(self.row))
         self.assertEqual(verify_interpose_build(run, root=source), self.row)
-        (source / "scripts/startup_workload.py").write_text("changed workload\n")
-        with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*startup_workload\.py"):
+        (source / "scripts" / script).write_text("changed workload\n")
+        with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*" + re.escape(script)):
             verify_interpose_build(run, root=source)
+
+    def test_interpose_replay_rejects_local_startup_workload_changes(self):
+        self.assert_caller_change_rejected("startup_workload.py")
+
+    def test_interpose_replay_rejects_local_differential_changes(self):
+        self.assert_caller_change_rejected("check_differential_glibc.sh")
 
     def test_caller_cli_refuses_unmeasured_library_without_running_pytest(self):
         run = self.library.parent
