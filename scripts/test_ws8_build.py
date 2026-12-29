@@ -21,6 +21,7 @@ from pathlib import Path
 import runtime_math_admission_gate as admission
 import startup_workload
 import ws8_build
+import check_membrane_access as bench
 from check_membrane_access import paired_latency
 from link_standalone import INTERPRETER_ALIASES, PACKAGED_SONAMES, installed_runtime, link_providers
 from ws8_build import (
@@ -1714,6 +1715,18 @@ class MeasuredInterpose(unittest.TestCase):
         (source / "scripts" / script).write_text("changed workload\n")
         with self.assertRaisesRegex(ValueError, r"uncommitted interpose inputs: .*" + re.escape(script)):
             verify_interpose_build(run, root=source)
+
+    def test_measured_comparisons_include_the_benchmark_caller(self):
+        source, run, _ = self.retained_interpose()
+        for name in ("binary_build_manifest.json", "library_build.jsonl"):
+            (run / name).write_text(json.dumps(self.row))
+        self.assertEqual(verify_interpose_build(run, root=source), self.row)
+        caller = "tests/integration/fixture_membrane_access.c"
+        (source / caller).parent.mkdir(parents=True, exist_ok=True)
+        (source / caller).write_text("changed timed loop\n")
+        with self.assertRaisesRegex(ValueError, "uncommitted interpose inputs: .*fixture_membrane_access"):
+            verify_interpose_build(run, root=source)
+        self.assertIn(caller, ws8_build.source_paths(source))
 
     def test_interpose_replay_rejects_local_startup_workload_changes(self):
         self.assert_caller_change_rejected("startup_workload.py")
@@ -3575,6 +3588,69 @@ class StandalonePair(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("output aliases a build input", result.stderr)
         self.assertEqual(before, [(digest(p), p.stat().st_mtime_ns) for p in paths])
+
+
+class DeployedSamples(unittest.TestCase):
+    def setUp(self):
+        from gentoo.log_parser import COUNTER_FIELDS
+
+        self.root = Path(tempfile.mkdtemp(prefix="deployed-sample-"))
+        self.log = self.root / "trial.jsonl"
+        self.provider = self.root / "provider"
+        self.provider.write_bytes(b"fixture")
+        self.fields = dict(trial="trial", pid=42, cpu=1, operation="memcmp-heap", length=1, iterations=3)
+        self.row = dict(self.fields, checksum=1, elapsed_ns=100, provider=str(self.provider), math=1)
+        zeros = dict.fromkeys(COUNTER_FIELDS, 0)
+        self.summary = dict(zeros, schema_version="1.0", event="exit_summary", pid=42, runtime_mode="hardened",
+                            seq=1, counter_scope="image", counter_parent_pid=0, counter_baseline=zeros)
+
+    def sample(self, row, mode="hardened"):
+        return bench.short_sample(json.dumps(row), self.fields, provider=self.provider, mode=mode, log=self.log)
+
+    def test_explicit_reuse_requires_the_matching_remote_build(self):
+        output = self.root / "output"
+        result = subprocess.run(
+            [sys.executable, "-B", ROOT / "scripts/check_membrane_access.py", self.provider,
+             "--benchmark", "--output", output],
+            env=dict(os.environ, FLC_FIXTURE_REUSE_DIR=str(self.root)), timeout=10,
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("missing or indirect fixture build", result.stderr)
+        self.assertFalse((output / "caller").exists())
+
+    def test_child_identity_and_runtime_must_agree(self):
+        self.log.write_text(json.dumps(self.summary) + "\n")
+        row = self.sample(self.row)
+        self.assertEqual(row["runtime"]["pid"], 42)
+        self.assertEqual(row["runtime"]["mode"], "hardened")
+        self.assertEqual(row["runtime"]["log_sha256"], digest(self.log))
+        for field in (dict(pid=44), dict(cpu=2), dict(cpu=True), dict(math=0), dict(math=True),
+                      dict(trial="different"), dict(iterations=2), dict(length=True), dict(checksum=True),
+                      dict(checksum=0), dict(operation="strlen-heap"), dict(provider=str(self.log)),
+                      dict(elapsed_ns=0)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.sample(dict(self.row, **field))
+        for key in ("pid", "math", "trial", "cpu"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                self.sample({k: v for k, v in self.row.items() if k != key})
+        for change in (dict(pid=41), dict(runtime_mode="strict"), dict(denials=1)):
+            self.log.write_text(json.dumps(dict(self.summary, **change)) + "\n")
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.sample(self.row)
+
+    def test_host_has_no_candidate_log_and_zero_length_has_zero_checksum(self):
+        self.fields["length"] = 0
+        host = dict(self.row, length=0, math=0, checksum=0)
+        self.assertNotIn("runtime", self.sample(host, mode=None))
+        for change in (dict(math=1), dict(checksum=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.sample(dict(host, **change), mode=None)
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            self.sample(dict(host, math=1))
+        self.log.write_text(json.dumps(self.summary) + "\n")
+        with self.assertRaises(ValueError):
+            self.sample(host, mode=None)
 
 
 class WorkerCaller(unittest.TestCase):

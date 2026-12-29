@@ -7,6 +7,7 @@ and ld_preload_smoke.sh). It returns 1 on unmet performance targets, 2 on setup
 or behavior/provider failure, and never calls a partial measurement a pass.
 Use --compare-codegen with two measured run directories for a paired comparison.
 Add --standalone to benchmark native replacement libraries with their own loader.
+Set FLC_FIXTURE_REUSE_DIR to reuse a verified RCH fixture directory without compiling.
 No missing compiler, missing library, timeout, wrong provider, or failed case is
 counted as a pass. The gate never uses a reference libc for invalid accesses.
 """
@@ -21,6 +22,7 @@ import os
 from pathlib import Path
 import random
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -31,9 +33,10 @@ import time
 
 from audit_abi_exports import linkage_changes, read_library
 from link_standalone import inspect_interpreter, installed_runtime
-from startup_workload import NODE_EVAL, NODE_OUTPUT, allocation_bindings
+from startup_workload import NODE_EVAL, NODE_OUTPUT, allocation_bindings, host_libc
 from ws8_build import (
-    INTERPOSE_LIB, build_c_caller, build_outputs, coreutils_program, matches_digest, source_identity,
+    INTERPOSE_LIB, build_c_caller, build_outputs, coreutils_program, fixture_runtime_accounting,
+    matches_digest, prepare_fixture, runtime_fixtures, source_identity, worker_record,
     stage_app_libraries, stage_runtime, verify_codegen_pair, verify_standalone_codegen_pair,
     workload_command, workload_maps, workload_process,
 )
@@ -300,6 +303,46 @@ def standalone_programs(arms, executable, sort, output, artifacts, builds):
     return commands, mappings, inputs
 
 
+def benchmark_child(command, env):
+    """Keep the launcher's PID independent of the child's output and runtime log."""
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            raise
+    return child.pid, subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+
+
+def benchmark_runtime(log, mode, pid):
+    account = fixture_runtime_accounting(log, mode, pid)
+    return dict(account, mode=mode, log=log.name, log_sha256=sha256(log))
+
+
+def short_sample(raw, launch, *, provider, mode, log):
+    """Validate the timed loop and the caller's post-clock observations before aggregation."""
+    row = worker_record(raw, "benchmark_sample")
+    trial, operation = launch["trial"], launch["operation"]
+    length, iterations = launch["length"], launch["iterations"]
+    checksum = length * iterations if operation.startswith("strlen") else (iterations // 2 if length else 0)
+    expected = dict(launch, math=int(mode is not None), checksum=checksum)
+    if (any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected.items())
+            or type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] <= 0):
+        raise ValueError(f"invalid measured result for {trial}: {row}")
+    if not Path(row["provider"]).samefile(provider):
+        raise ValueError(f"measured provider differs from requested artifact: {row}")
+    if mode is None:
+        if log.exists():
+            raise ValueError(f"unexpected host runtime log: {trial}")
+    else:
+        account = benchmark_runtime(log, mode, launch["pid"])
+        if any(account[key] for key in ("healing_attempts", "repair_decisions", "policy_denials", "abi_denials")):
+            raise ValueError(f"repair or denial during valid benchmark: {trial}")
+        row["runtime"] = account
+    return row
+
+
 def deployed_benchmark(args, library, source, executable, output, env, *, incumbent, builds, caller) -> int:
     """Measure the deployed ABI, not representative Rust or an rlib.
 
@@ -319,7 +362,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     if incumbent:
         arms.extend((("incumbent-strict", incumbent, "strict"),
                      ("incumbent-hardened", incumbent, "hardened")))
-    artifacts = {path: sha256(path) for path in (library, incumbent) if path}
+    host_library = host_libc().resolve(strict=True)
+    artifacts = {path: sha256(path) for path in (host_library, library, incumbent) if path}
     if builds and (artifacts[library] != builds["candidate"]["elf_sha256"]
                    or artifacts[incumbent] != builds["baseline"]["elf_sha256"]):
         raise ValueError("codegen library changed during caller compilation")
@@ -393,7 +437,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                     check_versioned_call(probe, operation, mode, arm_env(path, mode))
                     versioned_calls.append(dict(arm=arm, mode=mode, operation=operation))
 
-    with (output / "benchmark.raw.jsonl").open("w") as raw:
+    run_id = secrets.token_hex(16)
+    with (output / "benchmark.raw.jsonl").open("x") as raw:
         for round_index in range(-2, args.samples):
             warmup = round_index < 0
             offset = round_index % len(arms)
@@ -405,24 +450,23 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                     for arm, path, mode in order:
                         host = host_sample()
                         micro, _, expected = standalone.get(arm, ([executable], None, path))
-                        result = subprocess.run(
+                        trial = f"{run_id}-{raw_count}"
+                        log = output / f"{trial}.jsonl"
+                        child_env = dict(arm_env(path, mode), FLC_STEADY_TRIAL=trial)
+                        if path is not None:
+                            child_env["FRANKENLIBC_LOG"] = str(log)
+                        pid, result = benchmark_child(
                             [*micro, str(expected) if expected else "host", "benchmark",
                              operation, str(length), str(args.iterations)],
-                            env=arm_env(path, mode), capture_output=True, text=True, timeout=30,
+                            child_env,
                         )
                         if result.returncode or result.stderr:
                             raise ValueError(f"benchmark child failed ({arm}/{operation}/{length}): {result}")
-                        row = json.loads(result.stdout)
-                        expected_checksum = length * args.iterations if operation.startswith("strlen") else (
-                            args.iterations // 2 if length else 0)
-                        if (row.get("operation") != operation or row.get("length") != length or
-                            row.get("iterations") != args.iterations or
-                            row.get("checksum") != expected_checksum or
-                            type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] <= 0):
-                            raise ValueError(f"invalid measured result: {row}")
+                        launch = dict(operation=operation, length=length, iterations=args.iterations,
+                                      trial=trial, pid=pid, cpu=allowed[0])
+                        row = short_sample(result.stdout, launch,
+                                           provider=expected or host_library, mode=mode if path else None, log=log)
                         provider = Path(row["provider"]).resolve(strict=True)
-                        if expected is not None and not provider.samefile(expected):
-                            raise ValueError(f"measured provider differs from requested artifact: {row}")
                         if arm in providers and providers[arm] != str(provider):
                             raise ValueError("provider changed within invocation")
                         providers[arm] = str(provider)
@@ -448,11 +492,17 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                     check_bindings = round_index == -2 and arm not in standalone
                     if check_bindings:
                         child_env["LD_DEBUG"] = "bindings"
+                    # Process timing includes exit. Observe the mode during the
+                    # first warmup only, keeping log I/O out of timed launches.
+                    check_mode = round_index == -2 and path is not None
+                    if check_mode:
+                        log = output / f"{operation}-{arm}.jsonl"
+                        child_env["FRANKENLIBC_LOG"] = str(log)
                     invocation = [*standalone[arm][1], *command[1:]] if arm in standalone else command
                     host = host_sample()
                     start = time.perf_counter_ns()
                     try:
-                        result = subprocess.run(invocation, env=child_env, capture_output=True, timeout=30)
+                        pid, result = benchmark_child(invocation, child_env)
                     except subprocess.TimeoutExpired as exc:
                         raw.write(json.dumps(dict(operation=operation, length=length, arm=arm,
                                                   round=round_index, warmup=warmup, status="timeout",
@@ -469,8 +519,10 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                         bindings.append(dict(kind=operation.removeprefix("sort100k-"), arm=arm, symbols=found))
                     elif result.stderr:
                         raise ValueError(f"unexpected {operation} stderr: {result.stderr!r}")
-                    row = dict(operation=operation, length=length, arm=arm, round=round_index,
+                    row = dict(operation=operation, length=length, arm=arm, round=round_index, pid=pid,
                                warmup=warmup, elapsed_ns=elapsed, output_sha256=reference_hash, host=host)
+                    if check_mode:
+                        row["runtime"] = benchmark_runtime(log, mode, pid)
                     raw.write(json.dumps(row) + "\n")
                     raw.flush()
                     raw_count += 1
@@ -519,7 +571,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
         raise ValueError("codegen builds changed during measurement")
     report = dict(schema="frankenlibc.deployed_overhead.v1", passed=not failures,
                   profile="standalone-replace" if args.standalone else "interpose",
-                  scope=scope,
+                  scope=scope, run_id=run_id, host_libc_sha256=artifacts[host_library],
+                  runtime_mode_checks="each short call batch and first workload warmup",
                   library=str(library), library_sha256=artifacts[library],
                   fixture_sha256=caller["source_sha256"], runner_sha256=sha256(Path(__file__)),
                   executable_sha256=caller["executable_sha256"], sort=str(Path(sort).resolve()),
@@ -1133,9 +1186,24 @@ def main() -> int:
     if args.multithread_sort_gate:
         return multithread_sort_gate(args, library, output, env)
     build = output if benchmark else Path(tempfile.mkdtemp(prefix="build-", dir=output))
-    caller = build_c_caller(source, build, "-std=c11", "-fno-builtin", log_name="compile.log",
-                            arch=os.uname().machine if args.standalone else "x86_64")
     executable = build / "caller/probe"
+    if reuse := os.environ.get("FLC_FIXTURE_REUSE_DIR"):
+        fixtures = Path(reuse).resolve(strict=True)
+        source, command = runtime_fixtures(fixtures)[source.stem]
+        probe, receipt, caller = prepare_fixture(fixtures, source, source.stem, command, reuse_only=True)
+        # Keep a private, byte-checked copy with this run. A shared fixture
+        # can be replaced while a comparison is launching hundreds of children.
+        executable.parent.mkdir()
+        for src, dst, key in ((probe, executable, "executable_sha256"),
+                              (receipt, build / "compile.log", "log_sha256")):
+            with src.open("rb") as reader, dst.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+            if not matches_digest(sha256(dst), caller[key]):
+                raise ValueError(f"fixture changed while staging: {src}")
+        executable.chmod(0o700)
+    else:
+        caller = build_c_caller(source, build, "-std=c11", "-fno-builtin", log_name="compile.log",
+                                arch=os.uname().machine if args.standalone else "x86_64")
     if args.owned_tls_cache_gate:
         return owned_tls_cache_gate(args, library, source, executable, output, env)
     if benchmark:
