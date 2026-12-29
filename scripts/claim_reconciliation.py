@@ -2082,10 +2082,8 @@ def steady_evidence(directory, plan, library, run_id):
                         raise ValueError(f"{label} length {length} {section}[{offset}] expected {want}, got {got!r}")
                     first = {257: -1, 384: -128}.get(len(values), 0)
                     raise ValueError(f"{label} index {first + position} expected {want}, got {got!r}")
-        elif operation.startswith(("strlen-", "strnlen-")):
-            checksum = length * count
-        elif operation.startswith("memcmp-"):
-            checksum = count // 2 if length else 0
+        else:
+            checksum = bench.short_checksum(operation, length, count)
         provider = Path(plan["host"]) if arm == "host" else library
         dag.require(data["trial"] == trial and data["operation"] == operation
                     and all(type(data[k]) is int for k in ("length", "iterations", "checksum", "elapsed_ns",

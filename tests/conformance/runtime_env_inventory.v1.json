@@ -975,14 +975,14 @@
           "snippet": "--config env.FRANKENLIBC_E2E_LIB_PATH.force=true \\"
         },
         {
-          "line": 2147,
+          "line": 2145,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 2672,
+          "line": 2670,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -2112,14 +2112,14 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 2147,
+          "line": 2145,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 2672,
+          "line": 2670,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -2580,28 +2580,28 @@
           "snippet": "\"FRANKENLIBC_LOG\": str(policy_log), \"LD_PRELOAD\": library,"
         },
         {
-          "line": 189,
+          "line": 204,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_RUNTIME_MATH=\"on\", FRANKENLIBC_LOG=str(log))"
         },
         {
-          "line": 457,
+          "line": 472,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env[\"FRANKENLIBC_LOG\"] = str(log)"
         },
         {
-          "line": 500,
+          "line": 515,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env[\"FRANKENLIBC_LOG\"] = str(log)"
         },
         {
-          "line": 1183,
+          "line": 1198,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -2643,7 +2643,7 @@
           "snippet": "\"FRANKENLIBC_LOG\": str(heal_log_deny),"
         },
         {
-          "line": 2686,
+          "line": 2684,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -5874,35 +5874,35 @@
           "snippet": "env[\"FRANKENLIBC_MODE\"] = mode"
         },
         {
-          "line": 188,
+          "line": 203,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "env.update(LD_PRELOAD=str(library), FRANKENLIBC_MODE=arm,"
         },
         {
-          "line": 423,
+          "line": 438,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 658,
+          "line": 673,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 823,
+          "line": 838,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 1225,
+          "line": 1240,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -7337,7 +7337,7 @@
           "snippet": "env=clean_env({\"FRANKENLIBC_MODE\": \"strict\", \"LC_ALL\": \"C\"}),"
         },
         {
-          "line": 2686,
+          "line": 2684,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -7869,28 +7869,28 @@
           "snippet": "([\"env\", \"TZ=UTC\", \"FRANKENLIBC_MODE=strict\", \"echo\"], \"cannot override\"),"
         },
         {
-          "line": 3913,
+          "line": 3950,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "(b\"A=1\\n\" if not prefix else b\"A=2\\n\") + b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=lib\\n\")"
         },
         {
-          "line": 3922,
+          "line": 3959,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "for injected in (b\"\", b\"FRANKENLIBC_MODE=strict\\nLD_PRELOAD=lib\\n\","
         },
         {
-          "line": 3923,
+          "line": 3960,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
           "snippet": "b\"FRANKENLIBC_MODE=hardened\\nLD_PRELOAD=other\\n\","
         },
         {
-          "line": 3924,
+          "line": 3961,
           "operation": "write",
           "path": "scripts/test_ws8_build.py",
           "scope": "scripts",
@@ -10561,42 +10561,42 @@
           "snippet": "\"FRANKENLIBC_THREAD_NATIVE\": native, \"FRANKENLIBC_RUNTIME_MATH\": \"off\","
         },
         {
-          "line": 189,
+          "line": 204,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_RUNTIME_MATH=\"on\", FRANKENLIBC_LOG=str(log))"
         },
         {
-          "line": 295,
+          "line": 310,
           "operation": "reference",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env[\"FRANKENLIBC_RUNTIME_MATH\"] = \"on\""
         },
         {
-          "line": 423,
+          "line": 438,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 658,
+          "line": 673,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 823,
+          "line": 838,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
           "snippet": "child_env = dict(env, FRANKENLIBC_MODE=mode, FRANKENLIBC_RUNTIME_MATH=\"on\")"
         },
         {
-          "line": 1225,
+          "line": 1240,
           "operation": "write",
           "path": "scripts/check_membrane_access.py",
           "scope": "scripts",
@@ -11200,14 +11200,14 @@
           "snippet": "if [[ -n \"${FRANKENLIBC_TEST_LIBRARY:-}${FRANKENLIBC_LIB:-}${FRANKENLIBC_E2E_LIB_PATH:-}${FRANKENLIBC_SMOKE_LIB_PATH:-}\" ]]; then"
         },
         {
-          "line": 2148,
+          "line": 2146,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "\"FRANKENLIBC_SMOKE_LIB_PATH\"):"
         },
         {
-          "line": 2673,
+          "line": 2671,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
@@ -12342,49 +12342,49 @@
           "snippet": "E2E_EXPECTED_LIBRARY_SHA256=\"$abi_sha\" FRANKENLIBC_TEST_LIBRARY=\"$abi_library\" \\"
         },
         {
-          "line": 2147,
+          "line": 2145,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
+        },
+        {
+          "line": 2408,
+          "operation": "reference",
+          "path": "scripts/claim_reconciliation.py",
+          "scope": "scripts",
+          "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
         },
         {
           "line": 2410,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
-          "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
-        },
-        {
-          "line": 2412,
-          "operation": "reference",
-          "path": "scripts/claim_reconciliation.py",
-          "scope": "scripts",
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library"
         },
         {
-          "line": 2672,
+          "line": 2670,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "for key in (\"FRANKENLIBC_LIB\", \"FRANKENLIBC_TEST_LIBRARY\", \"FRANKENLIBC_E2E_LIB_PATH\","
         },
         {
-          "line": 2778,
+          "line": 2776,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "env.setdefault(\"FRANKENLIBC_TEST_LIBRARY\", str(library))"
         },
         {
-          "line": 2779,
+          "line": 2777,
           "operation": "reference",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",
           "snippet": "dag.require(Path(env[\"FRANKENLIBC_TEST_LIBRARY\"]).resolve(strict=True) == library,"
         },
         {
-          "line": 2933,
+          "line": 2931,
           "operation": "write",
           "path": "scripts/claim_reconciliation.py",
           "scope": "scripts",

@@ -1146,10 +1146,10 @@ no-timer samples for equal work. Counting runs can receive different numbers
 of signals. The range shows the spread of three paired samples. A wrong
 provider, timeout or failed check blocks all ratios and fails the suite.
 
-The smoke script also enforces deployed hardened overhead: separate short
-`strlen`/`memcmp` stack and heap cases must stay within 200 ns per warmed batch
-mean, and both lexical and numeric sort100k must stay within 3x GNU libc and
-2x strict mode. Run only that performance group with
+The smoke script checks `strlen`, `strnlen`, `strcmp`, `memcmp`, `memcpy`,
+`memmove` and `memset` on stack and heap buffers of 0, 1, 7, 15, 31 and 63 bytes.
+Each measured hardened batch must average at most 200 ns per call. Lexical and
+numeric sort100k must stay within 3× GNU libc and 2× strict mode. Run this group with
 `bash scripts/ld_preload_smoke.sh --performance-only`; this scoped invocation
 does not run the functional corpus. The same provider-pinned group is available
 through the existing bench entrypoint:
@@ -2599,7 +2599,7 @@ python3 -B scripts/check_membrane_access.py target/conformance/interpose-4 \
 
 The runner verifies both builds and compares ELF bindings before timing. It preloads each library in strict and hardened modes and checks the addresses returned by `dlvsym` against the loaded ELF for the terminal speed and `fromfp` families. The release callers also exercise both versions of each API where Python supports the calling convention. The eight completed runs appear in `benchmark.json` under `versioned_calls`.
 
-RCH compiles the C caller. Each round runs host glibc and both interposers in strict and hardened modes. The runner checks providers and output, then compares each candidate time with the baseline time from the same round. A median ratio above 1.02 fails that case. The 54 comparisons cover stack and heap `strlen` and `memcmp` at six lengths, two 100,000-line sorts and a Python JSON and regex workload. The original short-call and sort budgets still apply.
+RCH compiles the C caller. Each round runs host glibc and both interposers in strict and hardened modes. The runner checks providers and output, then compares each candidate time with the baseline time from the same round. A median ratio above 1.02 fails that case. Across the two modes, the seven short operations on stack and heap buffers at six lengths yield 168 comparisons. Two 100,000-line sorts and a Python JSON and regex workload bring the total to 174, or 176 when Node.js is available. The original short-call and sort budgets still apply.
 
 For standalone builds, run the comparison on the target architecture. The two builds must have identical loader bytes.
 
@@ -2609,7 +2609,7 @@ python3 -B scripts/check_membrane_access.py target/conformance/standalone-x86-4 
   --output target/conformance/standalone-latency-4
 ```
 
-The standalone runner launches the C caller and GNU sort through each build's loader. It checks the providers and live process mappings, then applies the same paired limit to 52 comparisons across both modes. The Python workload runs only with the interposer.
+The standalone runner launches the C caller and GNU sort through each build's loader. It checks the providers and live process mappings, then applies the same paired limit to 172 comparisons across both modes. The Python and Node.js workloads run only with the interposer.
 
 `benchmark.raw.jsonl` contains the timings, including two excluded warmup rounds. `benchmark.json` records the paired ratios, live glibc comparisons, compiler measurements and post-run build checks. For exploratory comparisons, `--benchmark --incumbent` takes two library files in place of run directories and leaves `codegen_builds` empty. Only the one-unit build can enter release replay and promotion.
 
@@ -4403,10 +4403,10 @@ Selected project health snapshot:
 | Snapshot basis | Counts below are derived from the current working tree; historical smoke/perf rows retain their artifact dates |
 | Classified ABI surface | 4,744 symbols including 4,482 native/direct-syscall rows (94.5%), 262 host-backed wrapper rows (5.5%), and 0 explicit stub classifications (0%) |
 | Crates | 6 active main-workspace members (`membrane`, `core`, `abi`, `harness`, `bench`, `fixture-exec`) + 2 legacy (`frankenlibc`, `frankenlibc_conformance`) + 1 separate fuzz sub-workspace (`frankenlibc-fuzz` with 66 targets) |
-| Tracked Rust files in `crates/` | 2,959 |
-| `crates/frankenlibc-abi/src/` | 144 Rust files, 309,088 lines |
-| `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,773 lines |
-| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,374 lines including generated codec tables |
+| Tracked Rust files in `crates/` | 2,960 |
+| `crates/frankenlibc-abi/src/` | 144 Rust files, 309,445 lines |
+| `crates/frankenlibc-membrane/src/` | 115 Rust files, 96,786 lines |
+| `crates/frankenlibc-core/src/` | 209 Rust files, 1,194,419 lines including generated codec tables |
 | Runtime math controllers | 72 modules |
 | `cargo-fuzz` targets | 66 |
 | Conformance fixtures | 132 JSON files; 94 distinct non-empty `family` values |

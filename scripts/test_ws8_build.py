@@ -3607,6 +3607,43 @@ class DeployedSamples(unittest.TestCase):
     def sample(self, row, mode="hardened"):
         return bench.short_sample(json.dumps(row), self.fields, provider=self.provider, mode=mode, log=self.log)
 
+    def test_short_checksums_follow_each_c_loop_including_empty_inputs(self):
+        # Three iterations compare left/right, right/left, then left/right.
+        # Only memcmp counts positive results. strcmp counts correct signs.
+        for length, compared, scanned in ((0, 0, 0), (7, 1, 21), (63, 1, 189)):
+            answers = dict(strlen=scanned, strnlen=scanned, memcmp=compared,
+                           strcmp=3, memcpy=3, memmove=3, memset=3)
+            for name, result in answers.items():
+                for kind in ("heap", "stack"):
+                    op = f"{name}-{kind}"
+                    self.fields.update(operation=op, length=length)
+                    host = dict(self.row, **self.fields, math=0, checksum=result)
+                    with self.subTest(op=op, length=length):
+                        self.assertEqual(self.sample(host, mode=None)["checksum"], result)
+                        with self.assertRaises(ValueError):
+                            self.sample(dict(host, checksum=result + 1), mode=None)
+        for unknown in ("memcmp", "memcpy-dst", "strlen-junk", "strncpy-heap"):
+            self.fields.update(operation=unknown, length=0)
+            with self.subTest(op=unknown), self.assertRaises(ValueError):
+                self.sample(dict(self.row, **self.fields, math=0, checksum=0), mode=None)
+
+    def test_codegen_pairs_cover_the_short_memory_and_string_cases(self):
+        names = ("strlen", "strnlen", "strcmp", "memcmp", "memcpy", "memmove", "memset")
+        expected = {f"{name}-{kind}" for name in names for kind in ("stack", "heap")}
+        self.assertCountEqual(bench.SHORT_OPERATIONS, expected)
+        cases = [(op, n) for op in bench.SHORT_OPERATIONS for n in bench.SHORT_LENGTHS]
+        arms = ("strict", "hardened", "incumbent-strict", "incumbent-hardened", "glibc")
+        samples = {(op, n, arm): [100, 100, 100] for op, n in cases for arm in arms}
+        samples["memmove-heap", 63, "hardened"] = [103, 99, 103]
+        samples["strnlen-stack", 0, "strict"] = [102, 102, 102]
+        pairs = paired_latency(samples, cases, 3)
+        self.assertEqual(len(pairs), 168)
+        self.assertEqual([(p["operation"], p["mode"]) for p in pairs if not p["passed"]],
+                         [("memmove-heap", "hardened")])
+        samples.pop(("memcpy-stack", 31, "incumbent-strict"))
+        with self.assertRaisesRegex(ValueError, "memcpy-stack/31/incumbent-strict"):
+            paired_latency(samples, cases, 3)
+
     def test_explicit_reuse_requires_the_matching_remote_build(self):
         output = self.root / "output"
         result = subprocess.run(

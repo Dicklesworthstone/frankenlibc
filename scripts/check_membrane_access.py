@@ -100,18 +100,33 @@ def paired_latency(samples, cases, count):
 
 
 SHORT_LENGTHS = (0, 1, 7, 15, 31, 63)
+SHORT_MEMORY = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memmove", "memset")
+SHORT_OPERATIONS = tuple(f"{name}-{kind}" for name in SHORT_MEMORY for kind in ("stack", "heap"))
 STEADY_BYTE_VECTORS = (
     "argz_count", "argz_next", "bcmp", "bcopy", "bzero", "explicit_bzero", "index", "memccpy",
     "memchr", "memmem", "mempcpy", "memrchr", "rindex", "stpcpy", "stpncpy", "strcasecmp",
     "strcasestr", "strcat", "strchr", "strchrnul", "strcoll", "strcpy", "strcspn", "strncasecmp",
     "strncat", "strncmp", "strncpy", "strpbrk", "strrchr", "strspn", "strstr", "strxfrm", "swab",
 )
-STEADY_MEMORY = ("strlen", "memcmp", "strcmp", "memcpy", "strnlen", "memmove", "memset") + STEADY_BYTE_VECTORS
+STEADY_MEMORY = SHORT_MEMORY + STEADY_BYTE_VECTORS
 STEADY_SCALARS = (
     "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
     "tolower", "toupper", "btowc", "wctob", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc",
     "__errno_location", "__h_errno_location",
 )
+
+
+def short_checksum(operation, length, iterations):
+    """Expected sum for the seven direct loops in fixture_membrane_access.c."""
+    if operation not in SHORT_OPERATIONS:
+        raise ValueError(f"unknown short operation {operation}")
+    if operation.startswith(("strlen-", "strnlen-")):
+        return length * iterations
+    if operation.startswith("memcmp-"):
+        # Alternating operands, with the smaller one first. Empty inputs tie.
+        return iterations // 2 if length else 0
+    # strcmp counts correct signs, and the writers count returned destinations.
+    return iterations
 
 
 def steady_lengths(plan, operation):
@@ -325,7 +340,7 @@ def short_sample(raw, launch, *, provider, mode, log):
     row = worker_record(raw, "benchmark_sample")
     trial, operation = launch["trial"], launch["operation"]
     length, iterations = launch["length"], launch["iterations"]
-    checksum = length * iterations if operation.startswith("strlen") else (iterations // 2 if length else 0)
+    checksum = short_checksum(operation, length, iterations)
     expected = dict(launch, math=int(mode is not None), checksum=checksum)
     if (any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected.items())
             or type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] <= 0):
@@ -389,7 +404,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     rng = random.Random(20261022)
     corpus = output / "sort100k.txt"
     corpus.write_text("".join(f"{rng.uniform(-1e6, 1e6):.17g}\n" for _ in range(100_000)))
-    operations = ("strlen-stack", "strlen-heap", "memcmp-stack", "memcmp-heap")
+    operations = SHORT_OPERATIONS
     lengths = SHORT_LENGTHS
     workloads = [("sort100k-lexical", 100_000, [sort, str(corpus)]),
                  ("sort100k-numeric", 100_000, [sort, "-g", str(corpus)])]
