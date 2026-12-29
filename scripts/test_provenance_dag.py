@@ -1143,6 +1143,16 @@ def test_replayed_sublemmas_remain_separate_from_parent_proofs(proof_runs, tmp_p
     assert len(checked["observations"]) == 7
     coverage = source_binder.source_coverage(binder, dag.ROOT, checked)
     assert len(coverage["unresolved_ids"]) == 50
+    records = {e["source_id"]: e for e in saved["events"] if e["event"] == "proof_source_requirement"}
+    assert sorted(records) == coverage["unresolved_ids"]
+    for requirement in coverage["requirements"]:
+        event = records[requirement["source_id"]]
+        assert event["source_commit"] == commit
+        assert event["execution_sha256"] == hashlib.sha256(raw).hexdigest()
+        for field in ("document", "span", "statement", "identity_sha256", "assumptions", "mapped_ids",
+                      "observed_status", "solver_invocations", "residual", "next_probes"):
+            assert event[field] == requirement[field]
+        assert sorted(event["proof_scope"]) == sorted(requirement["mapped_ids"])
     partial = [r for r in coverage["requirements"] if r["observed_status"] == "partial_sublemma"]
     assert len(partial) == 6
     reviewed = {r["id"]: r["partial_sublemma"] for r in binder["obligations"] if "partial_sublemma" in r}
@@ -1236,6 +1246,8 @@ def test_real_proof_replay_distinguishes_solver_and_verifier_controls(proof_runs
     ("solver_binary", "solver_sha256"),
     ("partial_parent", "parent_obligation_id"), ("partial_hash", "smt2_artifact.sha256"),
     ("partial_count", "assertion_count"), ("missing_partial", "sublemmas missing"),
+    ("omit_requirement", "plan.transition-entropy"), ("change_requirement", "observed_status"),
+    ("expand_scope", "families"), ("replace_invocation", "solver_invocations"),
 ])
 def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reason):
     original, replay = proof_runs
@@ -1275,6 +1287,16 @@ def test_rehashed_proof_cannot_manufacture_observations(proof_runs, change, reas
         execution["sublemmas"][0]["assertion_count"] = 0
     elif change == "missing_partial":
         execution["sublemmas"].pop()
+    elif change == "omit_requirement":
+        events = [row for row in events if row.get("source_id") != "plan.transition-entropy"]
+    elif change in ("change_requirement", "expand_scope", "replace_invocation"):
+        row = next(e for e in events if e.get("source_id") == "architecture.admissibility")
+        if change == "change_requirement":
+            row["observed_status"] = "proved"
+        elif change == "expand_scope":
+            row["proof_scope"]["PO-05"]["scope"]["families"] = ["all"]
+        else:
+            row["solver_invocations"][0][1] = "unrelated.smt2"
     elif change == "summary":
         execution["total_assertions"] = 0
     elif change == "event":

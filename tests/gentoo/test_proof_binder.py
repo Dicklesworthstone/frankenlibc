@@ -401,6 +401,27 @@ class TestSourceCoverage(unittest.TestCase):
             report = json.loads(ordered.stdout)
             summary = report["events"][-1]
             self.assertEqual(summary["source_requirements_reviewed"], 50)
+            requirements = [r for r in report["events"] if r["event"] == "proof_source_requirement"]
+            self.assertEqual(len(requirements), 50)
+            by_id = {r["source_id"]: r for r in requirements}
+            self.assertEqual(len(by_id), 50)
+            self.assertEqual(summary["source_coverage"], "incomplete")
+            self.assertEqual(summary["unresolved_ids"], sorted(by_id))
+            self.assertEqual(sum(r["observed_status"] == "partial_sublemma" for r in requirements), 6)
+            self.assertEqual(sum(r["observed_status"] == "scoped_proof" for r in requirements), 8)
+            gap = by_id["plan.transition-entropy"]
+            self.assertEqual(gap["mapped_ids"], [])
+            self.assertEqual(gap["solver_invocations"], [])
+            self.assertEqual(gap["observed_status"], "no_mapping")
+            lemma = by_id["architecture.hardened-safety"]
+            self.assertEqual(lemma["status"], "deferred")
+            self.assertEqual(lemma["proof_scope"]["PO-02"]["partial_sublemma"]["id"], "PO-02a")
+            self.assertTrue(lemma["solver_invocations"])
+            scoped = by_id["architecture.admissibility"]
+            self.assertEqual(scoped["relation"], "narrower")
+            self.assertEqual(scoped["mapped_ids"], ["PO-05"])
+            self.assertGreater(scoped["proof_scope"]["PO-05"]["observation"]["assertion_count"], 0)
+            self.assertTrue(scoped["residual"])
             self.assertEqual(summary["source_documents"], {
                 name: file_sha256(REPO_ROOT / name)
                 for name in ("PLAN_TO_PORT_GLIBC_TO_RUST.md", "PROPOSED_ARCHITECTURE.md")

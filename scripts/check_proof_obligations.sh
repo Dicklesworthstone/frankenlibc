@@ -36,6 +36,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts"))
 from check_provenance_dag import parse
+from claim_reconciliation import solver_observation, sublemma_observations
 from generate_proof_obligations_binder import SECTIONS, source_coverage
 
 binder_path = pathlib.Path(sys.argv[2])
@@ -250,6 +251,8 @@ now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"
 verifier_ver = exec_report["verifier_version"]
 verifier_sha = exec_report["verifier_sha256"]
 log_rows = []
+solver_rows = []
+execution_sha = hashlib.sha256(cp.stdout.encode()).hexdigest()
 
 for o in discharged_rows:
     oid = o["id"]
@@ -281,6 +284,46 @@ for o in discharged_rows:
         "verifier_sha256": verifier_sha,
         "artifact_refs": [a["path"] for a in o["mechanized_proof"]["artifacts"]],
     })
+    # This gate never runs Loom. A separate production run must supply schedule counts.
+    smt = vres["smt2_artifact"]
+    solver_rows.append({
+        "timestamp": now,
+        "trace_id": f"rc41-z3-{oid.lower()}",
+        "bead_id": "bd-reality-202609-lx578q.41",
+        "source_commit": source_commit,
+        "obligation_id": oid,
+        "solver_name": smt.get("solver_name", solver_name),
+        "solver_version": smt.get("solver_version", solver_version),
+        "query_sha256": smt["sha256"],
+        "solver_result": smt.get("solver_result", "unsat"),
+        "loom_schedules_explored": 0,
+        "mutant_id": "none",
+        "status": "pass",
+    })
+
+# Bind the same source requirements used by release reconciliation to this
+# invocation. The event envelope carries the execution digest. Query durations
+# stay in the raw verifier report so independent replays compare stable facts.
+observations = {row["obligation_id"]: solver_observation(
+    row, verified_by_id[row["obligation_id"]], exec_report
+) for row in solver_rows}
+for observation in observations.values():
+    observation.pop("elapsed_ms", None)
+partial = sublemma_observations(obligations, exec_report, execution_sha)
+for lemma in partial.values():
+    lemma.pop("execution_sha256")
+    for query in lemma["queries"]:
+        query.pop("elapsed_ms", None)
+coverage = source_coverage(binder, root, dict(
+    source_commit=source_commit, observations=observations, sublemmas=partial,
+))
+for requirement in coverage["requirements"]:
+    if requirement["document_sha256"] != documents[requirement["document"]]:
+        sys.exit("FAIL: source document changed during proof review")
+    log_rows.append(dict(
+        requirement, timestamp=now, trace_id=f"rc114-{requirement['source_id']}",
+        bead_id="bd-reality-202609-lx578q.114", event="proof_source_requirement",
+    ))
 
 for m in mutants_doc["mutants"]:
     log_rows.append({
@@ -312,6 +355,8 @@ log_rows.append({
     "deferred_count": len(deferred_rows),
     "source_documents": documents,
     "source_requirements_reviewed": len(coverage["requirements"]),
+    "source_coverage": coverage["status"],
+    "unresolved_ids": coverage["unresolved_ids"],
     "sublemmas_verified": sorted(sublemmas),
     "assertion_count": int(exec_report["total_assertions"]),
     "elapsed_ms": exec_report["elapsed_ms"],
@@ -320,26 +365,6 @@ log_rows.append({
     "status": "pass",
 })
 
-# This gate never runs Loom. A separate production run must supply schedule counts.
-solver_rows = []
-for o in discharged_rows:
-    oid = o["id"]
-    vres = verified_by_id[oid]
-    smt = vres["smt2_artifact"]
-    solver_rows.append({
-        "timestamp": now,
-        "trace_id": f"rc41-z3-{oid.lower()}",
-        "bead_id": "bd-reality-202609-lx578q.41",
-        "source_commit": source_commit,
-        "obligation_id": oid,
-        "solver_name": smt.get("solver_name", solver_name),
-        "solver_version": smt.get("solver_version", solver_version),
-        "query_sha256": smt["sha256"],
-        "solver_result": smt.get("solver_result", "unsat"),
-        "loom_schedules_explored": 0,
-        "mutant_id": "none",
-        "status": "pass",
-    })
 solver_rows.append({
     "timestamp": now,
     "trace_id": "rc41-z3-stdio-tables",
@@ -375,7 +400,6 @@ for m in mutants_doc["mutants"]:
 for row in solver_rows:
     if row["solver_name"] == "z3":
         row.update(solver_path=exec_report["solver_path"], solver_sha256=exec_report["solver_sha256"])
-execution_sha = hashlib.sha256(cp.stdout.encode()).hexdigest()
 for row in log_rows + solver_rows:
     row.update(source_commit=source_commit, execution_sha256=execution_sha)
 if sys.argv[7:] == ["--replay-json"]:
@@ -390,7 +414,8 @@ for path, records in ((log_path, log_rows), (solver_log_path, solver_rows)):
 
 print(
     f"PASS: check_proof_obligations (solver={solver_version}, discharged={len(discharged_rows)}/{len(obligations)}, "
-    f"deferred={len(deferred_rows)}, assertions={exec_report['total_assertions']}, "
+    f"deferred={len(deferred_rows)}, unresolved_sources={len(coverage['unresolved_ids'])}, "
+    f"assertions={exec_report['total_assertions']}, "
     f"mutants_rejected={len(mutants_list)}/{len(mutants_list)}, log={log_path.relative_to(root)}, solver_log={solver_log_path.relative_to(root)})"
 )
 PY
