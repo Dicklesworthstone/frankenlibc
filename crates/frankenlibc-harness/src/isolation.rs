@@ -131,39 +131,59 @@ fn verify(
     check_time(start)
 }
 
-/// Close a gap between the cover and matching when every conflict is a pair
-/// and the graph is bipartite. An odd cycle leaves the greedy witnesses intact.
+/// Solve independent bipartite pair components. Keep the greedy cover and
+/// witnesses for any component containing an odd cycle or a larger conflict.
 fn tighten_pair_cover(
     edges: &[Vec<usize>],
-    degree: &[usize],
+    mut degree: Vec<usize>,
     chosen: &mut [bool],
     disjoint: &mut Vec<usize>,
     start: Instant,
 ) -> Result<(), &'static str> {
     let n = degree.len();
+    // A larger conflict links all its vertices. Mark every endpoint so
+    // no adjoining pair component can replace part of its cover.
+    let mut keep = vec![false; n];
+    for edge in edges.iter().filter(|e| e.len() > 2) {
+        check_time(start)?;
+        for &v in edge {
+            keep[v] = true;
+            degree[v] -= 1;
+        }
+    }
     let mut neighbors: Vec<_> = degree.iter().map(|&d| Vec::with_capacity(d)).collect();
-    for pair in edges {
+    for pair in edges.iter().filter(|e| e.len() == 2) {
         check_time(start)?;
         neighbors[pair[0]].push(pair[1]);
         neighbors[pair[1]].push(pair[0]);
     }
     let mut left = vec![None; n];
     let mut queue = VecDeque::with_capacity(n);
+    let mut touched = Vec::with_capacity(n);
     for root in 0..n {
         if left[root].is_some() {
             continue;
         }
         left[root] = Some(false);
+        let mut constrained = false;
+        touched.clear();
         queue.push_back(root);
         while let Some(v) = queue.pop_front() {
             check_time(start)?;
+            touched.push(v);
+            constrained |= keep[v];
             for &w in &neighbors[v] {
                 if left[w].is_none() {
                     left[w] = left[v].map(|side| !side);
                     queue.push_back(w);
                 } else if left[w] == left[v] {
-                    return Ok(());
+                    constrained = true;
                 }
+            }
+        }
+        if constrained {
+            for &v in &touched {
+                keep[v] = true;
             }
         }
     }
@@ -173,6 +193,9 @@ fn tighten_pair_cover(
     let mut mate = vec![None; n];
     for &i in disjoint.iter() {
         let pair = &edges[i];
+        if keep[pair[0]] {
+            continue;
+        }
         mate[pair[0]] = Some(pair[1]);
         mate[pair[1]] = Some(pair[0]);
     }
@@ -181,9 +204,8 @@ fn tighten_pair_cover(
     // can leave that set, so keep its marks for the cover. On success clear
     // just this search's marks, even when there are many unrelated components.
     let mut parent = vec![None; n];
-    let mut touched = Vec::with_capacity(n);
     'augment: for root in 0..n {
-        if left[root] != Some(true) || mate[root].is_some() {
+        if keep[root] || left[root] != Some(true) || mate[root].is_some() {
             continue;
         }
         queue.clear();
@@ -218,22 +240,31 @@ fn tighten_pair_cover(
 
     // Kőnig's theorem: unreachable left and reachable right vertices cover
     // every edge. A matched left vertex is reachable exactly when its mate is.
+    let mut exact_cover = 0;
     for v in 0..n {
+        if keep[v] {
+            continue;
+        }
         chosen[v] = if left[v] == Some(true) {
             mate[v].is_some_and(|r| parent[r].is_none())
         } else {
             parent[v].is_some()
         };
+        exact_cover += usize::from(chosen[v]);
     }
-    disjoint.clear();
+    disjoint.retain(|&i| keep[edges[i][0]]);
+    let retained = disjoint.len();
     for (i, pair) in edges.iter().enumerate() {
         check_time(start)?;
-        if mate[pair[0]] == Some(pair[1]) {
+        if !keep[pair[0]] && mate[pair[0]] == Some(pair[1]) {
             disjoint.push(i);
         }
     }
-    if chosen.iter().filter(|&&v| v).count() != disjoint.len() {
+    if exact_cover != disjoint.len() - retained {
         return Err("unmatched cover bounds");
+    }
+    if retained != 0 {
+        disjoint.sort_unstable();
     }
     check_time(start)
 }
@@ -305,13 +336,12 @@ fn schedule_from(
             chosen[pick] = true;
         }
     }
-    if chosen.iter().filter(|&&v| v).count() > plan.disjoint.len()
-        && edges.iter().all(|edge| edge.len() == 2)
-    {
-        if edges.len() * 2 * size_of::<usize>() > max_bytes - bytes {
+    let pairs = edges.iter().filter(|edge| edge.len() == 2).count();
+    if pairs != 0 && chosen.iter().filter(|&&v| v).count() > plan.disjoint.len() {
+        if pairs * 2 * size_of::<usize>() > max_bytes - bytes {
             return Err("graph memory");
         }
-        tighten_pair_cover(edges, &degree, &mut chosen, &mut plan.disjoint, start)?;
+        tighten_pair_cover(edges, degree, &mut chosen, &mut plan.disjoint, start)?;
     }
     for (v, &mode) in modes.iter().enumerate() {
         if chosen[v] {
@@ -446,6 +476,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unrelated_odd_cycle_does_not_disable_matching_in_the_other_mode() {
+        let modes = [
+            "strict", "hardened", "strict", "hardened", "strict", "hardened", "strict", "strict",
+        ];
+        let edges = [
+            vec![0, 2],
+            vec![0, 4],
+            vec![1, 3],
+            vec![1, 5],
+            vec![2, 6],
+            vec![3, 5],
+            vec![6, 7],
+        ];
+        let plan = schedule(&modes, &edges).unwrap();
+        // The triangle still has a gap. Its witness is edge 2 in the original order.
+        assert_eq!(plan.singletons, [0, 3, 5, 6]);
+        assert_eq!(plan.disjoint, [0, 2, 6]);
+        assert_eq!(plan.shared, [vec![2, 4, 7], vec![1]]);
+    }
+
+    #[test]
+    fn a_higher_order_conflict_only_constrains_its_own_component() {
+        let edges = [
+            vec![0, 1],
+            vec![0, 2],
+            vec![1, 3],
+            vec![3, 4],
+            vec![5, 6, 7],
+            vec![7, 8],
+            vec![8, 9],
+        ];
+        let plan = schedule(&["strict"; 10], &edges).unwrap();
+        // The triple stays intact. The minimum pair cover of 7-8-9 alone
+        // would choose only 8 and leave the triple uncovered.
+        assert_eq!(plan.singletons, [0, 3, 7, 8]);
+        assert_eq!(plan.disjoint, [0, 3, 4, 6]);
+        assert_eq!(plan.shared[0], [1, 2, 4, 5, 6, 9]);
+    }
+
+    #[test]
     fn alternating_path_can_span_the_entire_graph() {
         // First match 0-1, 2-3, ... leaving the two endpoints unmatched.
         // A perfect matching requires reversing every one of those choices.
@@ -534,6 +604,15 @@ mod tests {
             let plan = schedule(&["hardened"; 6], &edges).unwrap();
             assert_eq!(plan.singletons.len(), minimum, "{edges:?}");
             assert_eq!(plan.disjoint.len(), minimum, "{edges:?}");
+
+            // Neither the triangle nor the triple can affect the optimum
+            // of the first six cases. Only the triangle leaves a gap.
+            let mut mixed = edges;
+            mixed.extend([vec![6, 7], vec![6, 8], vec![7, 8], vec![9, 10, 11]]);
+            let plan = schedule(&["hardened"; 12], &mixed).unwrap();
+            assert_eq!(plan.singletons.len(), minimum + 3, "{mixed:?}");
+            assert_eq!(plan.disjoint.len(), minimum + 2, "{mixed:?}");
+            assert!(plan.disjoint.is_sorted());
         }
     }
 
