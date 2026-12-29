@@ -1104,7 +1104,7 @@
       "write_count": 5
     },
     {
-      "access_count": 38,
+      "access_count": 39,
       "accesses": [
         {
           "line": 35,
@@ -1371,6 +1371,13 @@
           "path": "scripts/e2e_suite.sh",
           "scope": "scripts",
           "snippet": "FRANKENLIBC_E2E_SEED=\"${E2E_SEED}\" \\"
+        },
+        {
+          "line": 286,
+          "operation": "reference",
+          "path": "scripts/generate_proof_obligations_binder.py",
+          "scope": "scripts",
+          "snippet": "\"check_e2e_suite.sh\": (\"export FRANKENLIBC_E2E_SEED\", 'for field in (\"replay_key\", \"env_fingerprint\")'),"
         }
       ],
       "env_key": "FRANKENLIBC_E2E_SEED",
@@ -1386,7 +1393,7 @@
         "safety_impact": "low"
       },
       "read_count": 1,
-      "reference_count": 27,
+      "reference_count": 28,
       "write_count": 10
     },
     {
@@ -3274,7 +3281,7 @@
       "write_count": 12
     },
     {
-      "access_count": 724,
+      "access_count": 725,
       "accesses": [
         {
           "line": 196,
@@ -7421,6 +7428,13 @@
           "snippet": "env.pop(\"FRANKENLIBC_MODE\", None)"
         },
         {
+          "line": 285,
+          "operation": "reference",
+          "path": "scripts/generate_proof_obligations_binder.py",
+          "scope": "scripts",
+          "snippet": "\"e2e_suite.sh\": (\"compute_replay_key()\", \"env FRANKENLIBC_MODE\"),"
+        },
+        {
           "line": 61,
           "operation": "reference",
           "path": "scripts/generate_runtime_math_risk_pareto_calibration.py",
@@ -8364,7 +8378,7 @@
         "safety_impact": "high"
       },
       "read_count": 66,
-      "reference_count": 237,
+      "reference_count": 238,
       "write_count": 426
     },
     {

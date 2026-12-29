@@ -471,6 +471,7 @@ def validate_obligation(
         status.valid = False
 
     # Optional source traceability references (path:line).
+    seen_anchors = set()
     for source_ref in obligation.get("source_refs", []):
         status.source_refs_total += 1
         parsed = parse_source_ref(source_ref)
@@ -500,7 +501,8 @@ def validate_obligation(
             ))
             continue
 
-        line_count = len(full_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        line_count = len(lines)
         if line_number > line_count:
             status.source_refs_invalid += 1
             status.valid = False
@@ -512,6 +514,21 @@ def validate_obligation(
                 remediation_hint="Update line anchors to current file positions",
             ))
             continue
+
+        if oid in source_binder.SOURCE_ANCHORS:
+            anchor = source_binder.source_anchor(oid, rel_path, line_number, lines[line_number - 1])
+            if anchor is None or anchor in seen_anchors:
+                status.source_refs_invalid += 1
+                status.valid = False
+                status.source_ref_results[source_ref] = "stale_or_duplicate_target"
+                status.violations.append(ObligationViolation(
+                    obligation_id=oid,
+                    violation_code="SOURCE_REF_WRONG_TARGET",
+                    message=f"Source reference no longer identifies a distinct reviewed target: {source_ref}",
+                    remediation_hint="Locate the named declaration or check before updating its line number.",
+                ))
+                continue
+            seen_anchors.add(anchor)
 
         status.source_refs_valid += 1
         status.source_ref_results[source_ref] = "valid"

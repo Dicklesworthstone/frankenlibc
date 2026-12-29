@@ -386,10 +386,13 @@ class TestSourceCoverage(unittest.TestCase):
                 ("statement", [dict(row, statement=rows[0]["statement"])]),
                 ("owner", [dict(row, target_bead="unreviewed")]),
                 ("scope", [dict(row, scope=rows[0]["scope"])]),
+                ("wrong-location", [dict(row, source_refs=[
+                    ref.split(":")[0] + ":1" for ref in row["source_refs"]
+                ])]),
             ):
                 with self.subTest(label=label):
                     failed = replay(label, without + change)
-                    self.assertEqual(failed.returncode, 1, failed)
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
                     self.assertIn("proof scope review", failed.stderr)
                     self.assertEqual(failed.stdout, "")
 
@@ -407,6 +410,42 @@ class TestSourceCoverage(unittest.TestCase):
             self.assertEqual(summary["deferred_count"], 17)
             executed = {row["obligation_id"] for row in report["execution"]["obligations"]}
             self.assertEqual(executed, {ob["id"] for ob in rows if ob["status"] == "discharged"})
+
+    def test_source_reference_must_still_reach_the_reviewed_target(self) -> None:
+        rows = self.binder["obligations"]
+        row = next(ob for ob in rows if ob["id"] == "PO-24")
+        refs = row["source_refs"]
+        path, line = refs[0].rsplit(":", 1)
+        lines = (REPO_ROOT / path).read_text().splitlines()
+        self.assertIn("fn proof_siphash_collision_resistance_empirical(", lines[int(line) - 1])
+        for bad_ref in (f"{path}:1", refs[1], f"{path}:0", f"{path}:308"):
+            altered = dict(row, source_refs=[bad_ref, *refs[1:]])
+            data = dict(self.binder, obligations=[altered if ob is row else ob for ob in rows])
+            with self.subTest(reference=bad_ref):
+                with self.assertRaisesRegex(ValueError, "PO-24"):
+                    source_binder.source_coverage(data, REPO_ROOT)
+                status = validate_obligation(altered, REPO_ROOT, check_hashes=False)
+                self.assertFalse(status.valid)
+                self.assertEqual(status.source_refs_invalid, 1)
+                witness = build_counterexample_witness(status, altered, BINDER_PATH)
+                self.assertEqual(witness.minimized_inputs["source_refs"], [bad_ref])
+
+    def test_source_reference_order_and_updated_line_numbers_are_not_identity(self) -> None:
+        row = next(ob for ob in self.binder["obligations"] if ob["id"] == "PO-22")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in {ref.rsplit(":", 1)[0] for ref in row["source_refs"]}:
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                prefix = "\n" if name.endswith(".rs") else ""
+                target.write_text(prefix + (REPO_ROOT / name).read_text())
+            with self.assertRaisesRegex(ValueError, "PO-22"):
+                source_binder.check_source_anchors({"PO-22": row}, root)
+            moved = []
+            for ref in reversed(row["source_refs"]):
+                name, line = ref.rsplit(":", 1)
+                moved.append(f"{name}:{int(line) + 1}" if name.endswith(".rs") else ref)
+            source_binder.check_source_anchors({"PO-22": dict(row, source_refs=moved)}, root)
 
     def test_independent_statement_review(self) -> None:
         coverage = source_binder.source_coverage(self.binder, REPO_ROOT)
@@ -486,6 +525,8 @@ class TestSourceCoverage(unittest.TestCase):
         self.binder["obligations"].reverse()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            for name in ("crates", "scripts", "docs", "tests"):
+                (root / name).symlink_to(REPO_ROOT / name, target_is_directory=True)
             for doc, heading in source_binder.SECTIONS.values():
                 body = (REPO_ROOT / doc).read_text().split(heading + "\n", 1)[1].split("\n#", 1)[0]
                 entries = re.findall(r"^\d+\. (.+\n- .+)$", body, re.MULTILINE)

@@ -255,9 +255,112 @@ def reviewed_binder(data: dict) -> dict:
     return by_id
 
 
+# The review above fixes the paths but deliberately ignores line numbers.
+# Match the cited declarations and checks independently of their line numbers
+# and order. File-level references (line 1) need no declaration. A source
+# anchor identifies code to inspect, never a successful proof execution.
+SOURCE_ANCHORS = {
+    "PO-01": {
+        "config.rs": ("pub fn safety_level(",),
+        "ptr_validator.rs": ("if !deep_decision.requires_full_validation() && !mode.heals_enabled()",),
+        "decision_contract.rs": ("pub const fn effective_action_for_mode(",),
+        "runtime_policy.rs": ("fn apply_decision_contract(", "fn strict_mode_projects_contract_actions_to_log("),
+        "errno_abi.rs": ('pub unsafe extern "C" fn __errno_location(',),
+        "mod.rs": ("thread_local! {", "pub fn get_errno("),
+        "math_abi.rs": ("fn unary_entry(",),
+        "fenv_abi.rs": ('pub unsafe extern "C" fn fegetround(',),
+    },
+    "PO-02": {
+        "heal.rs": ("pub enum HealingAction {",),
+        "mod.rs": ("fn decide_hardened_repair_trigger_never_allows(",),
+        "runtime_policy.rs": ("fn hardened_repair_completes_unsafe_to_safe_contract_edge(",),
+        "hardened_repair_deny_matrix_test.rs": ("fn gate_script_is_executable_and_passes(",),
+    },
+    "PO-03": {
+        "config.rs": ("pub fn safety_level(",),
+        "runtime_policy.rs": ("pub(crate) fn mode(", "pub(crate) fn decide("),
+        "mod.rs": ("fn deterministic_replay_produces_identical_decisions_and_evidence(",),
+        "runtime_math_dual_mode_e2e_test.rs": ("fn e2e_deterministic_replay_emits_identical_decisions_and_logs(",),
+        "runtime_math_determinism_proofs.rs": ("pub fn run_and_write(",),
+        "e2e_suite.sh": ("compute_replay_key()", "env FRANKENLIBC_MODE"),
+        "check_e2e_suite.sh": ("export FRANKENLIBC_E2E_SEED", 'for field in ("replay_key", "env_fingerprint")'),
+    },
+    "PO-07": {"barrier.rs": (
+        "fn proof_admissibility_monotone_in_risk(", "fn proof_size_guard_is_necessary(",
+        "fn proof_risk_guard_is_necessary(", "fn proof_mode_coverage_complete(",
+    )},
+    "PO-10": {
+        "hji_reachability.rs": ("pub fn viability_proof_artifact(",),
+        "mod.rs": ("use crate::hji_reachability::", "pub hji_safety_value:", "hji_safety_value: hji_summary.value"),
+        "runtime_math_hji_viability_proofs.rs": ("pub fn run_and_write(",),
+    },
+    "PO-11": {},  # Whole-file references only.
+    "PO-15": {
+        "build.rs": ("const SOUNDNESS_REPORT_FILE_NAME:", "let psd = verify_psd_cholesky("),
+        "sos_barrier.rs": (
+            'include_str!(concat!(env!("OUT_DIR"), "/sos_soundness_verification.json"))',
+            "fn build_time_soundness_report_covers_all_certificates(", "fn proof_cholesky_stability_fragmentation(",
+            "fn proof_barrier_separation_fragmentation(", "fn proof_all_certificates_have_valid_integrity(",
+        ),
+    },
+    "PO-22": {"galois.rs": (
+        "fn proof_galois_connection_valid_operations_never_denied(", "fn proof_alpha_maps_null_to_invalid(",
+    )},
+    "PO-23": {"lattice.rs": (
+        "fn join_is_commutative(", "fn join_is_associative(", "fn join_is_idempotent(",
+        "fn proof_join_never_increases_permissiveness(", "fn proof_permission_consistency_with_lattice(",
+    )},
+    "PO-24": {
+        "fingerprint.rs": (
+            "fn proof_siphash_collision_resistance_empirical(", "fn proof_generation_change_always_changes_hash(",
+            "fn proof_fingerprint_single_bit_sensitivity(", "fn proof_canary_detects_all_single_byte_corruptions(",
+            "fn proof_fingerprint_serialization_bijection(",
+        ),
+        "arena.rs": ("fn proof_generation_strict_monotonicity(", "fn proof_double_free_always_detected("),
+    },
+}
+
+
+def source_anchor(oid: str, name: str, number: int, line: str) -> str | None:
+    """Identify a reviewed target without trusting its position in the reference list."""
+    line = line.strip()
+    if not line:
+        return None
+    prefixes = SOURCE_ANCHORS[oid].get(Path(name).name)
+    if not prefixes:
+        return name if number == 1 else None
+    if line.startswith(("env ", "export ")):
+        assignment, _, value = line.partition("=")
+        return assignment if assignment in prefixes and value else None
+    return next((prefix for prefix in prefixes if line.startswith(prefix)), None)
+
+
+def check_source_anchors(binder: dict, root: Path) -> None:
+    """Check all reviewed references, including deferred and binder-only obligations."""
+    sources = {}
+    for oid, row in binder.items():
+        seen = set()
+        for ref in row.get("source_refs", []):
+            name, _, number = ref.rpartition(":")
+            if name not in sources:
+                sources[name] = (root / name).read_text(encoding="utf-8").splitlines()
+            lines = sources[name]
+            if not re.fullmatch(r"[1-9][0-9]*", number) or int(number) > len(lines):
+                raise ValueError(f"{oid} invalid source reference {ref}")
+            line = lines[int(number) - 1].strip()
+            anchor = source_anchor(oid, name, int(number), line)
+            if anchor is None or anchor in seen:
+                raise ValueError(f"{oid} stale or duplicate source reference {ref}: {line[:100]!r}")
+            seen.add(anchor)
+        remaining = {p for prefixes in SOURCE_ANCHORS.get(oid, {}).values() for p in prefixes} - seen
+        if remaining:
+            raise ValueError(f"{oid} missing source anchors: {sorted(remaining)}")
+
+
 def source_coverage(data: dict, root: Path, execution: dict | None = None) -> dict:
     """Keep the review, binder disposition and execution evidence independent."""
     binder = reviewed_binder(data)
+    check_source_anchors(binder, root)
     execution = execution or {}
     observations = execution.get("observations", {})
     sublemmas = execution.get("sublemmas", {})
@@ -294,6 +397,7 @@ def source_coverage(data: dict, root: Path, execution: dict | None = None) -> di
                     scope=ob["scope"], statement=ob["statement"], owner=ob["owner"],
                     binder_status=ob["status"], deferred_reason=ob.get("deferred_reason"),
                     target_bead=ob.get("target_bead"), gates=ob["gates"],
+                    source_refs=ob.get("source_refs", []),
                     proof_class=ob.get("mechanized_proof", {}).get("method"),
                     observation=observations.get(oid),
                     partial_sublemma=sublemmas.get(oid),

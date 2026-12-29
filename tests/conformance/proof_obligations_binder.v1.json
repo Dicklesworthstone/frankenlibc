@@ -70,16 +70,16 @@
         "bead=bd-34s.1"
       ],
       "source_refs": [
-        "crates/frankenlibc-membrane/src/config.rs:99",
-        "crates/frankenlibc-membrane/src/ptr_validator.rs:1197",
+        "crates/frankenlibc-membrane/src/config.rs:131",
+        "crates/frankenlibc-membrane/src/ptr_validator.rs:3326",
         "crates/frankenlibc-membrane/src/decision_contract.rs:214",
-        "crates/frankenlibc-abi/src/runtime_policy.rs:673",
-        "crates/frankenlibc-abi/src/runtime_policy.rs:1399",
-        "crates/frankenlibc-abi/src/errno_abi.rs:10",
+        "crates/frankenlibc-abi/src/runtime_policy.rs:3059",
+        "crates/frankenlibc-abi/src/runtime_policy.rs:6992",
+        "crates/frankenlibc-abi/src/errno_abi.rs:138",
         "crates/frankenlibc-core/src/errno/mod.rs:7",
-        "crates/frankenlibc-core/src/errno/mod.rs:133",
-        "crates/frankenlibc-abi/src/math_abi.rs:69",
-        "crates/frankenlibc-abi/src/fenv_abi.rs:74"
+        "crates/frankenlibc-core/src/errno/mod.rs:137",
+        "crates/frankenlibc-abi/src/math_abi.rs:562",
+        "crates/frankenlibc-abi/src/fenv_abi.rs:307"
       ],
       "category": "core_safety"
     },
@@ -135,11 +135,11 @@
         "bead=bd-34s.1"
       ],
       "source_refs": [
-        "crates/frankenlibc-membrane/src/heal.rs:15",
-        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:2127",
-        "crates/frankenlibc-abi/src/runtime_policy.rs:733",
+        "crates/frankenlibc-membrane/src/heal.rs:19",
+        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:10564",
+        "crates/frankenlibc-abi/src/runtime_policy.rs:7025",
         "scripts/check_hardened_repair_deny_matrix.sh:1",
-        "crates/frankenlibc-harness/tests/hardened_repair_deny_matrix_test.rs:244",
+        "crates/frankenlibc-harness/tests/hardened_repair_deny_matrix_test.rs:242",
         "docs/proofs/hardened_mode_safety.md:1",
         "docs/proofs/repair_posix_mapping.md:1"
       ],
@@ -200,17 +200,17 @@
         "bead=bd-34s.1"
       ],
       "source_refs": [
-        "crates/frankenlibc-membrane/src/config.rs:99",
-        "crates/frankenlibc-abi/src/runtime_policy.rs:266",
-        "crates/frankenlibc-abi/src/runtime_policy.rs:1350",
-        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:7148",
-        "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs:78",
-        "crates/frankenlibc-harness/src/runtime_math_determinism_proofs.rs:79",
-        "scripts/e2e_suite.sh:400",
-        "scripts/e2e_suite.sh:612",
+        "crates/frankenlibc-membrane/src/config.rs:131",
+        "crates/frankenlibc-abi/src/runtime_policy.rs:1388",
+        "crates/frankenlibc-abi/src/runtime_policy.rs:4095",
+        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:9627",
+        "crates/frankenlibc-membrane/tests/runtime_math_dual_mode_e2e_test.rs:363",
+        "crates/frankenlibc-harness/src/runtime_math_determinism_proofs.rs:86",
+        "scripts/e2e_suite.sh:468",
+        "scripts/e2e_suite.sh:681",
         "scripts/check_runtime_math_determinism_proofs.sh:1",
-        "scripts/check_e2e_suite.sh:102",
-        "scripts/check_e2e_suite.sh:154"
+        "scripts/check_e2e_suite.sh:394",
+        "scripts/check_e2e_suite.sh:457"
       ],
       "category": "determinism"
     },
@@ -490,9 +490,9 @@
       ],
       "source_refs": [
         "crates/frankenlibc-membrane/src/hji_reachability.rs:395",
-        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:118",
-        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:506",
-        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:4228",
+        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:322",
+        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:883",
+        "crates/frankenlibc-membrane/src/runtime_math/mod.rs:6060",
         "crates/frankenlibc-harness/src/runtime_math_hji_viability_proofs.rs:62",
         "scripts/check_runtime_math_hji_viability_proofs.sh:1",
         "docs/proofs/hji_viability_kernel.md:1"
@@ -674,12 +674,12 @@
       ],
       "source_refs": [
         "crates/frankenlibc-membrane/build.rs:14",
-        "crates/frankenlibc-membrane/build.rs:143",
-        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:1161",
-        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:1553",
-        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:2438",
-        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:2563",
-        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:2634",
+        "crates/frankenlibc-membrane/build.rs:162",
+        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:1424",
+        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:1843",
+        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:2844",
+        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:2969",
+        "crates/frankenlibc-membrane/src/runtime_math/sos_barrier.rs:3040",
         "docs/proofs/sos_barrier_soundness.md:1"
       ],
       "category": "formal_verification"
@@ -734,8 +734,8 @@
         "bead=bd-34s.3"
       ],
       "source_refs": [
-        "crates/frankenlibc-membrane/src/galois.rs:278",
-        "crates/frankenlibc-membrane/src/galois.rs:352",
+        "crates/frankenlibc-membrane/src/galois.rs:290",
+        "crates/frankenlibc-membrane/src/galois.rs:364",
         "docs/proofs/galois_monotonic_probability_bounds.md:1"
       ],
       "category": "core_safety"
@@ -851,13 +851,13 @@
         "bead=bd-34s.3"
       ],
       "source_refs": [
-        "crates/frankenlibc-membrane/src/fingerprint.rs:308",
-        "crates/frankenlibc-membrane/src/fingerprint.rs:351",
-        "crates/frankenlibc-membrane/src/fingerprint.rs:380",
-        "crates/frankenlibc-membrane/src/fingerprint.rs:414",
-        "crates/frankenlibc-membrane/src/fingerprint.rs:445",
-        "crates/frankenlibc-membrane/src/arena.rs:731",
-        "crates/frankenlibc-membrane/src/arena.rs:769",
+        "crates/frankenlibc-membrane/src/fingerprint.rs:948",
+        "crates/frankenlibc-membrane/src/fingerprint.rs:989",
+        "crates/frankenlibc-membrane/src/fingerprint.rs:1018",
+        "crates/frankenlibc-membrane/src/fingerprint.rs:1053",
+        "crates/frankenlibc-membrane/src/fingerprint.rs:1084",
+        "crates/frankenlibc-membrane/src/arena.rs:2567",
+        "crates/frankenlibc-membrane/src/arena.rs:2608",
         "docs/proofs/galois_monotonic_probability_bounds.md:1"
       ],
       "category": "statistical_guarantee"
