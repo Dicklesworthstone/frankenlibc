@@ -1873,6 +1873,48 @@ assert os.waitpid(pid, 0) == (pid, 0)
                 self.assertEqual(metrics["reason"], "compiler_rss_limit_exceeded")
                 self.assertIsNone(metrics["artifact_sha256"])
 
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open")
+                         and Path("/proc/thread-self/children").is_file(), "Linux worker pidfds and procfs")
+    def test_worker_stops_only_the_oversized_nested_linker(self):
+        self.addCleanup(setattr, ws8_build, "MAX_RELEASE_RSS_KIB", MAX_RELEASE_RSS_KIB)
+        limit = ws8_build.MAX_RELEASE_RSS_KIB = 32 * 1024
+        trace = self.row["trace_id"]
+        child = self.library.parent / "link.py"
+        # A compiler thread launches a driver which waits for the real linker.
+        # The driver reports a distinct error only if its other child survives.
+        child.write_text("""import signal, subprocess, sys, threading, time
+cmd = [sys.executable, "-I", "-S", __file__]
+if sys.argv[1] == "linker":
+    data = bytearray(40 * 1024 * 1024)
+    time.sleep(2)
+    sys.exit(17)
+if sys.argv[1] == "sibling":
+    sys.exit(0 if sys.stdin.read() == "done" else 18)
+if sys.argv[1] == "driver":
+    with subprocess.Popen(cmd + ["sibling"], stdin=subprocess.PIPE, text=True) as sibling:
+        rc = subprocess.run(cmd + ["linker"]).returncode
+        sibling.communicate("done")
+        sys.exit(19 if rc == -signal.SIGKILL and sibling.returncode == 0 else 20)
+codes = []
+thread = threading.Thread(target=lambda: codes.append(subprocess.run(cmd + ["driver"]).returncode))
+thread.start()
+thread.join()
+time.sleep(0.25)  # The helper's peak must not kill the compiler on the next poll.
+sys.exit(codes[0])
+""")
+        command = [sys.executable, "-I", "-S", str(child), "compiler",
+                   "--crate-type=cdylib,rlib,staticlib", "-Copt-level=3", "-Zthreads=4",
+                   "-Cllvm-args=-enable-tlsdesc", "-Ccodegen-units=1"]
+        with redirect_stderr(io.StringIO()) as output:
+            status = run_abi_compiler(command, trace, self.library, 1)
+        log = output.getvalue()
+        self.assertEqual(status, 19, log)
+        self.assertNotIn("FLC_ELF:", log)
+        sample = compiler_measurements(log, trace)
+        self.assertEqual(sample["compiler_exit_code"], 19)
+        self.assertGreater(sample["peak_rss_kib"], limit)
+        self.assertEqual(sample["rss_limit_action"], "stop_requested")
+
     def test_external_signal_is_not_an_rss_stop(self):
         trace = self.row["trace_id"]
         peak = MAX_RELEASE_RSS_KIB + 1

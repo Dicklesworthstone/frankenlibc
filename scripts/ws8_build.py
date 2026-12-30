@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from typing import Any, NamedTuple
 
 from audit_abi_exports import compare, parse_elf, read_library, release_elf_errors
@@ -440,8 +440,59 @@ def check_compiler_codegen(log, trace, units):
         raise ValueError(f"worker_codegen_mismatch: expected {expected}, observed {samples}")
 
 
+def compiler_children(pid):
+    """Any rustc thread can spawn cc, which can in turn spawn collect2 and ld."""
+    try:
+        for path in pathlib.Path(f"/proc/{pid}/task").glob("*/children"):
+            try:
+                yield from map(int, path.read_bytes().split())
+            except OSError:
+                continue  # Thread exited, or procfs lacks this optional file.
+    except OSError:
+        return  # The process itself exited during enumeration.
+
+
+def stop_oversized_helpers(pid, fd):
+    """Apply the same per-process RSS cap to live linker drivers and their children."""
+    # Unlike our direct child, those PIDs can be reaped and reused mid-scan.
+    # Pin both ends of each parent/child relationship before trusting PPid.
+    if not hasattr(signal, "pidfd_send_signal"):
+        return 0
+    peak = 0
+    pending = [(pid, fd)]
+    seen = {pid}
+    with ExitStack() as handles:
+        while pending:
+            parent, parent_fd = pending.pop()
+            for child in compiler_children(parent):
+                if child in seen:
+                    continue
+                seen.add(child)
+                try:
+                    child_fd = os.pidfd_open(child)
+                    handles.callback(os.close, child_fd)
+                    status = pathlib.Path(f"/proc/{child}/status").read_bytes()
+                    owner = re.search(rb"^PPid:\s+(\d+)$", status, re.M)
+                    exited = select.poll()
+                    exited.register(parent_fd, select.POLLIN)
+                    exited.register(child_fd, select.POLLIN)
+                    if not owner or int(owner[1]) != parent or exited.poll(0):
+                        continue
+                    match = re.search(rb"^VmHWM:\s+(\d+) kB$", status, re.M)
+                    if match and int(match[1]) > MAX_RELEASE_RSS_KIB:
+                        signal.pidfd_send_signal(child_fd, signal.SIGKILL)
+                        peak = max(peak, int(match[1]))
+                    else:
+                        pending.append((child, child_fd))
+                except OSError:
+                    # A helper can exit between any two reads. Never fall
+                    # back to signalling a numeric helper PID.
+                    continue
+    return peak
+
+
 def wait_abi_compiler(pid):
-    """Stop our rustc child once its Linux high-water mark disqualifies this build."""
+    """Stop a compiler or linker that exceeds the per-process release RSS budget."""
     # wait4 remains authoritative for short-lived peaks and child processes.
     # Poll the pidfd so normal exits don't pay a sampling interval in wall_ms.
     try:
@@ -468,14 +519,18 @@ def wait_abi_compiler(pid):
                 # The child can exit between polling and opening procfs.
                 continue
             match = re.search(rb"^VmHWM:\s+(\d+) kB$", status, re.M)
-            if match:
-                sampled = max(sampled, int(match[1]))
-            if sampled > MAX_RELEASE_RSS_KIB:
+            compiler_peak = int(match[1]) if match else 0
+            sampled = max(sampled, compiler_peak)
+            if compiler_peak > MAX_RELEASE_RSS_KIB:
                 # This unreaped direct child's PID cannot have been reused.
                 # Never signal Cargo, its process group, or sibling builds.
                 os.kill(pid, signal.SIGKILL)
                 requested = True
                 break
+            if fd is not None and (peak := stop_oversized_helpers(pid, fd)):
+                # Let rustc reap its driver and report the real compiler exit.
+                sampled = max(sampled, peak)
+                requested = True
         _, status, usage = os.wait4(pid, 0)
         return status, max(sampled, usage.ru_maxrss), requested
     finally:
