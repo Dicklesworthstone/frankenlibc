@@ -37,7 +37,7 @@ root = pathlib.Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts"))
 from check_provenance_dag import parse
 from claim_reconciliation import solver_observation, sublemma_observations
-from generate_proof_obligations_binder import SECTIONS, source_coverage
+from generate_proof_obligations_binder import SECTIONS, check_source_anchors, reviewed_binder, source_coverage
 
 binder_path = pathlib.Path(sys.argv[2])
 verifier_path = pathlib.Path(sys.argv[3])
@@ -127,7 +127,10 @@ for o in discharged_rows:
 # Check the entire reviewed set before running the solver. Matching only
 # executed IDs cannot catch a dropped deferral or a substituted theorem.
 try:
-    coverage = source_coverage(binder, root)
+    # Snapshot all citations, even the ones outside the design crosswalk.
+    # A declaration can stay at the same line while its body changes.
+    source_files = check_source_anchors(reviewed_binder(binder), root)
+    coverage = source_coverage(binder, root, dict(source_files_sha256=source_files))
 except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
     sys.exit(f"FAIL: proof scope review: {exc}")
 documents = {row["document"]: row["document_sha256"] for row in coverage["requirements"]}
@@ -314,9 +317,13 @@ for lemma in partial.values():
     lemma.pop("execution_sha256")
     for query in lemma["queries"]:
         query.pop("elapsed_ms", None)
-coverage = source_coverage(binder, root, dict(
-    source_commit=source_commit, observations=observations, sublemmas=partial,
-))
+try:
+    coverage = source_coverage(binder, root, dict(
+        source_commit=source_commit, observations=observations, sublemmas=partial,
+        source_files_sha256=source_files,
+    ))
+except (OSError, ValueError) as exc:
+    sys.exit(f"FAIL: proof scope review after execution: {exc}")
 for requirement in coverage["requirements"]:
     if requirement["document_sha256"] != documents[requirement["document"]]:
         sys.exit("FAIL: source document changed during proof review")
@@ -354,6 +361,7 @@ log_rows.append({
     "discharged_count": len(discharged_rows),
     "deferred_count": len(deferred_rows),
     "source_documents": documents,
+    "source_files_sha256": source_files,
     "source_requirements_reviewed": len(coverage["requirements"]),
     "source_coverage": coverage["status"],
     "unresolved_ids": coverage["unresolved_ids"],

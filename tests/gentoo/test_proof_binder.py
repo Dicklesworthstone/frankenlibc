@@ -426,6 +426,16 @@ class TestSourceCoverage(unittest.TestCase):
                 name: file_sha256(REPO_ROOT / name)
                 for name in ("PLAN_TO_PORT_GLIBC_TO_RUST.md", "PROPOSED_ARCHITECTURE.md")
             })
+            files = {ref.rsplit(":", 1)[0] for ob in rows for ref in ob.get("source_refs", [])}
+            self.assertEqual(summary["source_files_sha256"], {
+                name: file_sha256(REPO_ROOT / name) for name in files
+            })
+            for record in requirements:
+                for evidence in record["proof_scope"].values():
+                    cited = {ref.rsplit(":", 1)[0] for ref in evidence["source_refs"]}
+                    self.assertEqual(evidence["source_files_sha256"], {
+                        name: summary["source_files_sha256"][name] for name in cited
+                    })
             self.assertEqual(summary["sublemmas_verified"], ["PO-01a", "PO-02a", "PO-03a"])
             self.assertEqual(summary["discharged_count"], 7)
             self.assertEqual(summary["deferred_count"], 17)
@@ -450,6 +460,31 @@ class TestSourceCoverage(unittest.TestCase):
                 self.assertEqual(status.source_refs_invalid, 1)
                 witness = build_counterexample_witness(status, altered, BINDER_PATH)
                 self.assertEqual(witness.minimized_inputs["source_refs"], [bad_ref])
+
+    def test_changed_body_with_unchanged_source_anchor_invalidates_replay(self) -> None:
+        # PO-01 maps to two source requirements. PO-22 is binder-only.
+        inputs = {ref.rsplit(":", 1)[0] for ob in self.binder["obligations"] for ref in ob.get("source_refs", [])}
+        saved = {name: file_sha256(REPO_ROOT / name) for name in inputs}
+        for module, before, after in (
+            ("config", "return u8_to_level(cached);", "return SafetyLevel::Strict;"),
+            ("galois", "let live_states = [", "let changed_states = ["),
+        ):
+            changed = f"crates/frankenlibc-membrane/src/{module}.rs"
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in inputs | {doc for doc, _ in source_binder.SECTIONS.values()}:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if name == changed:
+                        text = (REPO_ROOT / name).read_text()
+                        self.assertIn(before, text)
+                        path.write_text(text.replace(before, after, 1))
+                    else:
+                        path.symlink_to(REPO_ROOT / name)
+                current = source_binder.source_coverage(self.binder, root)
+                self.assertEqual(len(current["unresolved_ids"]), 50)
+                with self.assertRaisesRegex(ValueError, "changed proof source.*" + module):
+                    source_binder.source_coverage(self.binder, root, {"source_files_sha256": saved})
 
     def test_source_reference_order_and_updated_line_numbers_are_not_identity(self) -> None:
         row = next(ob for ob in self.binder["obligations"] if ob["id"] == "PO-22")
@@ -838,6 +873,11 @@ class TestCLI(unittest.TestCase):
             REPO_ROOT / "tests/conformance/proof_binder_validation.v1.json",
             REPO_ROOT / "PLAN_TO_PORT_GLIBC_TO_RUST.md",
             REPO_ROOT / "PROPOSED_ARCHITECTURE.md",
+            REPO_ROOT / "crates/frankenlibc-membrane/src/galois.rs",
+            REPO_ROOT / "crates/frankenlibc-abi/src/runtime_policy.rs",
+            REPO_ROOT / "scripts/check_proof_obligations.sh",
+            REPO_ROOT / "docs/proofs/mechanized/verify_core_proofs.py",
+            REPO_ROOT / "docs/proofs/mechanized/stdio_tables.smt2",
             REPO_ROOT / "target/conformance/proof_obligations_execution.report.json",
             REPO_ROOT / "target/conformance/proof_obligations_execution.log.jsonl",
             REPO_ROOT / "target/conformance/mechanized_solver_proofs.log.jsonl",

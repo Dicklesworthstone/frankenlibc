@@ -335,15 +335,18 @@ def source_anchor(oid: str, name: str, number: int, line: str) -> str | None:
     return next((prefix for prefix in prefixes if line.startswith(prefix)), None)
 
 
-def check_source_anchors(binder: dict, root: Path) -> None:
-    """Check all reviewed references, including deferred and binder-only obligations."""
+def check_source_anchors(binder: dict, root: Path) -> dict[str, str]:
+    """Hash the same bytes used to check every citation, including binder-only rows."""
     sources = {}
+    hashes = {}
     for oid, row in binder.items():
         seen = set()
         for ref in row.get("source_refs", []):
             name, _, number = ref.rpartition(":")
             if name not in sources:
-                sources[name] = (root / name).read_text(encoding="utf-8").splitlines()
+                raw = (root / name).read_bytes()
+                hashes[name] = hashlib.sha256(raw).hexdigest()
+                sources[name] = raw.decode("utf-8").splitlines()
             lines = sources[name]
             if not re.fullmatch(r"[1-9][0-9]*", number) or int(number) > len(lines):
                 raise ValueError(f"{oid} invalid source reference {ref}")
@@ -355,15 +358,24 @@ def check_source_anchors(binder: dict, root: Path) -> None:
         remaining = {p for prefixes in SOURCE_ANCHORS.get(oid, {}).values() for p in prefixes} - seen
         if remaining:
             raise ValueError(f"{oid} missing source anchors: {sorted(remaining)}")
+    return hashes
 
 
 def source_coverage(data: dict, root: Path, execution: dict | None = None) -> dict:
     """Keep the review, binder disposition and execution evidence independent."""
     binder = reviewed_binder(data)
-    check_source_anchors(binder, root)
+    hashes = check_source_anchors(binder, root)
     execution = execution or {}
     observations = execution.get("observations", {})
     sublemmas = execution.get("sublemmas", {})
+    if observations or sublemmas or "source_files_sha256" in execution:
+        saved = execution.get("source_files_sha256")
+        if not isinstance(saved, dict):
+            raise ValueError("missing or invalid proof source hashes")
+        changed = hashes.keys() ^ saved.keys()
+        changed.update(name for name in hashes if saved.get(name) != hashes[name])
+        if changed:
+            raise ValueError(f"changed proof sources: {', '.join(sorted(changed))}")
     records = []
     mapped = set()
     for doc, (filename, heading) in SECTIONS.items():
@@ -393,11 +405,14 @@ def source_coverage(data: dict, root: Path, execution: dict | None = None) -> di
             evidence = {}
             for ob in dependencies:
                 oid = ob["id"]
+                refs = ob.get("source_refs", [])
+                paths = {ref.rsplit(":", 1)[0] for ref in refs}
                 evidence[oid] = dict(
                     scope=ob["scope"], statement=ob["statement"], owner=ob["owner"],
                     binder_status=ob["status"], deferred_reason=ob.get("deferred_reason"),
                     target_bead=ob.get("target_bead"), gates=ob["gates"],
-                    source_refs=ob.get("source_refs", []),
+                    source_refs=refs,
+                    source_files_sha256={name: hashes[name] for name in sorted(paths)},
                     proof_class=ob.get("mechanized_proof", {}).get("method"),
                     observation=observations.get(oid),
                     partial_sublemma=sublemmas.get(oid),

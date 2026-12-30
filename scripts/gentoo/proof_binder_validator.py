@@ -669,6 +669,15 @@ def validate_report_paths(binder: Path, report: Optional[Path], source_log: Opti
         evidence / "proof_obligations_execution.log.jsonl",
         evidence / "mechanized_solver_proofs.log.jsonl",
     ]
+    # Protect the canonical inputs even when the caller is checking an
+    # alternate binder. Only the reviewed list may supply repository paths.
+    reviewed = source_binder.reviewed_binder(source_binder.load_json(DEFAULT_BINDER))
+    for row in reviewed.values():
+        inputs.extend(REPO_ROOT / ref.rsplit(":", 1)[0] for ref in row.get("source_refs", []))
+        inputs.extend(REPO_ROOT / name for name in row["gates"] + row["evidence_artifacts"])
+        for field in ("mechanized_proof", "partial_sublemma"):
+            inputs.extend(REPO_ROOT / item["path"] for item in row.get(field, {}).get("artifacts", []))
+    inputs = list(dict.fromkeys(inputs))
     validate_outputs([path for path in (report, source_log) if path is not None], inputs)
 
 

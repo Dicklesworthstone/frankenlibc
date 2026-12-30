@@ -1370,6 +1370,8 @@ def proof_check(commit):
             solver = list(map(dag.parse, stream))
         execution_sha = hashlib.sha256(raw).hexdigest()
         verify_proof_replay(execution, execution_sha, events, solver, replay_proofs(), commit)
+        summary, = (row for row in events if row["event"] == "proof_obligations_gate_summary")
+        result["source_files_sha256"] = summary["source_files_sha256"]
         sublemmas = sublemma_observations(binder["obligations"], execution, execution_sha)
         for row in solver:
             key = row["obligation_id"]
