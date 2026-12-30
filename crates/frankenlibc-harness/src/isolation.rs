@@ -16,8 +16,9 @@ pub(crate) const MAX_REDUCTION_DISPATCHES: usize = 4096;
 
 /// Keep the failing case last. The caller must distinguish an exact
 /// reproduction (true), isolated-equivalent results (false) and any other
-/// change (error). Restart after each successful deletion because an earlier
-/// case may become redundant. This proves single-deletion minimality only.
+/// change (error). Try deleting blocks of predecessors first, then restart
+/// the single-case scan after each success because an earlier case may
+/// become redundant. This proves single-deletion minimality only.
 pub(crate) fn reduce_conflict(
     modes: &[&str],
     prefix: &[usize],
@@ -34,20 +35,48 @@ pub(crate) fn reduce_conflict(
     {
         return Err("mixed modes or invalid reduction order".into());
     }
-    let mut probe = |cases: &[usize]| {
+    let mut probe = |cases: &[usize], remaining: &mut usize| {
         *remaining = remaining
             .checked_sub(cases.len())
             .ok_or("reduction dispatch budget")?;
         reproduce(cases)
     };
-    if !probe(prefix)? {
+    if !probe(prefix, remaining)? {
         return Err("grouped failure did not reproduce".into());
     }
     let mut edge = prefix.to_vec();
+    // For a sparse interaction, replaying almost the whole prefix once
+    // per irrelevant case would exhaust the shared budget. Never infer
+    // anything about a subset from a failed block deletion.
+    let mut width = (edge.len() - 1) / 2;
+    let mut candidate = Vec::with_capacity(edge.len());
+    'blocks: while width > 1 {
+        let mut i = 0;
+        while i + width < edge.len() {
+            // If all n final checks of n-1 cases still fit, reserve them.
+            // When even that scan cannot fit, only shrinking can help.
+            let checks = edge.len() * (edge.len() - 1);
+            if *remaining >= checks && *remaining - checks < edge.len() - width {
+                break 'blocks;
+            }
+            candidate.clear();
+            candidate.extend_from_slice(&edge[..i]);
+            candidate.extend_from_slice(&edge[i + width..]);
+            if probe(&candidate, remaining)? {
+                if candidate.len() == 1 {
+                    return Err("failing singleton".into());
+                }
+                std::mem::swap(&mut edge, &mut candidate);
+            } else {
+                i += width;
+            }
+        }
+        width /= 2;
+    }
     let mut i = 0;
     while i + 1 < edge.len() {
         let removed = edge.remove(i);
-        if probe(&edge)? {
+        if probe(&edge, remaining)? {
             if edge.len() == 1 {
                 return Err("failing singleton".into());
             }
@@ -57,7 +86,7 @@ pub(crate) fn reduce_conflict(
             i += 1;
         }
     }
-    if probe(&edge[..edge.len() - 1])? {
+    if probe(&edge[..edge.len() - 1], remaining)? {
         return Err("failing predecessors".into());
     }
     Ok(edge)
@@ -396,6 +425,88 @@ mod tests {
         })
         .unwrap();
         assert_eq!(edge, [2, 3]);
+    }
+
+    #[test]
+    fn both_mode_streams_fit_one_reduction_budget() {
+        let modes = ["strict", "hardened"]
+            .into_iter()
+            .cycle()
+            .take(99)
+            .collect::<Vec<_>>();
+        let mut budget = MAX_REDUCTION_DISPATCHES;
+        let mut dispatched = 0;
+        for first in [0, 1] {
+            let prefix: Vec<_> = (first..modes.len()).step_by(2).collect();
+            let last = *prefix.last().unwrap();
+            let mut trials = Vec::new();
+            let edge = reduce_conflict(&modes, &prefix, &mut budget, |cases| {
+                assert!(cases.is_sorted_by(|a, b| a < b));
+                assert!(cases.iter().all(|i| modes[*i] == modes[first]));
+                dispatched += cases.len();
+                trials.push(cases.to_vec());
+                Ok(cases.first() == Some(&first) && cases.last() == Some(&last))
+            })
+            .unwrap();
+            assert_eq!(edge, [first, last]);
+            assert_eq!(trials[0], prefix);
+            assert_eq!(&trials[trials.len() - 2..], &[[last], [first]]);
+        }
+        assert_eq!(dispatched, MAX_REDUCTION_DISPATCHES - budget);
+        assert!(dispatched < 400);
+    }
+
+    #[test]
+    fn distant_predecessors_keep_all_single_deletion_witnesses() {
+        let prefix: Vec<_> = (0..99).collect();
+        let required = [1, 49, 96, 98];
+        let mut trials = Vec::new();
+        let mut budget = MAX_REDUCTION_DISPATCHES;
+        let edge = reduce_conflict(&["strict"; 99], &prefix, &mut budget, |cases| {
+            trials.push(cases.to_vec());
+            Ok(required.iter().all(|v| cases.contains(v)))
+        })
+        .unwrap();
+        assert_eq!(edge, required);
+        assert_eq!(
+            &trials[trials.len() - 4..],
+            &[[49, 96, 98], [1, 96, 98], [1, 49, 98], [1, 49, 96]]
+        );
+        assert_eq!(
+            MAX_REDUCTION_DISPATCHES - budget,
+            trials.iter().map(Vec::len).sum::<usize>()
+        );
+        assert!(trials.len() < 40);
+    }
+
+    #[test]
+    fn dense_conflict_still_fits_at_the_exact_budget() {
+        let prefix: Vec<_> = (0..64).collect();
+        let mut budget = MAX_REDUCTION_DISPATCHES;
+        let edge = reduce_conflict(&["strict"; 64], &prefix, &mut budget, |cases| {
+            Ok(cases == prefix)
+        })
+        .unwrap();
+        assert_eq!(edge, prefix);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn block_probe_errors_stop_immediately_and_charge_the_attempt() {
+        let mut budget = MAX_REDUCTION_DISPATCHES;
+        let prefix: Vec<_> = (0..17).collect();
+        let mut trials = Vec::new();
+        let result = reduce_conflict(&["strict"; 17], &prefix, &mut budget, |cases| {
+            trials.push(cases.to_vec());
+            if cases == prefix {
+                Ok(true)
+            } else {
+                Err("changed predecessor".into())
+            }
+        });
+        assert_eq!(result.unwrap_err(), "changed predecessor");
+        assert_eq!(trials, [prefix, (8..17).collect()]);
+        assert_eq!(MAX_REDUCTION_DISPATCHES - budget, 17 + 9);
     }
 
     #[test]
