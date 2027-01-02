@@ -1468,6 +1468,20 @@ class MeasuredInterpose(unittest.TestCase):
             self.assertEqual(source.name, "fixture_stdio_globals.c")
             self.assertEqual(command[command.index(source.name) - 2:command.index(source.name)], flags)
 
+    def test_compiler_identity_ignores_linker_and_foreign_startup_objects(self):
+        gcc = "GCC: (Ubuntu) 15.2.0"
+        rust = "rustc version 1.100.0-nightly (908501772 2026-08-30)"
+        clang = "Ubuntu clang version 20.1.0"
+        for rows in ((gcc, rust, clang), (clang, rust, gcc), (rust, gcc, clang)):
+            dump = "\n".join(f"  [{i:6x}]  {s}" for i, s in enumerate(("Linker: LLD 23", *rows)))
+            for driver, expected in (("rustc", rust), ("gcc", gcc), ("g++", gcc),
+                                     ("/usr/bin/clang", clang), ("clang++", clang)):
+                with self.subTest(driver=driver, rows=rows):
+                    self.assertEqual(ws8_build.compiler_identity(dump, driver), expected)
+        # A stripped probe or ambiguous versions can support only the driver name.
+        for dump in ("", "[1]  " + gcc, "[1]  " + rust + "\n[44]  rustc version 1.99.0"):
+            self.assertEqual(ws8_build.compiler_identity(dump, "rustc"), "rustc")
+
     def test_fixture_replay_binds_transitive_inputs_command_job_and_executable(self):
         directory = self.library.parent
         source = directory / "fixture.c"
@@ -1486,7 +1500,7 @@ class MeasuredInterpose(unittest.TestCase):
         self.assertFalse(entry.exists())
         probe = entry / "caller/probe"
         probe.parent.mkdir(parents=True)
-        probe.write_bytes(b"fixture test bytes")
+        shutil.copyfile("/bin/true", probe)
         probe.chmod(0o755)
         inputs = {path.name: digest(path) for path in (source, directory / "first.h", header)}
         self.root["files"] = [dict(path=key, sha256=value) for key, value in inputs.items()]
@@ -1494,7 +1508,8 @@ class MeasuredInterpose(unittest.TestCase):
         log = entry / "rch.log"
         log.write_text("[RCH] source content receipt: " + json.dumps(self.proof))
         stamp = entry / "build.json"
-        record = dict(command=command, input_sha256=inputs, source_sha256=digest(source),
+        record = dict(command=command, compiler=ws8_build.fixture_compiler(probe, command[0]),
+                      input_sha256=inputs, source_sha256=digest(source),
                       worker_id="builder", build_id=123, log_sha256=digest(log), executable_sha256=digest(probe))
         stamp.write_text(json.dumps(record))
         self.assertEqual(replay(), (probe, log, record))
@@ -1515,6 +1530,7 @@ class MeasuredInterpose(unittest.TestCase):
         log.write_bytes(original_log)
         changed = [*command, "-lm"]
         for field in (dict(command=changed), dict(build_id=124), dict(worker_id="other"),
+                      dict(compiler=None), dict(compiler="clang version 1.0"),
                       dict(log_sha256="0" * 64), dict(source_sha256="0" * 64)):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "build mismatch"):
                 stamp.write_text(json.dumps(dict(record, **field)))
@@ -2513,15 +2529,18 @@ class StandalonePair(unittest.TestCase):
 
     def test_provider_evidence_binds_worker_command_and_link_inputs(self):
         probe = self.root / "probe"
-        probe.write_bytes(b"fixture")
+        shutil.copyfile("/bin/true", probe)
         command, inputs = probe_link("x86_64", self.library, self.loader)
         hashes = {name: digest(path) for name, path in inputs.items()}
-        row = dict(self.data, command=command, input_sha256=hashes, build_id=7, executable_sha256=digest(probe))
+        row = dict(self.data, command=command, compiler=ws8_build.fixture_compiler(probe, command[0]),
+                   input_sha256=hashes, build_id=7, executable_sha256=digest(probe))
 
         def matches(**changes):
             return probe_build_matches(dict(row, **changes), probe, "x86_64", self.library, self.loader)
 
         self.assertTrue(matches())
+        self.assertFalse(matches(compiler="clang version 1.0"))
+        self.assertFalse(matches(compiler=None))
         self.assertFalse(matches(command=[*command, "-lc"]))
         self.assertFalse(matches(build_id=None))
         self.assertFalse(matches(build_id=True))

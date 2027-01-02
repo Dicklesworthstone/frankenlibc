@@ -1222,10 +1222,28 @@ def caller_receipt(log, hashes, source_name="caller.c"):
     return receipt
 
 
-def fixture_compiler(probe, fallback):
-    comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True, timeout=10)
-    return next((line.split("]", 1)[1].strip() for line in comments.splitlines()
-                 if "]  GCC:" in line or ("]" in line and "clang version" in line)), fallback)
+def compiler_identity(comments, driver):
+    """Linked startup objects can contribute a different compiler's .comment."""
+    name = pathlib.Path(driver).name
+    if name == "rustc":
+        pattern = r"rustc version "
+    elif name in ("gcc", "g++"):
+        pattern = r"GCC: "
+    elif name in ("clang", "clang++"):
+        pattern = r"(?:.* )?clang version "
+    else:
+        return driver
+    versions = {line.partition("]")[2].strip() for line in comments.splitlines() if "]" in line}
+    matches = [version for version in versions if re.match(pattern, version)]
+    return matches[0] if len(matches) == 1 else driver
+
+
+def fixture_compiler(probe, driver):
+    # A missing .comment section is valid. readelf reports it on stderr
+    # and exits successfully, leaving only the recorded driver to report.
+    comments = subprocess.check_output(["readelf", "-p", ".comment", "--", str(probe)], text=True,
+                                       stderr=subprocess.PIPE, timeout=10)
+    return compiler_identity(comments, driver)
 
 
 def probe_environment():
@@ -1609,6 +1627,7 @@ def prepare_fixture(directory, source, name, command, *, reuse_only=False):
             or not matches_digest(record.get("log_sha256"), digest(log))
             or not matches_digest(record.get("executable_sha256"), digest(probe))
             or not os.access(probe, os.X_OK)
+            or record.get("compiler") != fixture_compiler(probe, command[0])
             or any(record.get(key) != receipt[key] for key in ("worker_id", "build_id"))):
         raise ValueError(f"fixture build mismatch: {name}")
     if entry != destination:
@@ -2383,6 +2402,7 @@ def probe_build_matches(receipt, probe, arch, library, loader):
     hashes = receipt.get("input_sha256")
     return (receipt.get("command") == command and valid_caller_job(receipt)
             and matches_digest(receipt.get("executable_sha256"), digest(probe))
+            and receipt.get("compiler") == fixture_compiler(probe, command[0])
             and matches_digest(receipt.get("ld_so_sha256"), digest(loader))
             and isinstance(hashes, dict) and hashes.keys() == inputs.keys()
             and all(matches_digest(hashes[name], digest(path)) for name, path in inputs.items()))

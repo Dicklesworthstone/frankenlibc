@@ -1785,13 +1785,16 @@ def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
     monkeypatch.setenv("FLC_CLAIM_RECON_ISA_FIXTURES", str(fixtures))
     spec = dag.parse((dag.ROOT / claims.ISA_SPEC).read_bytes())["fixtures"]
     counts = {row["id"]: row["tests"] for row in spec}
+    # The receipt reader now inspects ELF comments. Keep parser inputs
+    # distinct by fixture name without running or linking any test caller.
+    elf = Path("/bin/true").read_bytes()
     for row in spec:
         source = dag.ROOT / row["source"]
         ((name, command),) = ws8_build.fixture_commands(source, row)
         entry = fixtures / name
         probe = entry / "caller/probe"
         probe.parent.mkdir(parents=True)
-        probe.write_bytes(name.encode())
+        probe.write_bytes(elf + name.encode())
         probe.chmod(0o755)
         hashes = {k: dag.digest(p) for k, p in ws8_build.fixture_inputs(source).items()}
         files = [dict(path=k, sha256=v) for k, v in hashes.items()]
@@ -1800,7 +1803,8 @@ def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
                        command_sha256=hashlib.sha256(" ".join(command).encode()).hexdigest())
         log = entry / "rch.log"
         log.write_text("[RCH] source content receipt: " + json.dumps(receipt))
-        record = dict(command=command, input_sha256=hashes, source_sha256=dag.digest(source),
+        record = dict(command=command, compiler=ws8_build.fixture_compiler(probe, command[0]),
+                      input_sha256=hashes, source_sha256=dag.digest(source),
                       worker_id="parser-test", build_id=name, log_sha256=dag.digest(log), executable_sha256=dag.digest(probe))
         (entry / "build.json").write_text(json.dumps(record))
     if not shutil.which("qemu-x86_64"):
@@ -1848,7 +1852,7 @@ def isa_parser_inputs(root, candidate, commit, run_id, monkeypatch):
         builds.write_text(json.dumps(plan["callers"]))
         cases = []
         for name, record in plan["callers"].items():
-            (folder / "bin" / name).write_bytes(name.encode())
+            shutil.copyfile(fixtures / name / "caller/probe", folder / "bin" / name)
             for mode in ("strict", "hardened"):
                 directory = folder / mode / name
                 directory.mkdir(parents=True)
