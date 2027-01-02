@@ -275,10 +275,69 @@ static int benchmark_bytes(const char *library, int host, const char *operation,
     BATCH(explicit_bzero, (fn(dst, n), dst[0]))
     BATCH(swab, (fn(src, dst, (ssize_t)n), dst[0]))
     return 2;
-#undef BATCH
     for (size_t j = 0; j < CAPACITY; ++j) {
         values[2 + j] = (unsigned char)src[j];
         values[2 + CAPACITY + j] = (unsigned char)dst[j];
+    }
+    int64_t elapsed = (int64_t)(finish.tv_sec - start.tv_sec) * 1000000000 +
+                      finish.tv_nsec - start.tv_nsec;
+    return report_benchmark(library, host, operation, n, iterations, elapsed, checksum,
+                            values, sizeof values / sizeof *values);
+}
+
+static int wide_position(const wchar_t *base, const wchar_t *result) {
+    if (!result) return -1;
+    uintptr_t bytes = (uintptr_t)result - (uintptr_t)base;
+    if (bytes >= CAPACITY * sizeof *base || bytes % sizeof *base) return -2;
+    return (int)(bytes / sizeof *base);
+}
+
+/* Preserve whole wchar_t values. A byte count in place of an element
+ * count, or a store that only changes the low byte, must be observable. */
+static int benchmark_wide(const char *library, int host, const char *operation,
+                          unsigned long n, unsigned long iterations, wchar_t *src, wchar_t *dst) {
+    wchar_t initial[CAPACITY];
+    int width = !strncmp(operation, "wcswidth-", 9);
+    int move = !strncmp(operation, "wmemmove-", 9);
+    for (size_t j = 0; j < CAPACITY; ++j) {
+        src[j] = width ? L'a' : (j & 1 ? 0x1f642 : 0x03a9);
+        initial[j] = move ? (j & 1 ? 0x03a9 : 0x1f642) : 0x25a1;
+    }
+    if (n) src[n - 1] = width ? L'B' : 0x4e2d;
+    src[n] = 0;
+    if (!strncmp(operation, "wcscmp-", 7) || !strncmp(operation, "wcsncmp-", 8) ||
+        !strncmp(operation, "wmemcmp-", 8)) {
+        for (size_t j = 0; j < n; ++j) initial[j] = src[j];
+        if (n) initial[n - 1] = 0x4e2e;
+        initial[n] = 0;
+    }
+    const wchar_t *needle = n < 2 ? L"\u4e2d" : src + n - 2;
+    const size_t clipped = n ? n - 1 : 0;
+    int values[2 + 2 * CAPACITY];
+    uint64_t checksum = 0;
+    struct timespec start, finish;
+    BATCH(wcslen, (int)fn(src))
+    BATCH(wcsnlen, (int)fn(src, i & 1 ? clipped : CAPACITY))
+    BATCH(wcswidth, fn(src, i & 1 ? clipped : CAPACITY))
+    BATCH(wcschr, wide_position(src, fn(src, i & 1 ? L'Z' : 0x4e2d)))
+    BATCH(wcsrchr, wide_position(src, fn(src, i & 1 ? L'Z' : 0x03a9)))
+    BATCH(wcsstr, wide_position(src, fn(src, i & 1 ? L"ZZ" : needle)))
+    BATCH(wmemchr, wide_position(src, fn(src, i & 1 ? L'Z' : 0x4e2d, n)))
+    BATCH(wcscmp, order(i & 1 ? fn(dst, src) : fn(src, dst)))
+    BATCH(wcsncmp, order(fn(src, dst, i & 1 ? clipped : n)))
+    BATCH(wmemcmp, order(i & 1 ? fn(dst, src, n) : fn(src, dst, n)))
+    BATCH(wcscpy, wide_position(dst, fn(dst, src)))
+    BATCH(wcsncpy, wide_position(dst, fn(dst, src, n + 2 <= CAPACITY ? n + 2 : n)))
+    BATCH(wcscat, (dst[0] = 0, wide_position(dst, fn(dst, src))))
+    BATCH(wmemcpy, wide_position(dst, fn(dst, src, n)))
+    BATCH(wmemset, wide_position(dst, fn(dst, 0x1f642, n)))
+    /* Shift right, then back left, so every pair still has distinct data. */
+    BATCH(wmemmove, wide_position(dst, i & 1 ? fn(dst, dst + 1, n) : fn(dst + 1, dst, n)))
+    return 2;
+#undef BATCH
+    for (size_t j = 0; j < CAPACITY; ++j) {
+        values[2 + j] = src[j];
+        values[2 + CAPACITY + j] = dst[j];
     }
     int64_t elapsed = (int64_t)(finish.tv_sec - start.tv_sec) * 1000000000 +
                       finish.tv_nsec - start.tv_nsec;
@@ -320,6 +379,15 @@ static int benchmark(const char *library, const char *operation,
     if (!strchr(operation, '-'))
         return n ? 2 : benchmark_scalar(library, host, operation, iterations);
     bind_symbols(library);
+    if (!strncmp(operation, "wcs", 3) || !strncmp(operation, "wmem", 4)) {
+        wchar_t stack_src[CAPACITY], stack_dst[CAPACITY];
+        wchar_t *src = heap ? allocate_bytes(sizeof stack_src) : stack_src;
+        wchar_t *dst = heap ? allocate_bytes(sizeof stack_dst) : stack_dst;
+        if (!src || !dst) { perror("wide benchmark malloc"); return 2; }
+        int rc = benchmark_wide(library, host, operation, n, iterations, src, dst);
+        if (heap) { release_bytes(src); release_bytes(dst); }
+        return rc;
+    }
     int (*compare_strings)(const char *, const char *) = NULL;
     if (strings) compare_strings = required_symbol("strcmp", library);
     unsigned char stack_left[CAPACITY], stack_right[CAPACITY];

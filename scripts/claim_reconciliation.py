@@ -2030,6 +2030,55 @@ def steady_byte_reference(symbol, n):
     return [*results, *src, *dst]
 
 
+def steady_wide_reference(symbol, n, iterations):
+    """Model wchar_t element counts, returned offsets and every trailing element."""
+    pattern = [0x03a9, 0x1f642] * 32
+    if symbol == "wcswidth":
+        pattern = [ord("a")] * 64  # Printable in the C locale.
+    body = pattern[:n]
+    if body:
+        body[-1] = ord("B") if symbol == "wcswidth" else 0x4e2d
+    src = body + [0] + pattern[n + 1:]
+    dst = [0x25a1] * 64
+    results = [0, 0]
+    if symbol == "wcslen":
+        results = [n, n]
+    elif symbol in ("wcsnlen", "wcswidth"):
+        results = [n, max(0, n - 1)]
+    elif symbol in ("wcschr", "wmemchr"):
+        results = [n - 1, -1]
+    elif symbol == "wcsrchr":
+        results = [max((j for j, c in enumerate(body) if c == 0x03a9), default=-1), -1]
+    elif symbol == "wcsstr":
+        results = [max(0, n - 2) if n else -1, -1]
+    elif symbol in ("wcscmp", "wcsncmp", "wmemcmp"):
+        dst[:n + 1] = body + [0]
+        if n:
+            dst[n - 1] += 1
+            results = [-1, 0 if symbol == "wcsncmp" else 1]
+    elif symbol in ("wcscat", "wcscpy"):
+        dst[:n + 1] = body + [0]
+    elif symbol == "wcsncpy":
+        dst[:n] = body
+        if n <= 62:
+            dst[n:n + 2] = [0, 0]
+    elif symbol == "wmemcpy":
+        dst[:n] = body
+    elif symbol == "wmemset":
+        dst[:n] = [0x1f642] * n
+    elif symbol == "wmemmove":
+        # Right then left restores the first n elements. The last written
+        # element at offset n retains the original value at n-1.
+        dst = [0x1f642, 0x03a9] * 32
+        dst[1:n + 1] = dst[:n]
+        if iterations % 2 == 0:
+            dst[:n] = dst[1:n + 1]
+        results = [1, 0]
+    else:
+        raise ValueError(f"unknown steady-state wide operation {symbol}")
+    return [*results, *src, *dst]
+
+
 class SteadyLogError(ValueError):
     """Keep complete diagnostic observations without admitting an invalid run."""
 
@@ -2055,6 +2104,8 @@ def steady_evidence(directory, plan, library, run_id):
     scalars = {op: steady_scalar_reference(op, count) for op in plan["operations"] if op in bench.STEADY_SCALARS}
     buffers = {(symbol, n): steady_byte_reference(symbol, n)
                for symbol in bench.STEADY_BYTE_VECTORS for n in plan["lengths"]}
+    buffers.update({(symbol, n): steady_wide_reference(symbol, n, count)
+                    for symbol in bench.STEADY_WIDE_VECTORS for n in plan["lengths"]})
     samples = defaultdict(list)
     logs = set()
     rejected = []

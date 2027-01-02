@@ -840,6 +840,8 @@ STEADY_BUFFERS = (
     "bcmp", "strncmp", "strcasecmp", "strncasecmp", "strcoll", "mempcpy", "memccpy",
     "strcpy", "stpcpy", "strncpy", "stpncpy", "strcat", "strncat", "strxfrm",
     "bcopy", "bzero", "explicit_bzero", "swab",
+    "wcscat", "wcschr", "wcscmp", "wcscpy", "wcslen", "wcsncmp", "wcsncpy", "wcsnlen",
+    "wcsrchr", "wcsstr", "wcswidth", "wmemchr", "wmemcmp", "wmemcpy", "wmemmove", "wmemset",
 )
 STEADY_SINGLE = (
     "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
@@ -2172,6 +2174,28 @@ def test_steady_state_scalar_domain_and_timed_tail():
         assert values[128 + 65] == values[128 + 97] == (97 if symbol == "tolower" else 65)
 
 
+def test_paired_release_requires_every_steady_case_and_both_modes():
+    import check_membrane_access as bench
+
+    expected = {f"{symbol}-{kind}" for symbol in STEADY_BUFFERS for kind in ("heap", "stack")}
+    plan = claims.steady_requirements()
+    assert sorted(bench.PAIRED_OPERATIONS) == sorted(expected | set(STEADY_SINGLE))
+    assert list(bench.PAIRED_OPERATIONS) == plan["operations"]
+    cases = [(name, n) for name in bench.PAIRED_OPERATIONS for n in bench.steady_lengths(plan, name)]
+    arms = ("glibc", "strict", "hardened", "incumbent-strict", "incumbent-hardened")
+    samples = {(name, length, arm): [100, 100, 100] for name, length in cases for arm in arms}
+    samples["wcsncpy-stack", 63, "strict"] = [103, 99, 103]
+    samples["memrchr-heap", 1, "hardened"] = [105, 107, 101]
+    samples["tolower", 0, "strict"] = [104, 100, 103]
+    results = bench.paired_latency(samples, cases, 3)
+    assert len(results) == 1380
+    assert {(r["operation"], r["mode"]) for r in results if not r["passed"]} == {
+        ("wcsncpy-stack", "strict"), ("memrchr-heap", "hardened"), ("tolower", "strict")}
+    samples.pop(("wmemmove-heap", 7, "incumbent-hardened"))
+    with pytest.raises(ValueError, match="wmemmove-heap/7/incumbent-hardened"):
+        bench.paired_latency(samples, cases, 3)
+
+
 @pytest.mark.parametrize("operation", ("isalpha", "__ctype_tolower_loc", "__h_errno_location"))
 def test_steady_state_requires_the_full_scalar_vector_even_when_checksum_matches(tmp_path, operation):
     candidate = tmp_path / "candidate.so"
@@ -2260,18 +2284,51 @@ def test_steady_state_byte_results_at_empty_short_and_full_capacity():
         ref("unknown", 1)
 
 
-def test_steady_state_rejects_bad_offsets_and_buffer_bytes_with_correct_timing(tmp_path):
+def test_wide_returns_offsets_padding_bounds_and_overlap():
+    def vector(symbol, n, iterations=10):
+        return claims.steady_wide_reference(symbol, n, iterations)
+
+    for symbol in ("wcschr", "wmemchr", "wcsstr"):
+        assert vector(symbol, 0)[:2] == [-1, -1]
+        assert vector(symbol, 1)[:2] == [0, -1]
+    assert vector("wcsstr", 63)[:2] == [61, -1]
+    assert vector("wcsrchr", 7)[:2] == [4, -1]
+    assert vector("wcslen", 63)[:2] == [63, 63]
+    for symbol in ("wcsnlen", "wcswidth"):
+        assert vector(symbol, 0)[:2] == [0, 0]
+        assert vector(symbol, 7)[:2] == [7, 6]
+    for symbol in ("wcscmp", "wmemcmp"):
+        assert vector(symbol, 0)[:2] == [0, 0]
+        assert vector(symbol, 7)[:2] == [-1, 1]
+    assert vector("wcsncmp", 7)[:2] == [-1, 0]
+    for symbol in ("wcscat", "wcscpy"):
+        assert vector(symbol, 3)[66:] == [0x03a9, 0x1f642, 0x4e2d, 0] + [0x25a1] * 60
+    assert vector("wcsncpy", 1)[66:] == [0x4e2d, 0, 0] + [0x25a1] * 61
+    assert vector("wcsncpy", 63)[-2:] == [0x4e2d, 0x25a1]
+    assert vector("wmemcpy", 1)[66:] == [0x4e2d] + [0x25a1] * 63
+    assert vector("wmemset", 63)[66:] == [0x1f642] * 63 + [0x25a1]
+    a, b = 0x1f642, 0x03a9
+    assert vector("wmemmove", 0)[66:] == [a, b] * 32
+    assert vector("wmemmove", 3, 3)[66:72] == [a, a, b, a, a, b]
+    assert vector("wmemmove", 3, 4)[66:72] == [a, b, a, a, a, b]
+
+
+@pytest.mark.parametrize("operation", ("stpcpy-heap", "wmemmove-heap", "wcsncpy-stack"))
+def test_steady_state_rejects_bad_offsets_and_buffer_bytes_with_correct_timing(tmp_path, operation):
     candidate = tmp_path / "candidate.so"
     candidate.write_bytes(b"parser control")
     root = tmp_path / "raw"
     live = steady_parser_inputs(root, candidate, "1" * 40, "2" * 32)
-    plan = dict(live["plan"], operations=["stpcpy-heap"], required=["stpcpy"], cpus=[1, 2])
+    symbol = operation.split("-")[0]
+    plan = dict(live["plan"], operations=[operation], required=[symbol], cpus=[1, 2])
     raw = root / "samples.jsonl"
     rows = [dag.parse(line) for line in raw.read_bytes().splitlines()]
     values = [7, 7, *b"adadadB\0", *(b"ad" * 28), *b"adadadB\0", *(b"g" * 56)]
+    if symbol != "stpcpy":
+        values = claims.steady_wide_reference(symbol, 7, plan["iterations"])
     for row in rows:
-        row["command"][3] = "stpcpy-heap"
-        row["stdout"] = json.dumps(dict(dag.parse(row["stdout"]), operation="stpcpy-heap", values=values))
+        row["command"][3] = operation
+        row["stdout"] = json.dumps(dict(dag.parse(row["stdout"]), operation=operation, values=values))
     original = dag.parse(rows[0]["stdout"])
 
     def replay(vector):
@@ -2279,12 +2336,12 @@ def test_steady_state_rejects_bad_offsets_and_buffer_bytes_with_correct_timing(t
         raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return claims.steady_evidence(root, plan, candidate, live["run_id"])
 
-    assert replay(values)["cases"]["strict/stpcpy-heap/7"]["pairs"] == 3
+    assert replay(values)["cases"][f"strict/{operation}/7"]["pairs"] == 3
     for slot, section in ((0, "return"), (1, "return"), (2, "source"), (65, "source"),
                           (66, "destination"), (73, "destination"), (129, "destination")):
         damaged = values.copy()
         damaged[slot] ^= 1
-        with pytest.raises(ValueError, match=f"hardened/stpcpy-heap length 7 {section}"):
+        with pytest.raises(ValueError, match=f"hardened/{operation} length 7 {section}"):
             replay(damaged)
     with pytest.raises(ValueError, match="wrong length"):
         replay(values[:-1])

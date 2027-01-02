@@ -108,12 +108,19 @@ STEADY_BYTE_VECTORS = (
     "strcasestr", "strcat", "strchr", "strchrnul", "strcoll", "strcpy", "strcspn", "strncasecmp",
     "strncat", "strncmp", "strncpy", "strpbrk", "strrchr", "strspn", "strstr", "strxfrm", "swab",
 )
-STEADY_MEMORY = SHORT_MEMORY + STEADY_BYTE_VECTORS
+STEADY_WIDE_VECTORS = (
+    "wcscat", "wcschr", "wcscmp", "wcscpy", "wcslen", "wcsncmp", "wcsncpy", "wcsnlen",
+    "wcsrchr", "wcsstr", "wcswidth", "wmemchr", "wmemcmp", "wmemcpy", "wmemmove", "wmemset",
+)
+STEADY_VECTORS = STEADY_BYTE_VECTORS + STEADY_WIDE_VECTORS
+STEADY_MEMORY = SHORT_MEMORY + STEADY_VECTORS
 STEADY_SCALARS = (
     "isalnum", "isalpha", "isdigit", "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
     "tolower", "toupper", "btowc", "wctob", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc",
     "__errno_location", "__h_errno_location",
 )
+VECTOR_OPERATIONS = tuple(f"{name}-{kind}" for name in STEADY_VECTORS for kind in ("stack", "heap")) + STEADY_SCALARS
+PAIRED_OPERATIONS = SHORT_OPERATIONS + VECTOR_OPERATIONS
 
 
 def short_checksum(operation, length, iterations):
@@ -171,7 +178,7 @@ def steady_cpu(plan, operation, length):
     # same CPU. The original memory and scalar operations stay on CPU zero
     # of the allowed set. Split new cases by length, never by arm or round.
     cpus = plan["cpus"]
-    if len(cpus) == 2 and operation.partition("-")[0] in STEADY_BYTE_VECTORS:
+    if len(cpus) == 2 and operation.partition("-")[0] in STEADY_VECTORS:
         return cpus[plan["lengths"].index(length) % 2]
     return cpus[0]
 
@@ -340,7 +347,31 @@ def short_sample(raw, launch, *, provider, mode, log):
     row = worker_record(raw, "benchmark_sample")
     trial, operation = launch["trial"], launch["operation"]
     length, iterations = launch["length"], launch["iterations"]
-    checksum = short_checksum(operation, length, iterations)
+    if operation in VECTOR_OPERATIONS:
+        # The scalar domain includes EOF, negative ctype indices or both
+        # errno slots. Buffer probes report two returns and both full buffers.
+        size = 130
+        if operation in STEADY_SCALARS:
+            if length != 0:
+                raise ValueError(f"unexpected scalar length for {trial}")
+            if operation.startswith("__ctype_"):
+                size = 384
+            elif operation in ("__errno_location", "__h_errno_location"):
+                size = 2
+            else:
+                size = 257
+        values = row.get("values")
+        if not isinstance(values, list) or len(values) != size or any(type(v) is not int for v in values):
+            raise ValueError(f"invalid observations for {trial}/{operation}")
+        # Buffer and TLS loops count matching returns. Byte functions sum
+        # the unsigned results for 0..255 repeatedly, excluding the EOF slot.
+        checksum = iterations
+        if size == 257:
+            cycle = [v & 0xFFFFFFFF for v in values[1:]]
+            rounds, tail = divmod(iterations, 256)
+            checksum = rounds * sum(cycle) + sum(cycle[:tail])
+    else:
+        checksum = short_checksum(operation, length, iterations)
     expected = dict(launch, math=int(mode is not None), checksum=checksum)
     if (any(type(row.get(k)) is not type(v) or row[k] != v for k, v in expected.items())
             or type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] <= 0):
@@ -356,6 +387,26 @@ def short_sample(raw, launch, *, provider, mode, log):
             raise ValueError(f"repair or denial during valid benchmark: {trial}")
         row["runtime"] = account
     return row
+
+
+def compare_values(operation, length, observed):
+    """Compare every arm to the live host even when the host runs last."""
+    if observed.keys() != {"glibc", "strict", "hardened", "incumbent-strict", "incumbent-hardened"}:
+        raise ValueError(f"incomplete comparison {operation}/{length}")
+    host = observed["glibc"]
+    for arm, values in observed.items():
+        if values != host:
+            index = next(i for i, (a, b) in enumerate(zip(values, host, strict=True)) if a != b)
+            if operation in STEADY_SCALARS:
+                section, offset = "value", index + {257: -1, 384: -128}.get(len(host), 0)
+            elif index < 2:
+                section, offset = "return", index
+            elif index < 66:
+                section, offset = "source", index - 2
+            else:
+                section, offset = "destination", index - 66
+            raise ValueError(f"result mismatch {arm}/{operation}/{length} {section}[{offset}]: "
+                             f"expected {host[index]}, got {values[index]}")
 
 
 def deployed_benchmark(args, library, source, executable, output, env, *, incumbent, builds, caller) -> int:
@@ -404,11 +455,15 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
     rng = random.Random(20261022)
     corpus = output / "sort100k.txt"
     corpus.write_text("".join(f"{rng.uniform(-1e6, 1e6):.17g}\n" for _ in range(100_000)))
-    operations = SHORT_OPERATIONS
-    lengths = SHORT_LENGTHS
+    # Keep the regular smoke test short. Include all steady-state cases in
+    # comparisons before accepting a change to the release compiler profile.
+    operations = PAIRED_OPERATIONS if incumbent else SHORT_OPERATIONS
+    plan = dict(operations=operations, lengths=SHORT_LENGTHS)
     workloads = [("sort100k-lexical", 100_000, [sort, str(corpus)]),
                  ("sort100k-numeric", 100_000, [sort, "-g", str(corpus)])]
     scope = "short-call batch means and 100k sort"
+    if incumbent:
+        scope += ", scalar results and byte and wide buffers"
     if incumbent and not args.standalone:
         workloads.append(("python3-json-regex", 6000, [sys.executable, "-I", "-c", PYTHON_WORKLOAD]))
         scope += ", plus Python"
@@ -461,7 +516,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
             if incumbent and round_index % 2:
                 order.reverse()
             for operation in operations:
-                for length in lengths:
+                for length in steady_lengths(plan, operation):
+                    observed = {}
                     for arm, path, mode in order:
                         host = host_sample()
                         micro, _, expected = standalone.get(arm, ([executable], None, path))
@@ -481,6 +537,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                                       trial=trial, pid=pid, cpu=allowed[0])
                         row = short_sample(result.stdout, launch,
                                            provider=expected or host_library, mode=mode if path else None, log=log)
+                        if operation in VECTOR_OPERATIONS:
+                            observed[arm] = row["values"]
                         provider = Path(row["provider"]).resolve(strict=True)
                         if arm in providers and providers[arm] != str(provider):
                             raise ValueError("provider changed within invocation")
@@ -493,6 +551,8 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                         raw_count += 1
                         if not warmup:
                             samples.setdefault((operation, length, arm), []).append(row["elapsed_ns"])
+                    if operation in VECTOR_OPERATIONS:
+                        compare_values(operation, length, observed)
             for operation, length, command in workloads:
                 reference = subprocess.run(command, env=env, capture_output=True, timeout=30)
                 if reference.returncode or reference.stderr:
@@ -569,7 +629,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                 failures.append(dict(operation=operation, target=f"{target}<={maximum}", observed=ratios[target]))
     paired = []
     if incumbent:
-        cases = [(operation, length) for operation in operations for length in lengths]
+        cases = [(op, n) for op in operations for n in steady_lengths(plan, op)]
         cases.extend((name, length) for name, length, _ in workloads)
         paired = paired_latency(samples, cases, args.samples)
         failures.extend(dict(operation=row["operation"], length=row["length"], mode=row["mode"],
@@ -593,7 +653,7 @@ def deployed_benchmark(args, library, source, executable, output, env, *, incumb
                   executable_sha256=caller["executable_sha256"], sort=str(Path(sort).resolve()),
                   sort_sha256=programs[sort], workload_programs=programs, corpus_sha256=sha256(corpus), corpus_rows=100_000,
                   seed=20261022, samples=args.samples, warmups=2, iterations=args.iterations,
-                  lengths=lengths, operations=operations, runtime_math="on", cpu=allowed[0],
+                  **plan, runtime_math="on", cpu=allowed[0],
                   allowed_cpus_before=allowed, platform=list(os.uname()),
                   cpuinfo=Path("/proc/cpuinfo").read_text(),
                   compiler=caller["compiler"], caller_build=caller, codegen_builds=builds,

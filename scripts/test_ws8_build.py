@@ -3686,6 +3686,57 @@ class DeployedSamples(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "memcpy-stack/31/incumbent-strict"):
             paired_latency(samples, cases, 3)
 
+    def test_codegen_buffers_reject_wrong_answers_even_when_all_calls_agree(self):
+        # A broken implementation can return the same wrong answer during
+        # warmup and timing, giving the expected checksum for all iterations.
+        arms = ("strict", "incumbent-strict", "hardened", "incumbent-hardened", "glibc")
+        for operation in ("wmemmove-heap", "stpcpy-stack"):
+            self.fields.update(operation=operation)
+            host = dict(self.row, **self.fields, math=0, checksum=3, values=list(range(130)))
+            values = self.sample(host, mode=None)["values"]
+            for bad in (None, values[:-1], [False, *values[1:]], [*values[:-1], 129.0]):
+                with self.subTest(operation=operation, bad=bad), self.assertRaisesRegex(ValueError, "observations"):
+                    self.sample(dict(host, values=bad), mode=None)
+            with self.assertRaisesRegex(ValueError, "invalid measured result"):
+                self.sample(dict(host, checksum=2), mode=None)
+            observed = {arm: values.copy() for arm in arms}
+            bench.compare_values(operation, 1, observed)
+            for arm in arms:
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    bench.compare_values(operation, 1, {k: v for k, v in observed.items() if k != arm})
+            for index, section in ((0, "return"), (1, "return"), (2, "source"), (65, "source"),
+                                   (66, "destination"), (129, "destination")):
+                for arm in arms[:-1]:
+                    damaged = values.copy()
+                    damaged[index] ^= 0x100
+                    with self.subTest(arm=arm, index=index), self.assertRaisesRegex(
+                            ValueError, f"{arm}/{operation}/1 {section}"):
+                        bench.compare_values(operation, 1, {**observed, arm: damaged})
+
+    def test_codegen_scalars_check_entire_domain_and_partial_cycle(self):
+        arms = ("strict", "incumbent-strict", "hardened", "incumbent-hardened", "glibc")
+        # Two complete byte cycles and byte zero again, without the EOF slot.
+        for operation, values, checksum, start in (
+            ("__errno_location", [117, 239], 513, 0),
+            ("__ctype_tolower_loc", [*range(128, 255), -1, *range(256)], 513, -128),
+            ("btowc", [-1, *range(128), *([-1] * 128)], 2 * (8128 + 128 * 0xffffffff), -1),
+            ("toupper", [-1, *range(1, 257)], 2 * 32896 + 1, -1),
+        ):
+            self.fields.update(operation=operation, iterations=513, length=0)
+            host = dict(self.row, **self.fields, math=0, checksum=checksum, values=values)
+            self.assertEqual(self.sample(host, mode=None)["values"], values)
+            for change in (dict(values=values[1:]), dict(values=[False, *values[1:]]), dict(checksum=checksum + 1)):
+                with self.subTest(operation=operation), self.assertRaises(ValueError):
+                    self.sample(dict(host, **change), mode=None)
+            observed = {arm: values.copy() for arm in arms}
+            bench.compare_values(operation, 0, observed)
+            observed["incumbent-strict"][0] ^= 1
+            with self.assertRaisesRegex(ValueError, rf"incumbent-strict/{operation}/0 value\[{start}\]"):
+                bench.compare_values(operation, 0, observed)
+            self.fields["length"] = 1
+            with self.assertRaisesRegex(ValueError, "scalar length"):
+                self.sample(dict(host, length=1), mode=None)
+
     def test_explicit_reuse_requires_the_matching_remote_build(self):
         output = self.root / "output"
         result = subprocess.run(
