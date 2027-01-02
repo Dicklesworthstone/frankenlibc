@@ -141,11 +141,20 @@ fn verify(
     if membership.contains(&0) {
         return Err("missing case");
     }
+    let mut necessary = vec![false; modes.len()];
     for edge in edges {
         check_time(start)?;
-        if !edge.iter().any(|&v| membership.get(v) == Some(&2)) {
-            return Err("uncovered conflict");
+        let mut hits = edge
+            .iter()
+            .copied()
+            .filter(|&v| membership.get(v) == Some(&2));
+        let first = hits.next().ok_or("uncovered conflict")?;
+        if hits.next().is_none() {
+            necessary[first] = true;
         }
+    }
+    if plan.singletons.iter().any(|&v| !necessary[v]) {
+        return Err("redundant singleton");
     }
     let mut used = vec![false; modes.len()];
     for &i in &plan.disjoint {
@@ -298,6 +307,42 @@ fn tighten_pair_cover(
     check_time(start)
 }
 
+/// Remove redundant greedy choices without changing any disjoint witness.
+/// Group each conflict by its last selected case in dispatch order. When
+/// that bucket is reached, all earlier decisions are final and no later
+/// selection can hit the conflict. Keep the case iff some conflict needs
+/// it. This proves inclusion minimality, not minimum cardinality.
+fn prune_cover(
+    edges: &[Vec<usize>],
+    chosen: &mut [bool],
+    start: Instant,
+) -> Result<(), &'static str> {
+    // Matching scratch has been dropped. At most 65,536 links (512 KiB)
+    // and 4096 bucket heads fit alongside the case tables in CASE_SCRATCH_BYTES.
+    let mut heads = vec![edges.len(); chosen.len()];
+    let mut next = Vec::with_capacity(edges.len());
+    for (i, edge) in edges.iter().enumerate() {
+        check_time(start)?;
+        let &last = edge
+            .iter()
+            .rfind(|&&v| chosen[v])
+            .ok_or("uncovered conflict")?;
+        next.push(std::mem::replace(&mut heads[last], i));
+    }
+    chosen.fill(false);
+    for (v, mut i) in heads.into_iter().enumerate() {
+        while i != edges.len() {
+            check_time(start)?;
+            if !edges[i].iter().any(|&w| chosen[w]) {
+                chosen[v] = true;
+                break;
+            }
+            i = next[i];
+        }
+    }
+    check_time(start)
+}
+
 /// Seed both bounds in one pass. Keep higher-order conflicts intact and
 /// skip matching work when the two witnesses already certify a minimum.
 /// A caller receiving Err must retain the fully isolated result.
@@ -318,8 +363,8 @@ fn schedule_from(
         return Err("unknown mode");
     }
     // Include the supplied graph's retained capacities. Reserve 1 MiB for
-    // case tables, adjacency headers, queue, partitions and witnesses (at
-    // most 4096 vertices). Charge the two neighbor entries per pair separately.
+    // case tables, partitions, witnesses and either matching scratch or
+    // pruning buckets. Charge the two neighbor entries per pair separately.
     let mut bytes = size_of_val(edges) + size_of_val(modes) + CASE_SCRATCH_BYTES;
     if bytes > max_bytes {
         return Err("graph memory");
@@ -371,6 +416,9 @@ fn schedule_from(
             return Err("graph memory");
         }
         tighten_pair_cover(edges, degree, &mut chosen, &mut plan.disjoint, start)?;
+    }
+    if chosen.iter().filter(|&&v| v).count() > plan.disjoint.len() {
+        prune_cover(edges, &mut chosen, start)?;
     }
     for (v, &mode) in modes.iter().enumerate() {
         if chosen[v] {
@@ -576,6 +624,87 @@ mod tests {
     }
 
     #[test]
+    fn late_selections_make_an_earlier_triangle_choice_redundant() {
+        let edges = [
+            vec![0, 1],
+            vec![0, 2],
+            vec![0, 3],
+            vec![1, 2],
+            vec![1, 4],
+            vec![2, 4],
+            vec![3, 4],
+        ];
+        let plan = schedule(&["hardened"; 5], &edges).unwrap();
+        // Greedy picks 1 first. Its three neighbors are all selected later.
+        assert_eq!(plan.singletons, [0, 2, 4]);
+        assert_eq!(plan.shared[1], [1, 3]);
+        assert_eq!(plan.disjoint, [0, 5]);
+    }
+
+    #[test]
+    fn whole_triples_can_share_two_singletons_without_expanding_to_pairs() {
+        let edges = [vec![0, 1, 2], vec![0, 4, 5], vec![1, 3, 4], vec![2, 3, 5]];
+        let plan = schedule(&["strict"; 6], &edges).unwrap();
+        // Greedy picks 2, 5 and 4. Every edge containing 5 also has 2 or 4.
+        assert_eq!(plan.singletons, [2, 4]);
+        assert_eq!(plan.shared[0], [0, 1, 3, 5]);
+        assert_eq!(plan.disjoint, [0]);
+    }
+
+    #[test]
+    fn every_four_case_conflict_family_has_a_private_witness_per_singleton() {
+        let mut possible: Vec<Vec<usize>> = (0u32..16)
+            .filter(|mask| mask.count_ones() >= 2)
+            .map(|mask| (0..4).filter(|v| mask & (1 << v) != 0).collect())
+            .collect();
+        possible.sort_unstable();
+        assert_eq!(possible.len(), 11);
+        for mask in 0..1 << possible.len() {
+            let edges: Vec<_> = possible
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, edge)| edge.clone())
+                .collect();
+            let plan = schedule(&["strict"; 4], &edges).unwrap();
+            let hits = |skip| {
+                edges.iter().all(|edge| {
+                    plan.singletons
+                        .iter()
+                        .any(|&v| Some(v) != skip && edge.contains(&v))
+                })
+            };
+            assert!(hits(None), "{edges:?}");
+            for &v in &plan.singletons {
+                assert!(!hits(Some(v)), "unnecessary {v} in {edges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_can_visit_every_link_in_one_bucket_and_honors_the_deadline() {
+        let mut edges = vec![vec![0, 1]];
+        for i in 2..258 {
+            for j in 258..514 {
+                if edges.len() < MAX_CONFLICTS {
+                    edges.push(vec![0, i, j, 514]);
+                }
+            }
+        }
+        assert_eq!(edges.len(), MAX_CONFLICTS);
+        let mut chosen = [false; 515];
+        chosen[0] = true;
+        chosen[514] = true;
+        assert_eq!(
+            prune_cover(&edges, &mut chosen, Instant::now() - BUDGET),
+            Err("planning timeout")
+        );
+        prune_cover(&edges, &mut chosen, Instant::now()).unwrap();
+        assert!(chosen[0]);
+        assert!(!chosen[1..].contains(&true));
+    }
+
+    #[test]
     fn a_path_needs_two_isolated_cases() {
         // The frequency tie picks case 1 first. Both 0 and 3 are still
         // needed by the greedy pass, even though together they suffice.
@@ -747,6 +876,10 @@ mod tests {
         assert_eq!(check(&plan), Err("wrong mode or duplicate case"));
         plan.shared[0].pop();
         plan.shared[1].push(3);
+        plan.shared[0].pop();
+        plan.singletons.insert(0, 1);
+        assert_eq!(check(&plan), Err("redundant singleton"));
+        plan.shared[0].push(1);
         plan.singletons.clear();
         plan.shared[0].push(2);
         assert_eq!(check(&plan), Err("uncovered conflict"));
